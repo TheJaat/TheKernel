@@ -12,6 +12,8 @@
 
 // no_std for the kernel; the full std when compiled for host tests.
 #![cfg_attr(not(test), no_std)]
+// MIPS64 (K173): its `global_asm!` (memory/addr.rs) is not stable yet.
+#![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
 
 // Vec and friends. In the kernel they come from its heap (mm.rs); in
 // host tests, from the host's allocator.
@@ -58,6 +60,7 @@ pub mod robust;
 pub mod slew;
 pub mod riscv64;
 pub mod loongarch64;
+pub mod mips64;
 pub mod rtc;
 pub mod sched;
 pub mod sigqueue;

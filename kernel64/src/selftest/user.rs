@@ -49,7 +49,12 @@ pub fn user() {
     // Files that are not programs - which the disk may now hold - are
     // refused, and cost nothing: text, and a program cut in half.
     assert!(process::load("text", &[b'x'; 200][..]).is_err());
-    assert!(process::load("half", &programs::HELLO[..programs::HELLO.len() / 2]).is_err());
+    // An eighth, not a half (K173): MIPS64's hello keeps its symbol
+    // table after its segments, which end at 31 KiB of its 64 - its
+    // first half is a whole program. Any cut short of the last
+    // segment's end must be refused, and an eighth is short of it on
+    // every CPU.
+    assert!(process::load("cut", &programs::HELLO[..programs::HELLO.len() / 8]).is_err());
     assert_eq!(mm::unused_frames(), frames, "refused programs leaked frames");
 
     // "hello exited 42, spin and heapcheck exited 0, peek, cli and

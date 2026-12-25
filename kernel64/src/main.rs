@@ -32,6 +32,9 @@
 #![cfg_attr(target_arch = "riscv64", allow(dead_code, unused_imports, unused_variables))]
 // LoongArch64 (K170) is at its first step: one CPU, no programs.
 #![cfg_attr(target_arch = "loongarch64", allow(dead_code, unused_imports, unused_variables))]
+// MIPS64 (K173) likewise; and MIPS's `asm!` is not stable yet.
+#![cfg_attr(target_arch = "mips64", allow(dead_code, unused_imports, unused_variables))]
+#![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
 
 // Box, Vec, String and friends - backed by the heap in mm.rs.
 extern crate alloc;
@@ -78,6 +81,8 @@ mod mmio_devices;
 mod boot_riscv64;
 #[cfg(target_arch = "loongarch64")]
 mod boot_loongarch64;
+#[cfg(target_arch = "mips64")]
+mod boot_mips64;
 mod programs;
 mod random;
 mod selftest;
@@ -1637,3 +1642,5 @@ const _: &[u8] = include_bytes!("../linker-aarch64.ld");
 const _: &[u8] = include_bytes!("../linker-riscv64.ld");
 #[cfg(target_arch = "loongarch64")]
 const _: &[u8] = include_bytes!("../linker-loongarch64.ld");
+#[cfg(target_arch = "mips64")]
+const _: &[u8] = include_bytes!("../linker-mips64el.ld");

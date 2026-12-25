@@ -1,0 +1,431 @@
+//! The MMU: what the memory manager (mm.rs) asks of this CPU, and the
+//! way to reach a device before there is a memory manager.
+//!
+//! On MIPS64 most of the kernel needs no translation at all: the image
+//! is in ckseg0, the direct map is xkphys, early devices are in ckseg1
+//! (kernel64::mips64). What is translated - a program's xuseg, the
+//! kernel's xkseg (heap, thread stacks, devices mapped later) - goes
+//! through the TLB, filled by the kernel's own refill (entry.rs) from two
+//! roots, as LoongArch's PGDL and PGDH: `TLB_ROOTS`. So a change to a
+//! table needs only the TLB told: `tlbp` and `tlbwi`, which reach this
+//! CPU only (Malta has one).
+//!
+//! Before the kernel's tables, the memory manager writes its first
+//! tables and its frame bitmap at their physical addresses
+//! (`early_reach`): Status.ERL makes xuseg's low 2 GiB physical memory,
+//! unmapped and uncached - MIPS's boot window, as LoongArch's DMW0.
+//! `low_window_on` sets it just for that; `install_kernel_tables` ends
+//! it. Nothing in between may raise an exception: with ERL set, `eret`
+//! would return to ErrorEPC.
+
+use core::arch::asm;
+use core::ops::Range;
+use core::sync::atomic::{AtomicU64, Ordering};
+
+use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE};
+use kernel64::memory::frame::FrameAllocator;
+use kernel64::mips64::{
+    is_kernel_mapped, leaf, status, CACHED_PHYSICAL, KERNEL_MAPPED, KERNEL_WINDOW, TEXT_OFFSET, UNCACHED_WINDOW, WINDOW_SIZE,
+};
+use kernel64::paging::{Flags, PageSize, PageTables};
+
+use super::entry::TLB_ROOTS;
+use crate::mm;
+
+/// The TLB's size, read from Config1 once (`init`).
+static TLB_ENTRIES: AtomicU64 = AtomicU64::new(0);
+
+/// Reads Config1's MMU size (bits 30-25, entries less one); PageMask 4
+/// KiB pages, no wired entries, every entry forgotten.
+pub fn init() {
+    let config1: u64;
+    // SAFETY: reading a configuration register.
+    unsafe { asm!(".set push", ".set noat", "mfc0 {}, $16, 1", ".set pop", out(reg) config1, options(nomem, nostack, preserves_flags)) };
+    TLB_ENTRIES.store(((config1 >> 25) & 0x3F) + 1, Ordering::Relaxed);
+    // SAFETY: 4 KiB pages for every entry written from now on, none
+    // kept from the random replacement; nothing is mapped yet.
+    unsafe { asm!("mtc0 $zero, $5", "mtc0 $zero, $6", "dmtc0 $zero, $10", "ehb", options(nostack, preserves_flags)) };
+    forget_all();
+}
+
+pub fn tlb_entries() -> u64 {
+    TLB_ENTRIES.load(Ordering::Relaxed)
+}
+
+/// Every TLB entry of this CPU forgotten: each written invalid, with an
+/// EntryHi in ckseg0 - an address the TLB is never asked for, and a
+/// different one each, since two entries that match one address are an
+/// error the CPU may stop for (a machine check).
+fn forget_all() {
+    let entries = TLB_ENTRIES.load(Ordering::Relaxed);
+    let were_enabled = super::disable_interrupts();
+    for index in 0..entries {
+        let unique = KERNEL_WINDOW + (index << 13);
+        // SAFETY: rewrites one TLB entry as invalid; touches no memory,
+        // so no refill can come between the writes and `tlbwi`.
+        unsafe {
+            asm!(
+                ".set push",
+                ".set noat",
+                "dmtc0 {hi}, $10",
+                "dmtc0 $zero, $2",
+                "dmtc0 $zero, $3",
+                "mtc0 {index}, $0",
+                "ehb",
+                "tlbwi",
+                "ehb",
+                ".set pop",
+                hi = in(reg) unique,
+                index = in(reg) index,
+                options(nomem, nostack, preserves_flags),
+            )
+        };
+    }
+    // EntryHi's ASID back to 0, the only one used.
+    // SAFETY: as above.
+    unsafe { asm!("dmtc0 $zero, $10", "ehb", options(nomem, nostack, preserves_flags)) };
+    super::restore_interrupts(were_enabled);
+}
+
+/// Where a device's registers are before the memory manager: ckseg1,
+/// uncached, no TLB - for the first 512 MiB of physical addresses,
+/// where Malta has all of its own.
+pub fn map_early_device(physical: u64) -> *mut u8 {
+    assert!(physical < WINDOW_SIZE, "an early device above 512 MiB, beyond ckseg1: {physical:#x}");
+    (UNCACHED_WINDOW + physical) as *mut u8
+}
+
+static LOADED_AT: AtomicU64 = AtomicU64::new(TEXT_OFFSET);
+
+pub fn set_load_address(loaded_at: u64) {
+    LOADED_AT.store(loaded_at, Ordering::Relaxed);
+}
+
+/// How far the loader moved the image's addresses from where they are
+/// linked (K135): never here.
+pub fn image_slide() -> u64 {
+    0
+}
+
+/// ckseg0: the physical address is the low 29 bits.
+pub fn kernel_physical(virt: u64) -> u64 {
+    virt.wrapping_sub(KERNEL_WINDOW)
+}
+
+/// What the boot window reaches (Status.ERL: xuseg's low 2 GiB is
+/// physical memory): Malta's memory is all below it.
+pub fn early_reach() -> Range<u64> {
+    0..(2 << 30)
+}
+
+/// Opens the boot window: Status.ERL. For `mm::init`'s first half only.
+///
+/// # Safety
+/// Interrupts masked; nothing may raise an exception until
+/// `install_kernel_tables` (with ERL set, `eret` returns to ErrorEPC).
+pub unsafe fn low_window_on() {
+    // SAFETY: the caller's promise.
+    unsafe { set_status(status_now() | status::ERL) };
+}
+
+/// No execute-never on these cores (Config3.RXI clear): the tables keep
+/// the bit, the TLB does not get it.
+pub fn supports_no_execute() -> bool {
+    false
+}
+
+/// Four levels (48 bits).
+pub fn five_levels() -> bool {
+    false
+}
+
+/// Nothing to map again: early devices are in ckseg1, which stays.
+pub fn map_early_devices(_tables: &mut PageTables, _frames: &mut FrameAllocator) {}
+
+fn status_now() -> u64 {
+    super::traps::status()
+}
+
+/// # Safety
+/// The new Status must keep the kernel running: kernel mode, 64-bit.
+unsafe fn set_status(value: u64) {
+    // SAFETY: the caller's promise.
+    unsafe { asm!(".set push", ".set noat", "mtc0 {}, $12", "ehb", ".set pop", in(reg) value, options(nomem, nostack, preserves_flags)) };
+}
+
+fn cpu_roots() -> &'static [AtomicU64; 2] {
+    &TLB_ROOTS[super::cpu()]
+}
+
+/// Makes the tree at physical `root` the kernel's half (xkseg), and
+/// ends the boot window: ERL clear. No process's tree yet. Every TLB
+/// entry forgotten.
+///
+/// # Safety
+/// The tree must map everything the kernel uses in xkseg from here on.
+/// Nothing may use a low address any more.
+pub unsafe fn install_kernel_tables(root: u64, _no_execute: bool) {
+    let roots = cpu_roots();
+    roots[0].store(0, Ordering::Relaxed);
+    roots[1].store(root | CACHED_PHYSICAL, Ordering::Relaxed);
+    // SAFETY: the caller's promise; ERL off is Status as the kernel runs.
+    unsafe { set_status(status_now() & !status::ERL) };
+    forget_all();
+}
+
+/// Nothing to do: `install_kernel_tables` ended the low window.
+///
+/// # Safety
+/// None needed.
+pub unsafe fn low_half_off() {}
+
+/// Switches to the kernel's own tree for xkseg.
+///
+/// # Safety
+/// The tree must map what the kernel uses there.
+pub unsafe fn activate(root: u64) {
+    cpu_roots()[1].store(root | CACHED_PHYSICAL, Ordering::Relaxed);
+    forget_all();
+}
+
+/// No address-space tags (ASIDs) yet: every switch forgets everything,
+/// as on LoongArch's first step. (The cores here have 8 bits of them.)
+pub fn tags_on() -> bool {
+    false
+}
+
+/// A process's tree, for xuseg; the kernel's half stays.
+///
+/// # Safety
+/// The tree must be a process's.
+pub unsafe fn activate_space(root: u64, _tag: u16, _forget: bool, _user_root: u64) {
+    cpu_roots()[0].store(if root == 0 { 0 } else { root | CACHED_PHYSICAL }, Ordering::Relaxed);
+    forget_all();
+}
+
+pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
+    Ok(0)
+}
+
+pub fn forget_tag(_tag: u16) {
+    forget_all();
+}
+
+/// Each of `pages` forgotten, page by page.
+pub fn flush_pages(pages: &[u64]) {
+    pages.iter().for_each(|&page| flush(page));
+}
+
+/// Instructions were written to memory: MIPS's instruction cache does
+/// not see data stores, so each line is synchronised (`synci`, release
+/// 2), between two `sync`s. The line size is the CPU's (`rdhwr $1`,
+/// SYNCI_Step); 0 means no caches to keep in step.
+pub fn code_written(start: *const u8, length: usize) {
+    let step: u64;
+    // SAFETY: reading a hardware register, allowed in kernel mode.
+    unsafe { asm!(".set push", ".set noat", ".set push", ".set mips64r2", "rdhwr {}, $1", ".set pop", ".set pop", out(reg) step, options(nomem, nostack, preserves_flags)) };
+    let start = start as u64;
+    let end = start + length as u64;
+    // SAFETY: barriers, and cache operations on lines the caller wrote.
+    unsafe {
+        asm!("sync", options(nostack, preserves_flags));
+        if step != 0 {
+            let mut line = start & !(step - 1);
+            while line < end {
+                asm!(".set push", ".set noat", "synci 0({})", ".set pop", in(reg) line, options(nostack, preserves_flags));
+                line += step;
+            }
+        }
+        asm!("sync", options(nostack, preserves_flags));
+    }
+}
+
+/// A page added to a program's tables where there was none: the TLB may
+/// hold its pair as invalid (the refill fills one for a missing entry),
+/// so the pair is forgotten.
+pub fn user_page_added(page: u64) {
+    flush(page);
+}
+
+/// Mappings were added: the TLB may hold their addresses as invalid
+/// pairs, so it forgets them all.
+pub fn commit_mappings() {
+    forget_all();
+}
+
+/// Beyond this many pages a range is forgotten whole.
+const PAGE_BY_PAGE: u64 = 64;
+
+/// This CPU forgets what it remembered of `start..end` (the only CPU).
+pub fn forget_everywhere(start: u64, end: u64) {
+    if end.saturating_sub(start) / PAGE_SIZE > PAGE_BY_PAGE {
+        forget_all();
+        return;
+    }
+    let mut page = start & !(PAGE_SIZE - 1);
+    while page < end {
+        flush(page);
+        page += 2 * PAGE_SIZE;
+    }
+}
+
+/// Makes this CPU forget the pair holding `virt`, if the TLB has it:
+/// `tlbp` finds its index (with ASID 0, the only one; global entries
+/// whatever the ASID), and `tlbwi` writes it invalid at a ckseg0
+/// address of its own. All in one block: a refill between `tlbp` and
+/// `tlbwi` would change EntryHi under it, so nothing in between touches
+/// memory.
+pub fn flush(virt: u64) {
+    let pair = virt & !(2 * PAGE_SIZE - 1);
+    let were_enabled = super::disable_interrupts();
+    // SAFETY: only discards a remembered translation.
+    unsafe {
+        asm!(
+            ".set push",
+            ".set noat",
+            "dmtc0 {pair}, $10",
+            "ehb",
+            "tlbp",
+            "ehb",
+            "mfc0 {index}, $0",
+            "bltz {index}, 2f",
+            "nop",
+            "dsll {unique}, {index}, 13",
+            "daddu {unique}, {unique}, {window}",
+            "dmtc0 {unique}, $10",
+            "dmtc0 $zero, $2",
+            "dmtc0 $zero, $3",
+            "ehb",
+            "tlbwi",
+            "ehb",
+            "2:",
+            "dmtc0 $zero, $10",
+            "ehb",
+            ".set pop",
+            pair = in(reg) pair,
+            index = out(reg) _,
+            unique = out(reg) _,
+            window = in(reg) KERNEL_WINDOW,
+            options(nomem, nostack, preserves_flags),
+        )
+    };
+    super::restore_interrupts(were_enabled);
+}
+
+/// What `virt` translates to for the kernel, reading or writing: the
+/// architecture's unmapped segments as they are, the rest by the
+/// refill's walk (from the root its top bit picks), then the leaf's V
+/// (and D for a write).
+pub fn cpu_translate(virt: u64, write: bool) -> Option<u64> {
+    match virt >> 62 {
+        // xkphys: the physical address is the low bits (48 here).
+        2 => return Some(virt & 0x0000_FFFF_FFFF_FFFF),
+        // ckseg0 and ckseg1: the low 29 bits.
+        3 if (KERNEL_WINDOW..KERNEL_WINDOW + 2 * WINDOW_SIZE).contains(&virt) => return Some(virt & (WINDOW_SIZE - 1)),
+        _ => {}
+    }
+    // The segments the TLB maps: xuseg and xkseg below 2^48 of their
+    // own, and ckseg2 and 3 (above ckseg1).
+    let mapped = virt >> 48 == 0 || virt >> 48 == KERNEL_MAPPED >> 48 || virt >= KERNEL_WINDOW + 2 * WINDOW_SIZE;
+    if !mapped {
+        return None;
+    }
+    let root = cpu_roots()[if is_kernel_mapped(virt) { 1 } else { 0 }].load(Ordering::Relaxed);
+    if root == 0 {
+        return None;
+    }
+    let mut table = root & leaf::ADDRESS_MASK;
+    for level in (1..=4u32).rev() {
+        let index = kernel64::mips64::index(virt, level);
+        // SAFETY: a table of the tree the refill walks, read through the
+        // direct map (xkphys), as the refill reads it.
+        let entry = unsafe { phys_to_virt(PhysAddr::new(table + 8 * index)).as_ptr::<u64>().read_volatile() };
+        if entry & leaf::PRESENT == 0 {
+            return None;
+        }
+        let is_leaf = level == 1 || (level == 2 && entry & leaf::BIG != 0);
+        if !is_leaf {
+            table = entry & leaf::ADDRESS_MASK;
+            continue;
+        }
+        if entry & leaf::VALID == 0 || (write && entry & leaf::DIRTY == 0) {
+            return None;
+        }
+        let span = 1u64 << (12 + 9 * (level - 1));
+        return Some(entry & leaf::ADDRESS_MASK & !(span - 1) | virt & (span - 1));
+    }
+    None
+}
+
+/// An address nothing else uses (2 MiB above the one selftest.rs has).
+const TEST_PAGE: u64 = KERNEL_MAPPED | 0xD000_0020_0000;
+static READ_ONLY: u64 = 0x0063_6F6E_7374;
+
+/// LoongArch's checks (mmu.rs there), for what MIPS translates: the
+/// heap and a thread stack's guard, by paging.rs and by the refill's
+/// rules; the direct map; one address mapped to one page then another.
+pub fn selftest() {
+    let boxed = alloc::boxed::Box::new(0x6865_6170u64);
+    let constant = &raw const READ_ONLY as u64;
+    let heap = &raw const *boxed as u64;
+    let direct = mm::DIRECT_MAP + kernel_physical(constant);
+    let stack = mm::allocate_stack().expect("no stack for the MMU test");
+    let guard = stack.top() - mm::STACK_SLOT;
+
+    let addresses = [heap, guard, guard + PAGE_SIZE, TEST_PAGE];
+    mm::with_memory(|tables, _| {
+        for address in addresses {
+            let ours = tables.translate(VirtAddr::new(address)).map(|found| found.physical.as_u64());
+            assert_eq!(ours, cpu_translate(address, false), "the tables read differently by the refill's walk at {address:#x}");
+        }
+    });
+    assert_eq!(cpu_translate(guard, false), None, "a stack's guard page is mapped");
+    assert!(cpu_translate(heap, true).is_some(), "the kernel's heap is not writable");
+    assert_eq!(cpu_translate(direct, false), Some(kernel_physical(constant)), "the direct map is not direct");
+    // SAFETY: the direct map shows the image too.
+    assert_eq!(unsafe { (direct as *const u64).read_volatile() }, READ_ONLY);
+    drop(stack);
+    kprintln!("[paging] xkseg's tables, read by paging.rs and by the refill's rules: {} lookups, all the same", addresses.len());
+    kprintln!("[paging] the image runs in ckseg0 and the direct map is xkphys: neither goes through the TLB");
+    assert_eq!(cpu_translate(0, false), None, "address 0 is mapped");
+
+    // A mapping changed under an address the CPU has just read through:
+    // after `flush`, it reads the new page.
+    let (first, second) = mm::with_memory(|tables, frames| {
+        let first = frames.allocate().expect("no free frame");
+        let second = frames.allocate().expect("no free frame");
+        let flags = Flags::GLOBAL | Flags::NO_EXECUTE;
+        // SAFETY: both frames are fresh; written through the direct map
+        // and read at TEST_PAGE, mapped to one of them each time.
+        unsafe {
+            phys_to_virt(first).as_mut_ptr::<u64>().write_volatile(0x0066_6972_7374);
+            phys_to_virt(second).as_mut_ptr::<u64>().write_volatile(0x7365_636F_6E64);
+            tables.map(VirtAddr::new(TEST_PAGE), first, PageSize::Size4K, flags, frames).expect("mapping the test page");
+            commit_mappings();
+            assert_eq!((TEST_PAGE as *const u64).read_volatile(), 0x0066_6972_7374);
+            assert_eq!(tables.unmap(VirtAddr::new(TEST_PAGE)), Some(first));
+            flush(TEST_PAGE);
+            tables.map(VirtAddr::new(TEST_PAGE), second, PageSize::Size4K, flags, frames).expect("mapping the test page");
+            user_page_added(TEST_PAGE);
+            let read = (TEST_PAGE as *const u64).read_volatile();
+            assert_eq!(read, 0x7365_636F_6E64, "after being mapped to another page, the address still reads the old one");
+            assert_eq!(tables.unmap(VirtAddr::new(TEST_PAGE)), Some(second));
+            flush(TEST_PAGE);
+        }
+        frames.free(first);
+        frames.free(second);
+        (first, second)
+    });
+    kprintln!(
+        "[paging] one address mapped to the page at {:#x}, then to the one at {:#x}: the CPU reads the new page there",
+        first.as_u64(),
+        second.as_u64()
+    );
+}
+
+/// The kernel touching programs' memory through their addresses is not
+/// prevented on MIPS (no PAN): it touches it only through its copies
+/// (process.rs).
+pub fn pan_on() -> bool {
+    false
+}

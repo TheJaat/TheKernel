@@ -7,7 +7,8 @@
 //! back, and the tree's shape (K162): how many levels (`levels`) and
 //! how many bits of the address each takes (`index_bits`). x86_64 with
 //! LA57 has five; RISC-V's Sv39, Sv48 and Sv57 three, four and five;
-//! LoongArch64's four (K170), walked by the kernel's own TLB refill.
+//! LoongArch64's four (K170), walked by the kernel's own TLB refill;
+//! MIPS64's four (K173), walked by its XTLB refill.
 //! Callers ask for what they want in the kernel's own terms (`Flags`:
 //! writable, user, no-execute...) and never see a CPU's bits, nor walk
 //! a table themselves: everything else in the kernel goes through
@@ -288,6 +289,13 @@ mod la {
     pub const NO_EXECUTE: u64 = 1 << 62;
 }
 
+/// A MIPS64 entry (K173): `crate::mips64::leaf` - the physical address,
+/// EntryLo's own bits six places up (G, V, D, C), and the kernel's in
+/// the six bits below, so that the XTLB refill (arch/mips64/entry.rs)
+/// makes EntryLo with one shift. Table entries are the next table's
+/// address and PRESENT; a 2 MiB page above the last level has BIG.
+use crate::mips64::leaf as mips;
+
 /// Whether `Format::native()` is five levels (K205).
 static FIVE_LEVELS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -308,6 +316,10 @@ pub enum Format {
     /// LoongArch64 (K170): four levels of 512, with a second root
     /// register (PGDH) for the kernel's half, as AArch64's TTBR1.
     LoongArch,
+    /// MIPS64 (K173): four levels of 512 over 48 bits, walked by the
+    /// kernel's XTLB refill - xuseg's from a process's root, xkseg's
+    /// from the kernel's, so two roots, as LoongArch's.
+    Mips,
 }
 
 impl Format {
@@ -320,6 +332,8 @@ impl Format {
         Format::Sv48
     } else if cfg!(target_arch = "loongarch64") {
         Format::LoongArch
+    } else if cfg!(target_arch = "mips64") {
+        Format::Mips
     } else {
         Format::X86_64
     };
@@ -357,7 +371,7 @@ impl Format {
     pub const fn va_bits(self) -> u32 {
         match self {
             Format::Sv39 => 39,
-            Format::X86_64 | Format::AArch64 | Format::Sv48 | Format::LoongArch => 48,
+            Format::X86_64 | Format::AArch64 | Format::Sv48 | Format::LoongArch | Format::Mips => 48,
             Format::X86_64La57 | Format::Sv57 => 57,
         }
     }
@@ -403,7 +417,7 @@ impl Format {
     /// root. Not on AArch64 nor LoongArch: a second root register holds
     /// the kernel's (TTBR1, PGDH).
     fn shares_kernel_root(self) -> bool {
-        !matches!(self, Format::AArch64 | Format::LoongArch)
+        !matches!(self, Format::AArch64 | Format::LoongArch | Format::Mips)
     }
 
     fn is_x86(self) -> bool {
@@ -423,6 +437,7 @@ impl Format {
             Format::AArch64 => entry & a64::TABLE_OR_PAGE != 0,
             Format::Sv39 | Format::Sv48 | Format::Sv57 => entry & (rv::READ | rv::WRITE | rv::EXECUTE) == 0,
             Format::LoongArch => entry & la::BIG == 0,
+            Format::Mips => entry & mips::BIG == 0,
         }
     }
 
@@ -434,6 +449,7 @@ impl Format {
             Format::AArch64 => entry & a64::ADDRESS_MASK,
             Format::Sv39 | Format::Sv48 | Format::Sv57 => ((entry >> rv::PPN_SHIFT) & rv::PPN_MASK) << 12,
             Format::LoongArch => entry & la::ADDRESS_MASK,
+            Format::Mips => entry & mips::ADDRESS_MASK,
         }
     }
 
@@ -458,6 +474,8 @@ impl Format {
             Format::Sv39 | Format::Sv48 | Format::Sv57 => (frame.as_u64() >> 12) << rv::PPN_SHIFT | rv::VALID,
             // The kernel's refill reads it: the address, and VALID.
             Format::LoongArch => frame.as_u64() | la::VALID,
+            // The same for MIPS's refill.
+            Format::Mips => frame.as_u64() | mips::PRESENT,
         }
     }
 
@@ -582,6 +600,32 @@ impl Format {
                 };
                 entry
             }
+            Format::Mips => {
+                // PRESENT for the kernel, V for the TLB: a leaf is both.
+                let mut entry = phys.as_u64() | mips::PRESENT | mips::VALID;
+                if size == PageSize::Size2M {
+                    entry |= mips::BIG;
+                }
+                for (flag, bit) in [
+                    (Flags::WRITABLE, mips::DIRTY),
+                    (Flags::USER, mips::USER),
+                    (Flags::GLOBAL, mips::GLOBAL),
+                    (Flags::NO_EXECUTE, mips::NO_EXECUTE),
+                    (Flags::OWNED, mips::OWNED),
+                ] {
+                    if flags.contains(flag) {
+                        entry |= bit;
+                    }
+                }
+                entry |= if flags.contains(Flags::NO_CACHE) {
+                    mips::UNCACHED
+                } else if flags.contains(Flags::WRITE_THROUGH) {
+                    mips::ACCELERATED
+                } else {
+                    mips::CACHED
+                };
+                entry
+            }
         }
     }
 
@@ -656,6 +700,29 @@ impl Format {
                 match entry & la::KIND_MASK {
                     la::KIND_DEVICE => flags |= Flags::NO_CACHE | Flags::WRITE_THROUGH,
                     la::KIND_UNCACHED => flags |= Flags::WRITE_THROUGH,
+                    _ => {}
+                }
+                flags
+            }
+            Format::Mips => {
+                let mut flags = Flags::PRESENT;
+                for (bit, flag) in [
+                    (mips::DIRTY, Flags::WRITABLE),
+                    (mips::USER, Flags::USER),
+                    (mips::GLOBAL, Flags::GLOBAL),
+                    (mips::NO_EXECUTE, Flags::NO_EXECUTE),
+                    (mips::OWNED, Flags::OWNED),
+                ] {
+                    if entry & bit != 0 {
+                        flags |= flag;
+                    }
+                }
+                if big {
+                    flags |= Flags::HUGE;
+                }
+                match entry & mips::CACHE_MASK {
+                    mips::UNCACHED => flags |= Flags::NO_CACHE | Flags::WRITE_THROUGH,
+                    mips::ACCELERATED => flags |= Flags::WRITE_THROUGH,
                     _ => {}
                 }
                 flags
@@ -1659,7 +1726,7 @@ mod tests {
 
     // ---- K162: trees of other shapes ---------------------------------
 
-    const SHAPES: [Format; 7] = [Format::X86_64, Format::X86_64La57, Format::AArch64, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch];
+    const SHAPES: [Format; 8] = [Format::X86_64, Format::X86_64La57, Format::AArch64, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch, Format::Mips];
 
     /// An address every shape can hold: under 2^38, so below Sv39's top.
     const LOW: u64 = 0x12_3456_7000;
@@ -1765,7 +1832,7 @@ mod tests {
 
     #[test]
     fn big_pages_split_and_go_in_every_shape() {
-        for format in [Format::X86_64La57, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch] {
+        for format in [Format::X86_64La57, Format::Sv39, Format::Sv48, Format::Sv57, Format::LoongArch, Format::Mips] {
             let (memory, tables) = setup_in(64, format);
             big_pages_split_and_go(memory, tables);
         }
@@ -1815,6 +1882,99 @@ mod tests {
             assert_eq!(read.flags, asked | Flags::PRESENT, "asked for {asked:?}");
             assert_eq!(read.physical, PhysAddr::new(0x9000));
         }
+    }
+
+    #[test]
+    fn mips_entries_shift_to_entry_lo() {
+        let (mut memory, mut tables) = setup_in(32, Format::Mips);
+        let at = |n: u64| VirtAddr::new(0x40_0000 + n * PAGE_SIZE);
+        let mut bits = |n: u64, flags: Flags| {
+            tables.map(at(n), PhysAddr::new(0x0820_3000), PageSize::Size4K, flags, &mut memory).unwrap();
+            leaf_bits(&tables, at(n))
+        };
+        // Kernel code: PRESENT; G, V, C 3 (cached); D clear (read-only).
+        assert_eq!(bits(0, Flags::GLOBAL), 0x0820_3000 | 0x6C1);
+        assert_eq!(crate::mips64::leaf::entry_lo(0x0820_3000 | 0x6C1), 0x8203 << 6 | 3 << 3 | 0b011, "EntryLo: the frame, C 3, V, G");
+        // A program's data: V, D, C 3; USER, OWNED, NO_EXECUTE the kernel's.
+        assert_eq!(bits(1, Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED), 0x0820_3000 | 0x79D);
+        assert_eq!(crate::mips64::leaf::entry_lo(0x0820_3000 | 0x79D), 0x8203 << 6 | 3 << 3 | 0b110, "the kernel's bits dropped");
+        // A device: C 2, uncached.
+        assert_eq!(bits(2, Flags::WRITABLE | Flags::NO_EXECUTE | Flags::NO_CACHE | Flags::WRITE_THROUGH), 0x0820_3000 | 0x591);
+        // Write-through alone: C 7, uncached accelerated.
+        assert_eq!(bits(3, Flags::WRITABLE | Flags::NO_EXECUTE | Flags::WRITE_THROUGH), 0x0820_3000 | 0xF91);
+        // A table entry: the next table's address, and PRESENT.
+        let root = tables.table(tables.root);
+        assert_eq!(root[0] & 0xFFF, mips::PRESENT);
+        // A 2 MiB page: BIG, the refill's mark.
+        tables.map(VirtAddr::new(0x80_0000), PhysAddr::new(0x4000_0000), PageSize::Size2M, RW, &mut memory).unwrap();
+        assert_eq!(leaf_bits(&tables, VirtAddr::new(0x80_0000)), 0x4000_0000 | 0x793);
+    }
+
+    #[test]
+    fn mips_flags_read_back_as_they_were_asked_for() {
+        let (mut memory, mut tables) = setup_in(64, Format::Mips);
+        let sets = [
+            Flags::NONE,
+            Flags::WRITABLE,
+            Flags::NO_EXECUTE,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::GLOBAL,
+            Flags::USER,
+            Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::NO_CACHE | Flags::WRITE_THROUGH,
+            Flags::WRITABLE | Flags::NO_EXECUTE | Flags::WRITE_THROUGH,
+        ];
+        for (n, &asked) in sets.iter().enumerate() {
+            let virt = VirtAddr::new(0x1000_0000 + n as u64 * PAGE_SIZE);
+            tables.map(virt, PhysAddr::new(0x9000), PageSize::Size4K, asked, &mut memory).unwrap();
+            let read = tables.translate(virt).unwrap();
+            assert_eq!(read.flags, asked | Flags::PRESENT, "asked for {asked:?}");
+            assert_eq!(read.physical, PhysAddr::new(0x9000));
+        }
+    }
+
+    /// The XTLB refill's walk (arch/mips64/entry.rs), in Rust: from the
+    /// root, four levels by `mips64::index`, a BIG leaf at level 2 filled
+    /// a pair at a time; what EntryLo0 and EntryLo1 get. An empty entry
+    /// at any level: an invalid pair (0, 0).
+    fn mips_refill(tables: &PageTables, address: u64) -> (u64, u64) {
+        let mut table = tables.root.as_u64();
+        for level in (2..=4u32).rev() {
+            let entry = tables.table(PhysAddr::new(table))[crate::mips64::index(address, level) as usize];
+            if entry & mips::PRESENT == 0 {
+                return (0, 0);
+            }
+            if level == 2 && entry & mips::BIG != 0 {
+                return mips::big_pair(entry, address);
+            }
+            table = entry & mips::ADDRESS_MASK;
+        }
+        let pair = (crate::mips64::index(address, 1) & !1) as usize;
+        let last = tables.table(PhysAddr::new(table));
+        (mips::entry_lo(last[pair]), mips::entry_lo(last[pair + 1]))
+    }
+
+    #[test]
+    fn the_mips_refill_finds_what_was_mapped() {
+        let (mut memory, mut tables) = setup_in(64, Format::Mips);
+        // The kernel's heap, at its xkseg address: two pages of a pair,
+        // the second not mapped.
+        let heap = 0xC000_C000_0000_0000u64;
+        tables.map(VirtAddr::new(heap), PhysAddr::new(0x0123_4000), PageSize::Size4K, Flags::WRITABLE | Flags::GLOBAL, &mut memory).unwrap();
+        let (even, odd) = mips_refill(&tables, heap + 0xFFF);
+        assert_eq!(even, 0x1234 << 6 | 3 << 3 | 0b111, "valid, dirty, global, cached");
+        assert_eq!(odd, 0, "the pair's other page: not mapped, not valid");
+        // A program's page, odd in its pair.
+        let user = 0x40_1000u64;
+        tables.map(VirtAddr::new(user), PhysAddr::new(0x0200_0000), PageSize::Size4K, Flags::USER, &mut memory).unwrap();
+        assert_eq!(mips_refill(&tables, user), (0, 0x2000 << 6 | 3 << 3 | 0b010), "read-only: V without D");
+        // A 2 MiB page.
+        tables.map(VirtAddr::new(0x80_0000), PhysAddr::new(0x4000_0000), PageSize::Size2M, RW, &mut memory).unwrap();
+        assert_eq!(mips_refill(&tables, 0x80_3000), (0x40002 << 6 | 3 << 3 | 0b110, 0x40003 << 6 | 3 << 3 | 0b110));
+        // Nothing there at all.
+        assert_eq!(mips_refill(&tables, 0x7FFF_0000_0000), (0, 0));
+        // Unmapped again: invalid again.
+        assert_eq!(tables.unmap(VirtAddr::new(heap)), Some(PhysAddr::new(0x0123_4000)));
+        assert_eq!(mips_refill(&tables, heap), (0, 0));
     }
 
     #[test]

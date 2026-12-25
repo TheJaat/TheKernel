@@ -62,12 +62,29 @@ const GIB: u64 = 1024 * MIB;
 
 /// Where the kernel is linked to run (linker.ld, linker-aarch64.ld).
 pub const KERNEL_WINDOW: u64 = 0xFFFF_FFFF_8000_0000;
+#[cfg(not(target_arch = "mips64"))]
 pub const DIRECT_MAP: u64 = 0xFFFF_8000_0000_0000;
+#[cfg(not(target_arch = "mips64"))]
 pub const HEAP_START: u64 = 0xFFFF_C000_0000_0000;
 /// Kernel thread stacks, one slot each (see KernelStack).
+#[cfg(not(target_arch = "mips64"))]
 pub const STACKS_START: u64 = 0xFFFF_D800_0000_0000;
 /// Device registers, mapped uncached, one after another.
+#[cfg(not(target_arch = "mips64"))]
 pub const MMIO_START: u64 = 0xFFFF_E000_0000_0000;
+// MIPS64 (K173): the architecture fixes the kernel's half - addresses
+// above 2^47 with the top bits set are no addresses there. The direct
+// map is xkphys's cached window (no TLB, no tables used: the ones
+// map_direct writes are never walked), the rest xkseg at the same low
+// 48 bits as above (kernel64::mips64's layout).
+#[cfg(target_arch = "mips64")]
+pub const DIRECT_MAP: u64 = kernel64::mips64::CACHED_PHYSICAL;
+#[cfg(target_arch = "mips64")]
+pub const HEAP_START: u64 = kernel64::mips64::KERNEL_MAPPED | 0xC000_0000_0000;
+#[cfg(target_arch = "mips64")]
+pub const STACKS_START: u64 = kernel64::mips64::KERNEL_MAPPED | 0xD800_0000_0000;
+#[cfg(target_arch = "mips64")]
+pub const MMIO_START: u64 = kernel64::mips64::KERNEL_MAPPED | 0xE000_0000_0000;
 const MMIO_SIZE: u64 = GIB;
 const HEAP_INITIAL: u64 = MIB;
 const HEAP_GROWTH: u64 = MIB;
@@ -379,6 +396,13 @@ pub fn with_memory<R>(f: impl FnOnce(&mut PageTables, &mut FrameAllocator) -> R)
 /// was, and inside it a big page goes wherever one fits whole, pages
 /// everywhere else.
 fn map_direct(tables: &mut PageTables, frames: &mut FrameAllocator, range: Range<u64>) {
+    // MIPS64 (K173): the direct map is xkphys, which the CPU never
+    // translates - and its address's low 48 bits are the physical
+    // address, so entries for it would land in the tree's low half,
+    // where address 0 and programs' addresses are walked.
+    if cfg!(target_arch = "mips64") {
+        return;
+    }
     const STEP: u64 = 2 * 1024 * 1024;
     let big = PageSize::Size2M.bytes();
     let flags = Flags::WRITABLE | Flags::GLOBAL | no_execute();

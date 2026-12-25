@@ -113,3 +113,19 @@ pub use self::loongarch64::{
 
 #[cfg(all(target_arch = "loongarch64", feature = "fault-tests"))]
 pub use self::loongarch64::fault_tests;
+
+#[cfg(target_arch = "mips64")]
+mod mips64;
+
+// MIPS64 (K173): its first step - one CPU, the timer, threads; programs'
+// half written. LoongArch's list, but the device tree's address (Malta
+// has no tree).
+#[cfg(target_arch = "mips64")]
+pub use self::mips64::{
+    breakpoint, clock, clock_hz, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, context, cpu, can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, hardware_random, hardware_random_name, device_interrupts, device_tree,
+    disable_interrupts, dma_sync, enable_interrupts, frame_pointer, halt_forever, halt_masked, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pci, report, restore_interrupts,
+    selftest_interrupts, set_io_bitmap, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, wire_pci, watchdog,
+};
+
+#[cfg(all(target_arch = "mips64", feature = "fault-tests"))]
+pub use self::mips64::fault_tests;

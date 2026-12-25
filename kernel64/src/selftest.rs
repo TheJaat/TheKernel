@@ -22,7 +22,7 @@ use crate::{interrupts, mm, threads};
 // LoongArch (K170) runs no thread with FP registers yet - the kernel is
 // soft-float and the FPU stays off until programs (context.rs there) -
 // so there is nothing for this check to keep.
-#[cfg(not(target_arch = "loongarch64"))]
+#[cfg(not(any(target_arch = "loongarch64", target_arch = "mips64")))]
 mod fpu;
 mod system;
 mod user;
@@ -154,7 +154,8 @@ fn top_of_memory() {
 }
 
 /// An address nothing else uses.
-const TEST_PAGE: u64 = 0xFFFF_D000_0000_0000;
+/// (MIPS64, K173: the same low 48 bits, in xkseg - mm.rs's layout.)
+const TEST_PAGE: u64 = if cfg!(target_arch = "mips64") { 0xC000_D000_0000_0000 } else { 0xFFFF_D000_0000_0000 };
 
 fn paging() {
     mm::with_memory(|tables, frames| {
@@ -571,6 +572,6 @@ pub fn threads() {
     kprintln!("[selftest] threads: sleep(5) took {slept} ticks; 200 threads spawned and reaped, nothing leaked");
 
     // 5. The FP and vector registers, each thread's own (hardfloat-1).
-    #[cfg(not(target_arch = "loongarch64"))]
+    #[cfg(not(any(target_arch = "loongarch64", target_arch = "mips64")))]
     fpu::fpu();
 }

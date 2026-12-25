@@ -428,6 +428,8 @@ pub const NATIVE_MACHINE: u16 = EM_RISCV;
 pub const NATIVE_MACHINE: u16 = EM_X86_64;
 #[cfg(target_arch = "loongarch64")]
 pub const NATIVE_MACHINE: u16 = EM_LOONGARCH;
+#[cfg(target_arch = "mips64")]
+pub const NATIVE_MACHINE: u16 = EM_MIPS;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 

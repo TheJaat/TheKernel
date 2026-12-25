@@ -43,6 +43,29 @@ macro_rules! program {
     };
 }
 
+/// MIPS64 (K173): the user checks' programs (`USER_CHECK`) from the
+/// MIPS build's own target directory (the Makefile's MIPS64EL_CARGO),
+/// built by `kernel-mips64el` before the kernel; every other program
+/// empty, as on LoongArch, until more of the system runs here.
+#[cfg(target_arch = "mips64")]
+macro_rules! mips_program {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/mips64el-cc/mips64el-unknown-none/release/", $name))
+    };
+}
+
+#[cfg(target_arch = "mips64")]
+macro_rules! program {
+    ("hello") => { mips_program!("hello") };
+    ("peek") => { mips_program!("peek") };
+    ("cli") => { mips_program!("cli") };
+    ("memro") => { mips_program!("memro") };
+    ("spin") => { mips_program!("spin") };
+    ("heapcheck") => { mips_program!("heapcheck") };
+    ("regs") => { mips_program!("regs") };
+    ($name:literal) => { &[] };
+}
+
 /// LoongArch64 (K170): no program is built for it yet (the port
 /// contract's step 6), so each is empty - not an ELF file, which the
 /// loader refuses - and nothing is started (boot_loongarch64.rs).
@@ -276,6 +299,18 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
 /// LoongArch64 (K170): none yet.
 #[cfg(target_arch = "loongarch64")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
+
+/// MIPS64's first programs (K173): AArch64's checks.
+#[cfg(target_arch = "mips64")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+    ("regs", REGS, 0),
+];
 
 /// RISC-V's first programs (K169): AArch64's checks, and ctls.
 #[cfg(target_arch = "riscv64")]
