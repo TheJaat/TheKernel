@@ -592,8 +592,12 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
             // Or a write a page there does not allow: a program's page
             // still shared with its file, copied now (K87).
             let copy = matches!(abort.cause, Cause::NotAllowed { .. }) && abort.access == Access::Write;
-            if (matches!(abort.cause, Cause::NotMapped { .. }) || copy) && abort.access != Access::Execute {
-                match crate::process::fault_in(fault_address(), abort.access == Access::Write) {
+            // An instruction fetch that found no page: the program's code
+            // not read from its file yet (J29 part 2, `fetch_in`).
+            let fetch = abort.access == Access::Execute;
+            if matches!(abort.cause, Cause::NotMapped { .. }) || (copy && !fetch) {
+                let fault = if fetch { crate::process::fetch_in(fault_address()) } else { crate::process::fault_in(fault_address(), abort.access == Access::Write) };
+                match fault {
                     crate::process::Fault::Filled => {
                         crate::signals::on_return(frame);
                         return;

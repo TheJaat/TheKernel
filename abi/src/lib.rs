@@ -1241,6 +1241,16 @@ pub mod pager {
     /// it. MEMORY_DISCARD of a writable mapping of one drops its pages,
     /// zero again at their next touch. A heap made of swap.
     pub const ZERO: u64 = 2;
+    /// MEMORY_PAGED's flag, alone (J29 part 2): a clean object - a file's
+    /// bytes as they were when it was made, which its pager gives again
+    /// whenever a page is asked for (the file service keeps the version
+    /// it was made from). Sealed from the start (J58): no writable
+    /// mapping of it is ever made, so every page is as its pager gave it,
+    /// and a program may be started from it, its read-only pages read in
+    /// only when first touched. Its pages are counted against nobody:
+    /// reclaim (K89) can always give them back, and the pager fill them
+    /// again. Never with SWAP or ZERO.
+    pub const CLEAN: u64 = 4;
     /// A message's bytes before a STORE's page.
     pub const HEADER: usize = 17;
     /// MEMORY_SUPPLY's fourth word, for a page a SWAP object's pager
