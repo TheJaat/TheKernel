@@ -362,11 +362,18 @@ pub fn forget_on(harts: kernel64::smp::CpuSet, start: u64, end: u64, asid: Optio
 /// Instructions were written to memory: `fence.i` makes this hart's
 /// instruction fetches see them, and the SBI's remote `fence.i` the
 /// other harts' (which, unlike AArch64's cache maintenance, no
-/// instruction of this hart reaches).
+/// instruction of this hart reaches). Interrupts off across both
+/// halves (ports-64-jit-1, from review): "the others" are worked out
+/// from this hart's number when the SBI is asked, so a thread moved to
+/// another hart between the two fences would leave that hart - the one
+/// it fenced locally on no longer, the new one never - unfenced. The
+/// SBI's call does not sleep.
 pub fn code_written(_start: *const u8, _length: usize) {
+    let were_enabled = super::disable_interrupts();
     // SAFETY: a fence only.
     unsafe { asm!("fence.i", options(nostack, preserves_flags)) };
     super::smp::fence_i_others();
+    super::restore_interrupts(were_enabled);
 }
 
 /// A page added to a program's tables where there was none
