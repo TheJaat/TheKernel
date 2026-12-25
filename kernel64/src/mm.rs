@@ -679,6 +679,8 @@ pub fn init(memory: &BootMemory) {
 
     let nx = mmu::supports_no_execute();
     NO_EXECUTE.store(nx, Ordering::Relaxed);
+    // W^X (jit-1): checked in every program entry, where it can be.
+    kernel64::paging::set_x86_no_execute(nx);
 
     // The shape the loader started the CPU on (K205): with five levels
     // (LA57) CR3 is the root of a five-level tree, and so must be every

@@ -479,7 +479,9 @@ pub mod fault_tests {
             let frame = frames.allocate().expect("a frame for the user page");
             // SAFETY: a fresh frame, through the direct map.
             unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0xC3, 4096) };
-            tables.map(VirtAddr::new(AT), frame, PageSize::Size4K, Flags::PRESENT | Flags::WRITABLE | Flags::USER, frames).expect("mapping it");
+            // Not writable: written through the direct map, and no page
+            // a program may write and run is ever mapped (jit-1, W^X).
+            tables.map(VirtAddr::new(AT), frame, PageSize::Size4K, Flags::PRESENT | Flags::USER, frames).expect("mapping it");
         });
         // On this CPU, with the kernel's own tables - where the page is:
         // a CPU that last ran a program has that program's in CR3, and
