@@ -43,10 +43,38 @@
 #                         package's program is never given mnt - so it
 #                         cannot read the file
 #
+# And from C (j99-system-2): /bin/sh is libc's sh (libc/programs/sh.c),
+# signed, so given its manifest's names (init, files, files.look, tmp,
+# packages ...). What it starts by name, libc's posix_spawnp path finds
+# and grants - the root, /bin, then /system/bin, as the shell:
+#
+#   sh -c 'echo c-found; command -v pcat; command -v pkg'
+#                         "/system/bin/pcat", then "/bin/pkg": libc's
+#                         order is the shell's
+#   sh -c 'pcat /system/share/pcat/fromc'   started by C, from
+#                         /system/bin, its bytes checked: given its
+#                         package's names that sh has, it reads its file
+#   sh -c 'pcat /system/share/pcat/tmpnote > /tmp/note; read line < /tmp/note; echo sh: $line'
+#                         a file in /tmp (sh has tmp), read back by sh:
+#                         "sh: pcat read /tmp" (there is no cat in /bin
+#                         here: the shell's own `cat` is not a program)
+#   sh -c 'pcat /tmp/note'   pcat cannot read it: its package does not
+#                         give it tmp, and sh's mounts are not handed to
+#                         a package's program - "no such file", and never
+#                         a line "pcat read /tmp"
+#   sh -c 'psh -c "read line < /tmp/note; echo psh: \$line"'
+#                         psh is libc's sh again, in pcat's package (its
+#                         names): a C program reads the mounts it is
+#                         handed, where cat does not - so this is the
+#                         step that sees whether sh's /tmp was handed
+#                         down. It must not read the note.
+#   sh -c 'pbad /system/share/pcat/fromc'   libc says it is not signed
+#                         and starts it with no names: it reads nothing
+#
 # The test's key is hybrid (pkgtool's keys are, since pkgsig-pq-1): every
 # package but the classic ones is signed with Ed25519 and ML-DSA-65.
 #
-#   usage: packages-test.sh ISO A64_IMAGE DISK LOG PKG PKGCHECK A64_PKG A64_PKGCHECK CAT A64_CAT
+#   usage: packages-test.sh ISO A64_IMAGE DISK LOG PKG PKGCHECK A64_PKG A64_PKGCHECK CAT A64_CAT SH A64_SH
 
 set -u
 ISO=$1
@@ -55,6 +83,8 @@ DISK=$3
 LOG=$4
 CAT=$9
 A64_CAT=${10}
+SH=${11}
+A64_SH=${12}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
@@ -101,12 +131,15 @@ rm -rf "$WORK" && mkdir -p "$WORK" || fail "cannot make $WORK"
     printf 'base 1.0.0\nbroken 1.0.0\n' > active
     # A package's programs (J99): cat, for each CPU, under other names.
     printf 'pcat read its own file\n' > says
+    printf 'pcat, started by C, read its own file\n' > fromc
+    printf 'pcat read /tmp\n' > tmpnote
     printf 'uses files from files.look\nuses packages\n' > pcat.manifest
     printf 'uses files from files.look\nuses packages\nuses mnt\n' > pbad.manifest
     for arch in x86_64 aarch64; do
-        if [ $arch = x86_64 ]; then cat=$CAT; else cat=$A64_CAT; fi
+        if [ $arch = x86_64 ]; then cat=$CAT sh=$SH; else cat=$A64_CAT sh=$A64_SH; fi
         "$PKGTOOL" pack pcat-$arch.pkg --key trusted.seed --name pcat --version 1.0.0 --manifest pcat.manifest \
-            --dir bin --file bin/pcat="$cat" --file share/pcat/says=says || exit 1
+            --dir bin --file bin/pcat="$cat" --file share/pcat/says=says --file share/pcat/fromc=fromc \
+            --file share/pcat/tmpnote=tmpnote --file bin/psh="$sh" || exit 1
         # One package, one manifest: pbad's names are the package's, so
         # bin/pkg (a cat by /bin's pkg's name) and bin/pbad share them.
         "$PKGTOOL" pack pshadow-$arch.pkg --key trusted.seed --name pshadow --version 1.0.0 --summary "a cat by the name pkg" --manifest pbad.manifest \
@@ -114,7 +147,7 @@ rm -rf "$WORK" && mkdir -p "$WORK" || fail "cannot make $WORK"
     done
 ) > "$WORK/make.log" 2>&1 || fail "cannot make the packages (see $WORK/make.log)"
 
-disk() { # disk FILE PKG PKGCHECK ARCH
+disk() { # disk FILE PKG PKGCHECK ARCH SH
     rm -f "$1"
     "$TFSTOOL" mkfs "$1" 2048 > /dev/null && truncate -s 8M "$1" || fail "cannot make $1"
     for dir in bin packages packages/trusted; do
@@ -125,12 +158,12 @@ disk() { # disk FILE PKG PKGCHECK ARCH
         "downgraded.pkg=$WORK/downgraded.pkg" "classic.pkg=$WORK/classic.pkg" "classic2.pkg=$WORK/classic2.pkg" \
         "packages/active=$WORK/active" "packages/base-1.0.0.pkg=$WORK/base.pkg" "packages/broken-1.0.0.pkg=$WORK/broken.pkg" \
         "hello1.pkg=$WORK/hello1.pkg" "hello2.pkg=$WORK/hello2.pkg" "needy.pkg=$WORK/needy.pkg" "forged.pkg=$WORK/forged.pkg" \
-        "pcat.pkg=$WORK/pcat-$4.pkg" "pshadow.pkg=$WORK/pshadow-$4.pkg"; do
+        "pcat.pkg=$WORK/pcat-$4.pkg" "pshadow.pkg=$WORK/pshadow-$4.pkg" "bin/sh=$5"; do
         "$TFSTOOL" put "$1" "${pair%%=*}" "${pair#*=}" > /dev/null || fail "cannot put ${pair%%=*} on $1"
     done
     # Its programs signed by the key it trusts (K106, k106-2): the shell
     # grants a /bin program its manifest only if /bin/signed lists it.
-    "$PKGTOOL" sign-bin "$1.signed" --key "$WORK/trusted.seed" "$2" "$3" > /dev/null || fail "cannot sign the programs for $1"
+    "$PKGTOOL" sign-bin "$1.signed" --key "$WORK/trusted.seed" "$2" "$3" "$5" > /dev/null || fail "cannot sign the programs for $1"
     "$TFSTOOL" put "$1" bin/signed "$1.signed" > /dev/null || fail "cannot put bin/signed on $1"
     rm -f "$1.signed"
 }
@@ -147,14 +180,19 @@ KEYS="$KEYS $(line 'pkg add /classic2.pkg') $(line 'pkg list')"
 SHOWN="next~~:in,use,at,/system"
 KEYS="$KEYS $(line 'pkg add /pcat.pkg') $SHOWN $(line 'pcat /system/share/pcat/says') $(keys 'pca') tab $(line ' /system/share/pcat/says')"
 KEYS="$KEYS $(line 'type pcat') $(line 'pkg add /pshadow.pkg') $SHOWN $(line 'pkg list') $(line 'type pkg') $(line 'pbad /system/share/pcat/says')"
+# From C (j99-system-2): libc's sh starts them by name.
+KEYS="$KEYS $(line "sh -c 'echo c-found; command -v pcat; command -v pkg'") $(line "sh -c 'pcat /system/share/pcat/fromc'")"
+KEYS="$KEYS $(line "sh -c 'pcat /system/share/pcat/tmpnote > /tmp/note; read line < /tmp/note; echo sh: \$line'") $(line "sh -c 'pcat /tmp/note'")"
+KEYS="$KEYS $(line "sh -c 'psh -c \"read line < /tmp/note; echo psh: \\\$line\"'")"
+KEYS="$KEYS $(line "sh -c 'pbad /system/share/pcat/fromc'")"
 KEYS="$KEYS $(line 'echo == end ==')"
 
 echo "Booting x86_64 and AArch64 to check packagefs (logs: $LOG.*)..."
-disk "$DISK.x86_64" "$5" "$6" x86_64
-disk "$DISK.aarch64" "$7" "$8" aarch64
-DISK="$DISK.x86_64" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.x86_64" 150 > /dev/null 2>&1
+disk "$DISK.x86_64" "$5" "$6" x86_64 "$SH"
+disk "$DISK.aarch64" "$7" "$8" aarch64 "$A64_SH"
+DISK="$DISK.x86_64" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.x86_64" 180 > /dev/null 2>&1
 KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK.aarch64,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
-    "$HERE/aarch64-boot.sh" "$A64_IMAGE" "$LOG.aarch64" 400 > /dev/null 2>&1
+    "$HERE/aarch64-boot.sh" "$A64_IMAGE" "$LOG.aarch64" 480 > /dev/null 2>&1
 
 # What the commands typed say, in this order; and what the service
 # says, in any order among them - it reads a new list while the next
@@ -180,6 +218,13 @@ pcat is /system/bin/pcat
 pkg: pshadow 1.0.0 in use
 pshadow 1.0.0  a cat by the name pkg
 pkg is /bin/pkg
+pbad: not signed (the manifest of its package asks for "mnt", which no program from a package is given): started with no names
+c-found
+/system/bin/pcat
+/bin/pkg
+pcat, started by C, read its own file
+sh: pcat read /tmp
+cat: /tmp/note: no such file or directory
 pbad: not signed (the manifest of its package asks for "mnt", which no program from a package is given): started with no names
 == end =='
 ANYWHERE='[packages] broken 1.0.0: not used: its signature does not check
@@ -213,6 +258,15 @@ for arch in x86_64 aarch64; do
         fail "$arch: pcat was not started twice from /system/bin, signed by its package (log: $log)"
     grep -aq '\[shell\] pkg: /system/bin/pkg' "$log" && fail "$arch: a package's bin/pkg was started in place of /bin's (log: $log)"
     grep -aq '\[shell\] pbad: /system/bin/pbad, signed' "$log" && fail "$arch: pbad was given its manifest's names, mnt among them (log: $log)"
+    # From C (j99-system-2): pcat read its own file once (pbad, with no
+    # names, could not); and /tmp's note only by sh - never by a
+    # package's program sh started, which was not given tmp.
+    [ "$(grep -ac '^pcat, started by C, read its own file' "$log")" = 1 ] ||
+        fail "$arch: \"pcat, started by C, read its own file\" was not said exactly once (log: $log)"
+    grep -aq '\[registry\] sh gave psh: files=files.look packages swap' "$log" ||
+        fail "$arch: sh did not give psh its package's names (log: $log)"
+    grep -aq '^psh: pcat read /tmp' "$log" && fail "$arch: a C program from a package, started by sh, read /tmp/note: sh's mounts were handed down (log: $log)"
+    grep -aq '^pcat read /tmp' "$log" && fail "$arch: a package's program started by sh read /tmp/note: it was given /tmp (log: $log)"
     echo "packagefs ($arch): checked at boot, added, replaced, removed, refused twice; hybrid signatures, a downgrade refused, Ed25519 alone under each policy"
 done
 for arch in x86_64 aarch64; do
