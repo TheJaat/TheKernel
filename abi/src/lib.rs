@@ -6025,6 +6025,13 @@ pub mod audio {
     /// driver; the audio service passes it on. (Drivers from before it:
     /// BAD_REQUEST.) Said by the `soundlag` command.
     pub const LATENCY: u8 = 12;
+    /// Is there a device to play on now (K240, k240-switch-1)? Asked by
+    /// the audio service, about once a second, of a card whose device
+    /// comes and goes: a USB speaker's `usbaudio`, a Bluetooth headset's
+    /// "bluetooth.audio". Reply payload: one byte, 1 if there is, 0 if
+    /// not. A driver from before it answers BAD_REQUEST, which the
+    /// service takes as "there" - its START then says if it is not.
+    pub const PRESENT: u8 = 13;
 
     /// LATENCY's answer. Times in microseconds.
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]

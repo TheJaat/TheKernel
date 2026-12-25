@@ -102,6 +102,11 @@
 #                                          source: AVDTP's stream agreed
 #                                          (SBC 48 kHz joint stereo,
 #                                          bitpool 53), opened
+#   bt present                             before the pairing, PRESENT
+#                                          (abi::audio, K240's) on
+#                                          bluetooth.audio: no headset (0);
+#                                          after it, a headset ready (1)
+#                                          (k219-present-1)
 #   bt play 2                              two seconds of 440 Hz on
 #                                          "bluetooth.audio", the headset's
 #                                          sound card: started, sent at
@@ -197,7 +202,9 @@ $(keys 'service restart btd') ret see~~:[btd],bonds,loaded,from \
 next~~:a,bonded,device,is,back next~~:[shell],ran,\"echo,bt-again-ok\" \
 $(step 'bt bonds')\
 $(step 'bt scan 3')\
+$(step 'bt present')\
 $(keys "bt pair $HEADSET classic") ret see~~:bluetooth.audio,plays,on,it ~ \
+$(step 'bt present')\
 $(keys 'bt play 2') ret ~~ next~~:the,headset,suspended \
 $(keys 'service restart btd') ret next~~:[btd],bonds,loaded,from \
 next~~:[shell],ran,\"echo,bt-again-ok\" next~~:bluetooth.audio,plays,on,it ~ \
@@ -310,6 +317,9 @@ grep -aq "^\[btd\] $HEADSET classic: its Just Works bond forgotten" "$LOG.text" 
 said "^\[btsim\] headset $HEADSET: AVDTP Configured" "the headset was not configured"
 said "^\[btsim\] headset $HEADSET: AVDTP Opened" "the headset's stream was not opened"
 said "^\[btd\] link 0x[0-9a-f]+: the headset $HEADSET is ready \(A2DP, SBC 48000 Hz, joint stereo, 16 blocks, 8 subbands, bitpool 53, MTU 672\)" "btd did not say the headset's stream is ready"
+# PRESENT (k219-present-1): 0 before the headset, 1 once it is ready.
+[ "$(grep -acE '^bt: present: ' "$LOG.text")" -eq 2 ] || fail "bt present did not answer twice"
+[ "$(grep -aE '^bt: present: ' "$LOG.text" | tr '\n' ';')" = "bt: present: no headset;bt: present: a headset is ready;" ] || fail "PRESENT was not 0 before the headset and 1 once it was ready"
 said "^bt: Bluetooth headset $HEADSET \(A2DP\): SBC, 48000 Hz, joint stereo, bitpool 53" "bt play did not find the headset's card"
 said "^\[btd\] bluetooth.audio: playing 48000 Hz, 2 channel\(s\), 16-bit, made 48000 Hz on the headset" "the card did not start"
 said "^\[btsim\] headset $HEADSET: AVDTP Started" "the headset's stream was not started"
@@ -342,4 +352,4 @@ said "^$HEADSET classic, Just Works: not protected against a man in the middle, 
 [ "$(count "^\[btsim\] headset $HEADSET: AVDTP Suspended")" -ge 2 ] || fail "the headset back was not suspended when the sound was over"
 
 grep -a '^\[btsim\]\|^\[btd\]' "$LOG.text" | grep -v "$JUST_WORKS\|$CLASSIC_JW" | head -60
-echo "bt-sim-test: paired with a passkey, typed, away and back with its bond, typed again; a Just Works keyboard closed, its bond forgotten, nothing typed, never reconnected; a classic keyboard paired with a passkey, its HID profile read, typed, away and back by itself with its bond, typed again; a classic Just Works one closed, forgotten, its own channel refused; the bonds listed; kept sealed once the ring was unlocked, read back by a restarted btd, the keyboard back with its bond; a headset found as audio, paired with Just Works, its A2DP stream agreed and opened, a tone played on bluetooth.audio and every SBC frame heard, suspended when over; btd started again, the headset back by itself with its bond and its class, a headset again with no search, every frame heard again"
+echo "bt-sim-test: paired with a passkey, typed, away and back with its bond, typed again; a Just Works keyboard closed, its bond forgotten, nothing typed, never reconnected; a classic keyboard paired with a passkey, its HID profile read, typed, away and back by itself with its bond, typed again; a classic Just Works one closed, forgotten, its own channel refused; the bonds listed; kept sealed once the ring was unlocked, read back by a restarted btd, the keyboard back with its bond; a headset found as audio, not present before it is paired, paired with Just Works, its A2DP stream agreed and opened, present, a tone played on bluetooth.audio and every SBC frame heard, suspended when over; btd started again, the headset back by itself with its bond and its class, a headset again with no search, every frame heard again"
