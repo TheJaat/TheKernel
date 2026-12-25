@@ -246,6 +246,8 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // Threads: the code running now becomes thread 1, "boot"; thread 0
     // is the idle thread.
     threads::init();
+    // Before any CPU idles in the scheduler's loop (K252, k252-wake-1).
+    threads::decide_halt_poll();
     // Still on one CPU: these checks are about taking turns, and turns
     // are only taken where there is one CPU to share.
     if selftest::full() {
@@ -1277,6 +1279,9 @@ fn options(line: &str) {
         match word {
             "apic=x2apic" => arch::platform::ask_for_apic_mode(true),
             "apic=xapic" => arch::platform::ask_for_apic_mode(false),
+            // Idle CPUs' poll before the halt (K252, k252-wake-1).
+            "idlepoll=on" => threads::ask_for_halt_poll(true),
+            "idlepoll=off" => threads::ask_for_halt_poll(false),
             _ => {}
         }
     }

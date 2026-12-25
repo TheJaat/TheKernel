@@ -2,6 +2,7 @@
 
 mod apic;
 pub use apic::pv_eoi_off_here;
+pub use apic::under_kvm;
 mod controller;
 pub mod cmos;
 pub mod context;

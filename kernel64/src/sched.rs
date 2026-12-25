@@ -798,6 +798,18 @@ pub trait IdleCpu {
     /// A point at which an interrupt is taken, if they are let in. Nothing
     /// on a CPU, where that may be anywhere; the host tests interrupt here.
     fn between(&mut self) {}
+    /// How long to poll before halting, in ns (K252, k252-wake-1): 0 for
+    /// no poll - the default, and always where a halt is cheap to wake
+    /// (a real PC, AArch64). The mechanism keeps the window, grows and
+    /// shrinks it (`kernel64::idle::next_poll_limit`), and notes when
+    /// this idle began, for that.
+    fn poll_window_ns(&mut self) -> u64 {
+        0
+    }
+    /// Spins, interrupts on, until `done` says so or `window_ns` have
+    /// passed (`pause` between looks). Called only with a window from
+    /// `poll_window_ns`.
+    fn spin(&mut self, _window_ns: u64, _done: &dyn Fn() -> bool) {}
 }
 
 /// A value on a cache line of its own (64 bytes, both CPUs' line size):
@@ -1733,6 +1745,15 @@ impl Scheduler {
             here.between();
         }
         here.between();
+        // A poll before the halt (K252, k252-wake-1): under KVM a halted
+        // CPU costs whoever wakes it an interrupt (a VM exit on both
+        // sides) and the host's wake-up of the vCPU - 30-47 us here. A
+        // CPU that spins on its `reschedule` a while first, saying so in
+        // `polling`, is asked by the write alone (`needing_interrupt`).
+        if self.poll_before_halt(cpu, here) {
+            here.preempt();
+            return;
+        }
         here.disable_interrupts();
         // The mask is an instruction the compiler knows nothing of: the
         // look must not be moved before it. This fence is all that keeps
@@ -1765,6 +1786,51 @@ impl Scheduler {
         // (`polling` was cleared before this look: `needing_interrupt`.)
         if self.reschedule_pending(cpu) {
             here.preempt();
+        }
+    }
+
+    /// The poll before the halt (K252, k252-wake-1), interrupts on: true
+    /// if a request to choose came - the caller chooses, and does not
+    /// halt. False if there was no window, or it ran out, or an
+    /// interrupt ended it (`end_poll`): the masked look and the halt
+    /// follow, as without a poll.
+    ///
+    /// Why no wake-up is lost - the store-buffer pairing of
+    /// `needing_interrupt`, each side SeqCst. The asker stores
+    /// `reschedule`, then loads `polling`, and sends no interrupt only
+    /// if it reads true. This CPU stores `polling` true, then loads
+    /// `reschedule` in the spin; it stores `polling` false - here, when
+    /// the spin ends, or at an interrupt's entry (`end_poll`) - and only
+    /// after that store loads `reschedule` again: below, or in the
+    /// masked look that follows, or in the interrupt's end
+    /// (`preempt_if_needed`). An asker that read `polling` true made its
+    /// store before that clear, so one of those later loads sees it.
+    ///
+    /// Why the interrupt's entry must end the poll: interrupts are on
+    /// while it spins, and an interrupt's end may switch this CPU from
+    /// its idle thread to another. Were `polling` still set then, a CPU
+    /// asking this one to preempt that thread would send nothing, and
+    /// the request would wait for the next tick. Every way off the idle
+    /// thread during the spin is an interrupt, so clearing at the entry
+    /// covers them all.
+    fn poll_before_halt(&self, cpu: usize, here: &mut impl IdleCpu) -> bool {
+        let window = here.poll_window_ns();
+        if window == 0 {
+            return false;
+        }
+        let c = &self.cpus[cpu];
+        c.polling.store(true, SeqCst);
+        here.spin(window, &|| c.reschedule.load(SeqCst) || !c.polling.load(SeqCst));
+        c.polling.store(false, SeqCst);
+        self.reschedule_pending(cpu)
+    }
+
+    /// An interrupt entered on `cpu` (K252, k252-wake-1): a poll before
+    /// the halt is over - see `poll_before_halt`. A load, and a store
+    /// only if it was polling: every interrupt calls this.
+    pub fn end_poll(&self, cpu: usize) {
+        if cpu < MAX_CPUS && self.cpus[cpu].polling.load(SeqCst) {
+            self.cpus[cpu].polling.store(false, SeqCst);
         }
     }
 
@@ -4827,6 +4893,143 @@ mod tests {
         s.ask(1, 0);
         let (left, polled) = s.needing_interrupt(s.take_pokes());
         assert_eq!((left.to_mask(), polled), (1 << 1, 0));
+    }
+
+    /// k252-wake-1: an idle CPU polling before its halt. What happens
+    /// during the spin is `during`'s: another CPU asking it, an
+    /// interrupt, or nothing (the window runs out).
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum DuringPoll {
+        Asked,
+        Interrupted,
+        Nothing,
+        /// An interrupt, then CPU 0 asks CPU 1 (after the interrupt's
+        /// entry cleared `polling`, before the masked look).
+        InterruptedThenAsked,
+    }
+
+    struct HaltPollModel<'a> {
+        s: &'a Scheduler,
+        window: u64,
+        during: DuringPoll,
+        enabled: bool,
+        /// Interrupts masked at some point: the look before the halt.
+        masked: bool,
+        spun: bool,
+        /// What CPU 0's ask left to send, and how many it counted as
+        /// told with no interrupt.
+        sent: Option<(CpuSet, u32)>,
+        halted: bool,
+        preempted: bool,
+    }
+
+    impl HaltPollModel<'_> {
+        fn ask_from_0(&mut self) {
+            self.s.ask(1, 0);
+            self.sent = Some(self.s.needing_interrupt(self.s.take_pokes()));
+        }
+    }
+
+    impl IdleCpu for HaltPollModel<'_> {
+        fn write_queued(&mut self) -> bool {
+            false
+        }
+        fn disable_interrupts(&mut self) {
+            self.enabled = false;
+            self.masked = true;
+        }
+        fn enable_interrupts(&mut self) {
+            self.enabled = true;
+        }
+        fn stop_ticks(&mut self) {}
+        fn halt(&mut self) {
+            assert!(!self.s.cpus[1].polling.load(SeqCst), "never halted still saying it polls");
+            self.halted = true;
+        }
+        fn preempt(&mut self) {
+            assert!(!self.s.cpus[1].polling.load(SeqCst), "never chooses still saying it polls");
+            self.preempted = self.s.take_reschedule(1);
+        }
+        fn poll_window_ns(&mut self) -> u64 {
+            self.window
+        }
+        fn spin(&mut self, window_ns: u64, done: &dyn Fn() -> bool) {
+            assert!(self.enabled && window_ns == self.window, "spins with interrupts on, for its window");
+            assert!(self.s.cpus[1].polling.load(SeqCst), "says it polls while it spins");
+            self.spun = true;
+            assert!(!done(), "nothing yet");
+            match self.during {
+                DuringPoll::Asked => self.ask_from_0(),
+                // The interrupt's entry (x86's `handle_interrupt`).
+                DuringPoll::Interrupted => self.s.end_poll(1),
+                DuringPoll::InterruptedThenAsked => {
+                    self.s.end_poll(1);
+                    self.ask_from_0();
+                }
+                DuringPoll::Nothing => return, // the window ran out
+            }
+            assert!(done(), "the spin ends on it");
+        }
+    }
+
+    fn halt_poll_round(window: u64, during: DuringPoll) -> HaltPollModel<'static> {
+        let s: &'static Scheduler = Box::leak(Box::new(one_busy_one_idle()));
+        s.take_pokes();
+        let mut m = HaltPollModel { s, window, during, enabled: true, masked: false, spun: false, sent: None, halted: false, preempted: false };
+        s.idle_round(1, &mut m);
+        m
+    }
+
+    #[test]
+    fn a_cpu_polling_before_its_halt_is_asked_with_no_interrupt() {
+        let m = halt_poll_round(50_000, DuringPoll::Asked);
+        let (left, polled) = m.sent.expect("asked during the poll");
+        assert!(left.is_empty() && polled == 1, "no interrupt for the polling CPU, counted as told");
+        assert!(m.spun && m.preempted && !m.halted, "it chose at once, without halting");
+        assert!(!m.masked, "straight from the poll: no masked look, no arming");
+        assert!(!m.s.cpus[1].polling.load(SeqCst));
+    }
+
+    #[test]
+    fn an_interrupt_ends_the_poll_and_asking_then_interrupts() {
+        // The interrupt alone: the poll ends, the masked look finds
+        // nothing, and the CPU halts.
+        let m = halt_poll_round(50_000, DuringPoll::Interrupted);
+        assert!(m.spun && m.halted && !m.preempted);
+        // An ask after the interrupt's entry: polling is over, so the
+        // interrupt is sent - and the CPU, which may have been switched
+        // to another thread by that interrupt's end, hears it. Here it
+        // stayed idle: the request is seen before the halt.
+        let m = halt_poll_round(50_000, DuringPoll::InterruptedThenAsked);
+        assert_eq!(m.sent.map(|(left, polled)| (left.to_mask(), polled)), Some((1 << 1, 0)), "interrupted, not counted as polled");
+        assert!(m.preempted && !m.halted, "the look after the poll found it");
+    }
+
+    #[test]
+    fn a_poll_whose_window_runs_out_halts_as_before() {
+        let m = halt_poll_round(50_000, DuringPoll::Nothing);
+        assert!(m.spun && m.halted && !m.preempted);
+        assert!(!m.s.cpus[1].polling.load(SeqCst));
+        // Asked while halted: the interrupt is sent.
+        m.s.ask(1, 0);
+        assert_eq!(m.s.needing_interrupt(m.s.take_pokes()).0.to_mask(), 1 << 1);
+        // No window (no KVM, AArch64): no spin at all.
+        let m = halt_poll_round(0, DuringPoll::Asked);
+        assert!(!m.spun && m.halted && m.sent.is_none());
+    }
+
+    /// The end of a poll by an interrupt is only a clear of this CPU's
+    /// word, and only when it was set.
+    #[test]
+    fn end_poll_clears_only_its_own_cpu() {
+        let s = one_busy_one_idle();
+        s.set_polling(0, true);
+        s.set_polling(1, true);
+        s.end_poll(1);
+        assert!(s.cpus[0].polling.load(SeqCst) && !s.cpus[1].polling.load(SeqCst));
+        s.end_poll(1);
+        s.end_poll(MAX_CPUS); // out of range: nothing
+        assert!(!s.cpus[1].polling.load(SeqCst));
     }
 
     /// spawn-6: the idle loop's work ahead runs with interrupts on, a

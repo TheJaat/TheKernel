@@ -252,6 +252,20 @@ fn kvm_has_pv_eoi() -> bool {
     hypervisor::has_pv_eoi(ask(1).ecx, top, ask(hypervisor::KVM_FEATURES_LEAF))
 }
 
+/// Whether this kernel runs under KVM, and whether KVM says each vCPU
+/// has a host CPU of its own (K252, k252-wake-1): the idle loop polls
+/// before halting only with both, by default (`threads::decide_halt_poll`).
+pub fn under_kvm() -> (bool, bool) {
+    use core::arch::x86_64::__cpuid;
+    use kernel64::hypervisor::{self, Answer};
+    let ask = |leaf| {
+        let r = __cpuid(leaf); // CPUID exists on every x86_64 CPU
+        Answer { eax: r.eax, ebx: r.ebx, ecx: r.ecx, edx: r.edx }
+    };
+    let (ecx, top) = (ask(1).ecx, ask(0x4000_0000));
+    (hypervisor::is_kvm(ecx, top), hypervisor::kvm_dedicated(ecx, top, ask(hypervisor::KVM_FEATURES_LEAF)))
+}
+
 /// Gives KVM this CPU's word, where KVM offers it: from `enable_local`,
 /// so on every CPU as it starts and again after a suspend, when the
 /// CPU comes back with its MSRs reset. The word is zeroed first: no
