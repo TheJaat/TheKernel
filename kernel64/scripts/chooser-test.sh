@@ -23,6 +23,13 @@
 #      untitled.txt; Enter saves it. " again" typed, Ctrl+O warns of the
 #      unsaved change, Ctrl+O again asks the chooser; "untitled.txt",
 #      Enter opens it - the saved text, without " again". Ctrl+Q.
+#   6a. From C (k275-chooser-1), each given windows and no files:
+#      `cchoose` through libc's taaj/window.h - a save of fromc.txt
+#      (Enter), an open of it ("fromc.txt", Enter: what it wrote read
+#      back), an open cancelled (Escape), and a save picked (Enter, `y`
+#      to replace) then given up. Then `notes` through libtaajui:
+#      Ctrl+E saves its first note, "Welcome", as Welcome.txt (Enter),
+#      Ctrl+O opens fromc.txt as a new note.
 #   6b. `choosecheck session` (chooser-session-2): it plays the log-in -
 #      registers a session on the display's session door
 #      (`windows.sessions`, k279-door-1: SESSION on `windows` is refused)
@@ -41,7 +48,8 @@
 #
 # Then the disk is read here: picture.png a PNG of 641x400 (its magic
 # and IHDR), no picture.png.saving; untitled.txt is "hello chooser", no
-# untitled.txt.saving.
+# untitled.txt.saving; fromc.txt is what cchoose wrote first, no
+# fromc.txt.saving; Welcome.txt is notes' first note.
 #
 # Each step waits on a line seen once only (qemu-boot.sh's see: looks in
 # the whole log): the sizes tell the three paints apart, the chooser
@@ -51,7 +59,7 @@
 #   usage: chooser-test.sh IMAGE DISK LOG
 #
 # DISK is a test disk with `paint` and `choosecheck` on it
-# (make-test-disk's third argument).
+# (make-test-disk's third argument), and `cchoose` and `notes`.
 
 set -u
 IMAGE=$1
@@ -96,6 +104,8 @@ stroke() { # stroke Y: dragged from x 450 to 580
 [ -f "$DISK" ] || fail "no test disk at $DISK"
 "$TFSTOOL" rm "$DISK" picture.png > /dev/null 2>&1
 "$TFSTOOL" rm "$DISK" untitled.txt > /dev/null 2>&1
+"$TFSTOOL" rm "$DISK" fromc.txt > /dev/null 2>&1
+"$TFSTOOL" rm "$DISK" Welcome.txt > /dev/null 2>&1
 rm -f "$LOG.png"
 
 # 1. A new picture, saved through the chooser.
@@ -122,6 +132,13 @@ steps="$steps $(keys 'choosecheck abandon picture.png &') ret see:[chooser],choi
 steps="$steps $(keys 'edit &') ret see:[edit],window $(keys 'hello chooser') ctrl-s see:[chooser],choice,7,for,window ret see:[chooser],choice,7:,/untitled.txt,saved"
 steps="$steps $(keys ' again') ctrl-o see:[edit],unsaved,changes:,ctrl+o ctrl-o see:[chooser],choice,8,for,window $(keys 'untitled.txt') ret see:[edit],opened,untitled.txt"
 steps="$steps ctrl-q see:[edit],quit"
+# 6a. From C: cchoose (libc), then notes (libtaajui).
+steps="$steps $(keys 'cchoose &') ret see:[chooser],choice,9,for,window ret see:[cchoose],saved,fromc.txt"
+steps="$steps see:[chooser],choice,10,for,window $(keys 'fromc.txt') ret see:[cchoose],opened,fro"
+steps="$steps see:[chooser],choice,11,for,window esc see:[cchoose],cancelled:,no,file"
+steps="$steps see:[chooser],choice,12,for,window ret y see:[cchoose],gave,up"
+steps="$steps $(keys 'notes &') ret see:[notes],window,open ctrl-e see:[chooser],choice,13,for,window ret see:[notes],saved,note,1,as,Welcome.txt"
+steps="$steps ctrl-o see:[chooser],choice,14,for,window $(keys 'fromc.txt') ret see:[notes],opened,fromc.txt esc see:[notes],closed"
 steps="$steps $(keys 'choosecheck session') ret see:[choosecheck],session:"
 # The users for the second boot (as users-test.sh makes them): typed
 # where nothing is shown, each password when it is asked for.
@@ -146,8 +163,8 @@ grep -aq '^== end ==$' "$LOG.text" || fail "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
 logged '\[chooser\] ready' "the chooser service did not start"
 logged '\[chooser\] choice 1 for window [0-9]+: save "Save the picture", starting in /$' "the chooser did not start a save at the top"
-[ "$(count '\[display\] window [0-9]+ is the file chooser.s, for window [0-9]+')" -eq 8 ] \
-    || fail "the display did not know the chooser's window each time (8 windows: choices 1 to 6, and edit's two)"
+[ "$(count '\[display\] window [0-9]+ is the file chooser.s, for window [0-9]+')" -eq 14 ] \
+    || fail "the display did not know the chooser's window each time (14 windows: choices 1 to 6, edit's two, cchoose's four, notes' two)"
 logged '\[chooser\] choice 1: /picture\.png saved' "the first save was not put in place"
 logged '\[paint\] saved picture\.png: [0-9]+ bytes' "paint did not write the file the chooser gave"
 logged '\[chooser\] choice 2: asks to replace /picture\.png' "the chooser did not ask before replacing picture.png"
@@ -172,6 +189,28 @@ logged '\[edit\] saved untitled\.txt through the chooser: 13 bytes, 1 lines' "ed
 logged '\[chooser\] choice 8 for window [0-9]+: open "Open a text"' "edit's second Ctrl+O did not ask the chooser to open"
 logged '\[edit\] opened untitled\.txt through the chooser: 1 lines, 13 bytes' "edit did not open its saved text through the chooser"
 
+# 6a. From C (k275-chooser-1).
+grep -a '\[cchoose\] FAILED' "$LOG.text" && fail "cchoose: a check failed (above)"
+logged '\[cchoose\] a path is not sent' "cchoose's checks before asking did not run"
+logged '\[chooser\] choice 9 for window [0-9]+: save "Save from C - a title longer than the chooser.s ", starting' "cchoose's save did not reach the chooser, its title cut to 48 bytes"
+logged '\[chooser\] choice 9: /fromc\.txt saved' "cchoose's save was not put in place"
+logged '\[cchoose\] saved fromc\.txt: 13 bytes' "cchoose did not write the file the chooser gave"
+logged '\[chooser\] choice 10 for window [0-9]+: open "Open from C"' "cchoose's open did not reach the chooser"
+logged '\[cchoose\] opened fro\.\.\.: 13 bytes, as saved' "cchoose did not read back what it saved"
+logged '\[chooser\] choice 11: cancelled' "Escape did not cancel cchoose's third choice"
+logged '\[cchoose\] cancelled: no file' "cchoose was not told its choice was cancelled"
+logged '\[chooser\] choice 12: /fromc\.txt not saved: /fromc\.txt\.saving removed' "cchoose's save given up was not removed"
+logged '\[cchoose\] [0-9]+ checks, all passed' "cchoose did not finish its checks"
+logged '\[notes\] libtaajui 1\.2' "notes did not start on libtaajui 1.2"
+logged '\[notes\] asked where to save note 1, as Welcome\.txt' "notes' Ctrl+E did not ask the chooser"
+logged '\[chooser\] choice 13 for window [0-9]+: save "Save the note"' "notes' save did not reach the chooser"
+logged '\[chooser\] choice 13: /Welcome\.txt saved' "notes' save was not put in place"
+logged '\[notes\] saved note 1 as Welcome\.txt: 36 bytes' "notes did not write its note to the file the chooser gave"
+logged '\[chooser\] choice 14 for window [0-9]+: open "Open a file as a note"' "notes' Ctrl+O did not ask the chooser"
+logged '\[notes\] opened fromc\.txt: 13 bytes as note 3' "notes did not open cchoose's file as a note"
+logged '\[notes\] closed \(ok\)' "notes did not end cleanly"
+grep -a '\[notes\].*FAILED' "$LOG.text" && fail "notes failed (above)"
+
 # 6b. A session's own door and chooser (chooser-session-2).
 logged '\[choosecheck\] session: done' "the session check did not finish (see its last [choosecheck] line)"
 logged '\[choosecheck\] a session through the machine.s windows: refused \(5\)' "SESSION on the machine's windows was not refused (k279-door-1)"
@@ -181,7 +220,7 @@ logged '\[choosecheck\] a session through a session.s door: refused \(1\)' "SESS
 logged '\[display\] a session refused: it came through a session.s door' "the display did not say why it refused"
 logged '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser of session 1' "the session's window's choice was not routed to its session"
 logged '\[choosecheck\] the session.s chooser was given window [0-9]+.s choice' "the session's chooser did not get the choice"
-count '\[chooser\] choice 9 ' | grep -q '^0$' || fail "the machine's chooser got a session's choice"
+count '\[chooser\] choice 15 ' | grep -q '^0$' || fail "the machine's chooser got a session's choice"
 logged '\[display\] session 1 ended' "the hold closed did not end the session"
 logged '\[display\] window [0-9]+: its session ended: the choice cancelled' "the display did not cancel the ended session's choice"
 logged '\[choosecheck\] its session ended: the open choice cancelled' "the window was not told Cancelled at its session's end"
@@ -202,6 +241,11 @@ logged '^useradd: bob is user 1001' "bob was not made for the second boot"
 "$TFSTOOL" get "$DISK" untitled.txt > "$LOG.txt" 2>/dev/null || fail "untitled.txt is not on the disk"
 [ "$(cat "$LOG.txt")" = "hello chooser" ] || fail "untitled.txt is not the text edit saved (see $LOG.txt)"
 "$TFSTOOL" get "$DISK" untitled.txt.saving > /dev/null 2>&1 && fail "untitled.txt.saving was left on the disk"
+"$TFSTOOL" get "$DISK" fromc.txt > "$LOG.fromc" 2>/dev/null || fail "fromc.txt is not on the disk"
+[ "$(cat "$LOG.fromc")" = "written by C" ] || fail "fromc.txt is not what cchoose saved first (see $LOG.fromc)"
+"$TFSTOOL" get "$DISK" fromc.txt.saving > /dev/null 2>&1 && fail "fromc.txt.saving was left on the disk"
+"$TFSTOOL" get "$DISK" Welcome.txt > "$LOG.welcome" 2>/dev/null || fail "Welcome.txt is not on the disk"
+printf 'Notes, in C on libtaajui.\nType here.' | cmp -s - "$LOG.welcome" || fail "Welcome.txt is not notes' first note (see $LOG.welcome)"
 "$TFSTOOL" get "$DISK" picture.png > "$LOG.png" 2>/dev/null || fail "picture.png is not on the disk"
 "$TFSTOOL" get "$DISK" picture.png.saving > /dev/null 2>&1 && fail "picture.png.saving was left on the disk"
 python3 -I - "$LOG.png" <<'PY' || fail "picture.png is not the saved picture (see $LOG.png)"
@@ -292,4 +336,4 @@ user_logged '\[chooser\] choice 1 for window [0-9]+: open "Open a text", startin
 [ "$(grep -aEc '\[chooser\] choice [0-9]+ for window' "$LOG.user.text")" -eq 4 ] \
     || fail "a chooser was given a choice it should not have: only bob's three and ann's one ($LOG.user)"
 
-echo "chooser: saved, replaced when asked, opened, a second request refused, a given-up save removed; edit saved and opened a text through it; a user's session's choices through its own chooser and their view only, its open choice cancelled at its end, its windows' later choices refused; an administrator's choice from their home"
+echo "chooser: saved, replaced when asked, opened, a second request refused, a given-up save removed; edit saved and opened a text through it; cchoose (libc) and notes (libtaajui) saved and opened files through it with no files of their own; a user's session's choices through its own chooser and their view only, its open choice cancelled at its end, its windows' later choices refused; an administrator's choice from their home"
