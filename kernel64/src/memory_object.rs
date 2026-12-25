@@ -45,7 +45,7 @@ use crate::threads::WaitQueue;
 
 // A paged object's pages, and the decisions made under their lock: in
 // the library, host-tested (k92-objects-1).
-pub use kernel64::memory::paged::{Fill, Page};
+pub use kernel64::memory::paged::{Discard, Fill, Forgets, Page};
 use kernel64::memory::paged::Pages;
 
 /// Why a Fresh page could not be filled (K208).
@@ -142,6 +142,13 @@ impl Paged {
     pub fn supply(&self, n: u64, bytes: &[u8], account: Option<&Arc<Account>>) -> Result<(), abi::Error> {
         if n >= self.pages() || bytes.len() != PAGE_SIZE as usize {
             return Err(abi::Error::InvalidArgument);
+        }
+        // An answer to a FILL sent before a discard made the page Fresh
+        // (K291): stale, whatever the page is now - Missing or Asked
+        // again, after a write and a new STORE, it would bring back old
+        // bytes (`Pages::stale_answer`).
+        if self.pages.lock().stale_answer(n) {
+            return Ok(());
         }
         // There already (or on its way in or out: a frame of its own);
         // or Fresh in a ZERO object - never asked for, so an answer to it
@@ -347,41 +354,55 @@ impl Paged {
     }
 
     /// Starts dropping page `n` of a ZERO object for MEMORY_DISCARD
-    /// (K208): its frame if it is there (now Evicting, to be taken out of
+    /// (K208), the decision the library's (`Pages::begin_discard`):
+    /// `Discard::Frame` if it is there (now Evicting, to be taken out of
     /// every mapping and freed by `end_discard`). A page not there is
-    /// Fresh at once - its copy at the pager, if any, never asked for
-    /// again. A page the pager is asked for is Fresh at once too (K291),
-    /// its toucher woken to zero-fill it: the pager's answer, if it ever
-    /// comes, is stale and `supply` passes it over - a discard never waits
-    /// for a pager, which may be gone. A page being evicted, or filled
-    /// (Filling, K92), stays: the caller waits that out first
+    /// Fresh at once - its copy at the pager never asked for again. A
+    /// page the pager is asked for is Fresh at once too (K291), its
+    /// toucher woken to zero-fill it: the pager's answer, if it ever
+    /// comes, is stale and `supply` passes it over - a discard never
+    /// waits for a pager, which may be gone. A page being evicted, or
+    /// filled (Filling, K92), stays: the caller waits that out first
     /// (`process::discard_paged`; both always end), so one found here
     /// began in the meantime - a fill's page holds zeros, as a discard
     /// leaves it. A Fresh page showing the zero page stays Fresh, and the
     /// zero page stays right.
-    pub fn begin_discard(&self, n: u64) -> Option<PhysAddr> {
-        let asked = {
+    ///
+    /// With it, the page's STORE count as it is now (K291), read under
+    /// the same lock: what the pager's FORGET says (`forget`).
+    pub fn begin_discard(&self, n: u64) -> (Discard, u16) {
+        let (discard, stores) = {
             let mut pages = self.pages.lock();
-            match pages.get(n as usize).copied() {
-                Some(Page::Present(frame)) => {
-                    pages[n as usize] = Page::Evicting(frame);
-                    return Some(frame);
-                }
-                Some(Page::Missing | Page::Refused | Page::Lost) => {
-                    pages[n as usize] = Page::Fresh;
-                    false
-                }
-                Some(Page::Asked) => {
-                    pages[n as usize] = Page::Fresh;
-                    true
-                }
-                _ => false,
-            }
+            let discard = pages.begin_discard(n);
+            (discard, self.stores.get(n as usize).map_or(0, |count| count.load(Ordering::Relaxed)))
         };
-        if asked {
+        if discard == (Discard::Dropped { asked: true }) {
             self.changed.wake_all();
         }
-        None
+        (discard, stores)
+    }
+
+    /// Tells a swap object's pager that the pages from `first`, their
+    /// STORE counts `counts`, were discarded (K291, `pager::FORGET`): it
+    /// may drop its copies. Never waits: a channel with no room drops
+    /// it (QueueFull), as a pager gone does. Not sent again later: the
+    /// kernel would have to keep it, for a pager that may never read -
+    /// and what the pager keeps meanwhile is only a copy no one asks for,
+    /// in the room it set aside for the whole object anyway, given back
+    /// when the object goes (swapd: when its session ends).
+    pub fn forget(&self, first: u64, counts: &[u16]) {
+        if !self.swap || counts.is_empty() || counts.len() > abi::pager::FORGET_PAGES_MAX {
+            return;
+        }
+        let mut message = Vec::new();
+        if message.try_reserve_exact(abi::pager::HEADER + 2 * counts.len()).is_err() {
+            return;
+        }
+        message.extend_from_slice(&abi::pager::encode(abi::pager::FORGET, self.key, first * PAGE_SIZE));
+        for count in counts {
+            message.extend_from_slice(&count.to_le_bytes());
+        }
+        let _ = crate::ipc::kernel_send(&self.pager, &message, Vec::new());
     }
 
     /// The pager's "cannot be had" for page `n` (K294): Lost if it was
@@ -393,6 +414,12 @@ impl Paged {
         }
         let lost = {
             let mut pages = self.pages.lock();
+            // An answer to a FILL from before a discard (K291): stale,
+            // as in `supply` - and counted off here too, or the next
+            // answer, the page's real one, would be taken for it.
+            if pages.stale_answer(n) {
+                return Ok(());
+            }
             let asked = pages[n as usize] == Page::Asked;
             if asked {
                 pages[n as usize] = Page::Lost;
