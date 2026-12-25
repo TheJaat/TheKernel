@@ -101,7 +101,7 @@
 #                  by name - and imagedask's LoadFile on "imaged" refused
 #                  by imaged; codecheck typed by name: the shell starts a
 #                  dynamic program from imaged's image (no names)
-#   cargo, echo >> /bin/rustc, cargo unsigned
+#   cargo (from /target), echo >> /bin/rustc, cargo unsigned
 #                  (codecarry as /bin/cargo) the carrier's own dlopen
 #                  refused (EPERM); /codecheck, which it starts, given no
 #                  build-code; the signed /bin/rustc given it, loading the
@@ -296,7 +296,10 @@ steps="$steps $(keys 'echo == dlopen ==') ret ~ $(keys 'with programs sh -c dlop
 steps="$steps $(keys 'echo == maplate ==') ret ~ $(keys 'with programs maplate') ret ~~"
 steps="$steps $(keys 'echo == nice ==') ret ~ $(keys 'with programs sh -c dynnice') ret ~~"
 steps="$steps $(keys 'echo == code ==') ret ~ $(keys 'codeload deny') ret ~~ $(keys 'with programs codeload deny') ret ~~ $(keys 'codecheck deny') ret ~~"
-steps="$steps $(keys 'echo == carry ==') ret ~ $(keys 'cargo') ret ~~ $(keys 'echo changed >> /bin/rustc') ret ~ $(keys 'cargo unsigned') ret ~~"
+# From /target, as cargo runs from a project's directory: the signature
+# is checked against the root's keys and list, not the directory's
+# (k261-cargo-2: from "" nothing was found there, and nothing checked).
+steps="$steps $(keys 'echo == carry ==') ret ~ $(keys 'cd /target') ret ~ $(keys 'cargo') ret ~~ $(keys 'cd /') ret ~ $(keys 'echo changed >> /bin/rustc') ret ~ $(keys 'cargo unsigned') ret ~~"
 # The start of each, timed by libc (K212): a static program's and a
 # prepared image's, for the journal.
 steps="$steps $(keys 'echo == timed ==') ret ~ $(keys "with programs sh -c 'TAAJ_SPAWN_TIMES=1; export TAAJ_SPAWN_TIMES; chello; dchello; chello; dchello'") ret ~~"
