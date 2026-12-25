@@ -72,7 +72,7 @@ pub const KERNEL_WINDOW: u64 = WINDOWS.kernel_window;
 /// The physical offset: physical p is at `DIRECT_MAP + p` - the direct
 /// map's start, but on RV32 (K175), whose direct map starts at its RAM
 /// (0x8000_0000), 0.
-pub const DIRECT_MAP: u64 = WINDOWS.offset();
+pub const DIRECT_MAP: u64 = WINDOWS.physical_offset();
 pub const HEAP_START: u64 = WINDOWS.heap;
 /// Kernel thread stacks, one slot each (see KernelStack).
 pub const STACKS_START: u64 = WINDOWS.stacks;

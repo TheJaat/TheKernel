@@ -180,10 +180,11 @@ impl Windows {
         }
     }
 
-    /// The physical offset: physical p is at virtual p plus this
+    /// The physical offset: physical p is at virtual p plus this. Named
+    /// as k175-9 (ARMv7's RAM base) names it, for when the two meet.
     /// (mm.rs's DIRECT_MAP; wrapping: 0 for RV32, whose RAM is where it
     /// is).
-    pub const fn offset(&self) -> u64 {
+    pub const fn physical_offset(&self) -> u64 {
         self.direct_map.wrapping_sub(self.ram_base)
     }
 
@@ -265,7 +266,7 @@ impl Windows {
         let end = align_up(range.end, STEP);
         let mut physical = align_down(range.start, STEP);
         while physical < end {
-            let virt = VirtAddr::new(physical.wrapping_add(self.offset()));
+            let virt = VirtAddr::new(physical.wrapping_add(self.physical_offset()));
             if physical % big == 0 && physical + big <= end {
                 match tables.map(virt, PhysAddr::new(physical), PageSize::Size2M, flags, frames) {
                     Ok(()) => {
@@ -286,7 +287,7 @@ impl Windows {
             // Pages, to the next big page's boundary or the end.
             let stop = align_up(physical + 1, big).min(end);
             while physical < stop {
-                let virt = VirtAddr::new(physical.wrapping_add(self.offset()));
+                let virt = VirtAddr::new(physical.wrapping_add(self.physical_offset()));
                 if virt.as_u64() != align_down(skip, PAGE_SIZE) {
                     match tables.map(virt, PhysAddr::new(physical), PageSize::Size4K, flags, frames) {
                         Ok(()) | Err(MapError::AlreadyMapped | MapError::HugePageInTheWay) => {}
@@ -404,7 +405,7 @@ impl Windows {
     pub fn with_frame<M: SlotMmu, R>(&self, temporary: &Temporary, mmu: &M, physical: u64, work: impl FnOnce(u64) -> R) -> R {
         use core::sync::atomic::Ordering::Relaxed;
         if self.reaches(physical) {
-            return work(physical.wrapping_add(self.offset()));
+            return work(physical.wrapping_add(self.physical_offset()));
         }
         let cpu = mmu.cpu();
         let depth = mmu.depth(cpu);
@@ -538,7 +539,7 @@ mod tests {
     fn rv32s_direct_map_starts_at_its_ram() {
         // W32 but for where the direct map's memory starts.
         assert_eq!(Windows { ram_base: 0, low_memory: Some(LOW_MEMORY_32), ..WRV32 }, W32);
-        assert_eq!((W32.offset(), WRV32.offset(), W64.offset()), (0x8000_0000, 0, 0xFFFF_8000_0000_0000));
+        assert_eq!((W32.physical_offset(), WRV32.physical_offset(), W64.physical_offset()), (0x8000_0000, 0, 0xFFFF_8000_0000_0000));
         // virt's -m 1G: all of it low memory; below the RAM, nothing.
         assert_eq!(WRV32.low_part(0x8000_0000..0xC000_0000), Some(0x8000_0000..0xC000_0000));
         assert_eq!(WRV32.low_part(0x8000_0000..0x1_8000_0000), Some(0x8000_0000..0xD000_0000), "cut at 1.25 GiB of RAM");

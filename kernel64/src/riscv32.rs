@@ -27,7 +27,7 @@ pub const LOAD_ADDRESS: u64 = RAM_START + (4 << 20);
 
 /// Where the image is linked: where it is loaded (the direct map is the
 /// RAM where it is).
-pub const KERNEL_LINK: u64 = LOAD_ADDRESS.wrapping_add(WRV32.offset());
+pub const KERNEL_LINK: u64 = LOAD_ADDRESS.wrapping_add(WRV32.physical_offset());
 
 /// A megapage: what one root entry maps.
 pub const MEGAPAGE: u64 = 4 << 20;
