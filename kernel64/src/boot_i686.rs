@@ -147,6 +147,12 @@ fn power_off() -> ! {
     // SAFETY: on QEMU's PCs the PM1a control register; on another
     // machine an unused port. Nothing runs after it.
     unsafe { asm!("out dx, ax", in("dx") 0x604u16, in("ax") 0x2000u16, options(nomem, nostack)) };
+    // The machine goes off a little after the write, not at it: QEMU
+    // carried on long enough to print half of the line below. So a
+    // while (some tens of milliseconds) before it is called a failure.
+    for _ in 0..50_000_000u32 {
+        core::hint::spin_loop();
+    }
     kprintln!("[power] the machine could not be switched off: the CPU stops here");
     arch::halt_forever()
 }
