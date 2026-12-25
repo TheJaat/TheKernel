@@ -464,8 +464,13 @@ fn from_program(frame: &mut Frame) {
             crate::signals::on_return(frame);
             return;
         }
-        let args: [u64; 6] = core::array::from_fn(|n| frame.r[FIRST_ARGUMENT + n]);
-        frame.r[ANSWER] = crate::syscall::dispatch(number, args);
+        let mut args: [u64; 6] = core::array::from_fn(|n| frame.r[FIRST_ARGUMENT + n]);
+        frame.r[ANSWER] = crate::syscall::dispatch_returning_args(number, &mut args);
+        // A register message's answer (K251, abi::regs; ports-64-jit-1):
+        // back in r3 to r7.
+        if crate::syscall::returns_args(number) {
+            frame.r[FIRST_ARGUMENT + 1..FIRST_ARGUMENT + 6].copy_from_slice(&args[1..6]);
+        }
         crate::signals::deliver_pending(frame);
         return;
     }

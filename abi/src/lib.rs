@@ -3124,6 +3124,10 @@ pub const REPLY_RECEIVE_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
 ///   AArch64    x1       x2    x3    x4    x5
 ///   RISC-V 64  a1       a2    a3    a4    a5
 ///   LoongArch  a1       a2    a3    a4    a5
+///   PowerPC64  r4       r5    r6    r7    r8     (ports-64-jit-1)
+///   s390x      r3       r4    r5    r6    r7
+///   MIPS64     a1 (r5)  a2    a3    a4    a5 (r9)
+///   SPARC64    %o1      %o2   %o3   %o4   %o5
 ///   i686, ARMv7, RV32: the argument block's words 1 to 5 (abi::Arguments)
 /// ```
 ///

@@ -457,9 +457,14 @@ fn from_program(frame: &mut Frame) {
             crate::signals::on_return(frame);
             return;
         }
-        let args = [frame.r[3], frame.r[4], frame.r[5], frame.r[6], frame.r[7], frame.r[8]];
+        let mut args = [frame.r[3], frame.r[4], frame.r[5], frame.r[6], frame.r[7], frame.r[8]];
         let number = frame.r[0];
-        frame.r[3] = crate::syscall::dispatch(number, args);
+        frame.r[3] = crate::syscall::dispatch_returning_args(number, &mut args);
+        // A register message's answer (K251, abi::regs; ports-64-jit-1):
+        // back in r4 to r8.
+        if crate::syscall::returns_args(number) {
+            frame.r[4..9].copy_from_slice(&args[1..6]);
+        }
         // THREAD_POINTER: the thread pointer is the program's own r13,
         // restored from this frame on the way back - so the frame is
         // where it is set, as RISC-V's `tp`. The call has checked the
