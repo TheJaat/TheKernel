@@ -32,6 +32,13 @@
 #   fourth  the log-in's screen says bob's session waits. ann logs in
 #           first: nothing is resumed, and her session works. She logs
 #           out; bob logs in: his session is back with its variable.
+#   fifth   bob's session hibernated again (one CPU).
+#   sixth   two CPUs: bob logs in, and his image - made with one - is
+#           refused for good: put aside as /var/hibernate.failed, so the
+#           log-in no longer says it waits, and ann's press writes her
+#           own image (review of k220-k245-1: it stayed in
+#           /var/hibernate, and every other user's hibernation failed
+#           with "holds bob's session").
 
 set -u
 ISO=$1
@@ -40,7 +47,7 @@ LOG=$3
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.first, .second, .third, .fourth)"
+    echo "FAIL: $1 (logs: $LOG.first, .second, .third, .fourth, .fifth, .sixth)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -62,7 +69,7 @@ pw() { echo "next~~:$1 $(keys "$2") ret"; }
 printf 'this disk is a test disk: hibernate may write var/hibernate\n' > "$LOG.mark"
 "$TFSTOOL" put "$DISK" hibernate-test "$LOG.mark" > /dev/null || fail "cannot mark the disk"
 
-boot() { DISK=$DISK SMP=1 MEMORY=384M KEYS="$3" "$HERE/qemu-boot.sh" "$ISO" "$1" "$2" > /dev/null 2> "$1.err"; }
+boot() { DISK=$DISK SMP=${CPUS:-1} MEMORY=384M KEYS="$3" "$HERE/qemu-boot.sh" "$ISO" "$1" "$2" > /dev/null 2> "$1.err"; }
 ANN=sesame-ann-7
 BOB=sesame-bob-4
 READY='see~~:ready,-,type,a,command'
@@ -146,4 +153,22 @@ has "$LOG.fourth" '^\[init\] resumed from the hibernation image: restarted after
 has "$LOG.fourth" '^written-after-the-resume$' "a file could not be written and read after the resume"
 hasnt "$LOG.fourth" 'hibernate: no key|the user.s ring is locked' "the resume asked for the key before bob's log-in"
 
-echo "hibernate-user-test: ann's session (an administrator's, $ANN_WRITTEN pages) and bob's ($WRITTEN pages) each sealed with their own ring, resumed only at their own log-in, said on the log-in's screen, and not written over by another's"
+echo "Booting for bob's session, hibernated again (log: $LOG.fifth)..."
+boot "$LOG.fifth" 360 "$ASK $(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) $IN \
+$(line 'echo bob again') !system_powerdown"
+has "$LOG.fifth" '^hibernate: bob is logged in: the image is sealed with their own ring \(user 1001\)$' "the image was not sealed with bob's ring"
+has "$LOG.fifth" '^\[init\] power asks to hibernate: the image is written - switching off$' "init did not switch off after bob's image"
+
+echo "Booting with two CPUs: bob's image refused for good and put aside, ann's press writes hers (log: $LOG.sixth)..."
+CPUS=2 boot "$LOG.sixth" 480 "$ASK $(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) $IN ~ \
+$(line 'echo bob is here') $(keys 'exit') ret $ASK \
+$(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) $IN \
+$(line 'echo ann is here') !system_powerdown"
+has "$LOG.sixth" '^hibernate: the image was made with 1 CPU and this boot runs 2 - it is resumed only with as many: nothing done$' "the resume was not refused for its CPUs"
+has "$LOG.sixth" '^hibernate: /var/hibernate can never be resumed: put aside as /var/hibernate.failed - another session may hibernate now$' "the refused image was not put aside"
+text "$LOG.sixth" | sed -n '/put aside as .var.hibernate.failed/,$p' | grep -aq 'a hibernated session waits' && fail "$LOG.sixth: the log-in still said a session waits after it was put aside"
+hasnt "$LOG.sixth" 'holds bob.s session, waiting for their log-in: no image' "ann's press was refused for bob's image"
+has "$LOG.sixth" '^hibernate: ann is logged in: the image is sealed with their own ring \(user 1000\)$' "ann's image was not sealed with her ring"
+has "$LOG.sixth" '^\[init\] power asks to hibernate: the image is written - switching off$' "init did not switch off after ann's image"
+
+echo "hibernate-user-test: ann's session (an administrator's, $ANN_WRITTEN pages) and bob's ($WRITTEN pages) each sealed with their own ring, resumed only at their own log-in, said on the log-in's screen, and not written over by another's; an image refused for good put aside, and another's hibernation not held off by it"
