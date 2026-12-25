@@ -99,6 +99,36 @@ pub fn decide(version: u8, distributor_control: u32, watchdog_timer: u32) -> Res
     Ok(())
 }
 
+/// A started CPU's first step once it is wanted (`secondary_main`,
+/// k223-arm-2): the GIC's system registers switched on for EL1
+/// (ICC_SRE_EL1.SRE), as `wake_v3` does again later. Everything that
+/// masks interrupts reads or writes ICC_PMR_EL1 once pseudo-NMIs are on
+/// - the console's lock in a panic, `halt_forever` - and until SRE is
+/// set that access is UNDEFINED, or traps to EL2, on a real GICv3. QEMU
+/// and KVM give every CPU SRE already, so no boot here shows it (TheJat-
+/// WSL's review). Linux has the same order: its secondary CPUs write PMR
+/// (`local_daif_restore`) before the GIC driver's per-CPU setup. Only
+/// this CPU's own register; the GIC itself is untouched until
+/// `gic::init_here`. Nothing without pseudo-NMIs (a GICv2 may have no
+/// such register at all).
+pub fn system_registers_here() {
+    if !on() {
+        return;
+    }
+    // SAFETY: SRE on for this CPU's EL1, as `wake_v3`; EL2's enable was
+    // set on the way down (`leave_el2`), and PSTATE.DAIF is all set.
+    unsafe {
+        asm!(
+            "mrs {t}, icc_sre_el1",
+            "orr {t}, {t}, #1",
+            "msr icc_sre_el1, {t}",
+            "isb",
+            t = out(reg) _,
+            options(nomem, nostack, preserves_flags),
+        )
+    };
+}
+
 /// This CPU's side: the binary point at its least, so that an NMI's
 /// group priority is above an ordinary interrupt's and preempts its
 /// handler (BPR1 0 is the least there is, raised to the minimum the GIC

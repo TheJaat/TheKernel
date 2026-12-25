@@ -129,22 +129,39 @@ pub fn dump_for(why: &str) -> Result<(), abi::Error> {
     kprintln!("[dump] the kernel's state, asked from CPU {me} ({why}): {cpus} CPUs, at tick {}", crate::interrupts::ticks());
     // This CPU: where this call is.
     record(me, 0, 0, arch::frame_pointer(), 0);
+    // A CPU switched off (K256) is not asked (AArch64's
+    // `nmi_others_for_dump`), nor waited for: it would be waited for in
+    // vain, WAIT_SPINS each time, and then said to have its interrupts
+    // blocked - a false lead in a hang's report (k223-arm-2). The PC's
+    // CPUs are never switched off: none is left out there.
+    let off = crate::threads::cpus_off().without(me);
     WANTED.store(true, Ordering::Release);
     let asked = arch::smp::nmi_others_for_dump();
     let mut spins = 0u64;
-    while asked && spins < WAIT_SPINS && SLOTS.iter().take(cpus).any(|s| !s.done.load(Ordering::Acquire)) {
+    let waiting = |(cpu, slot): (usize, &Slot)| !off.contains(cpu) && !slot.done.load(Ordering::Acquire);
+    while asked && spins < WAIT_SPINS && SLOTS.iter().enumerate().take(cpus).any(waiting) {
         core::hint::spin_loop();
         spins += 1;
     }
     WANTED.store(false, Ordering::Release);
     for (cpu, slot) in SLOTS.iter().enumerate().take(cpus) {
+        if off.contains(cpu) && !slot.done.load(Ordering::Acquire) {
+            kprintln!("[dump] CPU {cpu}: switched off (K256), not asked");
+            continue;
+        }
         if !slot.done.load(Ordering::Acquire) {
             kprintln!("[dump] CPU {cpu}: did not answer{}", if asked { " (its interrupts may be blocked even to an NMI, or it is stopped)" } else { " (not asked: this CPU has no NMI here)" });
             continue;
         }
         let ring = slot.ring.load(Ordering::Relaxed);
         let rip = slot.rip.load(Ordering::Relaxed);
-        let thread = crate::threads::running_on(cpu).unwrap_or_else(|| alloc::string::String::from("?"));
+        // Written where printed, not allocated (k223-arm-2: this is the
+        // watchdog's report too, maybe on a CPU that hung in the allocator).
+        let running = crate::threads::running_on(cpu);
+        let thread: &dyn core::fmt::Display = match &running {
+            Some(thread) => thread,
+            None => &"?",
+        };
         if cpu == me {
             kprintln!("[dump] CPU {cpu}: here, in the kernel, running {thread}");
         } else if ring == 3 {

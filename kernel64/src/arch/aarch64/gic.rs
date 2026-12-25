@@ -382,6 +382,10 @@ unsafe fn wake_v3(mine: *mut u8) {
         let private = mine.add(redistributor::PRIVATE);
         write(private, distributor::CLEAR_ENABLE, u32::MAX);
         write(private, distributor::GROUP, u32::MAX);
+        // A dump's request sent as this CPU was being switched off
+        // (K256) is still pending here: forgotten, not answered when the
+        // dump's interrupt is enabled again (k223-arm-2).
+        write(private, distributor::CLEAR_PENDING, gic::CLEARED_AT_START);
 
         // The CPU's side, in its own registers. First ask for those
         // registers at all (SRE); then let every priority through, and
