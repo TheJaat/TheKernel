@@ -57,11 +57,24 @@ macro_rules! program {
     };
 }
 
+/// ARMv7-A (K175, k175-armv7-1): every program, from the ARMv7 build's
+/// target directory, built by `make user-armv7` (which `kernel-armv7`
+/// runs first) for Rust's armv7a-none-eabihf.
+#[cfg(target_arch = "arm")]
+macro_rules! program {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../user/target/armv7a-none-eabihf/release/",
+            $name
+        ))
+    };
+}
+
 /// LoongArch64 (K170): no program is built for it yet (the port
 /// contract's step 6), so each is empty - not an ELF file, which the
 /// loader refuses - and nothing is started (boot_loongarch64.rs).
-/// ARMv7-A's (K175, k175-armv7-1) likewise, until its programs are built.
-#[cfg(any(target_arch = "loongarch64", target_arch = "arm"))]
+#[cfg(target_arch = "loongarch64")]
 macro_rules! program {
     ($name:literal) => {
         &[]
@@ -297,8 +310,8 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("regs", REGS, 0),
 ];
 
-/// LoongArch64 (K170) and ARMv7-A (k175-armv7-1): none yet.
-#[cfg(any(target_arch = "loongarch64", target_arch = "arm"))]
+/// LoongArch64 (K170): none yet.
+#[cfg(target_arch = "loongarch64")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
 
 /// i686 (K175, k175-5b-2): AArch64's checks but `regs` (not written for
@@ -315,6 +328,18 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("heapcheck", HEAPCHECK, 0),
     ("gs", GS, 0),
     ("ctls", CTLS, 0),
+];
+
+/// ARMv7-A's first programs (K175, k175-armv7-1): AArch64's checks but
+/// `regs` (not written for ARMv7 yet).
+#[cfg(target_arch = "arm")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
 ];
 
 /// RISC-V's first programs (K169): AArch64's checks, and ctls.

@@ -2227,6 +2227,21 @@ pub(crate) mod tests {
         assert_eq!(plain.pci.unwrap().iommu_map(), []);
     }
 
+    /// QEMU's `virt` with a Cortex-A15 (k175-armv7-1: dumpdtb, then dtc
+    /// to drop the 1 MiB of padding): the generic timer under ARMv7's
+    /// name, the GICv2, PSCI by hvc.
+    const VIRT_ARMV7: &[u8] = include_bytes!("testdata/qemu-virt-armv7.dtb");
+
+    #[test]
+    fn qemus_armv7_machine_is_read() {
+        let machine = Machine::read(&Tree::new(VIRT_ARMV7).unwrap());
+        assert_eq!(machine.memory(), [Range { start: 0x4000_0000, size: 0x1000_0000 }]);
+        assert_eq!(machine.timer_interrupts, [Some(29), Some(30), Some(27), Some(26)], "arm,armv7-timer");
+        assert_eq!(machine.interrupt_controller.map(|gic| gic.version), Some(2));
+        assert_eq!(machine.firmware_call, Some(FirmwareCall::Hvc));
+        assert_eq!(machine.serial.map(|serial| serial.registers.start), Some(0x900_0000));
+    }
+
     #[test]
     fn qemus_machine_is_read() {
         let tree = Tree::new(VIRT).unwrap();

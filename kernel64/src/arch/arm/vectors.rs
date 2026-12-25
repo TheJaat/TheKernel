@@ -151,13 +151,21 @@ trap_return:
     add     sp, sp, #16
     rfeia   sp!
 
-    // enter_frame(frame): a program's first frame, made at the top of
-    // its thread's kernel stack (`syscall::enter_user`), taken as every
-    // trap's way out.
+    // enter_frame(frame, top): a program's first frame, copied from
+    // `frame` to the top of its thread's kernel stack, then taken as
+    // every trap's way out (`enter_user`). The copy is here, after the
+    // frame is whole, and backwards (`frame` is below the top): the
+    // callers' frames - which the arguments it was made from were in -
+    // may be where it goes.
     .global enter_frame
 enter_frame:
     cpsid   i
-    mov     r4, r0
+    sub     r4, r1, #{frame}
+    add     r0, r0, #{frame}
+2:  ldr     r2, [r0, #-4]!
+    str     r2, [r1, #-4]!
+    cmp     r1, r4
+    bne     2b
     b       trap_return
 
     // exception_round_trip(out: *mut [u32; 13]): a known value in each
@@ -225,7 +233,7 @@ interrupt_round_trip:
 );
 
 extern "C" {
-    fn enter_frame(frame: *mut Frame) -> !;
+    fn enter_frame(frame: *const Frame, top: u32) -> !;
     fn exception_round_trip(out: *mut [u32; 13]);
     fn interrupt_round_trip(ticks: *const u32, wait: u32, out: *mut [u32; 12]);
 }
@@ -382,7 +390,7 @@ fn from_program(frame: &mut Frame) {
     let what = match frame.kind {
         kind::DATA_ABORT | kind::PREFETCH_ABORT => {
             let access = if frame.kind == kind::PREFETCH_ABORT { "running" } else if write { "writing" } else { "reading" };
-            kprintln!("    address {address:#x}: {}, {access} (status {fsr:#x})", fault::name(what));
+            kprintln!("    address {address:#x}: {}, {access} (status {fsr:#x}); sp {:#x}, lr {:#x}", fault::name(what), frame.sp_usr, frame.lr_usr);
             alloc::format!("{name} at {pc:#x}, {access} {address:#x}: {}", fault::name(what))
         }
         _ => alloc::format!("{name} at {pc:#x}"),
@@ -474,27 +482,29 @@ impl crate::signals::UserFrame for Frame {
 /// sp, pc and the CPSR (user mode, interrupts on) - and the way out
 /// from it. Whatever was on this stack is abandoned.
 ///
+/// The frame is made here, and copied to the top only by `enter_frame`:
+/// a thread's first frames are shallow, and the arguments - some of
+/// them on the stack, in the callers' frames - can be in the top 80
+/// bytes. Written there field by field, the compiler read `stack` after
+/// it had written over it, and a new thread started with sp 0 (the
+/// first init boot: logd, packages, settingsd and init killed).
+///
 /// # Safety
 /// The current address space must map `entry` and the stack for
 /// programs; `top` must be this thread's kernel stack's top.
 pub unsafe fn enter_user(top: u64, entry: u64, stack: u64, first: u64, second: u64) -> ! {
     let (pc, cpsr) = user::entry_state(entry as u32);
     let r = user::entry_registers(first, second);
-    let at = (top as usize - FRAME) as *mut Frame;
-    let here = core::hint::black_box(0u8);
-    // The frame goes where this function's own frame is not: the
-    // caller is deep below the top (a thread's start runs several
-    // functions down from it).
-    assert!((&raw const here as usize) < at as usize, "enter_user's stack reaches the top frame");
+    let at = top as usize - FRAME;
     let mut regs = [0u32; 13];
     regs[..4].copy_from_slice(&r);
-    let frame = Frame { r: regs, lr_svc: 0, sp_usr: stack as u32, lr_usr: 0, kind: 0, sp_svc: top as u32, pc, cpsr };
+    let frame = core::hint::black_box(Frame { r: regs, lr_svc: 0, sp_usr: stack as u32, lr_usr: 0, kind: 0, sp_svc: top as u32, pc, cpsr });
+    // The copy runs backwards: right only if the frame is below where
+    // it goes (this function is several calls below the top).
+    assert!((&raw const frame as usize) <= at, "enter_user's frame is above the top frame");
     // SAFETY: the top FRAME bytes of this thread's kernel stack, which
-    // nothing uses (above); then the way out of a trap from it.
-    unsafe {
-        at.write(frame);
-        enter_frame(at)
-    }
+    // only abandoned frames use; then the way out of a trap from it.
+    unsafe { enter_frame(&frame, top as u32) }
 }
 
 /// A fault in the kernel: what, where, the registers, how it got there;
