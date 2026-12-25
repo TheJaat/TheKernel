@@ -723,7 +723,8 @@ pub fn kvmclock_stable() -> bool {
 }
 
 /// The PIT windows the calibration took and kept, and their spread
-/// (tsc-3): (taken of each length, short kept, long kept, spread ppm).
-pub fn pit_windows() -> (u64, u64, u64, u64, bool) {
+/// (tsc-3): (taken of each length, short kept, long kept, spread ppm,
+/// rough, how closely the windows used agreed).
+pub fn pit_windows() -> (u64, u64, u64, u64, bool, Option<u64>) {
     apic::windows_kept()
 }

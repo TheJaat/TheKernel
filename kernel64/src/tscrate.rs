@@ -149,6 +149,55 @@ pub fn from_windows(short: &[Window], long: &[Window]) -> Option<(u64, u64)> {
     Some((rate(apic), rate(tsc)))
 }
 
+/// How closely the window a length's rate is taken from must agree with
+/// another of its length (small-libc-clock-1), in ppm of what the long
+/// windows add to the short (`from_agreeing`): 250 of 20 ms is 5 us.
+pub const AGREE_PPM: u64 = 250;
+
+/// The lowest window of `windows` (by the TSC) with another within
+/// `tolerance` TSC cycles above it, and how far that other one is: the
+/// bottom of the tightest cluster at the bottom. A window the vCPU was
+/// stopped in only comes out longer, and by a different amount each
+/// time - two that agree were most likely both left alone. None for
+/// fewer than two, or no two that close.
+fn agreeing(windows: &[Window], tolerance: u64) -> Option<(Window, u64)> {
+    let mut best: Option<(Window, u64)> = None;
+    for (i, w) in windows.iter().enumerate() {
+        // The nearest window at or above this one (not itself).
+        let above = windows
+            .iter()
+            .enumerate()
+            .filter(|&(j, o)| j != i && o.tsc >= w.tsc)
+            .map(|(_, o)| o.tsc - w.tsc)
+            .min();
+        if let Some(gap) = above.filter(|&gap| gap <= tolerance) {
+            if best.map_or(true, |(b, _)| w.tsc < b.tsc) {
+                best = Some((*w, gap));
+            }
+        }
+    }
+    best
+}
+
+/// `from_windows`, from windows confirmed by a second of their length
+/// (small-libc-clock-1): of each length the lowest window another
+/// agrees with to AGREE_PPM of the difference between the lengths. And
+/// how closely they agreed, in ppm of that difference: the two gaps
+/// added. With the shortest alone a host that stopped the vCPU a little
+/// in every window still gave a rate off by what the delays differed:
+/// +1673 ppm at a host load of 16, the kept windows 9640 ppm apart.
+/// None when either length has no two that agree - more windows are
+/// then taken (`apic::calibrate`) - or the long ones were not longer.
+pub fn from_agreeing(short: &[Window], long: &[Window]) -> Option<(u64, u64, u64)> {
+    let difference = shortest(long)?.tsc.checked_sub(shortest(short)?.tsc).filter(|&d| d > 0)?;
+    let tolerance = (u128::from(difference) * u128::from(AGREE_PPM) / 1_000_000) as u64;
+    let (s, short_gap) = agreeing(short, tolerance)?;
+    let (l, long_gap) = agreeing(long, tolerance)?;
+    let (bus, tsc) = from_windows(&[s], &[l])?;
+    let agreed = (u128::from(short_gap + long_gap) * 1_000_000 / u128::from(difference)) as u64;
+    Some((bus, tsc, agreed))
+}
+
 /// The APIC timer's rate from a TSC rate that is known: in the longest
 /// window, how many timer ticks there were for its TSC cycles. Both run
 /// on the host's clocks, so a delay changes both alike.
@@ -310,6 +359,50 @@ mod tests {
         // Nothing to work with.
         assert_eq!(from_windows(&[], &long), None);
         assert_eq!(from_windows(&long, &short), None, "the long ones must be longer");
+    }
+
+    #[test]
+    fn a_rate_is_taken_only_from_windows_another_agrees_with() {
+        let true_hz = 2_918_400_000;
+        // The boot that failed (small-libc-clock-1): every window delayed
+        // a little, the long ones' shortest by 33 us more than the short
+        // ones' - the shortest alone is +1650 ppm off.
+        let short = [window(5, 3, 2), window(5, 3, 30), window(5, 3, 50)];
+        let long = [window(25, 3, 35), window(25, 3, 90), window(25, 3, 240)];
+        let (_, tsc) = from_windows(&short, &long).unwrap();
+        assert!(ppm(tsc, true_hz) > 1500, "{}", ppm(tsc, true_hz));
+        assert_eq!(from_agreeing(&short, &long), None, "nothing agrees: measure again");
+        // Measured again: two long windows left alone agree, and so do two
+        // short ones; the delayed ones above them are passed over.
+        let short = [window(5, 3, 2), window(5, 3, 30), window(5, 3, 50), window(5, 3, 0), window(5, 3, 400)];
+        let long = [window(25, 3, 35), window(25, 3, 90), window(25, 3, 240), window(25, 3, 1), window(25, 3, 3)];
+        let (bus, tsc, agreed) = from_agreeing(&short, &long).unwrap();
+        assert!(ppm(tsc, true_hz).abs() <= 60, "{}", ppm(tsc, true_hz));
+        assert!(ppm(bus, 62_500_000).abs() <= 60, "{}", ppm(bus, 62_500_000));
+        // 2 us and 2 us of a 20 ms difference: 200 ppm.
+        assert!((195..=205).contains(&agreed), "{agreed}");
+        // A low window alone (no other near it) is passed over for the
+        // pair above it - the bottom of the tightest cluster.
+        let short = [window(5, 3, 0), window(5, 3, 1)];
+        let lone = Window { tsc: window(25, 3, 0).tsc - 30 * 2918, ..window(25, 3, 0) };
+        let long = [lone, window(25, 3, 0), window(25, 3, 2)];
+        let (_, tsc, _) = from_agreeing(&short, &long).unwrap();
+        assert!(ppm(tsc, true_hz).abs() <= 60, "{}", ppm(tsc, true_hz));
+        // Two pairs that agree, one delayed 300 us: the lower is taken.
+        let long = [window(25, 3, 300), window(25, 3, 0), window(25, 3, 302), window(25, 3, 2)];
+        let (_, tsc, _) = from_agreeing(&short, &long).unwrap();
+        assert!(ppm(tsc, true_hz).abs() <= 60, "{}", ppm(tsc, true_hz));
+        // Two that are equal agree (a gap of 0); one window agrees with
+        // nothing; the tolerance is AGREE_PPM of the difference: 5 us
+        // passes, 6 us does not.
+        let (_, _, agreed) = from_agreeing(&[window(5, 3, 0); 2], &[window(25, 3, 0); 2]).unwrap();
+        assert_eq!(agreed, 0);
+        assert_eq!(from_agreeing(&[window(5, 3, 0)], &[window(25, 3, 0); 2]), None);
+        assert_eq!(from_agreeing(&[window(5, 3, 0); 2], &[window(25, 3, 0)]), None);
+        assert!(from_agreeing(&[window(5, 3, 0), window(5, 3, 4)], &[window(25, 3, 0); 2]).is_some());
+        assert_eq!(from_agreeing(&[window(5, 3, 0), window(5, 3, 6)], &[window(25, 3, 0); 2]), None);
+        assert_eq!(from_agreeing(&[window(25, 3, 0); 2], &[window(5, 3, 0); 2]), None, "the long ones must be longer");
+        assert_eq!(from_agreeing(&[], &[]), None);
     }
 
     #[test]

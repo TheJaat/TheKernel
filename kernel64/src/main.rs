@@ -1213,13 +1213,19 @@ fn report_platform(p: &arch::platform::Report) {
     // night-c2: and when a length had no clean window - a host too busy
     // to leave the vCPU alone for 5 or 25 ms, 8 times over - that the
     // PIT's figure above is rough (check-boot.sh reads the words).
-    let (taken, short, long, spread, rough) = arch::platform::pit_windows();
+    let (taken, short, long, spread, rough, agreed) = arch::platform::pit_windows();
     let rough = if rough { ", none clean: the PIT's rate is rough" } else { "" };
+    // small-libc-clock-1: whether the rate came from windows another of
+    // their length agreed with, and how closely (check-boot.sh reads it).
+    let agreed = match agreed {
+        Some(ppm) => alloc::format!(", agreeing to {ppm} ppm"),
+        None => String::from(", none agreeing"),
+    };
     let source = if taken == 0 {
         // K259: a quick boot believed the stated rate, the PIT not read.
         alloc::format!("{source}; the PIT not read (selftest=quick: the stated rate believed, the bus clock timed by the TSC)")
     } else {
-        alloc::format!("{source}; PIT windows kept {short}+{long} of {taken}+{taken}, spread {spread} ppm{rough}")
+        alloc::format!("{source}; PIT windows kept {short}+{long} of {taken}+{taken}, spread {spread} ppm{agreed}{rough}")
     };
     kprintln!(
         "[irq] APIC timer at {} Hz (bus clock {} MHz), TSC {} Hz: {source}",
