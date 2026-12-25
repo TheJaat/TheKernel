@@ -3662,7 +3662,7 @@ impl Port {
     /// otherwise the key would stay disarmed with nobody holding it, until
     /// bound again (tick-window-2).
     fn give_back(&self, key: u64, handout: kernel64::portkeys::Handout) {
-        let (end, what) = {
+        let (weak, what) = {
             let mut state = self.state.lock();
             if !state.give_back(key, handout) {
                 return;
@@ -3670,8 +3670,16 @@ impl Port {
             let Some(binding) = state.get(key) else { return };
             (binding.end.clone(), binding.what)
         };
-        // Closed meanwhile: `take` lets the binding go at its next pop.
-        let Some(end) = end.upgrade() else { return };
+        // Closed by its holder meanwhile: the binding goes - if it is
+        // still that one - as `take` lets one go. Left, it would wait for
+        // a post that a closed end never makes (second review).
+        let Some(end) = weak.upgrade() else {
+            let mut state = self.state.lock();
+            if state.get(key).is_some_and(|binding| binding.end.ptr_eq(&weak)) {
+                state.remove(key);
+            }
+            return;
+        };
         let ready = if what == abi::wait::WRITABLE { Waitable::Writable(end) } else { Waitable::Channel(end) }.ready();
         if ready {
             self.post(key);

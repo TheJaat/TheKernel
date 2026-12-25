@@ -274,31 +274,60 @@ impl RateWindow {
     }
 
     /// Whether the window, off the rate, is one with a delivery held
-    /// back: some spacing between two interrupts counted is over one and
-    /// a half periods, while at least half of them are not, and those
-    /// keep the rate. A PC counts one interrupt however late (the APIC
-    /// timer's are folded into one), so one held back three periods
-    /// makes ten interrupts take twelve or thirteen. A timer of a wrong
-    /// rate is wrong at every spacing: twice too slow has every one at
-    /// two periods (none on time), 1.3 times has none over one and a
-    /// half, and both stay Wrong. The spacing from the last interrupt to
-    /// the window's end (one given up on) is not one: a timer that stops
-    /// is Wrong.
+    /// back. A PC counts one interrupt however late (the APIC timer's
+    /// are folded into one), so one held back three periods makes ten
+    /// interrupts take twelve or thirteen. Held back or not, the timer's
+    /// deadlines stay on its grid: the next interrupt after a held one
+    /// comes at its deadline again. So (second review, tick-window-2):
+    /// with the grid of one period laid through one of the interrupts
+    /// (the lined-up one at 0 included; each is tried, as any may be the
+    /// held one), every interrupt is within a quarter period of a grid
+    /// point, one period after the one before, but for at most
+    /// `MOST_HELD` irregular ones - an interrupt off the grid, or a step
+    /// of more (or fewer) than one period. The tolerance is fixed, not a
+    /// share of the count: the on-grid interrupts keep the rate within a
+    /// quarter period over the whole window. A timer of a wrong rate
+    /// drifts off the grid (1.3 times too slow is off it by the third
+    /// interrupt), and one that is steady but slow (twice: every step two
+    /// periods) or slow and jittering (one period then three) has an
+    /// irregular step at almost every interrupt: Wrong. A window given
+    /// up at its limit (the last interrupt not at its end) is not held
+    /// back either: a timer that stops is Wrong.
     fn delayed(&self, period: u64) -> bool {
-        let timed = usize::try_from(self.interrupts).map_or(RATE_MOST, |n| n.min(RATE_MOST));
-        let (mut before, mut late, mut on_time, mut on_time_steps) = (0, false, 0u64, 0u64);
-        for &at in &self.seen[..timed] {
-            let spacing = at.saturating_sub(before);
-            before = at;
-            if u128::from(spacing) * 2 > u128::from(period) * 3 {
-                late = true;
-            } else {
-                on_time += 1;
-                on_time_steps += spacing;
-            }
+        let Some(timed) = usize::try_from(self.interrupts).ok().filter(|&n| (1..=RATE_MOST).contains(&n)) else { return false };
+        if self.steps != self.seen[timed - 1] {
+            return false;
         }
-        late && on_time * 2 >= timed as u64 && on_rate(on_time, on_time_steps, period)
+        let mut points = [0; RATE_MOST + 1];
+        points[1..=timed].copy_from_slice(&self.seen[..timed]);
+        let points = &points[..=timed];
+        points.iter().any(|&anchor| (1..=MOST_HELD).contains(&irregular(points, anchor, period)))
     }
+}
+
+/// The most interrupts a window held back may have off the timer's grid
+/// (`RateWindow::delayed`).
+const MOST_HELD: usize = 2;
+
+/// How many of `points` (counter steps, in order) are irregular on a grid
+/// of `period` through `anchor`: off it by more than a quarter period, or
+/// on it but not one period after the last one on it.
+fn irregular(points: &[u64], anchor: u64, period: u64) -> usize {
+    let p = i128::from(period.max(1));
+    let (mut count, mut last) = (0, None::<i128>);
+    for &at in points {
+        let x = i128::from(at) - i128::from(anchor);
+        let n = (2 * x + p).div_euclid(2 * p);
+        if (x - n * p).abs() * 4 > p {
+            count += 1;
+            continue;
+        }
+        if last.is_some_and(|last| n - last != 1) {
+            count += 1;
+        }
+        last = Some(n);
+    }
+    count
 }
 
 /// Where a wait stands after a look (`Ran::wait`).
@@ -321,6 +350,10 @@ pub enum Wait {
 /// CPU a second at a time and lets a spinning loop look between.
 const BACKSTOP_GAP_SECONDS: u64 = 1;
 
+/// The backstop's cap beyond the backstop itself, every gap counted
+/// (`Ran::cap`): ten minutes.
+const BACKSTOP_CAP_SECONDS: u64 = 600;
+
 /// The time this CPU ran, as a spinning loop sees it: the gaps between
 /// its looks at the counter, those of a quarter period or more left out
 /// (the host's, or another thread's). For a wait that gives up after a
@@ -338,6 +371,9 @@ pub struct Ran {
     pub away: u64,
     /// Counter steps in gaps under a second: the backstop's time.
     pub waited: u64,
+    /// Every counter step since the start, gaps of a second or more
+    /// included: the backstop's cap (`Ran::wait`).
+    pub total: u64,
     /// The longest gap seen.
     pub longest_gap: u64,
 }
@@ -345,7 +381,7 @@ pub struct Ran {
 impl Ran {
     /// From `now`, a counter at `counter_hz`, a tick of `hz`.
     pub fn new(now: u64, counter_hz: u64, hz: u64) -> Ran {
-        Ran { last: now, quarter: quarter(counter_hz, hz), counter_hz, ran: 0, away: 0, waited: 0, longest_gap: 0 }
+        Ran { last: now, quarter: quarter(counter_hz, hz), counter_hz, ran: 0, away: 0, waited: 0, total: 0, longest_gap: 0 }
     }
 
     /// One more look, at `now`: the steps run so far.
@@ -361,6 +397,7 @@ impl Ran {
         if gap < self.counter_hz.saturating_mul(BACKSTOP_GAP_SECONDS) {
             self.waited += gap;
         }
+        self.total = self.total.saturating_add(gap);
         self.ran
     }
 
@@ -379,12 +416,21 @@ impl Ran {
         limit.saturating_mul(20).saturating_add(self.counter_hz.saturating_mul(10))
     }
 
+    /// The backstop's cap: the backstop and ten minutes more of the
+    /// counter's time, every gap counted. Gaps of a second or more are
+    /// left out of the backstop, so a CPU that only ever ran in moments
+    /// a second or more apart would never reach it (second review,
+    /// tick-window-2); no host stop seen yet came near ten minutes.
+    pub fn cap(&self, limit: u64) -> u64 {
+        self.backstop(limit).saturating_add(self.counter_hz.saturating_mul(BACKSTOP_CAP_SECONDS))
+    }
+
     /// One more look, at `now`, for a wait of `limit` steps of this
     /// CPU's own time.
     pub fn wait(&mut self, now: u64, limit: u64) -> Wait {
         if self.look(now) >= limit {
             Wait::Ran
-        } else if self.waited >= self.backstop(limit) {
+        } else if self.waited >= self.backstop(limit) || self.total >= self.cap(limit) {
             Wait::Backstop
         } else {
             Wait::Going
@@ -394,11 +440,12 @@ impl Ran {
     /// What a wait given up at the backstop says.
     pub fn backstop_said(&self) -> impl core::fmt::Display {
         let hz = self.counter_hz;
-        BackstopSaid { waited: ms_down(self.waited, hz), ran: ms_down(self.ran, hz) }
+        BackstopSaid { total: ms_down(self.total, hz), waited: ms_down(self.waited, hz), ran: ms_down(self.ran, hz) }
     }
 }
 
 struct BackstopSaid {
+    total: u64,
     waited: u64,
     ran: u64,
 }
@@ -407,8 +454,8 @@ impl core::fmt::Display for BackstopSaid {
     fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
         write!(
             f,
-            "{} ms passed by the counter and this CPU ran only {} ms of it, the rest in gaps of a quarter period or more (an interrupt storm, or a host that hardly lets it run)",
-            self.waited, self.ran
+            "{} ms passed by the counter and this CPU ran only {} ms of it, the rest in gaps of a quarter period or more (an interrupt storm, or a host that hardly lets it run); {} ms in all, gaps of a second or more included",
+            self.waited, self.ran, self.total
         )
     }
 }
@@ -859,8 +906,7 @@ mod tests {
             let w = m.measure();
             assert_ne!(w.judge(F, HZ), Rate::Wrong, "{w:?}");
         }
-        // A timer of a wrong rate is wrong at every spacing: never set
-        // aside as held back.
+        // A timer of a wrong rate, steady: never set aside as held back.
         for catch_up in [false, true] {
             for period in [P * 2, P * 16 / 10, P * 14 / 10, P * 13 / 10, P * 3, P / 2] {
                 let m = Machine::new(period, catch_up);
@@ -869,26 +915,80 @@ mod tests {
             }
         }
         // A timer 1.4 times too slow, one of whose interrupts was also
-        // held back: its other spacings do not keep the rate, so Wrong.
+        // held back: the others drift off the grid, so Wrong.
         let mut m = Machine::new(P * 14 / 10, false);
         m.held = Some((4, P * 3));
         let w = m.measure();
         assert_eq!(w.judge(F, HZ), Rate::Wrong, "{w:?}");
-        // Several held back in one window, each spacing two periods: ten
-        // interrupts in thirteen, the other seven on time - set aside.
-        let mut seen = [0; RATE_MOST];
-        let mut at = 0;
-        for (n, spacing) in [1, 2, 1, 1, 2, 1, 1, 2, 1, 1].into_iter().enumerate() {
-            at += spacing * P;
-            seen[n] = at;
-        }
-        let w = RateWindow { interrupts: 10, steps: at, longest_gap: 300, seen };
+        // Two held back in one window, each three periods: ten
+        // interrupts in fourteen, the rest on the grid - set aside. A
+        // third is too many (second review: all but one or two on time).
+        assert_eq!(spaced(&[1, 3, 1, 1, 1, 1, 3, 1, 1, 1], 0).judge(F, HZ), Rate::Delayed);
+        assert_eq!(spaced(&[1, 3, 1, 1, 3, 1, 1, 3, 1, 1], 0).judge(F, HZ), Rate::Wrong);
+        // The lined-up interrupt itself late by half a period, and one
+        // held five: the grid is laid through another interrupt.
+        let w = spaced(&[1, 1, 1, 1, 5, 1, 1, 1, 1, 1], P / 2);
         assert_eq!(w.judge(F, HZ), Rate::Delayed, "{w:?}");
         // And one held back past the window's end, after which none came
         // (a timer that stops): Wrong, not held back.
         let mut m = Machine::new(P, false);
         m.held = Some((5, P * 100));
         let w = m.measure();
+        assert_eq!(w.judge(F, HZ), Rate::Wrong, "{w:?}");
+    }
+
+    /// A window with these spacings (in periods), the first interrupt
+    /// `first` steps early (the lined-up one at 0 late by that much).
+    fn spaced(spacings: &[u64], first: u64) -> RateWindow {
+        let mut seen = [0; RATE_MOST];
+        let mut at = 0;
+        for (n, &spacing) in spacings.iter().enumerate() {
+            at += spacing * P;
+            seen[n] = at - first;
+        }
+        RateWindow { interrupts: spacings.len() as u64, steps: at - first, longest_gap: 300, seen }
+    }
+
+    /// Alternating spacings of `a` and `b` (in tenths of a period).
+    fn alternating(a: u64, b: u64) -> RateWindow {
+        let mut seen = [0; RATE_MOST];
+        let mut at = 0;
+        for (n, slot) in seen.iter_mut().take(10).enumerate() {
+            at += if n % 2 == 0 { a } else { b } * P / 10;
+            *slot = at;
+        }
+        RateWindow { interrupts: 10, steps: at, longest_gap: 300, seen }
+    }
+
+    #[test]
+    fn a_slow_timer_that_jitters_is_not_held_back() {
+        // The second review's probe: alternating spacings, slow by 1.33,
+        // 1.45, 1.5 and 2 times, were all set aside as held back, so a
+        // timer that slow passed (after 20 windows, the old bounds).
+        for (a, b) in [(11, 155), (13, 16), (9, 21), (10, 30), (15, 14), (10, 20), (12, 18)] {
+            let w = alternating(a, b);
+            assert_eq!(w.judge(F, HZ), Rate::Wrong, "{a}/{b}: {w:?}");
+        }
+        // Held back once and once only in a window otherwise on time:
+        // still set aside.
+        let w = spaced(&[1, 1, 1, 4, 1, 1, 1, 1, 1, 1], 0);
+        assert_eq!(w.judge(F, HZ), Rate::Delayed, "{w:?}");
+        // A spacing held back to no whole number of periods, the next
+        // back on the grid: one off it, one irregular step - set aside.
+        let mut w = spaced(&[1, 1, 1, 1, 1, 1, 1, 1, 1, 1], 0);
+        for at in &mut w.seen[3..10] {
+            *at += P * 3;
+        }
+        w.seen[3] += P / 2;
+        w.steps = w.seen[9];
+        assert_eq!(w.judge(F, HZ), Rate::Delayed, "{w:?}");
+        // The same off the grid twice and a step: three - Wrong.
+        w.seen[6] += P / 2;
+        assert_eq!(w.judge(F, HZ), Rate::Wrong, "{w:?}");
+        // One held back, then none until the limit (a timer that stops
+        // after it): the window ended by its limit, not its count - Wrong.
+        let mut w = spaced(&[1, 1, 3, 1, 1], 0);
+        w.steps += P * 20;
         assert_eq!(w.judge(F, HZ), Rate::Wrong, "{w:?}");
     }
 
@@ -947,6 +1047,21 @@ mod tests {
         let mut r = Ran::new(0, F, HZ);
         assert_eq!(r.wait(F * 31, limit), Wait::Going);
         assert_eq!(r.waited, 0);
+        // But gaps of a second or more and nothing else end at the cap,
+        // ten minutes past the backstop, every gap counted.
+        let mut r = Ran::new(0, F, HZ);
+        assert_eq!(r.cap(limit), backstop + F * 600);
+        let mut now = 0;
+        let ended = loop {
+            now += F * 2;
+            match r.wait(now, limit) {
+                Wait::Going => assert!(now <= r.cap(limit), "past the cap"),
+                ended => break ended,
+            }
+        };
+        assert_eq!(ended, Wait::Backstop);
+        assert!(now >= r.cap(limit) && now < r.cap(limit) + F * 2 && r.waited == 0);
+        assert!(format!("{}", r.backstop_said()).ends_with(&format!("{} ms in all, gaps of a second or more included", now * 1000 / F)));
         // And a wait the CPU ran ends as Ran.
         let mut r = Ran::new(0, F, HZ);
         let mut now = 0;
