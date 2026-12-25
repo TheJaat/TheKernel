@@ -836,6 +836,10 @@ pub struct Riscv {
     /// (`siselect`, `sireg`, `stopei`), without which an IMSIC cannot be
     /// driven (rv-aia-1).
     pub ssaia: bool,
+    /// The first CPU's `mmu-type`, as the deepest paging mode the kernel
+    /// would use (`riscv,sv57` counts as Sv48): for the boot's log and as
+    /// a cross-check of entry.rs's probe, which decides (k169-sv39-1).
+    pub mmu: Option<crate::riscv64::Mode>,
     /// SiFive's test device ("sifive,test0"), QEMU `virt`'s way to switch
     /// the machine off or reset it when the firmware's is not used.
     pub test_device: Option<Range>,
@@ -1073,6 +1077,7 @@ impl<'a> Machine<'a> {
                 let block = node.number("riscv,cbom-block-size").or_else(|| tree.find("/cpus").and_then(|cpus| cpus.number("riscv,cbom-block-size")));
                 machine.riscv.cbom_block = if has("zicbom") { crate::riscv64::cbom::block_size(block).unwrap_or(0) } else { 0 };
                 machine.riscv.ssaia = has("ssaia");
+                machine.riscv.mmu = node.text("mmu-type").and_then(|name| crate::riscv64::Mode::from_mmu_type(name.as_bytes()));
             }
             if node.name == "cpus" || node.name.starts_with("cpus@") {
                 if let Some(hz) = node.number("timebase-frequency") {
@@ -2404,6 +2409,7 @@ pub(crate) mod tests {
             .text("device_type", &["cpu"])
             .text("compatible", &["riscv"])
             .text("riscv,isa-extensions", &["i", "m", "a", "sstc", "zicsr"])
+            .text("mmu-type", &["riscv,sv39"])
             .cells("reg", &[0])
             .begin("interrupt-controller")
             .text("compatible", &["riscv,cpu-intc"])
@@ -2447,6 +2453,7 @@ pub(crate) mod tests {
         assert_eq!(machine.cpus(), [0, 1]);
         assert_eq!(machine.riscv.timebase_hz, Some(10_000_000));
         assert!(machine.riscv.sstc && !machine.riscv.svpbmt);
+        assert_eq!(machine.riscv.mmu, Some(crate::riscv64::Mode::Sv39), "cpu@0's mmu-type (k169-sv39-1)");
         let plic = machine.riscv.plic.unwrap();
         assert_eq!((plic.registers.start, plic.sources), (0xc00_0000, 95));
         // CPU 0's intc is phandle 3: its supervisor context is the

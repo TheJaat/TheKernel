@@ -119,9 +119,13 @@ fn aslr() {
     }
     for &(stack, base, entry) in &layouts {
         assert!(stack % 4096 == 0 && base % 4096 == 0, "ASLR: not page-aligned: {stack:#x}, {base:#x}");
-        assert!((abi::stack::TOP - (64 << 20)..=abi::stack::TOP).contains(&stack), "ASLR: a stack top out of range: {stack:#x}");
-        assert!((0x0000_1000_0000_0000..0x0000_2800_0000_0000).contains(&base), "ASLR: a memory base out of range: {base:#x}");
-        assert!((0x1_0000_0000..0x101_0000_0000).contains(&entry), "ASLR: code out of its range: {entry:#x}");
+        // The ranges this CPU's layout gives (k169-sv39-1: RISC-V's are
+        // inside its 256 GiB half, the PC's as they always were).
+        let layout = kernel64::memory::user_layout::NATIVE;
+        let slide = kernel64::memory::user_layout::STACK_SLIDE;
+        assert!((abi::stack::TOP - slide..=abi::stack::TOP).contains(&stack), "ASLR: a stack top out of range: {stack:#x}");
+        assert!(layout.aslr_bases().contains(&base), "ASLR: a memory base out of range: {base:#x}");
+        assert!(layout.program_area.contains(&entry), "ASLR: code out of its range: {entry:#x}");
     }
     assert!(stacks > 1 && bases > 1 && entries > 1, "ASLR: 8 loads, {stacks} stack tops, {bases} memory bases, {entries} code places");
     kprintln!("[selftest] aslr: one program loaded 8 times: {stacks} stack tops, {bases} memory bases, {entries} places for its code");

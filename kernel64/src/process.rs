@@ -55,8 +55,15 @@ const USER_STACK_TOP: u64 = abi::stack::TOP;
 /// Where memory objects are mapped, and reserved memory is put: far from
 /// the program (which sits low, near 4 MiB) and the stack (at the very
 /// top). The page below it is never a program's (`load`), so the first
-/// region has an unmapped page under it like every other.
-const MAPPING_AREA: core::ops::Range<u64> = 0x0000_1000_0000_0000..0x0000_7000_0000_0000;
+/// region has an unmapped page under it like every other. Per CPU
+/// (`kernel64::memory::user_layout`): 96 TiB on the PC, 160 GiB in
+/// RISC-V's 256 GiB half (k169-sv39-1).
+const MAPPING_AREA: core::ops::Range<u64> = kernel64::memory::user_layout::NATIVE.mapping_area;
+
+// The build's own layout checked once more where it is used: in order,
+// aligned to this build's pages, inside the ABI's half.
+const _: () = assert!(kernel64::memory::user_layout::NATIVE.is_consistent(PAGE_SIZE));
+const _: () = assert!(kernel64::memory::user_layout::NATIVE.space.end == abi::USER_END);
 
 /// What a region of the mapping area holds.
 enum Mapping {
@@ -2666,9 +2673,10 @@ fn ready_pages(process: &Process, image: &elf::Image, object: &Arc<MemoryObject>
     }
 }
 
-/// Where position-independent programs go (K25): 1 TiB from 4 GiB,
-/// below the mapping area and far from a fixed program's 4 MiB.
-const PROGRAM_AREA: core::ops::Range<u64> = 0x1_0000_0000..0x101_0000_0000;
+/// Where position-independent programs go (K25): from 4 GiB, below the
+/// mapping area and far from a fixed program's 4 MiB - 1 TiB of it on
+/// the PC, 32 GiB on RISC-V (k169-sv39-1; `user_layout`).
+const PROGRAM_AREA: core::ops::Range<u64> = kernel64::memory::user_layout::NATIVE.program_area;
 
 /// ASLR (K25), on unless the kernel's command line says "aslr=off":
 /// then each program is where it was linked, and its stack and memory
@@ -2701,7 +2709,7 @@ fn program_base(image: &elf::Image) -> u64 {
 /// from a random base (K25). Page-aligned, as libc's `_start` relies on
 /// when it works out the top from its own frame.
 fn randomized_layout() -> (u64, Regions<Mapping>) {
-    const STACK_PAGES: u64 = (64 << 20) / PAGE_SIZE; // 64 MiB, whatever the page size (K205)
+    const STACK_PAGES: u64 = kernel64::memory::user_layout::STACK_SLIDE / PAGE_SIZE; // 64 MiB, whatever the page size (K205)
     let quarter = (MAPPING_AREA.end - MAPPING_AREA.start) / 4 / PAGE_SIZE;
     let (a, b) = (crate::random::number(), crate::random::number());
     let stack_top = USER_STACK_TOP - (a % STACK_PAGES) * PAGE_SIZE;
