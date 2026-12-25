@@ -236,7 +236,9 @@ impl Windows {
         let mut physical = align_down(range.start, STEP);
         while physical < end {
             let virt = VirtAddr::new(self.direct_map + physical);
-            if physical % big == 0 && physical + big <= end {
+            // Big pages where the tables take them (s390x without
+            // EDAT-1 has none: `PageTables::big_pages`).
+            if tables.big_pages() && physical % big == 0 && physical + big <= end {
                 match tables.map(virt, PhysAddr::new(physical), PageSize::Size2M, flags, frames) {
                     Ok(()) => {
                         physical += big;

@@ -63,6 +63,7 @@ pub mod riscv64;
 pub mod loongarch64;
 pub mod mips64;
 pub mod i686;
+pub mod s390x;
 pub mod rtc;
 pub mod sched;
 pub mod sigqueue;

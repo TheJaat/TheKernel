@@ -556,7 +556,7 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         op::DMA => {
             crate::process::check_writable(out, 8)?;
             let (memory, physical) = device.dma(argument)?;
-            crate::process::copy_to_user(out, &physical.to_le_bytes())?;
+            crate::process::copy_to_user(out, &physical.to_ne_bytes())?;
             insert(Object::Memory(Arc::new(memory)))
         }
         op::DMA_PIECES => {
@@ -566,10 +566,10 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             let (memory, runs) = device.dma_pieces(argument)?;
             let mut words: Vec<u8> = Vec::new();
             words.try_reserve_exact(room as usize).map_err(|_| Error::OutOfMemory)?;
-            words.extend_from_slice(&(runs.len() as u64).to_le_bytes());
+            words.extend_from_slice(&(runs.len() as u64).to_ne_bytes());
             for (physical, pages) in runs {
-                words.extend_from_slice(&physical.to_le_bytes());
-                words.extend_from_slice(&pages.to_le_bytes());
+                words.extend_from_slice(&physical.to_ne_bytes());
+                words.extend_from_slice(&pages.to_ne_bytes());
             }
             crate::process::copy_to_user(out, &words)?;
             insert(Object::Memory(Arc::new(memory)))
@@ -577,7 +577,7 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         op::BUS_MASTER => insert(Object::BusMaster(bus_master(&device)?)),
         op::DMA_MAP => {
             let bits = crate::process::copy_from_user(out, 8)?;
-            let bits = u64::from_le_bytes(bits[..8].try_into().map_err(|_| Error::BadAddress)?);
+            let bits = u64::from_ne_bytes(bits[..8].try_into().map_err(|_| Error::BadAddress)?);
             let write = process.handles.lock().rights(argument)?.contains(Rights(abi::rights::WRITE));
             let memory = match process.handles.lock().get(argument, Rights(abi::rights::READ))? {
                 Object::Memory(memory) => Arc::clone(memory),
@@ -586,7 +586,7 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             let mapping = dma_map(&device, memory, bits, write)?;
             // Bit 0 of the (page-aligned) address: the device may only
             // read - the driver must not hand it memory to fill.
-            crate::process::copy_to_user(out, &(mapping.at | u64::from(!write)).to_le_bytes())?;
+            crate::process::copy_to_user(out, &(mapping.at | u64::from(!write)).to_ne_bytes())?;
             insert(Object::DmaMapping(Arc::new(mapping)))
         }
         op::COHERENT => Ok(u64::from(device.coherent)),

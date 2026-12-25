@@ -24,7 +24,7 @@ use crate::{interrupts, mm, threads};
 // so there is nothing for this check to keep.
 // (MIPS64 likewise, K173.) i686 keeps them since k175-5b-2 (FXSAVE in
 // the switch).
-#[cfg(not(any(target_arch = "loongarch64", target_arch = "mips64")))]
+#[cfg(not(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "s390x")))]
 mod fpu;
 mod system;
 mod user;
@@ -247,10 +247,22 @@ fn protections() {
         let data = flags(&raw const WRITABLE as u64).expect("data is unmapped");
         assert!(data.contains(Flags::WRITABLE | nx), "data is {data:?}");
 
+        #[cfg(not(target_arch = "s390x"))]
         assert_eq!(flags(0), None, "the null page must be unmapped");
+        // s390x (K172): page 0 is the lowcore, the kernel's alone; the
+        // first page past it is the one that must be unmapped.
+        #[cfg(target_arch = "s390x")]
+        {
+            let lowcore = flags(0).expect("the lowcore is unmapped");
+            assert!(!lowcore.contains(Flags::USER), "the lowcore is {lowcore:?}");
+            assert_eq!(flags(kernel64::s390x::LOWCORE_SIZE), None, "the page past the lowcore must be unmapped");
+        }
         assert_eq!(flags(mm::kernel_layout().stack_guard), None, "the stack guard must be unmapped");
     });
+    #[cfg(not(target_arch = "s390x"))]
     kprintln!("[selftest] protections: code RX, rodata R, data RW+NX, null and stack guard unmapped");
+    #[cfg(target_arch = "s390x")]
+    kprintln!("[selftest] protections: code RX, rodata R, data RW+NX, the lowcore the kernel's, past it and the stack guard unmapped");
 }
 
 fn heap() {
@@ -579,6 +591,6 @@ pub fn threads() {
     kprintln!("[selftest] threads: sleep(5) took {slept} ticks; 200 threads spawned and reaped, nothing leaked");
 
     // 5. The FP and vector registers, each thread's own (hardfloat-1).
-    #[cfg(not(any(target_arch = "loongarch64", target_arch = "mips64")))]
+    #[cfg(not(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "s390x")))]
     fpu::fpu();
 }

@@ -338,6 +338,13 @@ impl FrameSource for LockedFrames {
     fn free_frame(&mut self, frame: PhysAddr) {
         with_frames(|frames| frames.free(frame));
     }
+    // A table of several frames (s390x's, K172).
+    fn allocate_block_of(&mut self, order: u32) -> Option<PhysAddr> {
+        with_frames(|frames| frames.allocate_block(order as usize))
+    }
+    fn free_block_of(&mut self, first: PhysAddr, order: u32) {
+        with_frames(|frames| frames.free_block(first, order as usize));
+    }
 }
 
 extern "C" {

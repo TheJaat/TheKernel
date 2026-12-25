@@ -38,6 +38,8 @@
 // i686 (K175) is at its first slice (k175-5a): the CPU's tables and the
 // console, no memory manager yet - most of the shared modules unused.
 #![cfg_attr(target_arch = "x86", allow(dead_code, unused_imports, unused_variables))]
+// s390x (K172) likewise: one CPU, no devices.
+#![cfg_attr(target_arch = "s390x", allow(dead_code, unused_imports, unused_variables))]
 
 // Box, Vec, String and friends - backed by the heap in mm.rs.
 extern crate alloc;
@@ -88,6 +90,8 @@ mod boot_loongarch64;
 mod boot_mips64;
 #[cfg(target_arch = "x86")]
 mod boot_i686;
+#[cfg(target_arch = "s390x")]
+mod boot_s390x;
 mod programs;
 mod random;
 mod selftest;
@@ -1652,3 +1656,5 @@ const _: &[u8] = include_bytes!("../linker-loongarch64.ld");
 const _: &[u8] = include_bytes!("../linker-mips64el.ld");
 #[cfg(target_arch = "x86")]
 const _: &[u8] = include_bytes!("../linker-i686.ld");
+#[cfg(target_arch = "s390x")]
+const _: &[u8] = include_bytes!("../linker-s390x.ld");

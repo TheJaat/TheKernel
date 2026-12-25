@@ -462,6 +462,8 @@ pub const NATIVE_MACHINE: u16 = EM_386;
 pub const NATIVE_PROGRAM_HEADER: usize = 56;
 #[cfg(target_pointer_width = "32")]
 pub const NATIVE_PROGRAM_HEADER: usize = 32;
+#[cfg(target_arch = "s390x")]
+pub const NATIVE_MACHINE: u16 = EM_S390;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 

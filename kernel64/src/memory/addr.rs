@@ -32,7 +32,14 @@ const _: () = assert!(PAGE_SIZE >= abi::PAGE_SIZE_MIN && PAGE_SIZE.is_power_of_t
 /// pages. 2 MiB with 4 KiB pages (x86_64, and AArch64's default);
 /// 32 MiB with 16 KiB, 512 MiB with 64 KiB (K205). `BIG_PAGE_ORDER` is
 /// its size in the frame allocator's orders: 9, 11 or 13.
+///
+/// s390x (K172) is the exception: its page tables hold 256 entries, so
+/// its big page - a segment entry's - is 1 MiB, order 8 (paging.rs's
+/// `Format::S390x`).
+#[cfg(not(target_arch = "s390x"))]
 pub const BIG_PAGE_ORDER: u32 = PAGE_SIZE.trailing_zeros() - 3;
+#[cfg(target_arch = "s390x")]
+pub const BIG_PAGE_ORDER: u32 = 8;
 pub const BIG_PAGE_FRAMES: u64 = 1 << BIG_PAGE_ORDER;
 pub const BIG_PAGE_SIZE: u64 = PAGE_SIZE * BIG_PAGE_FRAMES;
 
@@ -150,5 +157,5 @@ mod tests {
 // chose it again from the features and passed it as --defsym; a build
 // script is gone because cargo hashes the builder's `rustc -vV` host line
 // into the kernel's crate hashes (TheTaaJ's buildrs-1 journal entry).
-#[cfg(all(target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "x86")))]
+#[cfg(all(target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "x86", target_arch = "s390x")))]
 core::arch::global_asm!(".globl KERNEL_PAGE", ".set KERNEL_PAGE, {page}", page = const PAGE_SIZE);
