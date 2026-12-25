@@ -294,15 +294,15 @@ pub fn tags_on() -> bool {
 /// the low half is switched on last.
 ///
 /// With separate tables (K94, split.rs) the process's entries are kept
-/// under two ASIDs, the tag and the tag with bit 7 set (its user side,
-/// which the way out switches to): both are forgotten.
+/// under three ASIDs, the tag, the tag with bit 6 set (the switch
+/// between the trees) and with bit 7 (its user side): all are forgotten.
 ///
 /// # Safety
 /// The tree must be a process's, made by `new_user`. The caller must not
 /// be using a low address.
 pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64) {
     let asid = u64::from(tag) << 48;
-    let user = asid | if super::split::decided() { super::split::USER_ASID } else { 0 };
+    let (switch, user) = other_asids(asid);
     // SAFETY: as `activate`.
     unsafe {
         asm!(
@@ -310,7 +310,8 @@ pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64)
             "isb",
             "cbz {forget}, 2f",
             "tlbi aside1, {asid}",
-            "tlbi aside1, {user}",       // the same, without K94
+            "tlbi aside1, {switch}",     // these two: the same, without K94
+            "tlbi aside1, {user}",
             "dsb nsh",
             "isb",
             "2:",
@@ -321,6 +322,7 @@ pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64)
             t = out(reg) _,
             value = in(reg) (root & 0x0000_FFFF_FFFF_FFFF) | asid,
             asid = in(reg) asid,
+            switch = in(reg) switch,
             user = in(reg) user,
             forget = in(reg) u64::from(forget),
             options(nostack),
@@ -337,14 +339,36 @@ pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
 
 /// A tag given back (K71): every CPU forgets what it remembers under it,
 /// before another process can be given it.
-/// With separate tables (K94) its user side's ASID too (split.rs).
+/// With separate tables (K94) its switch's and user side's ASIDs too
+/// (split.rs).
 pub fn forget_tag(tag: u16) {
     let asid = u64::from(tag) << 48;
-    let user = asid | if super::split::decided() { super::split::USER_ASID } else { 0 };
+    let (switch, user) = other_asids(asid);
     // SAFETY: only discards remembered translations; `dsb ish` waits
     // until every CPU has.
     unsafe {
-        asm!("tlbi aside1is, {}", "tlbi aside1is, {}", "dsb ish", "isb", in(reg) asid, in(reg) user, options(nostack, preserves_flags));
+        asm!(
+            "tlbi aside1is, {}",
+            "tlbi aside1is, {}",
+            "tlbi aside1is, {}",
+            "dsb ish",
+            "isb",
+            in(reg) asid,
+            in(reg) switch,
+            in(reg) user,
+            options(nostack, preserves_flags)
+        );
+    }
+}
+
+/// A tag's other two ASIDs as TTBR0 holds them, the switch's (S) and the
+/// user side's (U), with separate tables (K94, split.rs); without, the
+/// tag's own twice, so the same instructions serve both.
+fn other_asids(asid: u64) -> (u64, u64) {
+    if super::split::decided() {
+        (asid | super::split::SWITCH_ASID, asid | super::split::USER_ASID)
+    } else {
+        (asid, asid)
     }
 }
 

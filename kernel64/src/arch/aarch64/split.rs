@@ -19,17 +19,48 @@
 //! permission fault), so there is nothing for the CPU to read ahead of
 //! the check.
 //!
+//! # ASIDs
+//!
+//! The kernel's pages are not global when this is on (mm.rs,
+//! `set_no_global`): a global entry would stay in the TLB when TTBR1
+//! changes, and the kernel's page would be as reachable as before. So
+//! every entry - leaf or walk cache - is kept under the ASID the CPU had
+//! when it walked the tree. The ASID is TTBR0's (TCR_EL1.A1 is 0), and
+//! each process has three, from its tag (spaces.rs):
+//!
+//!   K = tag             its time in the kernel: the kernel's tree only
+//!   S = tag | 0x40      the moment between: trampoline addresses only
+//!   U = tag | 0x80      its time in user mode: the trampoline's tree only
+//!
+//! so tags are 1 to 63 (`spaces::keep_back_from`). Forgetting a tag
+//! forgets all three (mmu.rs). Forgetting a page is `tlbi vaae1is`,
+//! every ASID, as before. No TLB is emptied at any switch.
+//!
+//! Why three, not two (k94-a64-2, TheJat-WSL's review): TTBR1 and the
+//! ASID are two registers, so for a moment between the two writes one
+//! ASID is in use with *both* trees. The TLB tags its entries by ASID,
+//! not by which tree they came from - and so do the walk caches, which
+//! keep the tables met on the way down. With two ASIDs that moment
+//! belonged to K: K could keep the trampoline tree's level-2 table for
+//! the trampoline's 2 MiB, and after the switch to the kernel's tree, a
+//! fetch from kernel code in the same 2 MiB (the very next branch, to
+//! `exception_vectors`) could go through it, find no page, and fault -
+//! into the same vector, for ever. Under S the CPU touches nothing but
+//! the trampoline's two pages, which every table of both trees leads to
+//! alike: whichever tree's tables S's caches hold, they give the same
+//! page. K only ever walks the kernel's tree, U only the trampoline's.
+//!
 //! # The way in
 //!
 //! VBAR_EL1 points at `tramp_vectors` for good. Its eight slots for the
 //! kernel's own exceptions are one branch each, to the same slot of the
 //! real table (vectors.rs) - the kernel's tree is loaded then. Its eight
 //! slots for a program's (64-bit and 32-bit; synchronous, IRQ, FIQ,
-//! SError) load the kernel's tree first: with every register the
-//! program's, x30 is parked in TPIDRRO_EL0 (a register the kernel's
-//! own code never needs at that point; Linux parks it there too), the
-//! ASID switched to the kernel's, the kernel's tree put in TTBR1, x30
-//! taken back, and the real slot entered as if the CPU had gone there.
+//! SError) park x30 in TPIDRRO_EL0 (a register the kernel's own code
+//! never needs at that point; Linux parks it there too), and then, each
+//! step finished (`isb`) before the next: U to S; TTBR1 to the kernel's
+//! tree; S to K. x30 is taken back, and the real slot entered as if the
+//! CPU had gone there.
 //!
 //! # The way out
 //!
@@ -37,33 +68,21 @@
 //! tables on, restores every register and branches to `tramp_exit`
 //! instead of running `eret` itself. That masks every interrupt (an
 //! exception taken there, at EL1 with the trampoline's tree, would find
-//! the kernel's vectors unmapped), parks x30, puts the trampoline's tree
-//! in TTBR1, switches to the program's ASID, takes x30 back, clears
-//! TPIDRRO_EL0 (a program can read it: it must not see another
-//! program's x30) and returns.
+//! the kernel's vectors unmapped), parks x30, and the way in backwards:
+//! K to S; TTBR1 to the trampoline's tree; S to U (`eret` synchronises
+//! that last write). x30 is taken back, TPIDRRO_EL0 cleared (a program
+//! can read it: it must not see another program's x30), and it returns.
 //!
-//! # ASIDs
+//! # What the trampoline's data page shows
 //!
-//! The kernel's pages are not global when this is on (mm.rs,
-//! `set_no_global`): a global entry would stay in the TLB when TTBR1
-//! changes, and the kernel's page would be as reachable as before. So
-//! each entry is kept under the ASID the CPU had when it walked the
-//! tree, and each process has two: its tag (spaces.rs) for its time in
-//! the kernel, and the tag with bit 7 set for its time in user mode.
-//! An entry of the kernel's tree is only ever made under the first, so
-//! a program never finds one. Switching the tag is changing TTBR0's
-//! ASID field (TCR_EL1.A1 is 0: the ASID is TTBR0's): no TLB is emptied
-//! at any switch. Tags 128 to 255 are not given (`spaces::keep_back_from`).
-//! Forgetting a tag forgets both halves (mmu.rs). Forgetting a page is
-//! `tlbi vaae1is`, every ASID, as before.
-//!
-//! The order of the two register writes matters. On the way in the ASID
-//! changes first, then TTBR1, with an `isb` between: for a moment the
-//! kernel's ASID walks the trampoline's tree, which maps nothing the
-//! kernel's does not map the same way. Done the other way round, the
-//! CPU could walk the kernel's tree under the program's ASID, and leave
-//! entries a program would then find. On the way out the same: TTBR1
-//! first, then the ASID.
+//! It holds the two TTBR1 values: the physical addresses of the kernel's
+//! top table and the trampoline's. A leaking CPU lets a program read
+//! them. Linux derives the kernel's from the trampoline's by a constant
+//! instead, to keep its randomised layout (KASLR) hidden. TheTaaJ has no
+//! KASLR on AArch64 (the image is linked and run at one address,
+//! `image_slide` 0), and a physical address is of no use from user mode
+//! when neither the direct map nor anything else of the kernel is in the
+//! program's tables. Should AArch64 get KASLR, this is to be revisited.
 //!
 //! # When
 //!
@@ -73,6 +92,15 @@
 //! QEMU has). Never on a ThunderX with erratum 27456. Decided on the
 //! boot CPU before the kernel's tables are made, since they must be made
 //! without global pages.
+//!
+//! The other CPUs cannot be asked then: a CPU's MIDR_EL1 and ID registers
+//! are read on it, and it runs only once started. The device tree does
+//! not say enough either (an SDM845's eight cores are all "qcom,kryo385",
+//! its gold ones leaking and its silver ones not), nor do PSCI and ACPI's
+//! MADT. So each CPU checks itself as it starts (`refused`, k94-a64-2):
+//! one that would leak into tables not kept apart - or that cannot run
+//! with them apart - is left out, as Linux leaves out a CPU that comes
+//! late, and the boot says why.
 
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
@@ -84,12 +112,15 @@ use kernel64::paging::{Flags, PageTables};
 use crate::irqlock::IrqLock;
 use crate::mm;
 
-/// The bit of TTBR0 that makes a tag the user side's ASID: ASID bit 7
+/// The bit of TTBR0 that makes a tag the user side's ASID (U): ASID bit 7
 /// (bits 48-55 are the 8-bit ASID).
 pub const USER_ASID: u64 = 1 << 55;
+/// The bit that makes it the switch's (S): ASID bit 6 (k94-a64-2).
+pub const SWITCH_ASID: u64 = 1 << 54;
 
-/// The first tag never given to a process when this is on.
-const FIRST_KEPT_BACK: u16 = 128;
+/// The first tag never given to a process when this is on: the tag's
+/// bits stop below S's.
+const FIRST_KEPT_BACK: u16 = 64;
 
 /// Decided: separate tables (set before the kernel's tables are made).
 static DECIDED: AtomicBool = AtomicBool::new(false);
@@ -125,13 +156,17 @@ tramp_vectors:
     .balign 0x80
     msr     tpidrro_el0, x30
     mrs     x30, ttbr0_el1
-    bic     x30, x30, #{user_asid}  // the kernel's ASID first...
+    eor     x30, x30, #{user_to_switch}  // U to S
     msr     ttbr0_el1, x30
     isb
     adrp    x30, tramp_kernel_root
     ldr     x30, [x30, :lo12:tramp_kernel_root]
-    msr     ttbr1_el1, x30          // ...then the kernel's tree
+    msr     ttbr1_el1, x30          // the kernel's tree, under S
     isb
+    mrs     x30, ttbr0_el1
+    bic     x30, x30, #{switch_asid}  // S to K
+    msr     ttbr0_el1, x30
+    isb                             // K from the next fetch on
     mrs     x30, tpidrro_el0
     b       exception_vectors + \n * 0x80
     .endr
@@ -144,12 +179,16 @@ tramp_vectors:
 tramp_exit:
     msr     daifset, #0xf           // nothing taken with the kernel unmapped
     msr     tpidrro_el0, x30
+    mrs     x30, ttbr0_el1
+    orr     x30, x30, #{switch_asid}  // K to S
+    msr     ttbr0_el1, x30
+    isb
     adrp    x30, tramp_user_root
     ldr     x30, [x30, :lo12:tramp_user_root]
-    msr     ttbr1_el1, x30          // the trampoline's tree first...
+    msr     ttbr1_el1, x30          // the trampoline's tree, under S
     isb
     mrs     x30, ttbr0_el1
-    orr     x30, x30, #{user_asid}  // ...then the program's ASID
+    eor     x30, x30, #{user_to_switch}  // S to U
     msr     ttbr0_el1, x30
     mrs     x30, tpidrro_el0
     msr     tpidrro_el0, xzr        // a program reads it: nothing left in it
@@ -171,7 +210,8 @@ tramp_user_root:
 tramp_data_end:
 "#,
     page = const PAGE_SIZE,
-    user_asid = const USER_ASID,
+    switch_asid = const SWITCH_ASID,
+    user_to_switch = const USER_ASID | SWITCH_ASID,
 );
 
 extern "C" {
@@ -190,6 +230,28 @@ pub fn vectors() -> u64 {
 /// CPU, first of all - before the vectors are loaded and before the
 /// memory manager makes the kernel's tables.
 pub fn decide() {
+    let (midr, pfr0) = this_cpu();
+    let found = meltdown(midr, pfr0);
+    FOUND.store(found as u8, Ordering::Relaxed);
+    let on = found != Meltdown::CannotSeparate && (found == Meltdown::Leaks || cfg!(feature = "separate-tables"));
+    if on {
+        // Three ASIDs a process (above): only tags below 64 are given.
+        crate::spaces::keep_back_from(FIRST_KEPT_BACK);
+    }
+    DECIDED.store(on, Ordering::Relaxed);
+}
+
+/// This CPU's MIDR_EL1 if it must be left out (k94-a64-2): it may leak
+/// kernel memory and the kernel's tables are not kept apart, or it
+/// cannot run with them apart (`kernel64::aarch64::refuse_cpu`). Asked by
+/// every CPU after the first as it starts, and again when it is brought
+/// back (K256), before it touches anything shared.
+pub fn refused() -> Option<u64> {
+    let (midr, pfr0) = this_cpu();
+    kernel64::aarch64::refuse_cpu(meltdown(midr, pfr0), decided()).then_some(midr)
+}
+
+fn this_cpu() -> (u64, u64) {
     let midr: u64;
     let pfr0: u64;
     // SAFETY: reading ID registers changes nothing.
@@ -197,14 +259,7 @@ pub fn decide() {
         asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack, preserves_flags));
         asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack, preserves_flags));
     }
-    let found = meltdown(midr, pfr0);
-    FOUND.store(found as u8, Ordering::Relaxed);
-    let on = found != Meltdown::CannotSeparate && (found == Meltdown::Leaks || cfg!(feature = "separate-tables"));
-    if on {
-        // Two ASIDs a process (above): only tags below 128 are given.
-        crate::spaces::keep_back_from(FIRST_KEPT_BACK);
-    }
-    DECIDED.store(on, Ordering::Relaxed);
+    (midr, pfr0)
 }
 
 /// Separate tables were decided on (`decide`).

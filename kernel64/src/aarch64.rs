@@ -395,8 +395,12 @@ pub const fn meltdown(midr: u64, pfr0: u64) -> Meltdown {
     let variant = (midr >> 20) & 0xF;
     let revision = midr & 0xF;
     // Erratum 27456 (Linux's cpu_errata.c): ThunderX T88 pass 1.x to
-    // 2.1 (variant 0-1, revision 0-1), T81 pass 1.0 (variant 0, rev 0).
-    if implementer == 0x43 && ((part == 0x0A1 && variant <= 1 && revision <= 1) || (part == 0x0A2 && variant == 0 && revision == 0)) {
+    // 2.1, `MIDR_RANGE(.., 0, 0, 1, 1)` - variant and revision compared
+    // as one number, r0p0 to r1p1, so r0p2-r0p15 are in it too
+    // (k94-a64-2: the first version took variant <= 1 and revision <= 1,
+    // and left them out) - and T81 pass 1.0 (r0p0 only).
+    let pass = variant << 4 | revision;
+    if implementer == 0x43 && ((part == 0x0A1 && pass <= 0x11) || (part == 0x0A2 && pass == 0)) {
         return Meltdown::CannotSeparate;
     }
     if (pfr0 >> 60) & 0xF != 0 {
@@ -410,6 +414,21 @@ pub const fn meltdown(midr: u64, pfr0: u64) -> Meltdown {
         n += 1;
     }
     Meltdown::Leaks
+}
+
+/// Whether a CPU found `found` must be left out, the kernel's tables
+/// being kept apart (`separated`) or not - decided on the boot CPU, before
+/// the others run (k94-a64-2). Another CPU's MIDR_EL1 and ID registers
+/// can only be read on it, and the decision cannot change once the
+/// kernel's tables are made: so, as Linux does with a CPU that comes
+/// late, one that would leak into tables that are not kept apart is
+/// refused - and so is one that cannot run with them kept apart.
+pub const fn refuse_cpu(found: Meltdown, separated: bool) -> bool {
+    match found {
+        Meltdown::Leaks => !separated,
+        Meltdown::CannotSeparate => separated,
+        Meltdown::SafeBySaying | Meltdown::SafeByDesign => false,
+    }
 }
 
 /// A program's read of the CPU's ID registers (K181's AArch64 half):
@@ -579,6 +598,24 @@ mod tests {
     use super::*;
 
     #[test]
+    fn a_cpu_is_refused_when_it_does_not_fit_the_boot_cpus_decision() {
+        // SDM845 (k94-a64-2's review): booted on a Kryo 3xx silver core
+        // (safe), tables not kept apart; a gold core (0x802, not on the
+        // list, no CSV3) must not run.
+        let midr = |imp: u64, part: u64| imp << 24 | 0xF << 16 | part << 4;
+        let silver = meltdown(midr(0x51, 0x803), 0x11);
+        let gold = meltdown(midr(0x51, 0x802), 0x11);
+        assert_eq!((silver, gold), (Meltdown::SafeByDesign, Meltdown::Leaks));
+        assert!(!refuse_cpu(silver, false));
+        assert!(refuse_cpu(gold, false));
+        // Booted on the gold core: tables apart, every core may run.
+        assert!(!refuse_cpu(gold, true) && !refuse_cpu(silver, true));
+        // Saying CSV3 never refuses; erratum 27456 refuses only apart.
+        assert!(!refuse_cpu(Meltdown::SafeBySaying, false) && !refuse_cpu(Meltdown::SafeBySaying, true));
+        assert!(refuse_cpu(Meltdown::CannotSeparate, true) && !refuse_cpu(Meltdown::CannotSeparate, false));
+    }
+
+    #[test]
     fn meltdown_is_decided_as_linux_decides_it() {
         // MIDR: implementer 31-24, variant 23-20, part 15-4, revision 3-0.
         let midr = |imp: u64, var: u64, part: u64, rev: u64| imp << 24 | var << 20 | 0xF << 16 | part << 4 | rev;
@@ -599,9 +636,12 @@ mod tests {
         // CSV3 only from bits 60-63: CSV2 (56-59) says nothing of it.
         assert_eq!(meltdown(midr(0x41, 0, 0xD0A, 0), 1 << 56), Meltdown::Leaks);
         assert_eq!(meltdown(midr(0x41, 0, 0xD0A, 0), csv3), Meltdown::SafeBySaying);
-        // ThunderX erratum 27456: T88 pass 1.0-2.1, T81 pass 1.0 only -
-        // before CSV3 is looked at.
+        // ThunderX erratum 27456: T88 r0p0 to r1p1 as one number (r0p2
+        // to r0p15 in it), T81 r0p0 only - before CSV3 is looked at.
         assert_eq!(meltdown(midr(0x43, 0, 0x0A1, 0), 0), Meltdown::CannotSeparate);
+        assert_eq!(meltdown(midr(0x43, 0, 0x0A1, 2), 0), Meltdown::CannotSeparate);
+        assert_eq!(meltdown(midr(0x43, 0, 0x0A1, 0xF), 0), Meltdown::CannotSeparate);
+        assert_eq!(meltdown(midr(0x43, 1, 0x0A1, 0), 0), Meltdown::CannotSeparate);
         assert_eq!(meltdown(midr(0x43, 1, 0x0A1, 1), csv3), Meltdown::CannotSeparate);
         assert_eq!(meltdown(midr(0x43, 1, 0x0A1, 2), 0), Meltdown::Leaks);
         assert_eq!(meltdown(midr(0x43, 2, 0x0A1, 0), 0), Meltdown::Leaks);

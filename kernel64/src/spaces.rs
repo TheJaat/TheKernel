@@ -132,9 +132,10 @@ impl Drop for Space {
 }
 
 /// Tags from `first` up are never given (K94, AArch64): with separate
-/// tables each process has two ASIDs, its tag for the kernel's side and
-/// the tag with bit 7 set for the user side (arch/aarch64/split.rs), so
-/// only tags 1 to 127 are processes'. Once, at boot, before the first
+/// tables each process has three ASIDs, its tag for the kernel's side,
+/// the tag with bit 6 set for the switch between the trees and with bit
+/// 7 for the user side (arch/aarch64/split.rs), so only tags 1 to 63 are
+/// processes'. Once, at boot, before the first
 /// space: the bits are taken out of the pool as if given for good, so
 /// `free_tags` counts the same before and after any processes.
 #[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
