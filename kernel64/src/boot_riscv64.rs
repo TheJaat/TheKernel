@@ -208,6 +208,13 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
             selftest::ipc();
             selftest::files();
             selftest::kill();
+            // High memory with programs in it (k175-rv32-2, k175-8's
+            // check): riscv32-test's memory boots, with 2 and 3 GiB.
+            // `hmem`: as many as fit; `hmem=N`: N at most.
+            #[cfg(target_arch = "riscv32")]
+            if let Some(word) = machine.command_line.get().and_then(|line| line.split_ascii_whitespace().find(|word| *word == "hmem" || word.starts_with("hmem="))) {
+                selftest::high_memory_programs(word.strip_prefix("hmem=").and_then(|n| n.parse().ok()));
+            }
             kprintln!();
             selftest::disk(handed.iter().find(|(info, _)| info.device == virtio::mmio::DEVICE_BLOCK && info.version == 1));
             true

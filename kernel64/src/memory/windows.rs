@@ -52,8 +52,9 @@
 //! mapping goes - a slot is only ever one CPU's, so no other CPU is told
 //! (Linux's kmap_local). A low frame is reached through the direct map
 //! as before, with no mapping at all, and on 64 bits every frame is.
-//! What decides is `reaches`; a 32-bit port whose RAM does not start at
-//! 0 (ARMv7) changes that and `low_part`, nothing else here.
+//! What decides is `reaches`, which - as `low_part` - counts from the
+//! RAM's base (below): RV32's high memory is its RAM above 0xD000_0000
+//! (k175-rv32-2).
 
 use core::ops::Range;
 
@@ -384,11 +385,13 @@ pub trait SlotMmu {
 
 impl Windows {
     /// Whether the direct map holds physical address `physical`: all of
-    /// memory on 64 bits, low memory on 32.
+    /// memory on 64 bits, low memory on 32 - from the RAM's base, as
+    /// `low_part` counts (RV32's direct map starts at 0x8000_0000, and
+    /// an address below it is not in it; k175-rv32-2).
     pub const fn reaches(&self, physical: u64) -> bool {
         match self.low_memory {
             None => true,
-            Some(limit) => physical < limit,
+            Some(limit) => physical >= self.ram_base && physical < limit,
         }
     }
 
@@ -401,7 +404,7 @@ impl Windows {
     pub fn with_frame<M: SlotMmu, R>(&self, temporary: &Temporary, mmu: &M, physical: u64, work: impl FnOnce(u64) -> R) -> R {
         use core::sync::atomic::Ordering::Relaxed;
         if self.reaches(physical) {
-            return work(self.direct_map + physical);
+            return work(physical.wrapping_add(self.offset()));
         }
         let cpu = mmu.cpu();
         let depth = mmu.depth(cpu);
@@ -426,6 +429,8 @@ impl Windows {
 pub const TEMPORARY_32: Temporary = Temporary::of(&W32, 32, SLOTS_PER_CPU);
 
 const _: () = assert!(TEMPORARY_32.fits(&W32));
+// RV32's windows are W32's but for the direct map's start: the same slots.
+const _: () = assert!(TEMPORARY_32.fits(&WRV32));
 // The selftest's own page (selftest.rs): the window's last, past every slot.
 const _: () = assert!(TEMPORARY_32.span().end <= W32.temporary + W32.temporary_size - PAGE_SIZE);
 
@@ -873,6 +878,39 @@ mod temporary_tests {
         });
         assert_eq!(fake.frame(HIGH_B)[0], 0xB1);
         assert!(fake.quiet());
+    }
+
+    /// RV32 (k175-rv32-2): its direct map is the RAM at its own address,
+    /// from 0x8000_0000 to below 0xD000_0000. `reaches` starts at the RAM's
+    /// base, and a low frame's address is the frame's own; the RAM above
+    /// is high memory, reached through the same slots as W32's.
+    #[test]
+    fn rv32s_low_memory_starts_at_its_ram_base() {
+        let base = RAM_BASE_RV32;
+        let limit = base + LOW_MEMORY_32;
+        assert_eq!(limit, 0xD000_0000);
+        assert!(WRV32.reaches(base) && WRV32.reaches(base + 0x1234_5000) && WRV32.reaches(limit - 1));
+        assert!(!WRV32.reaches(base - 1) && !WRV32.reaches(0) && !WRV32.reaches(0x1000_0000), "below the RAM: not in the direct map");
+        assert!(!WRV32.reaches(limit) && !WRV32.reaches(0xFFFF_F000) && !WRV32.reaches(0x1_3FFF_F000), "above low memory: high");
+        // W32's (the PC's, ARMv7's) unchanged: from 0.
+        assert!(W32.reaches(0) && W32.reaches(LOW_MEMORY_32 - 1) && !W32.reaches(LOW_MEMORY_32));
+        let fake = Fake::new();
+        let low = base + 0x40_0000;
+        assert_eq!(WRV32.with_frame(&T, &fake, low + 8, |virt| virt), low + 8, "a low frame at its own address");
+        assert!(fake.entries.borrow().is_empty() && fake.quiet(), "a slot taken for low memory");
+        // 2 GiB and 3 GiB of RAM: everything from 0xD000_0000 to the end
+        // is high (the last frame of 3 GiB above 4 GiB, Sv32's 34 bits).
+        let high = 0x1_3FFF_F000;
+        fake.set_frame(high, 0x3C);
+        let got = WRV32.with_frame(&T, &fake, high + 4, |virt| {
+            assert_eq!(virt, T.address(0, 0) + 4, "a high frame in CPU 0's first slot");
+            fake.read(virt, 1)
+        });
+        assert_eq!(got, [0x3C]);
+        assert!(fake.quiet());
+        assert_eq!(WRV32.low_part(0x8000_0000..0x1_4000_0000), Some(0x8000_0000..0xD000_0000));
+        assert_eq!(WRV32.above_low_memory([0x8000_0000..0x1_0000_0000].into_iter()), 768 << 20, "2 GiB: 768 MiB high");
+        assert_eq!(WRV32.above_low_memory([0x8000_0000..0x1_4000_0000].into_iter()), 1792 << 20, "3 GiB: 1.75 GiB high");
     }
 
     #[test]

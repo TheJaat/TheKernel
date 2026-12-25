@@ -509,11 +509,12 @@ pub fn flush(virt: u64) {
 }
 
 /// An address nothing else uses (2 MiB above the one selftest.rs has);
-/// on RV32 the temporary window's start (k175-8's, unused yet).
+/// on RV32 in the temporary window just past every CPU's slots
+/// (k175-8's; k175-rv32-2 moved it off CPU 0's first slot).
 #[cfg(target_arch = "riscv64")]
 const TEST_PAGE: u64 = 0xFFFF_D000_0020_0000;
 #[cfg(target_arch = "riscv32")]
-const TEST_PAGE: u64 = 0xF800_0000;
+const TEST_PAGE: u64 = kernel64::memory::windows::TEMPORARY_32.span().end;
 /// An address below the kernel's: the top of the programs' half.
 #[cfg(target_arch = "riscv64")]
 const BELOW_KERNEL: u64 = KERNEL_WINDOW - PAGE_SIZE;

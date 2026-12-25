@@ -2663,6 +2663,41 @@ mod tests {
     const SV32: Format = Format::Sv32;
     const MEGA: u64 = 4 << 20;
 
+    /// k175-rv32-2: RV32's temporary mappings. `leaf_table` gives Sv32's
+    /// table of 1024 four-byte entries under the root (one table holds
+    /// every slot: the slots' 2 MiB is half of its 4 MiB); an entry written
+    /// by hand there - `riscv32::pte::entry` over the template `page_entry`
+    /// gives for frame 0, as mm.rs's slots write it - is the mapping `map`
+    /// would have made, for frames above 4 GiB too (Sv32's 34 bits).
+    #[test]
+    fn sv32_slot_entries_written_by_hand_are_mappings() {
+        use crate::riscv32::pte;
+        let (mut memory, mut tables) = setup_in(16, SV32);
+        let virt = 0xF800_0000u64;
+        let table = tables.leaf_table(VirtAddr::new(virt), &mut memory).unwrap();
+        let used = memory.used();
+        assert_eq!(tables.leaf_table(VirtAddr::new(virt + 1023 * PAGE_SIZE), &mut memory), Ok(table), "one table for 4 MiB");
+        assert_eq!(memory.used(), used, "a second table made");
+        assert_ne!(tables.leaf_table(VirtAddr::new(virt + MEGA), &mut memory), Ok(table), "the next 4 MiB's table");
+        let flags = Flags::WRITABLE | Flags::NO_EXECUTE;
+        let template = tables.page_entry(PhysAddr::new(0), flags) as u32;
+        let entries = (memory.base + table.as_u64()) as *mut u32;
+        for (slot, frame) in [(0usize, 0x8000_0000u64), (3, 0xD000_0000), (511, 0x1_3FFF_F000), (100, 0x3_FFFF_F000)] {
+            let entry = pte::entry(frame, template);
+            assert_eq!(u64::from(entry), tables.page_entry(PhysAddr::new(frame), flags), "frame {frame:#x}: the template with its address in");
+            // SAFETY: the table is a page of the fake memory, 1024 entries.
+            unsafe { entries.add(slot).write(entry) };
+            let page = virt + slot as u64 * PAGE_SIZE;
+            let found = tables.translate(VirtAddr::new(page + 0x10)).unwrap();
+            assert_eq!((found.physical, found.page_size), (PhysAddr::new(frame + 0x10), PAGE_SIZE), "slot {slot}");
+            assert!(found.flags.contains(Flags::WRITABLE) && !found.flags.contains(Flags::USER), "slot {slot}");
+            assert_eq!(sv32_walk(&memory, tables.root, page, false, true).map(|w| w.0), Some(frame), "the hart's walk, writing, slot {slot}");
+            // SAFETY: as above.
+            unsafe { entries.add(slot).write(0) };
+            assert_eq!(tables.translate(VirtAddr::new(page)), None);
+        }
+    }
+
     /// The privileged manual's Sv32 walk (section "Virtual Address
     /// Translation Process"), written apart from paging.rs's code: the
     /// model the tree is checked against. Reads the four-byte entries

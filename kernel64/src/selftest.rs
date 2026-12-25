@@ -223,7 +223,7 @@ fn high_memory(top: PhysAddr, fill: &dyn Fn(*mut u8, u64), check: &dyn Fn(*mut u
 /// twice; every one must exit 0, and nothing may be leaked after. How
 /// much was in use at once is the measure: free memory looked at every
 /// 50 ms while they run.
-#[cfg(target_arch = "x86")]
+#[cfg(any(target_arch = "x86", target_arch = "riscv32"))]
 pub fn high_memory_programs(wanted: Option<usize>) {
     use crate::{interrupts, process, programs, threads};
     use alloc::vec::Vec;
@@ -255,7 +255,9 @@ pub fn high_memory_programs(wanted: Option<usize>) {
     threads::yield_now();
     assert_eq!(mm::unused_frames(), unused, "hmemcheck's processes leaked frames");
     let peak = (free - lowest) as u64 * page / MIB;
-    let low = kernel64::memory::windows::NATIVE.low_memory.unwrap_or(0) / MIB;
+    // From the RAM's base (RV32's is 2 GiB; k175-rv32-2).
+    let native = kernel64::memory::windows::NATIVE;
+    let low = native.low_memory.map_or(0, |limit| limit - native.ram_base) / MIB;
     kprintln!(
         "[selftest] high memory: {count} hmemcheck processes of {} MiB at once, every page written and checked twice: all exited 0; {peak} MiB in use at the most (the direct map holds {low} MiB); {} temporary mappings so far; nothing leaked",
         EACH / MIB,

@@ -25,6 +25,14 @@
 #           kernel page moved under both (the SBI's remote fence)
 #   smp4    four: OpenSBI's boot hart need not be hart 0 (its lottery),
 #           and the harts' masks are 32 bits wide
+#   memory  (k175-rv32-2) two boots, `noinit hmem`, with 2 GiB and 3 GiB
+#           on two harts: the RAM above 0xD000_0000 (low memory's end,
+#           1.25 GiB above the RAM's base) counted as high memory; the
+#           kernel's checks of it (frames written, read back, copied and
+#           zeroed through temporary mappings - Sv32 entries in this
+#           hart's slots -, the top frame, above 4 GiB with 3 GiB);
+#           copies of hmemcheck (k175-8's) filling more than the direct
+#           map holds with 3 GiB
 #   init    no `noinit`: keeper and init start, with the 16550's driver
 #           and the shell; a command is typed at the prompt, through
 #           QEMU's serial line, and its answer must come back
@@ -187,12 +195,61 @@ init_boot() {
     echo "riscv32-test: init passed"
 }
 
+# memory_boot SIZE: `-m SIZE`, two harts, `noinit hmem`; must end by itself.
+memory_boot() {
+    size=$1
+    log=$OUT/memory-$size.log
+    rm -f "$log" "$log.text"
+    if ! timeout -k 10 600 qemu-system-riscv32 -M virt -m "$size" -smp 2 -nographic -no-reboot \
+        -append "noinit hmem" -kernel "$KERNEL" < /dev/null > "$log" 2>&1; then
+        echo "riscv32-test: memory $size: QEMU did not end by itself - see $log"
+        failed=1
+        return
+    fi
+    tr -d '\r' < "$log" > "$log.text"
+    check_bad "$log.text" "memory $size" || { failed=1; return; }
+    if ! python3 - "$log.text" "$size" <<'CHECK'
+import re, sys
+text = open(sys.argv[1], errors="replace").read()
+size = {"2G": 2048, "3G": 3072}[sys.argv[2]]
+m = re.search(r"\[memory\] (\d+) MiB above low memory \(1280 MiB\): high memory", text)
+if not m or int(m.group(1)) < size - 1280 - 2:
+    print(f"  high memory not all there: {m and m.group(0)}"); sys.exit(1)
+if "left out" in text:
+    print("  memory left out"); sys.exit(1)
+m = re.search(r"top of memory: the highest free frame, at (0x[0-9a-f]+), written and read back, through temporary mappings", text)
+top = {"2G": 0xFFFFF000, "3G": 0x13FFFF000}[sys.argv[2]]
+if not m or int(m.group(1), 16) < top - (64 << 20):
+    print(f"  the top of memory not reached through temporary mappings: {m and m.group(0)}"); sys.exit(1)
+if "[selftest] high memory: 64 frames above the direct map" not in text:
+    print("  no high memory self-test"); sys.exit(1)
+m = re.search(r"\[selftest\] high memory: (\d+) hmemcheck processes of 640 MiB at once, .*all exited 0; (\d+) MiB in use at the most \(the direct map holds 1280 MiB\)", text)
+# 3 GiB: more than the direct map; 2 GiB: two of them, 1280 MiB, more
+# than the low memory left free - high memory's pages in use either way.
+least = {"2G": 1024, "3G": 1280}[sys.argv[2]]
+if not m or int(m.group(2)) <= least:
+    print(f"  programs did not fill more than {least} MiB: {m and m.group(0)}"); sys.exit(1)
+if "[smp] 2 harts awake" not in text:
+    print("  not on two harts"); sys.exit(1)
+if "[kernel] switching the machine off" not in text:
+    print("  not switched off"); sys.exit(1)
+CHECK
+    then
+        echo "riscv32-test: memory $size: FAILED - see $log"
+        failed=1
+        return
+    fi
+    echo "riscv32-test: memory $size passed: $(grep -o 'high memory: [0-9]* hmemcheck.*at the most' "$log.text")"
+}
+
 boot checks "compared by the hart itself (Sstc)"
 boot sbi "compared by the firmware (SBI)" -cpu rv32,sstc=false
 boot smp2 "compared by the hart itself (Sstc)" -smp 2
 boot smp4 "compared by the hart itself (Sstc)" -smp 4
 "$HERE/scripts/disk-pattern.py" make "$OUT/disk.img" 6143
 boot disk "compared by the hart itself (Sstc)" -drive file="$OUT/disk.img",if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0
+memory_boot 2G
+memory_boot 3G
 init_boot
 
 if [ $failed -ne 0 ]; then
