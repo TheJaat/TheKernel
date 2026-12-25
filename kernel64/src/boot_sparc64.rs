@@ -6,13 +6,14 @@
 //! CPU's `clock-frequency`), the command line (`/chosen`'s `bootargs`,
 //! QEMU's `-append`). Then the same steps as MIPS's (boot_mips64.rs), as
 //! far as the port has come: the kernel's trap table, memory, the
-//! self-tests, the timer, threads. Programs are k173-5's; so the machine
-//! is then switched off, through OpenBIOS.
+//! self-tests, the timer, threads, and since k173-5 programs - the user
+//! checks, IPC, files and kill. Then the machine is switched off,
+//! through OpenBIOS.
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_USABLE};
-use kernel64::devicetree::{CommandLine, Machine};
+use kernel64::devicetree::{CommandLine, Machine, Range, Serial};
 use kernel64::memory::addr::PAGE_SIZE;
-use kernel64::sparc64::{available_ranges, ver, KERNEL_WINDOW, LOAD_ADDRESS};
+use kernel64::sparc64::{available_ranges, ver, KERNEL_WINDOW, LOAD_ADDRESS, UART};
 
 use crate::{arch, interrupts, logtap, mm, selftest, threads};
 
@@ -83,16 +84,25 @@ extern "C" fn kernel_main(cif: u64) -> ! {
     arch::mmu::selftest();
 
     kprintln!();
-    let mut machine = Machine::default();
+    let mut machine: Machine<'static> = Machine::default();
     machine.cpu_count = 1;
+    // The 16550 on the EBus (OpenBIOS's console too), on the bridge's
+    // line 0x2B (k173-5): for init's serial driver.
+    machine.serial = Some(Serial {
+        registers: Range { start: UART, size: 8 },
+        clock_hz: Some(1_843_200),
+        chosen: true,
+        interrupt: Some((kernel64::sparc64::sabre::SERIAL, false)),
+        ns16550: true,
+    });
     if let Some(line) = command_line {
         machine.command_line = CommandLine::new(line);
         kprintln!("[sun4u] command line: {line}");
     }
     // SAFETY: once, on the only CPU running, interrupts still masked.
-    match unsafe { arch::init_interrupts(&machine) } {
+    let threads_run = match unsafe { arch::init_interrupts(&machine) } {
         Some(found) => {
-            kprintln!("[irq] {}: no device lines yet", arch::interrupt_controller().name());
+            kprintln!("[irq] {}: every line off until its driver waits", arch::interrupt_controller().name());
             kprintln!("[timer] %tick, the CPU's clock-frequency: {} Hz, {} ticks a second", found.timer_hz, interrupts::HZ);
             crate::report_irq();
             arch::enable_interrupts();
@@ -109,12 +119,36 @@ extern "C" fn kernel_main(cif: u64) -> ! {
             selftest::threads();
             arch::smp::release();
             selftest::wakeups();
-        }
-        None => kprintln!("[irq] the CPU's clock-frequency is not known: no timer, no threads"),
-    }
 
+            // The port contract's step 6: programs, the user checks as
+            // every CPU's (`programs::USER_CHECK`), then IPC, files and
+            // kill.
+            kprintln!();
+            selftest::user();
+            selftest::ipc();
+            selftest::files();
+            selftest::kill();
+            true
+        }
+        None => {
+            kprintln!("[irq] the CPU's clock-frequency is not known: no timer, no threads");
+            false
+        }
+    };
+
+    // Then init, and what it starts - the serial port's driver for a
+    // terminal, the file service from memory, the shell - as on MIPS64
+    // (k173-5). With `noinit` on the command line, the machine off.
+    let noinit = machine.command_line.get().is_some_and(|line| line.split_ascii_whitespace().any(|word| word == "noinit"));
+    if threads_run && !noinit && crate::start_init(&machine, None, alloc::vec::Vec::new(), None) {
+        crate::idle()
+    }
     kprintln!();
-    kprintln!("[kernel] SPARC64: no programs yet (k173-5)");
+    if noinit {
+        kprintln!("[kernel] SPARC64: the checks done; no init (the command line says noinit)");
+    } else {
+        kprintln!("[kernel] SPARC64: no programs can run on this machine");
+    }
     kprintln!("[kernel] switching the machine off");
     arch::smp::system_power(false)
 }

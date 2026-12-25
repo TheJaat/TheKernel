@@ -119,12 +119,21 @@ macro_rules! program {
     };
 }
 
-/// SPARC64 (K173): none yet - programs are k173-5's - so each is empty,
-/// as on LoongArch, and nothing is started (boot_sparc64.rs).
+/// SPARC64 (K173, k173-5): every program, as on MIPS64 - from the
+/// SPARC64 build's own target directory (the Makefile's SPARC64_CARGO),
+/// built by `kernel-sparc64` before the kernel. But `debug` and
+/// `stepee`, which are not built for SPARC64 (their breakpoint and
+/// registers are per CPU): empty.
 #[cfg(target_arch = "sparc64")]
 macro_rules! program {
-    ($name:literal) => {
+    ("debug") => {
         &[]
+    };
+    ("stepee") => {
+        &[]
+    };
+    ($name:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/sparc64-cc/sparc64-unknown-none/release/", $name))
     };
 }
 
@@ -361,9 +370,17 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
 #[cfg(target_arch = "loongarch64")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
 
-/// SPARC64 (K173): none yet (k173-5).
+/// SPARC64's first programs (K173, k173-5): MIPS64's checks.
 #[cfg(target_arch = "sparc64")]
-pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+    ("regs", REGS, 0),
+];
 
 /// MIPS64's first programs (K173): AArch64's checks.
 #[cfg(target_arch = "mips64")]

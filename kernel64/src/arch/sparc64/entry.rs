@@ -50,15 +50,40 @@
 //!
 //! Eight windows. A `save` with none free traps (spill), a `restore`
 //! with none to return to traps (fill); the handlers here move one
-//! window to or from the stack its %sp names, biased by 2047. Only the
-//! kernel's windows yet (WSTATE 0, spill_0_normal, fill_0_normal).
+//! window to or from the stack its %sp names, biased by 2047.
+//!
+//! The kernel's windows are WSTATE's 0 (spill_0_normal, fill_0_normal).
+//! A program's are WSTATE's 1 (k173-5): in user mode its own (normal),
+//! written to and read from its stack as if by itself (ASI 0x11, the
+//! secondary context, which is always the running program's). When a
+//! program traps, `trap_common` makes the windows it holds "other"
+//! windows (%otherwin) before the kernel uses any; one the kernel then
+//! needs is spilled (spill_1_other) into the thread's window buffer at
+//! the top of its kernel stack (`kernel64::sparc64::windows`), never to
+//! the program's stack: a fault there, two trap levels deep, would have
+//! no way back. traps.rs writes the buffer to the program's stack
+//! before the return, where a fault is an ordinary one. On the way back
+//! the windows left are the program's own again.
+//!
+//! A program's own spill or fill can fault (its stack not filled yet,
+//! or not memory at all): the miss two trap levels deep then comes to
+//! `sparc_nested`, which drops the spill or fill and makes it a trap
+//! from the program - traps.rs fills the page, or stops the program,
+//! and the `save` or `restore` runs again.
+//!
+//! # Contexts
+//!
+//! A program runs in its own MMU context (its space's tag, mmu.rs). The
+//! kernel runs in context 0: the trap entry from a program sets the
+//! primary context to 0, the way back sets it to the secondary - which
+//! mmu.rs keeps as the running process's - before `retry`.
 
 use core::arch::global_asm;
 use core::sync::atomic::AtomicU64;
 
 use crate::mm::STACK_SLOT;
 use kernel64::memory::addr::PAGE_SIZE;
-use kernel64::sparc64::{pstate, KERNEL_WINDOW, LOAD_ADDRESS, MINIMUM_FRAME, STACK_BIAS, WINDOW_PAGE};
+use kernel64::sparc64::{pstate, windows, wstate, KERNEL_WINDOW, LOAD_ADDRESS, MINIMUM_FRAME, STACK_BIAS, WINDOW_PAGE};
 
 /// The boot stack: the slot less its guard page, as on the other CPUs.
 const BOOT_STACK_SIZE: u64 = STACK_SLOT - PAGE_SIZE;
@@ -69,9 +94,16 @@ pub const MOST_LOCKED: u64 = 8;
 
 /// What the miss handler reads, physically: [the process's root, the
 /// kernel's root, the boot identity window's end (0 once closed), the
-/// last unanswered miss's tag (address | context)].
+/// last unanswered miss's tag (address | context), and the trap type
+/// of the last fault inside a program's spill or fill (`sparc_nested`)].
 #[no_mangle]
-pub static TLB_ROOTS: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+pub static TLB_ROOTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+
+/// The top of the running thread's kernel stack (`set_kernel_stack`, at
+/// every switch): where a program's trap makes its frame, below the
+/// window buffer.
+#[no_mangle]
+pub static SPARC_KERNEL_STACK: AtomicU64 = AtomicU64::new(0);
 
 /// How many TTEs the entry locked, for the report.
 #[no_mangle]
@@ -165,9 +197,9 @@ _start:
     ! ---- the trap table ---------------------------------------------------
     ! 512 entries of 32 bytes for TL 0, then 512 for TL > 0; anything not
     ! handled here goes to trap_common (traps.rs).
-    .macro GENERIC count
+    .macro GENERIC count, target
     .rept \count
-    ba,a,pt %xcc, trap_common
+    ba,a,pt %xcc, \target
     .skip   28
     .endr
     .endm
@@ -234,6 +266,60 @@ _start:
     .skip   128 - 18 * 4
     .endm
 
+    ! A program's window to or from its stack, as if by the program
+    ! (ASI 0x11: the secondary context, its own).
+    .macro SPILL_PROGRAM
+    wr      %g0, {aius}, %asi
+    stxa    %l0, [%sp + {bias} + 0] %asi
+    stxa    %l1, [%sp + {bias} + 8] %asi
+    stxa    %l2, [%sp + {bias} + 16] %asi
+    stxa    %l3, [%sp + {bias} + 24] %asi
+    stxa    %l4, [%sp + {bias} + 32] %asi
+    stxa    %l5, [%sp + {bias} + 40] %asi
+    stxa    %l6, [%sp + {bias} + 48] %asi
+    stxa    %l7, [%sp + {bias} + 56] %asi
+    stxa    %i0, [%sp + {bias} + 64] %asi
+    stxa    %i1, [%sp + {bias} + 72] %asi
+    stxa    %i2, [%sp + {bias} + 80] %asi
+    stxa    %i3, [%sp + {bias} + 88] %asi
+    stxa    %i4, [%sp + {bias} + 96] %asi
+    stxa    %i5, [%sp + {bias} + 104] %asi
+    stxa    %i6, [%sp + {bias} + 112] %asi
+    stxa    %i7, [%sp + {bias} + 120] %asi
+    saved
+    retry
+    .skip   128 - 19 * 4
+    .endm
+
+    .macro FILL_PROGRAM
+    wr      %g0, {aius}, %asi
+    ldxa    [%sp + {bias} + 0] %asi, %l0
+    ldxa    [%sp + {bias} + 8] %asi, %l1
+    ldxa    [%sp + {bias} + 16] %asi, %l2
+    ldxa    [%sp + {bias} + 24] %asi, %l3
+    ldxa    [%sp + {bias} + 32] %asi, %l4
+    ldxa    [%sp + {bias} + 40] %asi, %l5
+    ldxa    [%sp + {bias} + 48] %asi, %l6
+    ldxa    [%sp + {bias} + 56] %asi, %l7
+    ldxa    [%sp + {bias} + 64] %asi, %i0
+    ldxa    [%sp + {bias} + 72] %asi, %i1
+    ldxa    [%sp + {bias} + 80] %asi, %i2
+    ldxa    [%sp + {bias} + 88] %asi, %i3
+    ldxa    [%sp + {bias} + 96] %asi, %i4
+    ldxa    [%sp + {bias} + 104] %asi, %i5
+    ldxa    [%sp + {bias} + 112] %asi, %i6
+    ldxa    [%sp + {bias} + 120] %asi, %i7
+    restored
+    retry
+    .skip   128 - 19 * 4
+    .endm
+
+    ! A program's window while the kernel runs: into the buffer.
+    .macro SPILL_OTHER
+    ba,a,pt %xcc, sparc_spill_other
+    .skip   124
+    .endm
+
     .macro FILL
     ldx     [%sp + {bias} + 0], %l0
     ldx     [%sp + {bias} + 8], %l1
@@ -256,26 +342,34 @@ _start:
     .skip   128 - 18 * 4
     .endm
 
-    .macro HALF
-    GENERIC 0x24                    ! 0x000-0x023
+    ! `target`: where the rest go - trap_common at TL 0, sparc_nested
+    ! above (a fault inside a program's spill or fill is recovered).
+    .macro HALF target
+    GENERIC 0x24, \target          ! 0x000-0x023
     CLEAN_WINDOW                    ! 0x024-0x027
-    GENERIC 0x64 - 0x28             ! 0x028-0x063
+    GENERIC 0x64 - 0x28, \target   ! 0x028-0x063
     MISS    {immu}, 1               ! 0x064-0x067: instruction miss
     MISS    {dmmu}, 0               ! 0x068-0x06b: data miss
     PROTECTION                      ! 0x06c-0x06f
-    GENERIC 0x80 - 0x70             ! 0x070-0x07f
+    GENERIC 0x80 - 0x70, \target   ! 0x070-0x07f
     SPILL                           ! 0x080-0x083: spill_0_normal
-    GENERIC 0xc0 - 0x84             ! 0x084-0x0bf
+    SPILL_PROGRAM                   ! 0x084-0x087: spill_1_normal
+    GENERIC 0xa4 - 0x88, \target   ! 0x088-0x0a3
+    SPILL_OTHER                     ! 0x0a4-0x0a7: spill_1_other
+    GENERIC 0xc0 - 0xa8, \target   ! 0x0a8-0x0bf
     FILL                            ! 0x0c0-0x0c3: fill_0_normal
-    GENERIC 0x200 - 0xc4            ! 0x0c4-0x1ff
+    FILL_PROGRAM                    ! 0x0c4-0x0c7: fill_1_normal
+    GENERIC 0xe4 - 0xc8, \target   ! 0x0c8-0x0e3
+    FILL_PROGRAM                    ! 0x0e4-0x0e7: fill_1_other
+    GENERIC 0x200 - 0xe8, \target  ! 0x0e8-0x1ff
     .endm
 
     .section .text.traps, "ax"
     .balign 32768
     .global trap_table
 trap_table:
-    HALF
-    HALF
+    HALF    trap_common
+    HALF    sparc_nested
 
     ! ---- the miss handler -----------------------------------------------
     ! MMU globals: %g1 the tag access (address | context), %g4 1 for the
@@ -308,7 +402,8 @@ sparc_miss:
     sub     %g5, %g3, %g5
     brlz,pn %g2, .Lkernel_tree
     mov     1, %g7                          ! the kernel's half: global
-    ! The boot identity window: context 0, below its end.
+    ! The boot identity window: context 0, below its end. Nothing else
+    ! low is context 0's (window_of's Nothing).
     sllx    %g1, 51, %g7
     brnz,pn %g7, .Lprocess_tree
     add     %g5, 16, %g6
@@ -316,6 +411,7 @@ sparc_miss:
     cmp     %g2, %g3
     blu,pn  %xcc, .Lwindow
     mov     %g2, %g6                        ! (%g7 is 0: not global)
+    ba,a,pt %xcc, .Lunanswered
 .Lprocess_tree:
     ldxa    [%g5] {phys}, %g3               ! the process's root
     ba,pt   %xcc, .Lwalk
@@ -413,7 +509,7 @@ sparc_miss:
     or      %g3, {window_flags}, %g3
 
     ! Not answered: the tag kept for traps.rs (TLB_ROOTS[3], physically),
-    ! then the general path.
+    ! then the general path - by way of sparc_nested's check.
 sparc_unanswered:
 .Lunanswered:
     SETX    TLB_ROOTS, %g3, %g5
@@ -421,11 +517,138 @@ sparc_unanswered:
     sub     %g5, %g3, %g5
     add     %g5, 24, %g6
     stxa    %g1, [%g6] {phys}
+
+    ! ---- a trap above trap level 1 ----------------------------------
+    ! At TL 2, inside a program's own spill or fill (TL 1's trap, taken
+    ! from user mode): that spill or fill is dropped - back to TL 1, the
+    ! window the program was in - and it becomes the program's trap, to
+    ! traps.rs, which fills the page or stops the program. This trap's
+    ! type is kept in TLB_ROOTS[4]. Anything else: the general path,
+    ! which stops the kernel (a trap inside a trap handler).
+sparc_nested:
+    rdpr    %tl, %g3
+    cmp     %g3, 2
+    bne,pt  %xcc, trap_common
+    nop
+    rdpr    %tt, %g4
+    wrpr    %g0, 1, %tl
+    rdpr    %tt, %g3
+    cmp     %g3, {spill_program}
+    be,pn   %xcc, 1f
+    cmp     %g3, {fill_program}
+    bne,pn  %xcc, 2f
+    nop
+1:  rdpr    %tstate, %g5
+    sethi   %hi({tstate_priv}), %g3
+    andcc   %g5, %g3, %g0
+    bne,pn  %xcc, 2f
+    nop
+    SETX    TLB_ROOTS, %g3, %g6
+    sethi   %hi({window}), %g3
+    sub     %g6, %g3, %g6
+    add     %g6, 32, %g6
+    stxa    %g4, [%g6] {phys}
+    and     %g5, {cwp_mask}, %g5
+    wrpr    %g5, 0, %cwp
     ba,a,pt %xcc, trap_common
+2:  wrpr    %g0, 2, %tl
+    ba,a,pt %xcc, trap_common
+
+    ! ---- a program's window into the buffer ---------------------------
+    ! The window to spill is the current one; %g6 and %g7 are the only
+    ! registers used (the alternate globals': trap_common keeps nothing
+    ! in those two). The buffer is at the top of the thread's kernel
+    ! stack (kernel64::sparc64::windows): a count, then the windows.
+    .macro BUFFER_SPILL
+    SETX    SPARC_KERNEL_STACK, %g6, %g7
+    ldx     [%g7], %g7
+    sub     %g7, {buffer}, %g7              ! the buffer
+    ldx     [%g7], %g6                      ! how many it holds
+    cmp     %g6, {slots}
+    bgeu,pn %xcc, .Lbuffer_full
+    mulx    %g6, {slot}, %g6
+    add     %g6, 8, %g6
+    add     %g7, %g6, %g6                   ! the slot
+    stx     %l0, [%g6 + 0]
+    stx     %l1, [%g6 + 8]
+    stx     %l2, [%g6 + 16]
+    stx     %l3, [%g6 + 24]
+    stx     %l4, [%g6 + 32]
+    stx     %l5, [%g6 + 40]
+    stx     %l6, [%g6 + 48]
+    stx     %l7, [%g6 + 56]
+    stx     %i0, [%g6 + 64]
+    stx     %i1, [%g6 + 72]
+    stx     %i2, [%g6 + 80]
+    stx     %i3, [%g6 + 88]
+    stx     %i4, [%g6 + 96]
+    stx     %i5, [%g6 + 104]
+    stx     %i6, [%g6 + 112]
+    stx     %i7, [%g6 + 120]
+    stx     %sp, [%g6 + {slot_sp}]
+    ldx     [%g7], %g6
+    add     %g6, 1, %g6
+    stx     %g6, [%g7]
+    .endm
+
+sparc_spill_other:
+    BUFFER_SPILL
+    saved
+    retry
+.Lbuffer_full:
+    ba,pt   %xcc, .Lbuffer_full             ! never: a program has fewer windows
+    nop
 
     ! ---- the general path (traps.rs says what it does) ----------------
 trap_common:
+    wrpr    %g0, {kernel} | {ag}, %pstate   ! the alternate globals, IE off
+    rdpr    %tstate, %g1
+    sethi   %hi({tstate_priv}), %g2
+    andcc   %g1, %g2, %g0
+    bne,pt  %xcc, .Lkernel_frame
+    nop
+    ! From a program. Context 0 for the kernel at TL 0 (the secondary
+    ! stays the program's).
+    mov     {primary_context}, %g2
+    stxa    %g0, [%g2] {dmmu}
+    SETX    trap_common, %g2, %g3
+    flush   %g3
+    ! A window for the frame: if none is free, the oldest of the
+    ! program's (CWP + 2) into the buffer.
+    rdpr    %cansave, %g2
+    brnz,pt %g2, 1f
+    nop
+    rdpr    %cwp, %g2
+    rdpr    %ver, %g4
+    and     %g4, 0x1f, %g4                  ! NWINDOWS - 1
+    add     %g2, 2, %g3
+    cmp     %g3, %g4
+    bleu,pt %xcc, 2f
+    nop
+    sub     %g3, %g4, %g3
+    sub     %g3, 1, %g3
+2:  wrpr    %g3, 0, %cwp
+    BUFFER_SPILL
+    saved
+    wrpr    %g2, 0, %cwp
+    ! The thread's kernel stack, below its window buffer.
+1:  SETX    SPARC_KERNEL_STACK, %g2, %g3
+    ldx     [%g3], %g3
+    sub     %g3, {buffer} + {bias}, %g3
+    save    %g3, -({frame} + {trap_frame}), %sp
+    ! The program's windows - the one it trapped in among them now - are
+    ! other windows while the kernel runs; every window clean for it.
+    rdpr    %canrestore, %g2
+    wrpr    %g0, 0, %canrestore
+    wrpr    %g2, 0, %otherwin
+    wrpr    %g0, {wstate_kernel}, %wstate
+    rdpr    %ver, %g2
+    and     %g2, 0x1f, %g2
+    ba,pt   %xcc, .Lframe_made
+    wrpr    %g2, 0, %cleanwin
+.Lkernel_frame:
     save    %sp, -({frame} + {trap_frame}), %sp
+.Lframe_made:
     rdpr    %tstate, %l0
     rdpr    %tpc, %l1
     rdpr    %tnpc, %l2
@@ -442,6 +665,14 @@ trap_common:
     stx     %g5, [%o0 + 40]
     stx     %g6, [%o0 + 48]
     stx     %g7, [%o0 + 56]
+    stx     %i0, [%o0 + {o} + 0]
+    stx     %i1, [%o0 + {o} + 8]
+    stx     %i2, [%o0 + {o} + 16]
+    stx     %i3, [%o0 + {o} + 24]
+    stx     %i4, [%o0 + {o} + 32]
+    stx     %i5, [%o0 + {o} + 40]
+    stx     %i6, [%o0 + {o} + 48]
+    stx     %i7, [%o0 + {o} + 56]
     stx     %l0, [%o0 + {tstate}]
     stx     %l1, [%o0 + {tpc}]
     stx     %l2, [%o0 + {tnpc}]
@@ -462,16 +693,126 @@ trap_common:
     ldx     [%l6 + 40], %g5
     ldx     [%l6 + 48], %g6
     ldx     [%l6 + 56], %g7
+    ldx     [%l6 + {o} + 0], %i0
+    ldx     [%l6 + {o} + 8], %i1
+    ldx     [%l6 + {o} + 16], %i2
+    ldx     [%l6 + {o} + 24], %i3
+    ldx     [%l6 + {o} + 32], %i4
+    ldx     [%l6 + {o} + 40], %i5
+    ldx     [%l6 + {o} + 48], %i6
+    ldx     [%l6 + {o} + 56], %i7
     wrpr    %g0, {kernel} | {ag}, %pstate   ! the alternate globals: scratch
     wrpr    %l4, 0, %tl
     wrpr    %l1, 0, %tpc
     wrpr    %l2, 0, %tnpc
     mov     %l0, %g1
+    sethi   %hi({tstate_priv}), %g2
+    andcc   %g1, %g2, %g0
+    bne,pt  %xcc, .Lkernel_return
+    nop
+    ! To a program: the other windows its own again, the window it
+    ! trapped in restored (filled from its stack if the buffer took it:
+    ! traps.rs wrote it there), clean windows only those it has, and its
+    ! context for TL 0.
+    rdpr    %otherwin, %g2
+    wrpr    %g2, 0, %canrestore
+    wrpr    %g0, 0, %otherwin
+    wrpr    %g0, {wstate_program}, %wstate
     restore
+    rdpr    %canrestore, %g2
+    wrpr    %g2, 0, %cleanwin
+    mov     {secondary_context}, %g2
+    ldxa    [%g2] {dmmu}, %g3
+    mov     {primary_context}, %g2
+    stxa    %g3, [%g2] {dmmu}
+    SETX    trap_common, %g2, %g3
+    ba,pt   %xcc, .Lretry
+    flush   %g3
+.Lkernel_return:
+    restore
+.Lretry:
     rdpr    %cwp, %g2
     andn    %g1, {cwp_mask}, %g1
     or      %g1, %g2, %g1
     wrpr    %g1, 0, %tstate
+    retry
+
+    ! ---- into a program for the first time ---------------------------
+    ! sparc_enter_user(entry, stack pointer (biased), first, second,
+    ! tstate, thread pointer): every window but this one to the kernel's
+    ! stack, the buffer empty, the program's registers - every one zero
+    ! but %o0 and %o1 (the two arguments), %sp, and %g7 (the thread
+    ! pointer, the SPARC ABI's) - its window states and its context, and
+    ! `retry` into it at TL 1. Never returns.
+    .global sparc_enter_user
+sparc_enter_user:
+    wrpr    %g0, {kernel}, %pstate          ! IE off, the normal globals
+    flushw
+    SETX    SPARC_KERNEL_STACK, %g1, %g2
+    ldx     [%g2], %g2
+    sub     %g2, {buffer}, %g2
+    stx     %g0, [%g2]
+    wr      %g0, 0, %y
+    wrpr    %g0, {kernel} | {ag}, %pstate
+    mov     %o0, %g1                        ! the entry
+    mov     %o4, %g2                        ! TSTATE, CWP aside
+    wrpr    %g0, {kernel}, %pstate
+    mov     %o5, %g7
+    clr     %g1
+    clr     %g2
+    clr     %g3
+    clr     %g4
+    clr     %g5
+    clr     %g6
+    mov     %o1, %o6
+    mov     %o2, %o0
+    mov     %o3, %o1
+    clr     %o2
+    clr     %o3
+    clr     %o4
+    clr     %o5
+    clr     %o7
+    clr     %l0
+    clr     %l1
+    clr     %l2
+    clr     %l3
+    clr     %l4
+    clr     %l5
+    clr     %l6
+    clr     %l7
+    clr     %i0
+    clr     %i1
+    clr     %i2
+    clr     %i3
+    clr     %i4
+    clr     %i5
+    clr     %i6
+    clr     %i7
+    wrpr    %g0, {kernel} | {ag}, %pstate
+    wrpr    %g0, 0, %canrestore
+    wrpr    %g0, 0, %otherwin
+    rdpr    %ver, %g3
+    and     %g3, 0x1f, %g3
+    sub     %g3, 1, %g3
+    wrpr    %g3, 0, %cansave                ! NWINDOWS - 2
+    wrpr    %g0, 0, %cleanwin
+    wrpr    %g0, {wstate_program}, %wstate
+    wrpr    %g0, 1, %tl
+    wrpr    %g1, 0, %tpc
+    add     %g1, 4, %g1
+    wrpr    %g1, 0, %tnpc
+    rdpr    %cwp, %g3
+    or      %g2, %g3, %g2
+    wrpr    %g2, 0, %tstate
+    mov     {secondary_context}, %g2
+    ldxa    [%g2] {dmmu}, %g3
+    mov     {primary_context}, %g2
+    stxa    %g3, [%g2] {dmmu}
+    SETX    trap_common, %g2, %g3
+    flush   %g3
+    clr     %g1
+    clr     %g2
+    clr     %g3
     retry
 
 
@@ -514,4 +855,17 @@ boot_stack_top:
     tt = const super::traps::TT,
     tl = const super::traps::TL,
     y = const super::traps::Y,
+    o = const super::traps::O,
+    aius = const kernel64::sparc64::asi::AS_IF_USER_SECONDARY,
+    spill_program = const kernel64::sparc64::trap::SPILL_PROGRAM,
+    fill_program = const kernel64::sparc64::trap::FILL_PROGRAM,
+    tstate_priv = const kernel64::sparc64::tstate::PRIV,
+    buffer = const windows::SIZE,
+    slots = const windows::SLOTS,
+    slot = const windows::SLOT,
+    slot_sp = const windows::SP,
+    primary_context = const kernel64::sparc64::mmu_register::PRIMARY_CONTEXT,
+    secondary_context = const kernel64::sparc64::mmu_register::SECONDARY_CONTEXT,
+    wstate_kernel = const wstate::KERNEL,
+    wstate_program = const wstate::PROGRAM,
 );

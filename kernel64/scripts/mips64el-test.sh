@@ -2,12 +2,14 @@
 # mips64el-test.sh - boots the MIPS64 kernel (K173) on QEMU's Malta,
 # and checks what it says.
 #
-#   usage: [QEMU=qemu-system-mips64el] mips64el-test.sh ELF OUT
+#   usage: [QEMU=qemu-system-mips64el] mips64el-test.sh ELF OUT [DISK]
 #
 # ELF is the kernel `make kernel-mips64el` builds: QEMU's `-kernel`
 # loads an ELF file itself, at its segments' physical addresses, and its
 # boot code jumps to the entry (hw/mips/malta.c) - no firmware, no flat
-# image. OUT is where the logs go.
+# image. OUT is where the logs go. DISK, if given, is a TaajFS image
+# (k173-5: `make mips64el-test` makes one, a line in `welcome` and a
+# program in bin/) for the init boot, on a virtio-blk-pci disk.
 #
 # The core is a Loongson-3A1000: MIPS64 release 2 with 48 bits of
 # virtual address (QEMU's generic MIPS64 cores have 42, which would not
@@ -24,10 +26,16 @@
 #          on IP2) and the shell; a command is typed at the prompt and
 #          its answer must come back. Then QEMU is stopped - the system
 #          runs until told otherwise, and nothing here may tell it.
+#          With DISK (k173-5): the disk on Malta's PCI bus, behind the
+#          GT-64120, its registers in the memory window the kernel
+#          opens - blk drives it polled, fs mounts it, `source
+#          welcome` runs its line and `diskhello`, a program only the
+#          disk has, runs from it.
 set -eu
 
 ELF=$1
 OUT=$2
+DISK=${3:-}
 QEMU=${QEMU:-qemu-system-mips64el}
 mkdir -p "$OUT"
 
@@ -105,7 +113,12 @@ init_boot() {
     keys=$OUT/init.keys
     rm -f "$keys"
     mkfifo "$keys"
-    timeout -k 10 400 "$QEMU" -M malta -cpu Loongson-3A1000 -m 256M -display none -monitor none -serial stdio -no-reboot -kernel "$ELF" < "$keys" > "$log" 2>&1 &
+    set --
+    if [ -n "$DISK" ]; then
+        cp "$DISK" "$OUT/init.img"
+        set -- -drive file="$OUT/init.img",if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0
+    fi
+    timeout -k 10 400 "$QEMU" -M malta -cpu Loongson-3A1000 -m 256M -display none -monitor none -serial stdio -no-reboot "$@" -kernel "$ELF" < "$keys" > "$log" 2>&1 &
     qemu=$!
     exec 3> "$keys"
     waited=0
@@ -120,10 +133,24 @@ init_boot() {
         sleep 1
         waited=$((waited + 1))
     done
+    if [ -n "$DISK" ]; then
+        printf 'source welcome\r' >&3
+        waited=0
+        until grep -aq "^Hello from the disk" "$log" 2>/dev/null || [ $waited -ge 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+        printf 'diskhello\r' >&3
+        waited=0
+        until grep -aEq 'diskhello"? exited with code 42' "$log" 2>/dev/null || [ $waited -ge 60 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+    fi
     exec 3>&-
     kill $qemu 2>/dev/null || true
     wait $qemu 2>/dev/null || true
-    rm -f "$keys"
+    rm -f "$keys" "$OUT/init.img"
     tr -d '\r' < "$log" > "$log.text"
     for want in "[kernel] serial port at 0x180003f8, interrupt 4 (edge): handed to init, for a driver" \
         "[kernel] idle - the services take it from here" \
@@ -132,6 +159,15 @@ init_boot() {
         grep -qF "$want" "$log.text" || { echo "mips64el-test: init: missing: $want - see $log"; failed=1; return; }
     done
     grep -q "^mips says hello" "$log.text" || { echo "mips64el-test: init: the shell did not answer what was typed - see $log"; failed=1; return; }
+    if [ -n "$DISK" ]; then
+        for want in "[pci] the GT-64120's bus 0" \
+            "[fs] ready: TaajFS on the disk"; do
+            grep -qF "$want" "$log.text" || { echo "mips64el-test: init: missing: $want - see $log"; failed=1; return; }
+        done
+        grep -q "^\[blk\] virtio disk at 00:13.0, the modern interface" "$log.text" || { echo "mips64el-test: init: blk did not take the PCI disk - see $log"; failed=1; return; }
+        grep -q "^Hello from the disk" "$log.text" || { echo "mips64el-test: init: source welcome did not run the disk's line - see $log"; failed=1; return; }
+        grep -Eq 'diskhello"? exited with code 42' "$log.text" || { echo "mips64el-test: init: diskhello, the disk's program, did not run - see $log"; failed=1; return; }
+    fi
     for bad in "panicked" "KERNEL PANIC" " in the kernel at " "unexpected interrupt"; do
         if grep -qF "$bad" "$log.text"; then
             echo "mips64el-test: init: the kernel says \"$bad\" - see $log"

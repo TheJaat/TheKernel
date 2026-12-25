@@ -35,6 +35,18 @@ use crate::mm;
 /// The TLB's size, read from Config1 once (`init`).
 static TLB_ENTRIES: AtomicU64 = AtomicU64::new(0);
 
+/// The ASID the running process's entries carry (k173-5): its space's
+/// tag (spaces.rs), 0 for the kernel's own threads and a space without
+/// one. EntryHi holds it whenever nothing else is being looked up.
+static ASID: AtomicU64 = AtomicU64::new(0);
+
+/// EntryHi's ASID field.
+const ASID_MASK: u64 = 0xFF;
+
+fn asid() -> u64 {
+    ASID.load(Ordering::Relaxed)
+}
+
 /// Reads Config1's MMU size (bits 30-25, entries less one); PageMask 4
 /// KiB pages, no wired entries, every entry forgotten.
 pub fn init() {
@@ -81,10 +93,64 @@ fn forget_all() {
             )
         };
     }
-    // EntryHi's ASID back to 0, the only one used.
+    // EntryHi's ASID back to the running process's.
     // SAFETY: as above.
-    unsafe { asm!("dmtc0 $zero, $10", "ehb", options(nomem, nostack, preserves_flags)) };
+    unsafe { asm!("dmtc0 {}, $10", "ehb", in(reg) asid(), options(nomem, nostack, preserves_flags)) };
     super::restore_interrupts(were_enabled);
+}
+
+/// Every entry of this CPU's TLB under `asid` forgotten - not the
+/// global ones (the kernel's xkseg, whose pairs have G set: `tlbr`
+/// gives it in both EntryLo's bit 0). Each entry read (`tlbr`), and one
+/// of the ASID's written invalid at its own ckseg0 address, as
+/// `forget_all` does.
+fn forget_asid(asid: u64) {
+    let entries = TLB_ENTRIES.load(Ordering::Relaxed);
+    let were_enabled = super::disable_interrupts();
+    for index in 0..entries {
+        let unique = KERNEL_WINDOW + (index << 13);
+        // SAFETY: reads one TLB entry and maybe rewrites it as invalid;
+        // touches no memory, so no refill can come in between.
+        unsafe {
+            asm!(
+                ".set push",
+                ".set noat",
+                ".set noreorder",
+                "mtc0 {index}, $0",
+                "ehb",
+                "tlbr",
+                "ehb",
+                "dmfc0 {hi}, $10",
+                "dmfc0 {lo}, $2",
+                "andi {hi}, {hi}, 0xff",
+                "bne {hi}, {asid}, 2f",
+                "andi {lo}, {lo}, 1",
+                "bnez {lo}, 2f",
+                "nop",
+                "dmtc0 {unique}, $10",
+                "dmtc0 $zero, $2",
+                "dmtc0 $zero, $3",
+                "ehb",
+                "tlbwi",
+                "ehb",
+                "2:",
+                ".set pop",
+                index = in(reg) index,
+                asid = in(reg) asid,
+                unique = in(reg) unique,
+                hi = out(reg) _,
+                lo = out(reg) _,
+                options(nomem, nostack, preserves_flags),
+            )
+        };
+    }
+    // SAFETY: EntryHi's ASID back; PageMask stays 0 (every entry 4 KiB).
+    unsafe { asm!("dmtc0 {}, $10", "ehb", in(reg) asid_now(), options(nomem, nostack, preserves_flags)) };
+    super::restore_interrupts(were_enabled);
+}
+
+fn asid_now() -> u64 {
+    asid()
 }
 
 /// Where a device's registers are before the memory manager: ckseg1,
@@ -184,31 +250,50 @@ pub unsafe fn low_half_off() {}
 /// # Safety
 /// The tree must map what the kernel uses there.
 pub unsafe fn activate(root: u64) {
-    cpu_roots()[1].store(root | CACHED_PHYSICAL, Ordering::Relaxed);
-    forget_all();
+    // The same tree again (a switch to a kernel thread): its entries are
+    // global and right as they are - kept, now that a switch keeps the
+    // TLB (k173-5).
+    if cpu_roots()[1].swap(root | CACHED_PHYSICAL, Ordering::Relaxed) != root | CACHED_PHYSICAL {
+        forget_all();
+    }
 }
 
-/// No address-space tags (ASIDs) yet: every switch forgets everything,
-/// as on LoongArch's first step. (The cores here have 8 bits of them.)
+/// Address-space tags (k173-5): EntryHi's 8-bit ASID, which the cores
+/// here have (the Loongson-3A1000's read back 0xff) - spaces.rs's 255
+/// tags fit it. A switch keeps what the TLB holds of each process.
 pub fn tags_on() -> bool {
-    false
+    true
 }
 
-/// A process's tree, for xuseg; the kernel's half stays.
+/// A process's tree, for xuseg, under its ASID (its space's `tag`); the
+/// kernel's half stays (global). `forget`: what the TLB holds under the
+/// ASID is not this process's - forgotten first. A space without a tag
+/// runs under ASID 0, forgotten every time.
 ///
 /// # Safety
 /// The tree must be a process's.
-pub unsafe fn activate_space(root: u64, _tag: u16, _forget: bool, _user_root: u64) {
+pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64) {
+    let asid = u64::from(tag) & ASID_MASK;
+    let were_enabled = super::disable_interrupts();
     cpu_roots()[0].store(if root == 0 { 0 } else { root | CACHED_PHYSICAL }, Ordering::Relaxed);
-    forget_all();
+    if forget || asid == 0 {
+        forget_asid(asid);
+    }
+    ASID.store(asid, Ordering::Relaxed);
+    // SAFETY: the ASID the refill's entries and the program's accesses
+    // carry from now on; the kernel's own are unmapped or global.
+    unsafe { asm!("dmtc0 {}, $10", "ehb", in(reg) asid, options(nomem, nostack, preserves_flags)) };
+    super::restore_interrupts(were_enabled);
 }
 
 pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
     Ok(0)
 }
 
-pub fn forget_tag(_tag: u16) {
-    forget_all();
+/// A tag given back, or every page of a process's: its entries
+/// forgotten.
+pub fn forget_tag(tag: u16) {
+    forget_asid(u64::from(tag) & ASID_MASK);
 }
 
 /// Each of `pages` forgotten, page by page.
@@ -262,7 +347,11 @@ pub fn forget_everywhere(start: u64, end: u64) {
         forget_all();
         return;
     }
-    let mut page = start & !(PAGE_SIZE - 1);
+    // From the pair's even page: a range starting on an odd page and
+    // ending in the next pair's even one has its last page in a pair of
+    // its own (k173-5: with ASIDs that entry stayed, and fscheck read an
+    // old frame through it).
+    let mut page = start & !(2 * PAGE_SIZE - 1);
     while page < end {
         flush(page);
         page += 2 * PAGE_SIZE;
@@ -270,8 +359,8 @@ pub fn forget_everywhere(start: u64, end: u64) {
 }
 
 /// Makes this CPU forget the pair holding `virt`, if the TLB has it:
-/// `tlbp` finds its index (with ASID 0, the only one; global entries
-/// whatever the ASID), and `tlbwi` writes it invalid at a ckseg0
+/// `tlbp` finds its index (under the running process's ASID; global
+/// entries whatever the ASID), and `tlbwi` writes it invalid at a ckseg0
 /// address of its own. All in one block: a refill between `tlbp` and
 /// `tlbwi` would change EntryHi under it, so nothing in between touches
 /// memory.
@@ -283,7 +372,7 @@ pub fn flush(virt: u64) {
         asm!(
             ".set push",
             ".set noat",
-            "dmtc0 {pair}, $10",
+            "dmtc0 {probe}, $10",
             "ehb",
             "tlbp",
             "ehb",
@@ -299,10 +388,11 @@ pub fn flush(virt: u64) {
             "tlbwi",
             "ehb",
             "2:",
-            "dmtc0 $zero, $10",
+            "dmtc0 {asid}, $10",
             "ehb",
             ".set pop",
-            pair = in(reg) pair,
+            probe = in(reg) pair | asid(),
+            asid = in(reg) asid(),
             index = out(reg) _,
             unique = out(reg) _,
             window = in(reg) KERNEL_WINDOW,

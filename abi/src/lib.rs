@@ -4575,6 +4575,69 @@ pub mod device {
     /// configuration space (its driver's registers are its BARs). 14.
     pub const CONFIG_WRITE: u64 = 14;
 
+    /// A subchannel's (s390x, K172 k172-3: a device on the channel
+    /// subsystem, described to init as an MmioDeviceInfo of version
+    /// `MmioDeviceInfo::VERSION_CHANNEL`): one channel command, started.
+    /// `argument` is a memory object of the caller's - plain, its own -
+    /// and `out` is `channel_start(command, flags, count, offset)`: the
+    /// command's data is `count` bytes at `offset` in that object, which
+    /// the kernel finds the frames of and holds until the command ends.
+    /// The kernel builds the command word itself (format 1) and starts
+    /// it: the driver never names a physical address to the channel, and
+    /// the only flag it may set is SLI (`CHANNEL_SLI`). The handle needs
+    /// WRITE for a command that stores into memory (read, sense), READ
+    /// for the others. One command at a time: QueueFull while one is
+    /// running; NotFound for a subchannel that is gone. 15.
+    pub const CHANNEL_START: u64 = 15;
+    /// The last started command's ending status, once it has ended (its
+    /// interrupt fires the device's line): `channel_status(device,
+    /// subchannel, residual)` - the device status, the subchannel status
+    /// and the count left over. NotFound if none has ended since the last
+    /// ask (or none was started). 16.
+    pub const CHANNEL_STATUS: u64 = 16;
+    /// virtio-ccw's notification (DIAG 0x500, function 3): "queue
+    /// `argument` has new buffers", for this subchannel and no other. The
+    /// hypervisor's answer (a cookie). 17.
+    pub const CHANNEL_NOTIFY: u64 = 17;
+    /// The console's input (s390x, k172-3: the SCLP's VT220 console, on
+    /// the handle init is given for its terminal): up to `argument` bytes
+    /// typed, at most 256, copied to `out`, in the order typed. How many
+    /// (0: none waiting; its line fires when some come). 18.
+    pub const CONSOLE_READ: u64 = 18;
+    /// CHANNEL_START's one flag a driver may give: suppress the
+    /// incorrect-length indication.
+    pub const CHANNEL_SLI: u8 = 0x20;
+
+    /// CHANNEL_START's `out`: the command, its flags, how many bytes, and
+    /// where in the memory object.
+    pub const fn channel_start(command: u8, flags: u8, count: u16, offset: u32) -> u64 {
+        (command as u64) << 56 | (flags as u64) << 48 | (count as u64) << 32 | offset as u64
+    }
+
+    /// CHANNEL_START's `out` read back: (command, flags, count, offset).
+    pub const fn channel_start_of(word: u64) -> (u8, u8, u16, u32) {
+        ((word >> 56) as u8, (word >> 48) as u8, (word >> 32) as u16, word as u32)
+    }
+
+    /// CHANNEL_STATUS's answer.
+    pub const fn channel_status(device: u8, subchannel: u8, residual: u16) -> u64 {
+        (device as u64) << 24 | (subchannel as u64) << 16 | residual as u64
+    }
+
+    /// CHANNEL_STATUS's answer read back: (device status, subchannel
+    /// status, residual count).
+    pub const fn channel_status_of(answer: u64) -> (u8, u8, u16) {
+        ((answer >> 24) as u8, (answer >> 16) as u8, answer as u16)
+    }
+
+    /// Whether CHANNEL_STATUS's answer is a command done cleanly: channel
+    /// end and device end, no unit check or exception, nothing wrong in
+    /// the subchannel.
+    pub const fn channel_ok(answer: u64) -> bool {
+        let (device, subchannel, _) = channel_status_of(answer);
+        device & 0x0C == 0x0C && device & 0x03 == 0 && subchannel == 0
+    }
+
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
     pub const MSI: u64 = 2;
@@ -5085,6 +5148,13 @@ pub struct MmioDeviceInfo {
 
 impl MmioDeviceInfo {
     pub const SIZE: usize = 37;
+
+    /// `version` for a virtio device on s390x's channel subsystem
+    /// (virtio-ccw, K172 k172-3): no registers - `registers` is its
+    /// subchannel's id, `registers_size` its device number - and it is
+    /// driven through its device handle's CHANNEL_ calls (abi::device).
+    /// `interrupt`: its I/O interruptions, as a line.
+    pub const VERSION_CHANNEL: u32 = 0x3832;
 
     /// Where the registers begin in a mapping of the registers handle.
     pub const fn offset_in_page(&self) -> usize {

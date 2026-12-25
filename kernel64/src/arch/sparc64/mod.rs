@@ -8,12 +8,14 @@
 //! (mmu.rs); a console (the 16550 on the EBus, reached physically);
 //! traps into Rust (traps.rs); %tick and TICK_CMPR as the timer;
 //! context switches, threads - on one CPU; switching off through
-//! OpenBIOS (firmware.rs). Not yet (k173-5): programs (user mode, the
-//! trap from a program's windows, system calls), device interrupts
-//! (sun4u's interrupt vectors), PCI.
+//! OpenBIOS (firmware.rs); programs (k173-5: user mode, a program's
+//! register windows, system calls, a context per process, its FPU).
+//! Device interrupts: interrupt vectors from the PCI bridge (k173-5,
+//! controller.rs). Not yet: PCI's own devices.
 //!
-//! Registers with a meaning of the kernel's choosing: none. %g6 and %g7,
-//! which the SPARC ABI leaves to the system, are not used yet.
+//! Registers with a meaning of the kernel's choosing: in the alternate
+//! globals, %g6 and %g7 are the window spills' scratch (entry.rs). %g7
+//! in the normal globals is a program's thread pointer (the SPARC ABI's).
 
 pub mod context;
 pub mod energy;
@@ -261,17 +263,45 @@ pub fn hardware_random_name() -> &'static str {
 
 pub fn set_io_bitmap(_ports: &kernel64::ioports::PortBitmap) {}
 
-/// Programs: k173-5's. Until then the user checks are not run on SPARC64
-/// (boot_sparc64.rs), and nothing reaches this.
+/// Programs (k173-5): the kernel's half of the port contract's step 6.
 pub mod syscall {
-    pub const ENTRY_STACK_GAP: u64 = 16;
+    use core::sync::atomic::Ordering;
 
-    pub fn set_kernel_stack(_top: u64) {}
+    use kernel64::sparc64::{tstate, MINIMUM_FRAME, STACK_BIAS};
 
+    /// A frame's least below the stack's top: `_start` is entered as if
+    /// called, and its `save` writes its caller's window - none - to the
+    /// 128 bytes at %sp (biased); then six words for its callees'
+    /// arguments (k173-2's convention, MINIMUM_FRAME).
+    pub const ENTRY_STACK_GAP: u64 = MINIMUM_FRAME;
+
+    /// The running thread's kernel stack, where a program's trap makes
+    /// its frame (below the window buffer, entry.rs).
+    pub fn set_kernel_stack(top: u64) {
+        super::entry::SPARC_KERNEL_STACK.store(top, Ordering::Relaxed);
+    }
+
+    /// Drops to user mode at `entry`, with the stack pointer `stack` (as
+    /// the program has it: biased by 2047), the two arguments for
+    /// `_start` in %o0 and %o1, %g7 the thread's pointer; every other
+    /// register zero (entry.rs, `sparc_enter_user`). `step` is never
+    /// asked for here: STEP answers UnknownCall on SPARC64 (debug.rs).
+    ///
     /// # Safety
-    /// Never called yet (see the module).
-    pub unsafe fn enter_user(_entry: u64, _stack: u64, _first: u64, _second: u64, _step: bool) -> ! {
-        panic!("no programs on SPARC64 yet (k173-5)")
+    /// The current address space must map `entry` and the stack for
+    /// programs, and `set_kernel_stack` must have named this thread's
+    /// kernel stack - the one this code runs on, which it never needs
+    /// again.
+    pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64, step: bool) -> ! {
+        debug_assert!(!step, "SPARC64 cannot single-step a program");
+        assert!(super::entry::SPARC_KERNEL_STACK.load(Ordering::Relaxed) != 0, "a program started on a thread without a kernel stack of its own");
+        let state = tstate::for_program(super::context::fpu_on());
+        // SAFETY: the caller's promises.
+        unsafe { sparc_enter_user(entry, stack.wrapping_sub(STACK_BIAS), first, second, state, crate::threads::pointer()) }
+    }
+
+    extern "C" {
+        fn sparc_enter_user(entry: u64, stack: u64, first: u64, second: u64, tstate: u64, pointer: u64) -> !;
     }
 }
 
@@ -312,7 +342,7 @@ pub fn set_tick_hz(hz: u64) {
     TICK_HZ.store(hz, Ordering::Relaxed);
 }
 
-/// Starts the timer. No device interrupts yet (controller.rs).
+/// Starts the timer; every device line off (controller.rs).
 /// Interrupts stay masked. None if the rate is not known.
 ///
 /// # Safety
@@ -322,16 +352,47 @@ pub unsafe fn init_interrupts(_machine: &kernel64::devicetree::Machine) -> Optio
     if hz == 0 {
         return None;
     }
+    // Every line the bridge has off and out of service: what OpenBIOS
+    // left is not the kernel's. Each turned on when its driver waits.
+    for ino in (0..kernel64::sparc64::sabre::PCI_END).step_by(4).chain(kernel64::sparc64::sabre::OBIO_FIRST..kernel64::sparc64::sabre::OBIO_END) {
+        controller::set(ino, false);
+    }
+    for ino in (0..kernel64::sparc64::sabre::PCI_END).chain(kernel64::sparc64::sabre::OBIO_FIRST..kernel64::sparc64::sabre::OBIO_END) {
+        controller::clear(ino);
+    }
     // SAFETY: the caller's promises are `init`'s.
     unsafe { timer::init(hz) };
     Some(Interrupts { timer_hz: hz })
 }
 
 static UNEXPECTED: AtomicU64 = AtomicU64::new(0);
+static DEVICE_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 
-/// Device interrupts taken: none yet.
+/// Device interrupts taken (interrupt vectors from the bridge).
 pub fn device_interrupts() -> u64 {
-    0
+    DEVICE_INTERRUPTS.load(Ordering::Relaxed)
+}
+
+/// An interrupt vector (trap 0x60, k173-5): a device's line from the
+/// bridge. The line is turned off and taken out of service, then
+/// counted - its driver turns it on again when it waits (`rearm`).
+/// Then the scheduler may take the CPU, as for the other interrupts.
+fn vector() {
+    TAKEN.fetch_add(1, Ordering::Relaxed);
+    crate::interrupts::handler_entered_for(kernel64::irqtime::Source::Device);
+    if let Some(ino) = controller::take_vector() {
+        crate::tracing::point(abi::trace::kind::INTERRUPT, u64::from(ino) | 0x100);
+        controller::set(ino, false);
+        controller::clear(ino);
+        if crate::interrupts::source_fired(ino) {
+            DEVICE_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+        } else {
+            UNEXPECTED.fetch_add(1, Ordering::Relaxed);
+            kprintln!("[irq] unexpected interrupt vector for line {ino:#x}: turned off");
+        }
+    }
+    crate::interrupts::handler_left();
+    crate::interrupts::interrupt_done();
 }
 
 /// An interrupt at `level` (1-15): the tick compare's at 14; any other is
