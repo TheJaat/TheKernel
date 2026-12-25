@@ -3555,14 +3555,14 @@ pub mod display {
     /// (`gui::protocol::Event::Subpixel`); kept by settingsd as
     /// `desktop.text`. From the settings window, or the shell (`display
     /// text grey|rgb|bgr`).
-    pub const SUBPIXEL: u8 = 32;
+    pub const SUBPIXEL: u8 = 33; // 32 is SCALE (MaK-WSL's desktop-k232-1, stacked earlier)
 
     /// One byte follows, 0 to 4 (K127, m8-small-1): mouse keys' speed,
     /// slowest to fastest (`input::mousekeys::SPEEDS`; 2, the default, is
     /// X's acceleration) - how soon the pointer is at full speed and how
     /// fast that is. Kept by settingsd in `desktop.access`. From the
     /// settings window or the shell (`display mousekeys speed N`).
-    pub const MOUSE_KEYS_SPEED: u8 = 33;
+    pub const MOUSE_KEYS_SPEED: u8 = 34;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
