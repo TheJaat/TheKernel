@@ -7,31 +7,36 @@
 //! code that uses them).
 //!
 //! The layout is k175-4's (`memory::windows::W32`): the kernel's half
-//! is 0x8000_0000 up, its image inside the direct map, physical address
-//! p at 0x8000_0000 + p. QEMU's `virt` has its RAM from 1 GiB
-//! (0x4000_0000), so the direct map's low memory (physical 0..1.25 GiB)
-//! holds the RAM's first 256 MiB; the rest is left out with mm.rs's line
-//! until the direct map takes a RAM base of its own (or high memory,
-//! k175-8). The page tables are `paging::Format::ArmLpae`: LPAE's long
-//! descriptors, TTBR0 for programs and TTBR1 for the kernel, the 2/2
-//! split by TTBCR's T0SZ = T1SZ = 1.
+//! is 0x8000_0000 up, its image inside the direct map. QEMU's `virt` has
+//! its RAM from 1 GiB (0x4000_0000), so the direct map starts at the
+//! RAM's base (k175-armv7-2, `memory::windows::W32_ARM`): physical p at
+//! p + 0x4000_0000, and low memory is the RAM's first 1.25 GiB - all of
+//! `-m 1G`. RAM above that is left out with mm.rs's line until high
+//! memory (k175-8). The page tables are `paging::Format::ArmLpae`:
+//! LPAE's long descriptors, TTBR0 for programs and TTBR1 for the kernel,
+//! the 2/2 split by TTBCR's T0SZ = T1SZ = 1.
 
-use crate::memory::windows::W32;
+use crate::memory::windows::{W32, W32_ARM};
 
-/// Where the kernel's image is linked: the direct map (k175-4).
+/// Where the kernel's half starts: the direct map (k175-4).
 pub const KERNEL_WINDOW: u64 = W32.kernel_window;
 
 /// Where QEMU's `virt` has its RAM (and, at its very start, the device
 /// tree it makes for a `-kernel` that is an ELF file).
-pub const RAM_START: u64 = 0x4000_0000;
+pub const RAM_START: u64 = W32_ARM.ram_base;
+
+/// What a physical address in the RAM gains in the direct map - and so
+/// in the image, which is in it: 0x4000_0000 (linker-armv7.ld's
+/// IMAGE_OFFSET).
+pub const IMAGE_OFFSET: u64 = W32_ARM.physical_offset();
 
 /// Where the image is loaded, physically: 2 MiB into the RAM, clear of
 /// the device tree at its start (QEMU puts it there, below the image,
 /// when the image leaves room).
 pub const LOAD_ADDRESS: u64 = RAM_START + (2 << 20);
 
-/// The address the image is linked at: 0xC020_0000.
-pub const KERNEL_LINK: u64 = KERNEL_WINDOW + LOAD_ADDRESS;
+/// The address the image is linked at: 0x8020_0000.
+pub const KERNEL_LINK: u64 = IMAGE_OFFSET + LOAD_ADDRESS;
 
 /// Where QEMU leaves the device tree for an ELF `-kernel`: the start of
 /// the RAM. The entry looks at r2 first (a loader of Linux's kind puts
@@ -46,12 +51,14 @@ pub const TTBR1_OFFSET: u64 = 16;
 /// (arch/arm/entry.rs) with the MMU off: one directory of 2 MiB blocks
 /// over the RAM's first 256 MiB, entered twice in a root of four - at
 /// the RAM's own address (the identity, where the instructions that
-/// turn the MMU on run) and at the window (where the image is linked).
-/// TTBR0 alone translates then (TTBCR's T0SZ 0): the split comes with
-/// the kernel's own tables (`TTBCR_SPLIT`). Two 2 MiB slots at the top
-/// of the temporary window are for the devices needed before the memory
-/// manager (the console): `DEVICE_WINDOW`, mapped again at the same
-/// place in the kernel's own tables.
+/// turn the MMU on run) and at the direct map's start (where the image
+/// is linked). TTBR0 alone translates then (TTBCR's T0SZ 0): the split
+/// comes with the kernel's own tables (`TTBCR_SPLIT`). Two 2 MiB slots
+/// at the top of the temporary window are for the devices needed before
+/// the memory manager (the console): `DEVICE_WINDOW`, mapped again at
+/// the same place in the kernel's own tables. That window is in the
+/// last GiB, which has a directory of its own (since k175-armv7-2: the
+/// direct map's GiB is the third, no longer the fourth).
 pub mod early {
     use super::*;
 
@@ -60,12 +67,13 @@ pub mod early {
     pub const DIRECTORY_ENTRIES: usize = 512;
     /// How much RAM the boot tables map, at both places: 256 MiB - the
     /// device tree, the image, its stack, and the first frames for page
-    /// tables. All of it is low memory (W32's 1.25 GiB from physical 0).
+    /// tables. All of it is low memory (W32_ARM's 1.25 GiB from the RAM's
+    /// base); mm.rs maps the rest of low memory once it has frames.
     pub const REACH: u64 = 256 << 20;
     pub const RAM_BLOCKS: usize = (REACH / BLOCK) as usize;
     /// The root's entries the directory goes in: the RAM's own GiB (1)
-    /// and the window's (0xC000_0000 >> 30 = 3).
-    pub const ROOT_SLOTS: [usize; 2] = [(RAM_START >> 30) as usize, ((KERNEL_WINDOW + RAM_START) >> 30) as usize];
+    /// and the direct map's (0x8000_0000 >> 30 = 2).
+    pub const ROOT_SLOTS: [usize; 2] = [(RAM_START >> 30) as usize, ((IMAGE_OFFSET + RAM_START) >> 30) as usize];
     /// A table descriptor: valid and a table, nothing restricted.
     pub const TABLE: u64 = 0b11;
     /// A RAM block: valid (bit 0; bit 1 clear, a block), AttrIndx 0
@@ -83,6 +91,8 @@ pub mod early {
     /// The directory's entry for the window's first slot: the window's
     /// place in the window GiB's directory.
     pub const DEVICE_FIRST: usize = ((DEVICE_WINDOW >> 21) & 511) as usize;
+    /// The root's entry the device window's directory goes in: the last.
+    pub const DEVICE_ROOT_SLOT: usize = (DEVICE_WINDOW >> 30) as usize;
 
     /// The directory's entry `index`: the RAM's block `index`.
     pub const fn directory_entry(index: usize) -> u64 {
@@ -94,15 +104,19 @@ pub mod early {
         (physical & !(BLOCK - 1)) | DEVICE_BLOCK
     }
 
-    /// The tables the first instructions write, given the directory's
-    /// physical address: the root's four entries and the directory.
-    /// The device slots start empty.
-    pub fn tables(directory: u64) -> ([u64; 4], [u64; DIRECTORY_ENTRIES]) {
-        assert!(directory.is_multiple_of(4096) && directory < 1 << 40, "the directory must be a page LPAE can name");
+    /// The tables the first instructions write, given the physical
+    /// addresses of the RAM's directory and the device window's: the
+    /// root's four entries and the RAM's directory. The device window's
+    /// directory starts empty.
+    pub fn tables(directory: u64, devices: u64) -> ([u64; 4], [u64; DIRECTORY_ENTRIES]) {
+        for table in [directory, devices] {
+            assert!(table.is_multiple_of(4096) && table < 1 << 40, "a directory must be a page LPAE can name");
+        }
         let mut root = [0; 4];
         for slot in ROOT_SLOTS {
             root[slot] = directory | TABLE;
         }
+        root[DEVICE_ROOT_SLOT] = devices | TABLE;
         let mut entries = [0; DIRECTORY_ENTRIES];
         for (n, entry) in entries.iter_mut().enumerate().take(RAM_BLOCKS) {
             *entry = directory_entry(n);
@@ -112,14 +126,16 @@ pub mod early {
 
     // One directory serves both places: the window and the RAM are on
     // root entries' boundaries, in different entries.
-    const _: () = assert!(KERNEL_WINDOW.is_multiple_of(1 << 30) && RAM_START.is_multiple_of(1 << 30) && ROOT_SLOTS[0] != ROOT_SLOTS[1]);
+    const _: () = assert!(IMAGE_OFFSET.is_multiple_of(1 << 30) && RAM_START.is_multiple_of(1 << 30) && ROOT_SLOTS[0] != ROOT_SLOTS[1]);
+    const _: () = assert!(IMAGE_OFFSET + RAM_START == KERNEL_WINDOW, "the RAM's base at the direct map's start");
     // The image is inside the reach, and the reach inside low memory.
     const _: () = assert!(LOAD_ADDRESS >= RAM_START && LOAD_ADDRESS < RAM_START + REACH);
-    const _: () = assert!(RAM_START + REACH <= crate::memory::windows::LOW_MEMORY_32);
-    // The device slots are past the RAM's blocks, in the temporary
-    // window, below the guard.
-    const _: () = assert!(DEVICE_FIRST >= RAM_BLOCKS && DEVICE_FIRST + DEVICE_SLOTS <= DIRECTORY_ENTRIES);
-    const _: () = assert!(DEVICE_WINDOW >= W32.temporary && DEVICE_WINDOW + DEVICE_SLOTS as u64 * BLOCK <= W32.end);
+    const _: () = assert!(W32_ARM.low_memory.is_some() && RAM_START + REACH <= W32_ARM.low_memory.unwrap());
+    // The device slots are in a root entry of their own, in the
+    // temporary window, below the guard.
+    const _: () = assert!(DEVICE_ROOT_SLOT != ROOT_SLOTS[0] && DEVICE_ROOT_SLOT != ROOT_SLOTS[1] && DEVICE_ROOT_SLOT < 4);
+    const _: () = assert!(DEVICE_FIRST + DEVICE_SLOTS <= DIRECTORY_ENTRIES);
+    const _: () = assert!(DEVICE_WINDOW >= W32_ARM.temporary && DEVICE_WINDOW + DEVICE_SLOTS as u64 * BLOCK <= W32_ARM.end);
 }
 
 /// System registers' values (ARM DDI 0406C, B4.1).
@@ -338,10 +354,22 @@ mod tests {
 
     #[test]
     fn the_image_is_linked_in_the_direct_map_2_mib_into_the_ram() {
-        assert_eq!((KERNEL_WINDOW, LOAD_ADDRESS, KERNEL_LINK), (0x8000_0000, 0x4020_0000, 0xC020_0000));
-        assert_eq!(W32.direct_map + LOAD_ADDRESS, KERNEL_LINK);
+        assert_eq!((KERNEL_WINDOW, LOAD_ADDRESS, KERNEL_LINK, IMAGE_OFFSET), (0x8000_0000, 0x4020_0000, 0x8020_0000, 0x4000_0000));
+        assert_eq!(W32_ARM.direct_map + (LOAD_ADDRESS - RAM_START), KERNEL_LINK);
         // The image's first page is low memory: the direct map holds it.
-        assert_eq!(W32.low_part(LOAD_ADDRESS..LOAD_ADDRESS + 4096), Some(LOAD_ADDRESS..LOAD_ADDRESS + 4096));
+        assert_eq!(W32_ARM.low_part(LOAD_ADDRESS..LOAD_ADDRESS + 4096), Some(LOAD_ADDRESS..LOAD_ADDRESS + 4096));
+    }
+
+    #[test]
+    fn the_linker_script_says_what_this_file_says() {
+        let script = include_str!("../linker-armv7.ld");
+        let value = |name: &str| {
+            let line = script.lines().find(|l| l.starts_with(name) && l.contains('=')).unwrap_or_else(|| panic!("{name} not in linker-armv7.ld"));
+            let hex = line.split('=').nth(1).unwrap().trim().trim_end_matches(';').trim_start_matches("0x");
+            u64::from_str_radix(hex, 16).unwrap()
+        };
+        assert_eq!(value("IMAGE_OFFSET"), IMAGE_OFFSET);
+        assert_eq!(value("LOAD_ADDRESS"), LOAD_ADDRESS);
     }
 
     /// Memory standing in for physical RAM: the root and the directory
@@ -359,12 +387,12 @@ mod tests {
 
     fn boot_tables() -> (Fake, PageTables) {
         let first = RAM_START + 0x10_0000;
-        let mut fake = Fake { pages: vec![[0; 512]; 2], first };
-        let (root, directory) = early::tables(first + 4096);
+        let mut fake = Fake { pages: vec![[0; 512]; 3], first };
+        let (root, directory) = early::tables(first + 4096, first + 8192);
         fake.pages[0][..4].copy_from_slice(&root);
         fake.pages[1] = directory;
-        // SAFETY: the two pages are the whole tree, at physical `first`
-        // and `first + 4096`, read through the offset.
+        // SAFETY: the three pages are the whole tree, at physical `first`
+        // to `first + 8192`, read through the offset.
         let tables = unsafe { PageTables::adopt(PhysAddr::new(first), fake.offset(), Format::ArmLpae) };
         (fake, tables)
     }
@@ -373,7 +401,7 @@ mod tests {
     fn the_boot_tables_map_the_rams_start_at_itself_and_at_the_window() {
         let (_fake, tables) = boot_tables();
         for physical in [RAM_START, LOAD_ADDRESS, LOAD_ADDRESS + 0x1234, RAM_START + early::REACH - 1] {
-            for virt in [physical, KERNEL_WINDOW + physical] {
+            for virt in [physical, IMAGE_OFFSET + physical] {
                 let t = tables.translate(VirtAddr::new(virt)).unwrap_or_else(|| panic!("{virt:#x} unmapped"));
                 assert_eq!(t.physical, PhysAddr::new(physical), "{virt:#x}");
                 assert_eq!(t.page_size, early::BLOCK);
@@ -385,7 +413,7 @@ mod tests {
         assert_eq!(tables.translate(VirtAddr::new(KERNEL_LINK)).unwrap().physical, PhysAddr::new(LOAD_ADDRESS));
         // Nothing past the reach, nor in the other root entries, nor in
         // the device window before a device is put there.
-        for virt in [RAM_START + early::REACH, KERNEL_WINDOW + RAM_START + early::REACH, 0, 0x0900_0000, 0x8000_0000, early::DEVICE_WINDOW] {
+        for virt in [RAM_START + early::REACH, KERNEL_WINDOW + early::REACH, 0, 0x0900_0000, 0xC000_0000, 0xC020_0000, early::DEVICE_WINDOW] {
             assert_eq!(tables.translate(VirtAddr::new(virt)), None, "{virt:#x}");
         }
     }
@@ -428,7 +456,7 @@ mod tests {
         // SAFETY: every frame handed out is one of `fake`'s pages, read
         // through `offset`.
         let mut tables = unsafe { PageTables::new_in(&mut frames, offset, Format::ArmLpae) }.unwrap();
-        let virt = KERNEL_WINDOW + RAM_START;
+        let virt = KERNEL_WINDOW;
         tables.map(VirtAddr::new(virt), PhysAddr::new(RAM_START), PageSize::Size2M, Flags::WRITABLE | Flags::GLOBAL, &mut frames).unwrap();
         let device = early::DEVICE_WINDOW;
         let flags = Flags::WRITABLE | Flags::NO_CACHE | Flags::WRITE_THROUGH | Flags::GLOBAL | Flags::NO_EXECUTE;
@@ -438,14 +466,16 @@ mod tests {
         assert_eq!(block_entry(&fake, device) & !(0b11 << 8), early::device_entry(0x0900_1000));
         // The root's entries: a table, nothing restricted - as paging.rs's.
         assert_eq!(boot.pages[0][1], (boot.first + 4096) | 0b11);
-        assert_eq!(boot.pages[0][3], boot.pages[0][1]);
-        assert_eq!(fake.pages[0][3] & !0xFF_FFFF_F000, 0b11);
+        assert_eq!(boot.pages[0][2], boot.pages[0][1]);
+        assert_eq!(boot.pages[0][3], (boot.first + 8192) | 0b11, "the device window's directory");
+        assert_eq!(boot.pages[0][0], 0);
+        assert_eq!(fake.pages[0][2] & !0xFF_FFFF_F000, 0b11);
     }
 
     #[test]
     fn the_device_window_holds_a_device_where_the_boot_tables_put_it() {
         let (mut fake, tables) = boot_tables();
-        fake.pages[1][early::DEVICE_FIRST + 1] = early::device_entry(0x0900_0000);
+        fake.pages[2][early::DEVICE_FIRST + 1] = early::device_entry(0x0900_0000);
         let t = tables.translate(VirtAddr::new(early::DEVICE_WINDOW + early::BLOCK + 0x1018)).unwrap();
         assert_eq!(t.physical, PhysAddr::new(0x0900_1018));
         assert!(t.flags.contains(Flags::NO_CACHE | Flags::WRITE_THROUGH | Flags::NO_EXECUTE | Flags::WRITABLE));
@@ -454,10 +484,11 @@ mod tests {
 
     #[test]
     fn the_boot_tables_refuse_a_directory_they_cannot_point_at() {
-        assert!(std::panic::catch_unwind(|| early::tables(0x4000_0800)).is_err());
-        assert!(std::panic::catch_unwind(|| early::tables(1 << 40)).is_err());
-        let (root, directory) = early::tables(0x4010_0000);
-        assert_eq!(root, [0, 0x4010_0003, 0, 0x4010_0003]);
+        assert!(std::panic::catch_unwind(|| early::tables(0x4000_0800, 0x4010_1000)).is_err());
+        assert!(std::panic::catch_unwind(|| early::tables(1 << 40, 0x4010_1000)).is_err());
+        assert!(std::panic::catch_unwind(|| early::tables(0x4010_0000, 0x4010_1800)).is_err());
+        let (root, directory) = early::tables(0x4010_0000, 0x4010_1000);
+        assert_eq!(root, [0, 0x4010_0003, 0x4010_0003, 0x4010_1003]);
         assert_eq!(directory[0], 0x4000_0701);
         assert_eq!(directory[early::RAM_BLOCKS - 1], 0x4FE0_0701);
         assert!(directory[early::RAM_BLOCKS..].iter().all(|&e| e == 0));

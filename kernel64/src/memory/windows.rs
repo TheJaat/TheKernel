@@ -54,9 +54,14 @@ pub struct Windows {
     pub direct_map: u64,
     /// The address space the direct map has, from `direct_map`.
     pub direct_map_size: u64,
-    /// Physical memory the frame allocator may be given: below this, or
-    /// all of it (None). Some only where the direct map cannot hold all
-    /// the memory a machine can have (32 bits).
+    /// The physical address the direct map starts with: physical p at
+    /// `direct_map + (p - ram_base)`. 0 but on ARMv7-A (k175-armv7-2),
+    /// whose RAM on QEMU's `virt` starts at 1 GiB: from 0 the direct
+    /// map's low memory would hold only the RAM's first 256 MiB.
+    pub ram_base: u64,
+    /// Physical memory the frame allocator may be given: from `ram_base`
+    /// to below this, or all of it (None). Some only where the direct
+    /// map cannot hold all the memory a machine can have (32 bits).
     pub low_memory: Option<u64>,
     pub heap: u64,
     /// The most the heap grows to (mm.rs's HEAP_MAX).
@@ -79,6 +84,7 @@ pub const W64: Windows = Windows {
     direct_map: 0xFFFF_8000_0000_0000,
     // Up to the heap: 64 TiB.
     direct_map_size: 0xFFFF_C000_0000_0000 - 0xFFFF_8000_0000_0000,
+    ram_base: 0,
     low_memory: None,
     heap: 0xFFFF_C000_0000_0000,
     heap_size: 256 * MIB,
@@ -100,6 +106,7 @@ pub const W32: Windows = Windows {
     kernel_window: 0x8000_0000,
     direct_map: 0x8000_0000,
     direct_map_size: LOW_MEMORY_32,
+    ram_base: 0,
     low_memory: Some(LOW_MEMORY_32),
     heap: 0xD000_0000,
     heap_size: 256 * MIB,
@@ -112,10 +119,22 @@ pub const W32: Windows = Windows {
     end: 0xFFC0_0000,
 };
 
+/// Where ARMv7-A's RAM starts on QEMU's `virt` (k175-armv7-2): 1 GiB.
+pub const ARM_RAM_BASE: u64 = 0x4000_0000;
+
+/// ARMv7-A's (k175-armv7-2): W32 with the direct map starting at the
+/// RAM's base, so that low memory is the RAM's first 1.25 GiB - all of
+/// `-m 1G`. What lies above (`virt` takes up to 3 GiB below 4 GiB with
+/// `highmem=off`) is left out, as on i686, until high memory (k175-8)
+/// gives the frame allocator the rest.
+pub const W32_ARM: Windows = Windows { ram_base: ARM_RAM_BASE, low_memory: Some(ARM_RAM_BASE + LOW_MEMORY_32), ..W32 };
+
 #[cfg(target_pointer_width = "64")]
 pub const NATIVE: Windows = W64;
-#[cfg(target_pointer_width = "32")]
+#[cfg(all(target_pointer_width = "32", not(target_arch = "arm")))]
 pub const NATIVE: Windows = W32;
+#[cfg(all(target_pointer_width = "32", target_arch = "arm"))]
+pub const NATIVE: Windows = W32_ARM;
 
 impl Windows {
     /// The windows by name, low to high (the image's own window last
@@ -130,25 +149,33 @@ impl Windows {
         ]
     }
 
+    /// What is added to a physical address for its place in the direct
+    /// map (`memory::addr::set_physical_offset`, the tables' offset):
+    /// `direct_map - ram_base`.
+    pub const fn physical_offset(&self) -> u64 {
+        self.direct_map.wrapping_sub(self.ram_base)
+    }
+
     /// The part of physical `range` the frame allocator may have and the
     /// direct map holds: all of it where there is no low-memory limit
     /// (64 bits: the range given back as it is, empty or not), else the
-    /// part below `low_memory`, None if nothing is.
+    /// part from `ram_base` to below `low_memory`, None if nothing is.
     pub fn low_part(&self, range: Range<u64>) -> Option<Range<u64>> {
         match self.low_memory {
             None => Some(range),
             Some(limit) => {
-                let end = range.end.min(limit);
-                (range.start < end).then_some(range.start..end)
+                let (start, end) = (range.start.max(self.ram_base), range.end.min(limit));
+                (start < end).then_some(start..end)
             }
         }
     }
 
-    /// How many bytes of `ranges` are above low memory: what mm.rs
-    /// leaves out, and says so.
+    /// How many bytes of `ranges` are outside low memory - above it, or
+    /// below the RAM's base: what mm.rs leaves out, and says so. The
+    /// hook for high memory (k175-8): these are the frames it is to add.
     pub fn above_low_memory(&self, ranges: impl Iterator<Item = Range<u64>>) -> u64 {
         let Some(limit) = self.low_memory else { return 0 };
-        ranges.map(|r| r.end.saturating_sub(r.start.max(limit))).sum()
+        ranges.map(|r| r.end.saturating_sub(r.start.max(limit)) + r.end.min(self.ram_base).saturating_sub(r.start)).sum()
     }
 
     /// Whether the windows are sound on a CPU whose kernel half is
@@ -175,7 +202,7 @@ impl Windows {
         }
         let low_fits = match self.low_memory {
             None => true,
-            Some(low) => low <= self.direct_map_size && low % BIG == 0,
+            Some(low) => low >= self.ram_base && low - self.ram_base <= self.direct_map_size && low % BIG == 0 && self.ram_base % BIG == 0,
         };
         low_fits && self.kernel_window >= half && self.heap_size > 0 && self.stacks_size > 0 && self.mmio_size > 0
     }
@@ -192,7 +219,8 @@ impl Windows {
         self.kernel_window == self.direct_map
     }
 
-    /// Maps `range` (physical) into the direct map with `flags`,
+    /// Maps `range` (physical) into the direct map with `flags` (at
+    /// `physical_offset` from it),
     /// rounded out to 2 MiB steps, skipping what is mapped already
     /// (mm.rs's `map_direct`, moved here for the host's tests in
     /// k175-5b-1; unchanged but for `skip`).
@@ -220,7 +248,7 @@ impl Windows {
         let end = align_up(range.end, STEP);
         let mut physical = align_down(range.start, STEP);
         while physical < end {
-            let virt = VirtAddr::new(self.direct_map + physical);
+            let virt = VirtAddr::new(physical.wrapping_add(self.physical_offset()));
             if physical % big == 0 && physical + big <= end {
                 match tables.map(virt, PhysAddr::new(physical), PageSize::Size2M, flags, frames) {
                     Ok(()) => {
@@ -241,7 +269,7 @@ impl Windows {
             // Pages, to the next big page's boundary or the end.
             let stop = align_up(physical + 1, big).min(end);
             while physical < stop {
-                let virt = VirtAddr::new(self.direct_map + physical);
+                let virt = VirtAddr::new(physical.wrapping_add(self.physical_offset()));
                 if virt.as_u64() != align_down(skip, PAGE_SIZE) {
                     match tables.map(virt, PhysAddr::new(physical), PageSize::Size4K, flags, frames) {
                         Ok(()) | Err(MapError::AlreadyMapped | MapError::HugePageInTheWay) => {}
@@ -256,6 +284,7 @@ impl Windows {
 
 const _: () = assert!(W64.sound(0xFFFF_8000_0000_0000));
 const _: () = assert!(W32.sound(0x8000_0000));
+const _: () = assert!(W32_ARM.sound(0x8000_0000));
 
 #[cfg(test)]
 mod tests {
@@ -351,6 +380,50 @@ mod tests {
                 assert!(low.end.next_multiple_of(BIG) <= W32.direct_map_size);
             }
         }
+    }
+
+    #[test]
+    fn armv7s_direct_map_starts_at_its_rams_base() {
+        // k175-armv7-2: QEMU virt's RAM from 1 GiB, all of -m 1G in low
+        // memory, the image (physical 0x4020_0000) at 0x8020_0000.
+        let w = W32_ARM;
+        assert_eq!((w.ram_base, w.direct_map, w.physical_offset()), (0x4000_0000, 0x8000_0000, 0x4000_0000));
+        assert_eq!(w.low_memory, Some(0x4000_0000 + LOW_MEMORY_32));
+        assert_eq!(w.all(), W32.all(), "the same windows as i686's");
+        assert_eq!((W32.physical_offset(), W64.physical_offset()), (W32.direct_map, W64.direct_map), "the others unchanged");
+        assert_eq!(w.low_part(0x4000_0000..0x8000_0000), Some(0x4000_0000..0x8000_0000), "-m 1G whole");
+        assert_eq!(w.low_part(0x4000_0000..0x1_0000_0000), Some(0x4000_0000..0x9000_0000), "-m 3G cut at 1.25 GiB");
+        assert_eq!(w.low_part(0x0..0x4000_0000), None, "nothing below the RAM's base");
+        assert_eq!(w.low_part(0x3FFF_F000..0x4000_1000), Some(0x4000_0000..0x4000_1000));
+        assert_eq!(w.low_part(0x9000_0000..0xC000_0000), None);
+        assert_eq!(w.above_low_memory([0x4000_0000..0x8000_0000].into_iter()), 0);
+        assert_eq!(w.above_low_memory([0x4000_0000..0x1_0000_0000].into_iter()), 0x1_0000_0000 - 0x9000_0000);
+        assert_eq!(w.above_low_memory([0x3000_0000..0x4000_1000].into_iter()), 0x1000_0000, "below the base is left out too");
+        // The direct map's last byte is the last of low memory.
+        let low = w.low_memory.unwrap();
+        assert_eq!(low - 1 + w.physical_offset(), w.direct_map + w.direct_map_size - 1);
+        let bad = |x: Windows| !x.sound(0x8000_0000);
+        assert!(bad(Windows { low_memory: Some(ARM_RAM_BASE + LOW_MEMORY_32 + BIG), ..W32_ARM }), "low memory past the direct map");
+        assert!(bad(Windows { low_memory: Some(LOW_MEMORY_32 - BIG), ram_base: LOW_MEMORY_32, ..W32_ARM }), "low memory below the base");
+        assert!(bad(Windows { ram_base: ARM_RAM_BASE + 4096, low_memory: Some(ARM_RAM_BASE + LOW_MEMORY_32), ..W32_ARM }), "a base off 2 MiB");
+    }
+
+    #[test]
+    fn armv7s_direct_map_is_mapped_from_the_base() {
+        use crate::paging::Format;
+        let mut frames = Frames { pages: (0..32).map(|_| Page([0; 512])).collect(), next: 1 };
+        let base = frames.pages.as_ptr() as u64;
+        // SAFETY: every table in `frames`, at its base.
+        let mut tables = unsafe { PageTables::new_in(&mut frames, base, Format::ArmLpae) }.unwrap();
+        let flags = Flags::WRITABLE | Flags::GLOBAL | Flags::NO_EXECUTE;
+        W32_ARM.map_direct(&mut tables, &mut frames, 0x4000_0000..0x8000_0000, flags, 0);
+        W32_ARM.map_direct(&mut tables, &mut frames, 0x9000_0000..0x9020_0000, flags, 0);
+        let at = |virt: u64| tables.translate(VirtAddr::new(virt)).map(|t| t.physical.as_u64());
+        assert_eq!(at(0x8000_0000), Some(0x4000_0000));
+        assert_eq!(at(0x8020_1000), Some(0x4020_1000), "the image's page");
+        assert_eq!(at(0xBFFF_F000), Some(0x7FFF_F000), "the last of -m 1G");
+        assert_eq!(at(0xC000_0000), None, "past the memory");
+        assert_eq!(at(0xD000_0000), None, "above low memory not mapped (the heap's window)");
     }
 
     // ---- the direct map with the image inside it (k175-5b-1) ----------

@@ -31,9 +31,10 @@ QEMU="qemu-system-arm -M virt,highmem=off -cpu cortex-a15 -m 1G -nographic -no-r
 EXPECT='Hello from TheTaaJ!
 32-bit kernel on ARMv7-A
 [cpu] resumed after the breakpoint - exceptions round-trip
-[cpu] LPAE on (long descriptors), the kernel running at 0xc0200000
+[cpu] LPAE on (long descriptors), the kernel running at 0x80200000
 [memory] page tables of 3 levels (ArmLpae)
-[paging] the kernel'"'"'s own tables, read by paging.rs and by the CPU (ATS1CPR): 11 lookups, all the same
+[paging] the kernel'"'"'s own tables, read by paging.rs and by the CPU (ATS1CPR): 12 lookups, all the same
+[paging] the direct map starts at the RAM'"'"'s base: physical 0x40000000 at 0x80000000, the last frame (0x7ffff000) at 0xbffff000
 [paging] the low half is empty (TTBR0 an empty table)
 [paging] one address mapped to the page at
 [irq] GICv2:

@@ -2,7 +2,8 @@
 //! (`paging::Format::ArmLpae`) with the 2/2 split.
 //!
 //! The boot tables (entry.rs) have TTBR0 translate all 4 GiB: the RAM's
-//! first 256 MiB at its own address and at the window. mm.rs builds the
+//! first 256 MiB at its own address and in the direct map (which starts
+//! at the RAM's base, k175-armv7-2). mm.rs builds the
 //! kernel's own tree from what they reach; `install_kernel_tables` then
 //! splits the space (TTBCR's T0SZ = T1SZ = 1): TTBR1 the kernel's root
 //! plus 16 (its entries 2 and 3, the upper 2 GiB), TTBR0 an empty table
@@ -19,7 +20,7 @@ use core::arch::asm;
 use core::ops::Range;
 use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 
-use kernel64::armv7::{early, regs, KERNEL_WINDOW, RAM_START, TTBR1_OFFSET};
+use kernel64::armv7::{early, regs, IMAGE_OFFSET, KERNEL_WINDOW, RAM_START, TTBR1_OFFSET};
 use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE};
 use kernel64::memory::frame::FrameAllocator;
 use kernel64::paging::{Flags, PageSize, PageTables};
@@ -36,7 +37,7 @@ struct Empty([u64; 512]);
 static EMPTY: Empty = Empty([0; 512]);
 
 fn empty_root() -> u64 {
-    &raw const EMPTY as u64 - KERNEL_WINDOW
+    &raw const EMPTY as u64 - IMAGE_OFFSET
 }
 
 /// Maps the 2 MiB that hold `physical` in the early device window
@@ -45,7 +46,7 @@ fn empty_root() -> u64 {
 pub fn map_early_device(physical: u64) -> *mut u8 {
     assert!(!EARLY_OVER.load(Ordering::Relaxed), "map_early_device after the memory manager started");
     let step = physical & !(early::BLOCK - 1);
-    let table = (&raw mut super::entry::BOOT_DIRECTORY).cast::<u64>();
+    let table = (&raw mut super::entry::BOOT_DEVICES).cast::<u64>();
     for slot in 0..NEXT.load(Ordering::Relaxed).min(early::DEVICE_SLOTS) {
         // SAFETY: the boot directory, in .bss; the slot is inside it.
         let entry = unsafe { table.add(early::DEVICE_FIRST + slot).read_volatile() };
@@ -72,9 +73,10 @@ pub fn image_slide() -> u64 {
     0
 }
 
-/// A kernel address in the image to physical: the direct map's rule.
+/// A kernel address in the image to physical: the direct map's rule
+/// (from the RAM's base, k175-armv7-2).
 pub fn kernel_physical(virt: u64) -> u64 {
-    virt - KERNEL_WINDOW
+    virt - IMAGE_OFFSET
 }
 
 /// What the boot tables map (each at the RAM's address and the window).
@@ -96,7 +98,7 @@ pub fn five_levels() -> bool {
 pub fn map_early_devices(tables: &mut PageTables, frames: &mut FrameAllocator) {
     EARLY_OVER.store(true, Ordering::Relaxed);
     let flags = Flags::WRITABLE | Flags::NO_CACHE | Flags::WRITE_THROUGH | Flags::GLOBAL | Flags::NO_EXECUTE;
-    let table = (&raw const super::entry::BOOT_DIRECTORY).cast::<u64>();
+    let table = (&raw const super::entry::BOOT_DEVICES).cast::<u64>();
     for slot in 0..NEXT.load(Ordering::Relaxed).min(early::DEVICE_SLOTS) {
         // SAFETY: as in `map_early_device`; nothing writes there any more.
         let entry = unsafe { table.add(early::DEVICE_FIRST + slot).read_volatile() };
@@ -281,13 +283,16 @@ pub fn selftest() {
     let heap = &raw const *boxed as u64;
     let layout = mm::kernel_layout();
     let guard = layout.stack_guard;
-    let below_image = KERNEL_WINDOW + RAM_START + PAGE_SIZE; // the direct map's own page
+    let below_image = KERNEL_WINDOW + PAGE_SIZE; // the direct map's own page (RAM_START's second)
+    // The last page the frame allocator has: the direct map reaches it.
+    let top = mm::with_frames(|frames| frames.total_frames() as u64) * PAGE_SIZE;
+    let last_low = phys_to_virt(PhysAddr::new(top - PAGE_SIZE)).as_u64();
     let stack = mm::allocate_stack().expect("no stack for the MMU's test");
     let thread_stack = stack.top() - 8;
     let stack_guard = stack.top() - mm::STACK_SLOT;
     let device = early::DEVICE_WINDOW;
 
-    let addresses = [code, constant, variable, heap, guard, below_image, thread_stack, stack_guard, device, 0, KERNEL_WINDOW - PAGE_SIZE];
+    let addresses = [code, constant, variable, heap, guard, below_image, last_low, thread_stack, stack_guard, device, 0, KERNEL_WINDOW - PAGE_SIZE];
     mm::with_memory(|tables, _| {
         for address in addresses {
             let ours = tables.translate(VirtAddr::new(address)).map(|found| found.physical.as_u64());
@@ -299,6 +304,12 @@ pub fn selftest() {
     assert_eq!(cpu_translate(stack_guard, false), None, "a thread stack's guard page is mapped");
     assert_eq!(cpu_translate(constant, false), Some(kernel_physical(constant)), "the image is not where the direct map says");
     kprintln!("[paging] the kernel's own tables, read by paging.rs and by the CPU (ATS1CPR): {} lookups, all the same", addresses.len());
+    assert_eq!(cpu_translate(below_image, false), Some(RAM_START + PAGE_SIZE), "the direct map does not start at the RAM's base");
+    assert_eq!(cpu_translate(last_low, false), Some(top - PAGE_SIZE), "the direct map does not reach the last frame");
+    kprintln!(
+        "[paging] the direct map starts at the RAM's base: physical {RAM_START:#x} at {KERNEL_WINDOW:#x}, the last frame ({:#x}) at {last_low:#x}",
+        top - PAGE_SIZE
+    );
 
     assert_eq!(cpu_translate(code, true), None, "the kernel's code is writable");
     assert_eq!(cpu_translate(constant, true), None, "the kernel's constants are writable");

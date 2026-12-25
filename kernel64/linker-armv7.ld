@@ -1,28 +1,28 @@
-/* linker-armv7.ld - where the kernel lives on ARMv7-A (K175, k175-armv7-1).
+/* linker-armv7.ld - where the kernel lives on ARMv7-A (K175, k175-armv7-1;
+ * the RAM's base, k175-armv7-2).
  *
  * The 2 GiB / 2 GiB split (k175-4, memory::windows::W32), as i686's:
- * the kernel's half starts at 0x80000000, which is also the direct map
- * of physical 0 up, so the image is linked at the window plus where it
- * is loaded:
+ * the kernel's half starts at 0x80000000, the direct map. On ARMv7 the
+ * direct map starts at the RAM's base (W32_ARM): QEMU's `virt` has its
+ * RAM from 0x40000000, which is at 0x80000000, so
  *
- *     virtual 0x80000000 + x  ->  physical x
+ *     virtual x + 0x40000000  ->  physical x       (IMAGE_OFFSET)
  *
- * QEMU's `virt` has its RAM from 0x40000000; the image is loaded 2 MiB
- * into it, at 0x40200000, and linked at 0xC0200000. What is booted is
- * this ELF file itself (`qemu-system-arm -M virt -kernel`): each segment
- * goes to its physical address (p_paddr: `AT`) and the CPU starts at the
- * entry, in supervisor mode with the MMU off - so the entry is
- * `_start`'s physical address.
+ * The image is loaded 2 MiB into the RAM, at 0x40200000, and linked at
+ * 0x80200000. What is booted is this ELF file itself (`qemu-system-arm
+ * -M virt -kernel`): each segment goes to its physical address (p_paddr:
+ * `AT`) and the CPU starts at the entry, in supervisor mode with the MMU
+ * off - so the entry is `_start`'s physical address.
  *
- * The numbers are src/armv7.rs's (KERNEL_WINDOW, LOAD_ADDRESS); this
- * file cannot read them, and scripts/armv7-elf-check.py compares them.
+ * The numbers are src/armv7.rs's (IMAGE_OFFSET, LOAD_ADDRESS); this
+ * file cannot read them: a host test there reads them from here.
  */
 
 ENTRY(_start_physical)
 
-KERNEL_WINDOW = 0x80000000;
-LOAD_ADDRESS  = 0x40200000;
-_start_physical = _start - KERNEL_WINDOW;
+IMAGE_OFFSET = 0x40000000;
+LOAD_ADDRESS = 0x40200000;
+_start_physical = _start - IMAGE_OFFSET;
 
 PHDRS
 {
@@ -37,11 +37,11 @@ PHDRS
 
 SECTIONS
 {
-    . = KERNEL_WINDOW + LOAD_ADDRESS;
+    . = IMAGE_OFFSET + LOAD_ADDRESS;
     __kernel_start = .;
 
     __text_start = .;
-    .text : AT(ADDR(.text) - KERNEL_WINDOW)
+    .text : AT(ADDR(.text) - IMAGE_OFFSET)
     {
         KEEP(*(.text.entry))        /* _start, first */
         KEEP(*(.text.vectors))      /* the vector table: 32-byte aligned */
@@ -51,17 +51,17 @@ SECTIONS
     . = ALIGN(KERNEL_PAGE);
     __text_end = .;
     __rodata_start = .;
-    .rodata : AT(ADDR(.rodata) - KERNEL_WINDOW)
+    .rodata : AT(ADDR(.rodata) - IMAGE_OFFSET)
     {
         *(.rodata .rodata.*)
     } :rodata
     /* The unwinding tables the ARM EABI's compilers write: never read
      * (panic is abort), but referred to; kept with the constants. */
-    .ARM.exidx : AT(ADDR(.ARM.exidx) - KERNEL_WINDOW)
+    .ARM.exidx : AT(ADDR(.ARM.exidx) - IMAGE_OFFSET)
     {
         *(.ARM.exidx .ARM.exidx.*)
     } :rodata
-    .ARM.extab : AT(ADDR(.ARM.extab) - KERNEL_WINDOW)
+    .ARM.extab : AT(ADDR(.ARM.extab) - IMAGE_OFFSET)
     {
         *(.ARM.extab .ARM.extab.*)
     } :rodata
@@ -69,7 +69,7 @@ SECTIONS
     . = ALIGN(KERNEL_PAGE);
     __rodata_end = .;
     __data_start = .;
-    .data : AT(ADDR(.data) - KERNEL_WINDOW)
+    .data : AT(ADDR(.data) - IMAGE_OFFSET)
     {
         *(.data .data.*)
         *(.got .got.*)
@@ -80,7 +80,7 @@ SECTIONS
      * but the entry does not count on it. The boot tables first. */
     . = ALIGN(KERNEL_PAGE);
     __bss_start = .;
-    .bss (NOLOAD) : AT(ADDR(.bss) - KERNEL_WINDOW)
+    .bss (NOLOAD) : AT(ADDR(.bss) - IMAGE_OFFSET)
     {
         KEEP(*(.bss.boot_tables))
         /* The boot stack, with a page below it that the kernel's own
