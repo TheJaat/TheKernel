@@ -302,6 +302,10 @@ impl Device {
         if pages == 0 || pages > op::SCREENS_PAGES_MAX {
             return Err(Error::InvalidArgument);
         }
+        // The runs' list's room first (k221-rest-2): asked for after the
+        // budget was counted, a refusal left the pages counted for good.
+        let mut held = Vec::new();
+        held.try_reserve_exact(op::PIECES_MAX).map_err(|_| Error::OutOfMemory)?;
         let before = self.screen_pages.fetch_add(pages, Ordering::AcqRel);
         if before + pages > op::SCREENS_PAGES_MAX {
             self.screen_pages.fetch_sub(pages, Ordering::AcqRel);
@@ -320,8 +324,6 @@ impl Device {
         // before, a GPU behind them could not reach its screens).
         // Only the runs mapped are taken back when the memory goes: one
         // `map_own` refused (k221-rest-1) left nothing of its own there.
-        let mut held = Vec::new();
-        held.try_reserve_exact(runs.len()).map_err(|_| Error::OutOfMemory)?;
         for &(physical, run) in &runs {
             if crate::iommu::map_own(address, physical, run) {
                 held.push((physical, run));
