@@ -11,6 +11,10 @@
 #   3. "3" typed: stage 2 says it cannot open the missing kernel;
 #   4. "e", "2", " debug", Enter: the recovery entry boots with the
 #      command line "recovery debug".
+#   6-9. (k133-keys-test-1) "e 1" and a line typed into the first
+#      entry's empty one; "e 2", ten Backspaces (past the start) and
+#      "safe"; a key that is no choice, then "2" after 2 s - the countdown
+#      stopped; the same, then Enter - the first entry.
 # And a fifth: the CD with no menu.cfg boots at once, as it always did,
 # with no menu said. Keys go through QEMU's monitor to the PS/2
 # keyboard, which the BIOS's int 16h reads (stage2.asm's
@@ -58,6 +62,13 @@ boot() {
     while [ $waited -lt 1200 ]; do
         if [ -n "$2" ] && [ -z "$typed" ] && grep -aq "Choose 1-3" "$log" 2>/dev/null; then
             for key in $2; do
+                # "pause": 2 s with no key - longer than the menu's
+                # timeout (k133-keys-test-1), so a countdown not stopped
+                # would have booted the first entry meanwhile.
+                if [ "$key" = pause ]; then
+                    sleep 2
+                    continue
+                fi
                 echo "sendkey $key" | nc -U -N "$monitor" > /dev/null 2>&1 || true
                 sleep 0.3
             done
@@ -95,6 +106,23 @@ grep -q "^Edit which? 1-3$" "$OUT/boot-4.log.text" || fail "e typed: the loader 
 grep -q "^  booting Recovery$" "$OUT/boot-4.log.text" || fail "e 2 typed: the recovery entry did not boot after its edit"
 grep -q "^  command line   recovery debug$" "$OUT/boot-4.log.text" || fail "e 2 typed: the kernel did not get the edited command line, recovery debug"
 
+# More of the menu's keys (k133-keys-test-1), through int 16h:
+# the first entry's empty line edited; Backspace taken past the line's
+# start (nothing to take: the keys after it still go in); a key that is
+# no choice stops the countdown - "2" two seconds later, longer than the
+# timeout, still chooses; Enter then boots the first entry.
+boot 6 "e 1 r e c o v e r y ret" "^  memory map"
+grep -q "^  booting TheTaaJ$" "$OUT/boot-6.log.text" || fail "e 1 typed: the first entry did not boot after its edit"
+grep -q "^  command line   recovery$" "$OUT/boot-6.log.text" || fail "e 1 typed: the kernel did not get the line typed, recovery"
+boot 7 "e 2 backspace backspace backspace backspace backspace backspace backspace backspace backspace backspace s a f e ret" "^  memory map"
+grep -q "^  booting Recovery$" "$OUT/boot-7.log.text" || fail "e 2 and Backspace: the recovery entry did not boot after its edit"
+grep -q "^  command line   safe$" "$OUT/boot-7.log.text" \
+    || fail "e 2, ten Backspaces, safe: the kernel's line is \"$(sed -n 's/^  command line   //p' "$OUT/boot-7.log.text" | head -1)\", not safe"
+boot 8 "spc pause 2" "^  memory map"
+grep -q "^  booting Recovery$" "$OUT/boot-8.log.text" || fail "a key that is no choice did not stop the countdown: $(grep '^  booting ' "$OUT/boot-8.log.text" | head -1)"
+boot 9 "spc pause ret" "^  memory map"
+grep -q "^  booting TheTaaJ$" "$OUT/boot-9.log.text" || fail "Enter did not boot the first entry"
+
 # No menu.cfg: as before - no menu, no wait, the kernel with no line.
 rm "$OUT/iso/kernel/menu.cfg"
 "$MKISO" -b stage1.bin -e efiboot.img -o "$OUT/menu.iso" "$OUT/iso"
@@ -103,4 +131,4 @@ grep -q "^  memory map" "$OUT/boot-5.log.text" || fail "with no menu.cfg the ker
 grep -qE "^Choose 1-|^  booting " "$OUT/boot-5.log.text" && fail "with no menu.cfg a menu was said"
 grep -q "command line" "$OUT/boot-5.log.text" && fail "with no menu.cfg the kernel got a command line"
 
-echo "the BIOS boot menu: listed, the first entry after its timeout, a number chose another with its command line, a missing kernel said so, a command line edited before booting; no menu.cfg, no menu"
+echo "the BIOS boot menu: listed, the first entry after its timeout, a number chose another with its command line, a missing kernel said so, a command line edited before booting (an empty one typed into, Backspace past its start); a key that is no choice stopped the countdown, Enter chose the first entry; no menu.cfg, no menu"

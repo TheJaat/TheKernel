@@ -12,7 +12,12 @@
 #   2. "2" typed at the menu: the kernel says its command line, recovery;
 #   3. "3" typed: the loader says it cannot read the missing kernel;
 #   4. "e", "2", " debug", Enter (K133's editing): the recovery entry
-#      boots with the command line "recovery debug".
+#      boots with the command line "recovery debug";
+#   5-11. the line editor's keys (k133-keys-test-1): Ctrl+W, Escape,
+#      Ctrl+A/E, Left with Ctrl+K and Ctrl+U, Home, End and Delete, each
+#      on "recovery", and the line the kernel got checked;
+#   12. a key that is no choice stops the countdown: "2" two seconds
+#      later still chooses; 13. Enter boots the first entry.
 # Each boot stops once the kernel has said its command line (or not),
 # long before the system is up: the menu is what is tested. QEMU is
 # run here, not by qemu-boot.sh, which types only once the kernel's
@@ -60,6 +65,13 @@ boot() {
     while [ $waited -lt 1200 ]; do
         if [ -n "$2" ] && [ -z "$typed" ] && grep -aq "Choose 1-3" "$log" 2>/dev/null; then
             for key in $2; do
+                # "pause": 2 s with no key - longer than the menu's
+                # timeout (k133-keys-test-1), so a countdown not stopped
+                # would have booted the first entry meanwhile.
+                if [ "$key" = pause ]; then
+                    sleep 2
+                    continue
+                fi
                 echo "sendkey $key" | nc -U -N "$monitor" > /dev/null 2>&1 || true
                 sleep 0.3
             done
@@ -92,4 +104,38 @@ grep -q "^Edit which? 1-3$" "$OUT/boot-4.log.text" || fail "e typed: the loader 
 grep -q "^  booting Recovery$" "$OUT/boot-4.log.text" || fail "e 2 typed: the recovery entry did not boot after its edit"
 grep -q "^  command line   recovery debug$" "$OUT/boot-4.log.text" || fail "e 2 typed: the kernel did not get the edited command line, recovery debug"
 
-echo "the UEFI boot menu: listed, the first entry after its timeout, a number chose another with its command line, a missing kernel said so, a command line edited before booting"
+# The line editor's keys (k133-keys-test-1; the editor is menu-edit-1's
+# and menu-edit-2's, lineedit.h): each boot edits the recovery entry's
+# "recovery" with keys as QEMU's PS/2 keyboard sends them, so OVMF's
+# delivery of each - Ctrl+letter as 0x01-0x1A, Escape, the arrows, Home
+# and End - is proven end to end, and checks the line the kernel got.
+# edited N KEYS LINE WHAT: boot N, "e 2", KEYS, Enter; the kernel's line.
+edited() {
+    boot "$1" "e 2 $2 ret" "memory map"
+    grep -q "^  booting Recovery$" "$OUT/boot-$1.log.text" || fail "$4: the recovery entry did not boot after its edit"
+    grep -q "^  command line   $3$" "$OUT/boot-$1.log.text" \
+        || fail "$4: the kernel's command line is \"$(sed -n 's/^  command line   //p' "$OUT/boot-$1.log.text" | head -1)\", not \"$3\""
+}
+grep -q "^  Enter boots, Esc undoes all, Ctrl+A/E home/end, Ctrl+U/K/W del start/end/word$" "$OUT/boot-4.log.text" \
+    || fail "e 2 typed: the editor's help line was not said"
+edited 5 "ctrl-w q u i e t" "quiet" "Ctrl+W (the word before the cursor), then typed"
+edited 6 "spc d e b u g esc spc x" "recovery x" "Escape (the line given back as it was), then typed"
+edited 7 "ctrl-a s a f e spc ctrl-e spc o n e" "safe recovery one" "Ctrl+A (home), typed, Ctrl+E (end), typed"
+edited 8 "left left left left ctrl-k" "reco" "four Left, then Ctrl+K (to the end)"
+edited 9 "left left ctrl-u" "ry" "two Left, then Ctrl+U (to the start)"
+edited 10 "home x end z left delete" "xrecovery" "Home, typed, End, typed, Left, Delete (the z after the cursor, not the y before it)"
+# Ctrl+U at the end empties the line: the kernel is given none at all.
+boot 11 "e 2 ctrl-u ret" "memory map"
+grep -q "^  booting Recovery$" "$OUT/boot-11.log.text" || fail "Ctrl+U: the recovery entry did not boot"
+# (The editor's own prompt says "command line:"; the kernel says "command line   ...".)
+grep -q "^  command line   " "$OUT/boot-11.log.text" && fail "Ctrl+U emptied the line, but the kernel got one: $(grep '^  command line   ' "$OUT/boot-11.log.text" | head -1)"
+
+# A key that is no choice stops the countdown: 2 s later, longer than the
+# timeout, "2" still chooses (the first entry would have booted after 1 s).
+boot 12 "spc pause 2" "memory map"
+grep -q "^  booting Recovery$" "$OUT/boot-12.log.text" || fail "a key that is no choice did not stop the countdown: $(grep '^  booting ' "$OUT/boot-12.log.text" | head -1)"
+# Enter boots the first entry at once.
+boot 13 "spc pause ret" "memory map"
+grep -q "^  booting TheTaaJ$" "$OUT/boot-13.log.text" || fail "Enter did not boot the first entry"
+
+echo "the UEFI boot menu: listed, the first entry after its timeout, a number chose another with its command line, a missing kernel said so, a command line edited before booting; the editor's keys - Ctrl+W, Escape, Ctrl+A/E, Left with Ctrl+K and Ctrl+U, Home, End and Delete - each gave the kernel the line expected; a key that is no choice stopped the countdown, and Enter chose the first entry"
