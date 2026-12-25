@@ -5318,6 +5318,24 @@ pub mod nic {
     pub const RING_IN: usize = 64;
     pub const RING_OUT: usize = RING_IN + RING_HEADER + RING_CAPACITY;
     pub const RING_MEMORY: usize = RING_OUT + RING_HEADER + RING_CAPACITY;
+    /// Further rings of frames to send (K203 step 5), one for each of a
+    /// client's threads that sends, so that they never share one: a
+    /// LISTEN_RING memory of RING_MEMORY + k * RING_SEND_SIZE bytes
+    /// asks for k more (RING_SENDS_MAX at most), the k-th at
+    /// `ring_send_at(k)` - written by the client, as RING_OUT. The
+    /// frames of the k-th go out on the card's queue pair k (modulo its
+    /// pairs, K228 step 4); those of RING_OUT on the pair the driver
+    /// picks. The driver puts how many it took in the u32 at
+    /// RING_SENDS_AT before it sets RING_TAKEN; a driver that takes
+    /// none (an older one) leaves it 0, and the client sends through
+    /// RING_OUT alone.
+    pub const RING_SENDS_AT: usize = 4;
+    pub const RING_SENDS_MAX: usize = 4;
+    pub const RING_SEND_SIZE: usize = RING_HEADER + RING_CAPACITY;
+    /// Where the `k`-th further ring of frames to send is (from 0).
+    pub const fn ring_send_at(k: usize) -> usize {
+        RING_MEMORY + k * RING_SEND_SIZE
+    }
     /// A frame received's tag: the card checked its checksums and found
     /// them right (as CHECKED).
     pub const RING_CHECKED: u32 = 1;
