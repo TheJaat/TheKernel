@@ -63,7 +63,7 @@ EXPECT='Hello from TheTaaJ!
 [selftest] interrupts masked for 35 ms: no tick arrived
 [selftest] threads: sleep(5) took
 [selftest] fpu: new threads start with the reset FP state; two threads on one CPU kept their 32 vector registers
-[selftest] user: hello exited 42, spin, heapcheck and ctls exited 0, peek, cli and memro were killed; 14 processes, nothing leaked
+[selftest] user: hello exited 42, spin, heapcheck, ctls and regscheck exited 0, peek, cli and memro were killed; 16 processes, nothing leaked
 [selftest] aslr: one program loaded 8 times:
 [selftest] jit: a program'"'"'s page writable and runnable refused (Sv32); jitrun with the jit handle ran code written at run time, from read-write and from read-only, and it stayed code; without it every READ_EXECUTE refused; fence.i here and on the other harts (the SBI'"'"'s); nothing leaked
 [selftest] ipc: echo service and client - rights, transfer, backpressure, crash isolation; 0 channels left

@@ -25,6 +25,9 @@
 #           disk, an address from QEMU's DHCP, the power service's ACPI;
 #           `ls`, `cat welcome` and `primes 50` (a program from the disk)
 #           typed and answered, then `poweroff`, which must end QEMU
+#   jit     (ports-32-jit-1) the disk boot on a CPU with NX (qemu32,+nx):
+#           the kernel's jit check with W^X refused by the tables;
+#           jitcheck, jitdeny and `ipcbench ways` typed at the shell
 #   panic   (k175-7) two CPUs, `panic`: the kernel panics on purpose
 #           after the checks of several CPUs (the other CPU sent its
 #           stopping NMI) - the panic's line and a backtrace through ebp's 4-byte
@@ -58,7 +61,7 @@ EXPECT='Hello from TheTaaJ!
 [selftest] smp: threads ran on all 2 CPUs at once; 40000 hand-offs between two threads, none lost; nothing leaked
 [selftest] CPU 1 taken offline and back (K256)
 [selftest] wake-ups: a thread woken by a busy CPU ran on an idle one
-[selftest] user: hello exited 42, spin, heapcheck, gs and ctls exited 0, peek, cli and memro were killed; 16 processes, nothing leaked
+[selftest] user: hello exited 42, spin, heapcheck, gs, ctls and regscheck exited 0, peek, cli and memro were killed; 18 processes, nothing leaked
 [selftest] aslr: one program loaded 8 times:
 [selftest] jit: no NX on this CPU: no page can be kept from running, W^X not held by the tables (X86Pae); jitrun with the jit handle ran code written at run time, from read-write and from read-only, and it stayed code; without it every READ_EXECUTE refused; no instruction-cache step (the PC'"'"'s fetches follow writes); nothing leaked
 [selftest] ipc: echo service and client - rights, transfer, backpressure, crash isolation; 0 channels left
@@ -235,6 +238,68 @@ disk_boot() {
     echo "i686-test: disk passed (ls, cat, primes from the disk; DHCP; poweroff)"
 }
 
+# jit_boot (ports-32-jit-1): the disk boot's machine on a CPU with NX
+# (`-cpu qemu32,+nx`; qemu32 itself has none): the kernel's own jit
+# check now finds a program's page writable and runnable refused by the
+# tables; then, typed at the shell, jitcheck (code made at run time with
+# the jit handle - jit-test.sh's checks), jitdeny (refused without it)
+# and `ipcbench ways` (K251's register messages through the argument
+# block, the same answers as through memory), and `poweroff`.
+jit_boot() {
+    log=$OUT/jit.log
+    rm -f "$log" "$log.text"
+    keys=$OUT/jit.keys
+    copy=$OUT/jit-boot.img
+    cp "$DISK" "$copy"
+    rm -f "$keys"
+    mkfifo "$keys"
+    trap '' PIPE
+    qemu-system-i386 -cpu qemu32,+nx -m 1G -smp 2 -display none -serial stdio -no-reboot -kernel "$KERNEL" \
+        -drive file="$copy",if=none,format=raw,id=d0 -device virtio-blk-pci,drive=d0 < "$keys" > "$log" 2>&1 &
+    qemu=$!
+    exec 3> "$keys"
+    waited=0
+    until grep -aq "taaj:/> \|KERNEL PANIC" "$log" 2>/dev/null || [ $waited -ge 300 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    sleep 2
+    type_and_wait 'jitcheck' '^jitcheck: [0-9]* checks\|"jitcheck" exited' 90
+    type_and_wait 'jitdeny' '^jitdeny: [0-9]* checks\|"jitdeny" exited' 90
+    type_and_wait 'ipcbench ways' '"ipcbench" exited' 180
+    printf 'poweroff\r' >&3 2>/dev/null || true
+    waited=0
+    while kill -0 $qemu 2>/dev/null && [ $waited -lt 60 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    kill $qemu 2>/dev/null || true
+    exec 3>&-
+    trap - PIPE
+    wait $qemu 2>/dev/null || true
+    rm -f "$keys" "$copy"
+    tr -d '\r' < "$log" > "$log.text"
+    for want in "NX on (EFER.NXE)" \
+        "[selftest] jit: a program's page writable and runnable refused (X86Pae)" \
+        "jitcheck: code written at run time ran: 42 and 7" \
+        "jitcheck: code stays code: writable, read-only and none refused, a write faults" \
+        "jitcheck: write-and-run, shared memory and files refused" \
+        "jitdeny: without the jit handle every PROT_EXEC is refused, and nothing runs" \
+        "ipcbench: register messages gave the same answers as messages in memory, 0 to 32 bytes" \
+        '"ipcbench" exited with code 0'; do
+        grep -qF "$want" "$log.text" || { echo "i686-test: jit: missing: $want - see $log"; failed=1; return; }
+    done
+    grep -qE '^jitcheck: [0-9]+ checks, all passed$' "$log.text" || { echo "i686-test: jit: jitcheck did not pass - see $log"; failed=1; return; }
+    grep -qE '^jitdeny: [0-9]+ checks, all passed$' "$log.text" || { echo "i686-test: jit: jitdeny did not pass - see $log"; failed=1; return; }
+    if grep -aE '^jit(check|deny): .*WRONG|ipcbench: the two ways differ' "$log.text"; then
+        echo "i686-test: jit: a check was wrong - see $log"
+        failed=1
+        return
+    fi
+    check_bad "$log.text" jit || { failed=1; return; }
+    echo "i686-test: jit passed (W^X refused with NX; jitcheck, jitdeny; ipcbench's register messages)"
+}
+
 panic_boot() {
     log=$OUT/panic.log
     rm -f "$log" "$log.text"
@@ -353,6 +418,7 @@ init_boot
 panic_boot
 if [ -n "$DISK" ]; then
     disk_boot
+    jit_boot
 fi
 memory_boot 3G hmem
 memory_boot 8G hmem=7

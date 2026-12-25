@@ -19,9 +19,11 @@ const MAX_SLEEP: u64 = 10 * 60 * interrupts::HZ;
 pub const CALLS_LIMIT: u64 = 128;
 
 /// Plain dispatch, for a CPU whose code does not return the argument
-/// registers (none on this branch: i686, ARMv7, s390x and the others
-/// being ported call it until they do, and get UnknownCall for K251's
-/// register messages meanwhile).
+/// registers (none built here: x86_64, AArch64, RISC-V and LoongArch
+/// write them back, and the 32-bit CPUs their argument block -
+/// `dispatch_block`; s390x and the others being ported will call it
+/// until they do, and get UnknownCall for K251's register messages
+/// meanwhile).
 #[allow(dead_code)]
 pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
     let mut args = args;
@@ -35,6 +37,30 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
 /// does not yet return them never loses an answer.
 pub fn dispatch_returning_args(number: u64, args: &mut [u64; 6]) -> u64 {
     dispatch_inner(number, args, true)
+}
+
+/// A 32-bit CPU's system call (i686, ARMv7, RV32: k175-1's convention):
+/// `args` read from the argument block at `block` in the program's
+/// memory, the answer returned for its register pair - and, after a
+/// call `returns_args` names (K251's register messages), `args[1..6]`
+/// written back into the block's words 1 to 5 (abi::regs::block_out),
+/// the 32-bit CPUs' "registers" (ports-32-jit-1). The block is checked
+/// writable first: one the kernel cannot write back to is BadAddress
+/// with nothing sent or taken, so no answer is ever lost to it. (A
+/// thread that unmaps the block during the call loses its own answer.)
+#[cfg(target_pointer_width = "32")]
+pub fn dispatch_block(number: u64, block: u64, args: &mut [u64; 6]) -> u64 {
+    let out = abi::regs::BLOCK_OUT.start as u64 * 8;
+    if returns_args(number) {
+        if let Err(error) = crate::process::check_writable_waiting(block.wrapping_add(out), 40) {
+            return abi::encode(Err(error));
+        }
+    }
+    let answer = dispatch_returning_args(number, args);
+    if returns_args(number) {
+        let _ = crate::process::copy_to_user(block.wrapping_add(out), &abi::regs::block_out(args));
+    }
+    answer
 }
 
 /// Whether call `number` answers in `args[1..6]` too (K251): the CPU's

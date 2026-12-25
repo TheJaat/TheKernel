@@ -3119,7 +3119,15 @@ pub const REPLY_RECEIVE_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
 ///   AArch64    x1       x2    x3    x4    x5
 ///   RISC-V 64  a1       a2    a3    a4    a5
 ///   LoongArch  a1       a2    a3    a4    a5
+///   i686, ARMv7, RV32: the argument block's words 1 to 5 (abi::Arguments)
 /// ```
+///
+/// A 32-bit CPU takes its six arguments as a block of u64s in memory
+/// (abi::Arguments): there the "registers" are the block's words, and
+/// the kernel writes words 1 to 5 back into it on the way out
+/// (`BLOCK_OUT`, `block_out`; ports-32-jit-1) - the whole message, 8
+/// bytes a word, as on the 64-bit CPUs. The block must be writable: a
+/// block the kernel cannot write is BadAddress, before anything is sent.
 ///
 /// Byte i of a message is byte i % 8 (the lowest first) of word i / 8:
 /// the same bytes a little-endian CPU has in memory, so a message sent in
@@ -3138,6 +3146,23 @@ pub mod regs {
     /// In the length's register on the way out: it did not; its error is
     /// the call's, and nothing was waited for.
     pub const NOT_SENT: u64 = 0;
+
+    /// Where a 32-bit CPU's answer goes (ports-32-jit-1): the argument
+    /// block's words 1 to 5 (the length's, then w0 to w3), bytes 8 to 48
+    /// of the block.
+    pub const BLOCK_OUT: core::ops::Range<usize> = 1..6;
+
+    /// The bytes the kernel writes at the argument block's byte
+    /// `BLOCK_OUT.start * 8` on a 32-bit CPU: `args`' words 1 to 5,
+    /// little-endian (the block's byte order: every 32-bit CPU here is
+    /// little-endian).
+    pub fn block_out(args: &[u64; super::ARGUMENTS]) -> [u8; 40] {
+        let mut bytes = [0u8; 40];
+        for (chunk, word) in bytes.chunks_exact_mut(8).zip(&args[BLOCK_OUT]) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
 
     /// `bytes` (at most MAX of them; any more are not taken) as the
     /// registers carry them; the bytes past the message are 0.
@@ -3195,6 +3220,26 @@ pub mod regs {
             let mut long = [0u8; 64];
             assert_eq!(unpack(&[u64::MAX; WORDS], 100, &mut long), 32);
             assert_eq!(pack(&[0xff; 40]), [u64::MAX; WORDS]);
+        }
+
+        #[test]
+        fn a_32_bit_block_gets_words_1_to_5_back_where_they_came_from() {
+            let args: [u64; crate::ARGUMENTS] = core::array::from_fn(|i| 0x1111_1111_1111_1111 * (i as u64 + 1));
+            let out = block_out(&args);
+            // The block as a program has it: six words; the kernel's
+            // bytes over words 1 to 5 leave word 0 (the handle) alone.
+            let mut block = [0u8; crate::ARGUMENTS * 8];
+            block[BLOCK_OUT.start * 8..BLOCK_OUT.end * 8].copy_from_slice(&out);
+            for n in 0..crate::ARGUMENTS {
+                let word = u64::from_le_bytes(block[n * 8..n * 8 + 8].try_into().unwrap());
+                assert_eq!(word, if n == 0 { 0 } else { args[n] }, "word {n}");
+            }
+            // A message comes back as it went in, through the block.
+            let message: [u8; 32] = core::array::from_fn(|i| (i * 11 + 5) as u8);
+            let words = pack(&message);
+            let out = block_out(&[9, SENT, words[0], words[1], words[2], words[3]]);
+            assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), SENT);
+            assert_eq!(&out[8..], &message[..]);
         }
     }
 }

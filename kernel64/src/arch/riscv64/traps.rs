@@ -741,8 +741,9 @@ fn from_program(frame: &mut Frame) {
 
 /// RV32's system call (K175, k175-1's convention): `ecall`, the number
 /// in a7, the six u64 arguments in a block at a0 (abi::Arguments), the
-/// answer in a1:a0. Every other register comes back as it was. As
-/// ARMv7's (arch/arm/vectors.rs).
+/// answer in a1:a0 - and a register message's (K251) in the block's
+/// words 1 to 5. Every other register comes back as it was. As ARMv7's
+/// (arch/arm/vectors.rs).
 #[cfg(target_arch = "riscv32")]
 fn system_call(frame: &mut Frame) {
     use kernel64::riscv32::user;
@@ -750,7 +751,8 @@ fn system_call(frame: &mut Frame) {
     // wait for a page.
     super::enable_interrupts();
     let number = frame.x[17] as u64;
-    let args = match crate::process::copy_from_user(frame.x[10] as u64, (abi::ARGUMENTS * 8) as u64) {
+    let block = frame.x[10] as u64;
+    let mut args = match crate::process::copy_from_user(block, (abi::ARGUMENTS * 8) as u64) {
         Ok(bytes) => user::arguments(&bytes),
         Err(error) => {
             set_answer(frame, abi::encode(Err(error)));
@@ -763,7 +765,8 @@ fn system_call(frame: &mut Frame) {
         crate::signals::on_return(frame);
         return;
     }
-    let answer = crate::syscall::dispatch(number, args);
+    // A register message's answer (K251) goes back into the block.
+    let answer = crate::syscall::dispatch_block(number, block, &mut args);
     set_answer(frame, answer);
     // THREAD_POINTER: the program's own `tp`, restored from this frame
     // (as RV64's, below).
