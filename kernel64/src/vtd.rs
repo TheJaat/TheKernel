@@ -495,11 +495,13 @@ impl Fault {
 pub struct Window {
     /// Free runs: (start, end), sorted, not touching.
     free: Vec<(u64, u64)>,
+    /// Where it starts and ends, for `give_own`.
+    bounds: (u64, u64),
 }
 
 impl Window {
     pub fn new(start: u64, end: u64) -> Window {
-        Window { free: alloc::vec![(start, end)] }
+        Window { free: alloc::vec![(start, end)], bounds: (start, end) }
     }
 
     /// `pages` pages at an address whose end is at most `limit`; None
@@ -549,6 +551,20 @@ impl Window {
             }
         }
         self.free = kept;
+    }
+
+    /// Gives back memory mapped one to one as it goes (k221-rest-1: a
+    /// device's DMA memory, freed): the part of [start, end) inside the
+    /// window - what `remove` took out of it, provided none of it was
+    /// given out then (`iommu::map_own` refuses a range any page of
+    /// which is mapped, and a page given out is mapped). The rest was
+    /// never the window's: given back, it would hand out addresses past
+    /// its ends, or below 16 MiB.
+    pub fn give_own(&mut self, start: u64, end: u64) {
+        let (start, end) = (start.max(self.bounds.0), end.min(self.bounds.1));
+        if start < end {
+            self.give(start, (end - start) / 4096);
+        }
     }
 
     pub fn free_bytes(&self) -> u64 {
@@ -966,6 +982,31 @@ mod tests {
         assert_eq!(window.take(0x20, u64::MAX), Some(0x1B_0000), "32 pages: only past the hole");
         window.remove(0, u64::MAX);
         assert_eq!(window.free_bytes(), 0);
+    }
+
+    #[test]
+    fn memory_mapped_one_to_one_goes_back_only_where_it_was_taken_out() {
+        // k221-rest-1: a device's DMA memory, freed, gives the window
+        // back exactly what mapping it took: whatever part of it lay
+        // inside the window - in the middle, across either end, or
+        // outside it altogether.
+        let (start, end) = (0x100_0000, 0x1_0000_0000);
+        let all = end - start;
+        for (from, to) in [(0x200_0000, 0x280_0000), (0xFFF0_0000, 0x1_0010_0000), (0x80_0000, 0x110_0000), (0x2_0000_0000, 0x2_0080_0000), (0, 0x2_0000_0000)] {
+            let mut window = Window::new(start, end);
+            window.remove(from, to);
+            window.give_own(from, to);
+            assert_eq!(window.free_bytes(), all, "{from:#x}..{to:#x}: all of the window, and no more");
+            assert_eq!(window.take(1, u64::MAX), Some(start), "{from:#x}..{to:#x}: still its first page first");
+            assert_eq!(window.free, [(start + 0x1000, end)], "{from:#x}..{to:#x}: one run, its ends where they were");
+        }
+        // Beside memory still taken out: merged with neither's part.
+        let mut window = Window::new(start, end);
+        window.remove(0x200_0000, 0x210_0000);
+        window.remove(0x210_0000, 0x220_0000);
+        window.give_own(0x200_0000, 0x210_0000);
+        assert_eq!(window.free_bytes(), all - 0x10_0000);
+        assert_eq!(window.free, [(start, 0x210_0000), (0x220_0000, end)]);
     }
 
     #[test]

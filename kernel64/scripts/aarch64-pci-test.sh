@@ -36,7 +36,9 @@
 # `iommu-4`) checks its own DMA memory and a page mapped for it, then
 # writes there after the mapping closed - the SMMU refuses that write
 # and the kernel says so, from the event queue (at CPU 0's next tick).
-# With GICv2's v2m frame the kernel also says that a device's messages
+# And a virtio GPU on the NVMe machine (k221-rest-1), its DMA translated
+# too: its screens must be in its domain, or every read of them is
+# refused. With GICv2's v2m frame the kernel also says that a device's messages
 # are not isolated (any of the frame's interrupts); with an ITS it does
 # not.
 #
@@ -116,10 +118,16 @@ fi
 
 SMMU_MACHINE=
 EDU=
+GPU=
 if [ "${SMMU:-0}" = 1 ]; then
     SMMU_MACHINE=,iommu=smmuv3
     # edu's DMA reaches 32 bits of address (its default is 28).
     EDU="-device edu,dma_mask=0xffffffff"
+    # A virtio GPU on the NVMe machine (k221-rest-1): its DMA through
+    # the SMMU (iommu_platform=on, ACCESS_PLATFORM accepted), its screens
+    # (DMA_PIECES) mapped for it - before k221-rest-1, on the PC only, so
+    # the SMMU refused the GPU's every read of its screen.
+    GPU="-device virtio-gpu-pci,disable-legacy=on,iommu_platform=on"
     HOW="$HOW, behind an SMMUv3 (each device's DMA translated)"
 fi
 
@@ -138,7 +146,7 @@ boot() { # boot NAME QEMU_ARGS [CPUS]
 }
 boot ahci "-device pcie-root-port,id=rp0,chassis=1 -device ahci,id=sata,bus=rp0 -drive file=$DISK.ahci,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.0 $EDU" &
 AHCI=$!
-boot nvme "-device pcie-root-port,id=rp0,chassis=1 -device x3130-upstream,id=up,bus=rp0 -device xio3130-downstream,id=down,bus=up,chassis=2 -drive file=$DISK.nvme,format=raw,if=none,id=d0 -device nvme,serial=taaj,drive=d0,bus=down" 4 &
+boot nvme "-device pcie-root-port,id=rp0,chassis=1 -device x3130-upstream,id=up,bus=rp0 -device xio3130-downstream,id=down,bus=up,chassis=2 -drive file=$DISK.nvme,format=raw,if=none,id=d0 -device nvme,serial=taaj,drive=d0,bus=down $GPU" 4 &
 NVME=$!
 boot usb "-device qemu-xhci,id=xhci -drive file=$DISK.usb,format=raw,if=none,id=d0 -device usb-storage,bus=xhci.0,drive=d0" &
 USB=$!
@@ -219,6 +227,10 @@ for machine in ahci nvme usb legacy; do
             tr -d '\r' < "$LOG.$machine" | grep -aq '^\[iommu\] MSIs through GICv2m' && fail "$machine: the v2m line on a machine with an ITS"
         else
             logged $machine '^\[iommu\] MSIs through GICv2m: a device can raise any of the frame.s interrupts' "the kernel did not say v2m's messages are not isolated"
+        fi
+        if [ $machine = nvme ]; then
+            logged $machine '\[gpu\] virtio GPU at [0-9a-f:.]+: ' "the virtio GPU (iommu_platform=on) did not start behind the SMMU"
+            tr -d '\r' < "$LOG.$machine" | grep -aq '\[gpu\] the device will show nothing more' && fail "$machine: the GPU stopped: it found an error in a command"
         fi
         refusals=$(tr -d '\r' < "$LOG.$machine" | grep -ac '\[iommu\] refused')
         if [ $machine = ahci ]; then

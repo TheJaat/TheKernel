@@ -61,7 +61,14 @@ cp "$DISK" "$DISK.iommu" || fail "cannot copy the disk"
 
 run="$(step check 'disk check')"
 run="$run $(step files 'cat welcome' 'wc long' 'cp long copy' 'wc copy')"
-run="$run $(keys 'echo == end ==') ret ~"
+# The sound card behind the IOMMU (k221-rest-1, on the NVMe machine):
+# a beep played through its DMA - its ring, its list of buffers, its
+# command rings to the codec.
+if [ "${DISK_ON:-nvme}" = nvme ]; then
+    run="$run $(step sound 'beep 1000 300')"
+fi
+# The network card's DHCP answer (below), waited for before the end.
+run="$run see~~:[net],this,machine,is $(keys 'echo == end ==') ret ~"
 
 IOMMU=${IOMMU:-intel}
 CONTROLLER=${DISK_ON:-nvme}
@@ -126,6 +133,31 @@ case $CONTROLLER in
         ;;
     *) fail "DISK_ON is nvme, ahci, blk, sdhci or usb, not $CONTROLLER" ;;
 esac
+# Every other DMA-capable driver behind the IOMMU too (k221-rest-1, K221's
+# audit): the network card on each machine, and on the NVMe one the
+# screen and the sound card.
+#   - QEMU's own card on a q35 (no -nic given) is an e1000e: `e1000`
+#     drives it through its DMA memory, on VT-d (nvme, sdhci, usb) and
+#     AMD-Vi (ahci).
+#   - blk on AMD-Vi: a modern virtio-net card whose DMA goes through the
+#     IOMMU (iommu_platform=on: it takes no features without
+#     ACCESS_PLATFORM, which `virtio::modern::start` now accepts) - QEMU's
+#     own card left out, so that it is the one the network service uses.
+#   - nvme on VT-d: no VGA (-vga none: the loader finds no screen, so
+#     init starts `gpu`), a virtio GPU with iommu_platform=on, its
+#     screens in DMA_PIECES memory; and an Intel HD Audio card whose
+#     sound QEMU writes to $LOG.wav.
+NET=e1000
+case $CONTROLLER in
+    blk)
+        NET=nic
+        ARGS="$ARGS -nic none -netdev user,id=n0 -device virtio-net-pci,netdev=n0,disable-legacy=on,iommu_platform=on"
+        ;;
+    nvme)
+        rm -f "$LOG.wav"
+        ARGS="$ARGS -vga none -device virtio-gpu-pci,disable-legacy=on,iommu_platform=on -audiodev wav,id=snd0,path=$LOG.wav -device intel-hda -device hda-output,audiodev=snd0"
+        ;;
+esac
 ARGS="$ARGS -device edu,dma_mask=0xffffffff"
 KEYS="$run" QEMU_ARGS="$ARGS" SMP=2 SLOTS=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 90
 
@@ -170,6 +202,31 @@ logged '\[edu\] a page of its own mapped for the device at 0x[0-9a-f]+$' "edu's 
 logged '\[edu\] the device read the program.s page and wrote into it$' "the device did not reach the program's page"
 logged '\[edu\] after the mapping closed, the device.s write did not land$' "the device wrote a page no longer mapped for it"
 logged '\[edu\] all passed$' "edu's checks did not all pass"
+# What a mapping costs against a copy (k221-rest-1): said, not judged.
+logged '\[edu\] measured \(mean of 64\): DMA_MAP and its close [0-9]+ ns for 4 KiB, [0-9]+ ns for 64 KiB; a copy [0-9]+ ns for 1514 bytes, [0-9]+ ns for 64 KiB$' "edu did not measure a mapping against a copy"
+# The network card behind the IOMMU (k221-rest-1): an address from
+# QEMU's DHCP server - frames out of and into the card's DMA memory.
+if [ "$NET" = nic ]; then
+    logged '\[nic\] virtio network card at [0-9a-f:.]+, the modern interface: ' "the virtio network card (iommu_platform=on) did not start behind the IOMMU"
+else
+    logged '\[e1000\] .* at .*: address ..:..:..:..:..:.., link up' "the e1000e did not start behind the IOMMU"
+fi
+logged '\[net\] this machine is 10\.0\.2\.15/24 on card ' "no DHCP answer through the $NET card behind the IOMMU"
+if [ "$CONTROLLER" = nvme ]; then
+    logged '\[gpu\] virtio GPU at [0-9a-f:.]+: ' "the virtio GPU (iommu_platform=on) did not start behind the IOMMU"
+    grep -aq '\[gpu\] the device will show nothing more' "$TEXT" && fail "the GPU stopped: it found an error in a command"
+    logged '^\[audio\] Intel HD Audio 1\.0: codec 0 ' "the sound card did not find its codec behind the IOMMU"
+    # The beep reached QEMU's WAV file: samples that are not all silence.
+    python3 -I - "$LOG.wav" <<'PY' || fail "the beep did not come out of the sound card behind the IOMMU (its WAV: $LOG.wav)"
+import sys, wave
+try:
+    with wave.open(sys.argv[1]) as w:
+        frames = w.readframes(w.getnframes())
+except Exception:
+    sys.exit(1)
+sys.exit(0 if any(frames) else 1)
+PY
+fi
 grep -aE '\[edu\] FAILED' "$TEXT" && fail "edu failed"
 # Exactly one refusal: edu's write after its mapping closed, at the
 # address the page had - nobody else's DMA was refused.
@@ -188,4 +245,6 @@ else
     logged "\\[iommu\\] refused: $edu writing $refused - " "the IOMMU did not say it refused edu's write to $refused"
     [ "$(grep -ac '\[iommu\] refused' "$TEXT")" = 1 ] || fail "DMA other than edu's last write was refused"
 fi
-echo "the IOMMU ($IOMMU) confined each device: the disk on $CONTROLLER worked through it, its driver giving the controller the clients' memory, edu reached its own memory and a page mapped for it, and its write after the mapping closed was refused"
+also=" and the $NET card"
+[ "$CONTROLLER" = nvme ] && also=", the $NET card, the virtio GPU and the sound card"
+echo "the IOMMU ($IOMMU) confined each device: the disk on $CONTROLLER$also worked through it, the disk's driver giving the controller the clients' memory, edu reached its own memory and a page mapped for it, and its write after the mapping closed was refused"

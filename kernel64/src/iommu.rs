@@ -450,13 +450,54 @@ pub fn allow_message(address: Address, at: u64) -> bool {
 }
 
 /// Function `address`'s own DMA memory (`Device::dma`): mapped one to
-/// one, for good. True if nothing translates it.
+/// one, until it goes (`unmap_own`). True if nothing translates it.
+///
+/// False, and nothing mapped, if any of its pages is mapped for the
+/// device already (k221-rest-1): a program's memory given out there
+/// (`map`, whose window is in physical memory's addresses) would be
+/// written over, the device then reaching these frames where its driver
+/// lent others - and `unmap_own` would give back addresses still in use.
+/// Nothing does this today (init asks a device's DMA memory before its
+/// driver maps anything), so this is a check, not a path.
 pub fn map_own(address: Address, physical: u64, pages: u64) -> bool {
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return true };
+    let Some(unit) = state.domain(address).map(|domain| domain.unit) else { return true };
+    let coherent = state.units[unit].coherent();
     let Some(domain) = state.domain(address) else { return true };
+    if domain.tables.any_mapped(&Frames { coherent }, physical, pages) {
+        return false;
+    }
     domain.window.remove(physical, physical + pages * PAGE);
-    state.map_one_to_one(address, physical, pages)
+    if state.map_one_to_one(address, physical, pages) {
+        return true;
+    }
+    // Some of it mapped before the unit's table memory ran out: taken
+    // back whole (none of it was mapped before, checked above), so that
+    // a refusal leaves nothing behind for the memory's grant to miss.
+    take_back_own(state, address, physical, pages);
+    false
+}
+
+/// Takes back what `map_own` gave, as the memory goes (k221-rest-1:
+/// `Device::dma`'s and the screens' grants - only for memory `map_own`
+/// said true for): the device reaches those frames no more once this
+/// returns (flushed as `unmap` is), and the part of them inside the
+/// window is the window's again.
+pub fn unmap_own(address: Address, physical: u64, pages: u64) {
+    let mut held = STATE.lock();
+    let Some(state) = held.as_mut() else { return };
+    take_back_own(state, address, physical, pages);
+}
+
+fn take_back_own(state: &mut State, address: Address, physical: u64, pages: u64) {
+    let Some(domain) = state.domain(address) else { return };
+    let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
+    tables.unmap(&mut Frames { coherent: state.units[unit].coherent() }, physical, pages);
+    state.units[unit].flush(address, id);
+    if let Some(domain) = state.domain(address) {
+        domain.window.give_own(physical, physical + pages * PAGE);
+    }
 }
 
 /// Memory of a program's for function `address` (K80): its `frames`,

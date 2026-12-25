@@ -183,6 +183,13 @@ impl Tables {
         }
     }
 
+    /// Whether any of `pages` pages from `at` is mapped (k221-rest-1:
+    /// memory mapped one to one is never put over a page already given
+    /// out - `iommu::map_own`).
+    pub fn any_mapped(&self, memory: &impl Memory, at: u64, pages: u64) -> bool {
+        (0..pages).any(|n| self.translate(memory, at + n * PAGE).is_some())
+    }
+
     /// Where `address` goes, and whether the device may write there:
     /// None if nothing is mapped. (What the unit itself does, for the
     /// tests, and for a fault's report.)
@@ -274,6 +281,21 @@ mod tests {
             assert_eq!(tables.translate(&memory, 0x100_0000), Some((0x7654_3000, true)), "{format:?}");
             // Unmapping where nothing ever was is nothing.
             tables.unmap(&mut memory, 0x7F00_0000_0000, 2);
+        }
+    }
+
+    #[test]
+    fn a_range_with_any_page_mapped_is_known() {
+        for format in ALL {
+            let mut memory = Pages::new(16);
+            let tables = Tables { format, top: 0x10_0000, levels: 4 };
+            assert!(!tables.any_mapped(&memory, 0x100_0000, 512), "{format:?}: nothing yet");
+            assert!(tables.map(&mut memory, 0x100_3000, 0x7654_3000, 1, false));
+            assert!(tables.any_mapped(&memory, 0x100_0000, 4), "{format:?}: its last page");
+            assert!(tables.any_mapped(&memory, 0x100_3000, 1), "{format:?}: its only page");
+            assert!(!tables.any_mapped(&memory, 0x100_0000, 3), "{format:?}: just before");
+            assert!(!tables.any_mapped(&memory, 0x100_4000, 0x100), "{format:?}: just after");
+            assert!(!tables.any_mapped(&memory, 0x100_3000, 0), "{format:?}: no pages");
         }
     }
 
