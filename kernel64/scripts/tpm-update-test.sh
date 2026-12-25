@@ -128,8 +128,9 @@ stopped() {
     grep -aq "$PASSPHRASE" "$1.text" && fail "the passphrase is in the log ($1)"
     return 0
 }
-pcr9() { # the PCR 9 the loader said it measured
-    grep -a '^  measured the kernel into the TPM: PCR 9 is ' "$1.text" | head -1 | sed 's/.* is //'
+pcr9() { # the PCR 9 the loader said it measured: its first 64 hex digits,
+    # so a line the serial port printed twice, run together, still reads right
+    grep -ao 'measured the kernel into the TPM: PCR 9 is [0-9a-f]\{64\}' "$1.text" | head -1 | sed 's/.* is //'
 }
 
 A=$(sha "$KERNEL")
