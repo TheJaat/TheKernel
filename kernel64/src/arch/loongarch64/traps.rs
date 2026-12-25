@@ -447,9 +447,11 @@ fn from_program(frame: &mut Frame) {
         return;
     }
     // No page, or a write to a page not writable (yet): filled or
-    // copied, and run again. Not for fetching instructions.
-    if matches!(which, code::PAGE_INVALID_LOAD | code::PAGE_INVALID_STORE | code::PAGE_MODIFIED) {
-        match crate::process::fault_in(frame.badv, code::is_write(which)) {
+    // copied, and run again. A fetch only for a program's code not read
+    // from its file yet (J29 part 2, `fetch_in`).
+    if matches!(which, code::PAGE_INVALID_LOAD | code::PAGE_INVALID_STORE | code::PAGE_MODIFIED | code::PAGE_INVALID_FETCH) {
+        let fault = if which == code::PAGE_INVALID_FETCH { crate::process::fetch_in(frame.badv) } else { crate::process::fault_in(frame.badv, code::is_write(which)) };
+        match fault {
             crate::process::Fault::Filled => {
                 crate::signals::on_return(frame);
                 return;

@@ -3,6 +3,7 @@
 pub mod addr;
 pub mod ahead;
 pub mod frame;
+pub mod filepages;
 pub mod layout;
 pub mod paged;
 pub mod reclaim_level;

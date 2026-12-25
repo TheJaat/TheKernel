@@ -330,19 +330,21 @@ pub fn channel() -> (Object, Object) {
 /// controller, power button, log and tracing never reached init. The
 /// kernel sends a known set, once; a program's channels keep the limit.
 pub fn boot_channel() -> (Object, Object) {
-    channel_with(None, usize::MAX)
+    channel_with(None, usize::MAX, false)
 }
 
 /// A new channel counted against `account` while it lives (K103).
 fn channel_for(account: Option<Arc<Account>>) -> (Object, Object) {
-    channel_with(account, abi::CHANNEL_QUEUE_MAX)
+    channel_with(account, abi::CHANNEL_QUEUE_MAX, false)
 }
 
-/// A new channel whose ends each hold up to `room` messages.
-fn channel_with(account: Option<Arc<Account>>, room: usize) -> (Object, Object) {
+/// A new channel whose ends each hold up to `room` messages - and, a
+/// `stream`'s, abi::stream::CAPACITY bytes (pipe-capacity-1).
+fn channel_with(account: Option<Arc<Account>>, room: usize, stream: bool) -> (Object, Object) {
     LIVE.fetch_add(1, Ordering::Relaxed);
+    let channel = if stream { Channel::new_stream(room) } else { Channel::new(room) };
     let shared = Arc::new(Shared {
-        state: IrqLock::new(State { channel: Channel::new(room), waiting: [None, None] }),
+        state: IrqLock::new(State { channel, waiting: [None, None] }),
         readable: [WaitQueue::new(), WaitQueue::new()],
         writable: [WaitQueue::new(), WaitQueue::new()],
         carried: AtomicUsize::new(0),
@@ -552,7 +554,14 @@ fn handles_to_bytes(handles: &[Handle]) -> Vec<u8> {
     handles.iter().flat_map(|h| h.to_le_bytes()).collect()
 }
 
-pub fn create(out: u64) -> Result<u64, Error> {
+/// channel_create(out, flags): `flags` 0, or abi::channel_flags::STREAM
+/// for a byte stream (pipe-capacity-1, channel.rs): a pipe's, its room
+/// in bytes and its small messages joined. Any other bit: refused.
+pub fn create(out: u64, flags: u64) -> Result<u64, Error> {
+    if flags & !abi::channel_flags::KNOWN != 0 {
+        return Err(Error::InvalidArgument);
+    }
+    let stream = flags & abi::channel_flags::STREAM != 0;
     let process = me()?;
     process::check_writable_waiting(out, 16)?;
     let handles = {
@@ -564,7 +573,7 @@ pub fn create(out: u64) -> Result<u64, Error> {
         if !process.account.charge_object(account::Object::Channels, 1) {
             return Err(Error::OutOfMemory);
         }
-        let (a, b) = channel_for(Some(Arc::clone(&process.account)));
+        let (a, b) = channel_with(Some(Arc::clone(&process.account)), abi::CHANNEL_QUEUE_MAX, stream);
         [table.insert(a, Rights::ALL)?, table.insert(b, Rights::ALL)?]
     };
     process::copy_to_user(out, &handles_to_bytes(&handles))?;
@@ -695,11 +704,21 @@ fn send_lending<'k>(
     }
     let mut state = end.shared.state.lock();
     // Every check before anything moves: after this point nothing fails.
-    state.can_send(end.end)?;
+    // A message with handles has a place of its own; one without may
+    // join the last on a stream channel (pipe-capacity-1), which only
+    // the send itself can say - and it moves nothing if it refuses.
+    if !numbers.is_empty() {
+        state.can_queue(end.end, data.len())?;
+    }
     let moved = table.remove_all(numbers, Rights(rights::TRANSFER), |o| !end.same_channel(o))?;
     end.shared.carried.fetch_add(ends_in(&moved), Ordering::Relaxed);
-    if state.send(end.end, Message { data, handles: moved, charge: Some(charge), priority, client }).is_err() {
-        unreachable!("can_send said yes");
+    if let Err((error, refused)) = state.send(end.end, Message { data, handles: moved, charge: Some(charge), priority, client }) {
+        assert!(refused.handles.is_empty(), "can_queue said yes");
+        drop(state);
+        drop(nesting);
+        drop(table);
+        drop(refused);
+        return Err(error);
     }
     drop(state);
     drop(nesting);
@@ -1226,7 +1245,10 @@ fn receive_serving(
         let mut state = end.shared.state.lock();
         // Someone else holding this end may have taken it meanwhile (and
         // the loan its wake-up came with is given back above).
-        let Some((length, count)) = state.peek(end.end)? else { continue 'receive };
+        // A stream's data message longer than the buffer: as much of it
+        // as fits (pipe-capacity-1, Channel::receive_up_to).
+        let up_to = capacity.min(abi::MESSAGE_MAX) as usize;
+        let Some((length, count)) = state.peek_up_to(end.end, up_to)? else { continue 'receive };
         if length as u64 > capacity || count as u64 > handle_capacity {
             return Err(Error::BufferTooSmall);
         }
@@ -1245,7 +1267,7 @@ fn receive_serving(
             return Err(Error::TooManyHandles);
         }
         // Nothing can fail now: take the message, install its handles.
-        let message = state.receive(end.end).expect("peeked");
+        let message = state.receive_up_to(end.end, up_to).expect("peeked");
         drop(state);
         let (sender, client) = (message.priority, message.client);
         end.shared.carried.fetch_sub(ends_in(&message.handles), Ordering::Relaxed);
@@ -1297,7 +1319,9 @@ pub fn duplicate(handle: Handle, rights: u64) -> Result<u64, Error> {
 /// changed.
 fn held_as(object: &Object, rights: Rights) -> Object {
     match object {
-        Object::Memory(memory) if !rights.contains(Rights(rights::READ)) && memory.pager().is_some_and(|paged| paged.swap) => {
+        // A clean object's too (J29 part 2): the file service supplies
+        // its pages through such a handle, which does not keep it alive.
+        Object::Memory(memory) if !rights.contains(Rights(rights::READ)) && memory.pager().is_some_and(|paged| paged.swap || paged.clean) => {
             Object::PagerMemory(Arc::downgrade(memory))
         }
         other => other.clone(),
@@ -1497,7 +1521,9 @@ fn spawn_from(
                 Object::Memory(object) => Arc::clone(object),
                 _ => return Err(Error::WrongType),
             };
-            if !object.owned() || object.pager().is_some() || object.size() > abi::PROGRAM_IMAGE_MAX {
+            // A paged object only if clean (J29 part 2), or an alias of
+            // one: sealed, its pages read as they are touched.
+            if !object.owned() || (object.pager().is_some() && !object.is_clean()) || object.size() > abi::PROGRAM_IMAGE_MAX {
                 return Err(Error::InvalidArgument);
             }
             let program = name.ok_or(Error::InvalidArgument)?;
@@ -1553,6 +1579,9 @@ fn spawn_from(
     //    this process's own thread changes it, and it is here.
     let loaded = loaded.map_err(|error| match error {
         process::LoadError::Elf(_) => Error::NotExecutable,
+        // A paged program file's page that could not be read (J29 part
+        // 2): its pager's answer, or the wait cut short.
+        process::LoadError::Unread(error) => error,
         process::LoadError::OutOfMemory => Error::OutOfMemory,
         process::LoadError::OverLimit => {
             kprintln!(
@@ -2074,9 +2103,16 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
 
 /// MEMORY_PAGED (K88): a paged object, its pager asked through `channel`.
 pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<u64, Error> {
-    let known = abi::pager::SWAP | abi::pager::ZERO;
+    let known = abi::pager::SWAP | abi::pager::ZERO | abi::pager::CLEAN;
     // ZERO only with SWAP (K208): a clean object's pages are its pager's.
-    if size == 0 || size > abi::MEMORY_MAX || flags & !known != 0 || (flags & abi::pager::ZERO != 0 && flags & abi::pager::SWAP == 0) {
+    // CLEAN alone (J29 part 2).
+    let clean = flags & abi::pager::CLEAN != 0;
+    if size == 0
+        || size > abi::MEMORY_MAX
+        || flags & !known != 0
+        || (flags & abi::pager::ZERO != 0 && flags & abi::pager::SWAP == 0)
+        || (clean && flags != abi::pager::CLEAN)
+    {
         return Err(Error::InvalidArgument);
     }
     let process = me()?;
@@ -2088,9 +2124,15 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
         return Err(Error::TooManyHandles);
     }
     let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
-    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0, flags & abi::pager::ZERO != 0).ok_or(Error::OutOfMemory)?;
-    // Its pages are counted against its maker as they arrive.
-    object.charged_to(Arc::clone(&process.account));
+    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0, flags & abi::pager::ZERO != 0, clean).ok_or(Error::OutOfMemory)?;
+    // Its pages are counted against its maker as they arrive - but a
+    // clean object's against nobody (J29 part 2): sealed, every page is
+    // as its pager gave it, and reclaim gives those back first (K89),
+    // whoever maps them; they are the file service's cache of a file,
+    // not its memory.
+    if !clean {
+        object.charged_to(Arc::clone(&process.account));
+    }
     object.made_at(process.sched_priority());
     let object = Arc::new(object);
     crate::reclaim::paged_made(&object);
@@ -2143,6 +2185,10 @@ pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {
         Object::Memory(object) => Arc::clone(object),
         _ => return Err(Error::WrongType),
     };
+    // An alias of a clean paged object (J29 part 2) maps that object:
+    // its pages, and its record of where it is mapped, are that one's -
+    // what an eviction takes them out of.
+    let object = MemoryObject::clean_of(&object).unwrap_or(object);
     process::map_memory(&object, writable, private)
 }
 
