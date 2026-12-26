@@ -247,7 +247,12 @@ printf "bob's own\n" > "$LOG.mine"
 "$TFSTOOL" put "$DISK" home/bob/mine.txt "$LOG.mine" > /dev/null || fail "cannot put bob's file"
 ASK='next~~:[login],ready'
 steps="$ASK $(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,another,terminal"
-steps="$steps meta_l-l next:screen,is,locked $(keys 'not-his') ctrl-j next~~:password:,wrong next~~:wait,after,a,wrong,one,is,over $(keys "$BOB") ctrl-j next~~:unlocked"
+# keyd-lock-1: bob keeps a key, and a wait for one he has not made runs
+# in the background when the lock comes - it is answered "locked". After
+# his password, his ring is unlocked again: the key is still there.
+steps="$steps $(keys 'keyring make seal lockkey') ret see:made,lockkey $(keys 'keyring wait notyet &') ret ~"
+steps="$steps meta_l-l next:screen,is,locked next~~:wait:,the,keyring,is,locked $(keys 'not-his') ctrl-j next~~:password:,wrong next~~:wait,after,a,wrong,one,is,over $(keys "$BOB") ctrl-j next~~:unlocked"
+steps="$steps next~~:key,ring,unlocked,again $(keys 'keyring wait lockkey') ret see:wait:,unlocked"
 steps="$steps $(keys 'edit &') ret see:[edit],window ctrl-o see:[chooser],choice,1,for,window"
 steps="$steps backspace ~ $(keys 'ann') ret ~ $(keys 'secret.txt') ret ~ esc see:[chooser],choice,1:,cancelled"
 steps="$steps ctrl-o see:[chooser],choice,2,for,window $(keys 'mine.txt') ret see:[edit],opened,mine.txt"
@@ -274,6 +279,18 @@ user_logged '^\[login\] the screen lock.s password: wrong$' "a wrong password at
 user_logged '^\[login\] the screen lock.s password: right$' "bob's password did not open the lock"
 user_logged '\[display\] the system.s screen: unlocked' "the display did not unlock on the log-in's word"
 grep -aEq '(not-his|sesame-bob)' "$LOG.user.text" && fail "a password typed at the lock was logged ($LOG.user)"
+# keyd-lock-1: bob's key ring locked with his screen, and opened again by
+# his password alone - the wrong one never reached keyd.
+user_logged "\[display\] the log-in told the screen is locked: it locks the session's key ring" "the display did not tell the log-in the screen locked"
+user_logged "^\[login\] user 1001's key ring locked: the screen is locked$" "the log-in did not lock bob's key ring with the screen"
+user_logged "^\[keyd\] user 1001's ring locked, their session kept: [0-9]+ channels to its keys closed, 1 waits answered locked$" "keyd did not lock bob's ring, or left his wait hanging"
+user_logged '^keyring: wait: the keyring is locked: the screen is locked$' "bob's waiting program was not told 'locked'"
+grep -aEq "\[keyd\] user 1001's session: a wrong password" "$LOG.user.text" && fail "a wrong password at the lock reached keyd ($LOG.user)"
+user_logged "^\[login\] user 1001's key ring unlocked again: the screen lock opened with their password$" "bob's password did not unlock his key ring again"
+[ "$(grep -aEc "^\[keyd\] user 1001's session: their ring (made|unlocked)$" "$LOG.user.text")" -eq 2 ] || fail "keyd did not unlock bob's ring at his log-in and again at the lock ($LOG.user)"
+user_logged '^keyring: wait: unlocked$' "bob's kept key was not there after the unlock"
+sed -n "/user 1001's key ring locked: the screen/,/user 1001's key ring unlocked again/p" "$LOG.user.text" | grep -aEq "the screen lock.s password: right" \
+    || fail "the ring was not unlocked after the right password ($LOG.user)"
 user_logged "\[display\] the log-in's checker closed: its session ended" "the display was not told bob's session ended (k125-lock-1)"
 user_logged "^\[login\] user 1001's session is the display's session 1, with its own file chooser$" "bob's session was not registered with the display"
 user_logged '\[display\] session 1 registered' "the display did not register bob's session"
