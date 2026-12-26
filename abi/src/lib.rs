@@ -2602,11 +2602,18 @@ pub mod stream {
     /// UNWANTED's second byte: the shell's own, at `bg`.
     pub const UNWANTED_BG: u8 = 0;
     /// From the reader, before an exec (k45-tty-1's second review):
-    /// GIVE_BACK, then bytes the shell sent it and nothing read - the
-    /// shell puts them back in front of what is typed ahead, for whoever
-    /// asks next (the next program, after the exec). Several messages go
-    /// last piece first, each put in front of the one before.
+    /// GIVE_BACK, then bytes the shell sent it and nothing read, in order
+    /// over as many messages as it takes, then GIVE_BACK alone to end
+    /// them. The shell keeps them for this same input's next WANT (the
+    /// program after the exec: the same pid, the same job) - never for
+    /// its own prompt or another job, and dropped when the job ends - and
+    /// only if they are the end of what it sent this input itself
+    /// (k45-tty-1's third review: else any program could type for the
+    /// shell, as Unix's TIOCSTI). At most GIVE_BACK_MAX bytes.
     pub const GIVE_BACK: u8 = 0x47;
+    /// The most bytes one give-back holds (and the shell remembers of
+    /// what it sent an input, to check one against).
+    pub const GIVE_BACK_MAX: usize = 4096;
 
     /// On a shell's keys, from its terminal (K119): start a program, as
     /// the panel's menu asked - LAUNCH, then the program's name (letters,
