@@ -4,8 +4,10 @@
 #
 #   1. `paint` with no FILE (no files of its own): a stroke, Ctrl+S - the
 #      chooser's window opens on its choice's channel (the display says
-#      it is the chooser's), suggesting picture.png at the top; Enter
-#      saves there.
+#      it is the chooser's), suggesting picture.png at the top. Four
+#      Backspaces make the name "picture"; Enter saves it as picture.png
+#      (K279's extension rules, small-power-1: paint takes PNG files
+#      only, and a name without .png gets it).
 #   2. `paint 641x400`: two strokes, Ctrl+S, Enter - picture.png is
 #      there, so the chooser asks; `n` goes back, Escape cancels. Ctrl+S,
 #      Enter, `y`: replaced by the 641x400 picture.
@@ -101,7 +103,7 @@ rm -f "$LOG.png"
 # 1. A new picture, saved through the chooser.
 steps="$(keys 'display accel 0') ret ~ $(keys 'paint &') ret see:[paint],picture.png:,640x400,(new)"
 stroke 380
-steps="$steps ctrl-s see:[chooser],choice,1,for,window ret see:[chooser],choice,1:,/picture.png,saved"
+steps="$steps ctrl-s see:[chooser],choice,1,for,window backspace backspace backspace backspace ret see:[chooser],choice,1:,/picture.png,saved"
 steps="$steps esc see:[paint],closed:,1,strokes"
 # 2. Again: a replace asked - no, then cancelled; then yes.
 steps="$steps $(keys 'paint 641x400 &') ret see:[paint],picture.png:,641x400,(new)"
@@ -145,7 +147,8 @@ count() { # count PATTERN
 grep -aq '^== end ==$' "$LOG.text" || fail "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
 logged '\[chooser\] ready' "the chooser service did not start"
-logged '\[chooser\] choice 1 for window [0-9]+: save "Save the picture", starting in /$' "the chooser did not start a save at the top"
+logged '\[chooser\] choice 1 for window [0-9]+: save "Save the picture", kinds png, starting in /$' "the chooser did not start a save of PNG files at the top"
+logged '\[display\] window [0-9]+ asks for a file to save \(kinds png\): passed to the file chooser$' "the display did not pass paint's kinds on (K279's extension rules)"
 [ "$(count '\[display\] window [0-9]+ is the file chooser.s, for window [0-9]+')" -eq 8 ] \
     || fail "the display did not know the chooser's window each time (8 windows: choices 1 to 6, and edit's two)"
 logged '\[chooser\] choice 1: /picture\.png saved' "the first save was not put in place"
@@ -155,7 +158,7 @@ logged '\[chooser\] choice 3: asks to replace /picture\.png' "the chooser did no
 logged '\[chooser\] choice 2: cancelled' "n, then Escape, did not cancel the replace"
 logged '\[paint\] the chooser: cancelled' "paint was not told the save was cancelled"
 logged '\[chooser\] choice 3: /picture\.png saved' "the replace was not put in place"
-logged '\[chooser\] choice 4 for window [0-9]+: open "Open a picture"' "Ctrl+O did not ask the chooser to open"
+logged '\[chooser\] choice 4 for window [0-9]+: open "Open a picture", kinds png,' "Ctrl+O did not ask the chooser to open a PNG file"
 logged '\[paint\] chose picture\.png: 641x400' "paint did not open the saved picture through the chooser"
 logged '\[display\] window [0-9]+ asks for a file: refused, it has one open already' "the display did not refuse a second request"
 logged '\[choosecheck\] a path is not sent' "a suggested name with a path was sent"
@@ -297,7 +300,7 @@ user_logged '\[chooser\] ready \(for a session, through its files only\)' "bob's
 user_logged '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser of session 1$' "edit's Ctrl+O did not go to bob's session's chooser"
 # Until ann logs in: her own choice, after, is the machine's chooser's.
 sed '/^\[login\] user 1000 logged in/q' "$LOG.user.text" > "$LOG.user.bob"
-grep -aEq '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser$' "$LOG.user.bob" && fail "a choice in bob's session went to the machine's chooser ($LOG.user)"
+grep -aEq '\[display\] window [0-9]+ asks for a file to open( \(kinds [a-z0-9,]+\))?: passed to the file chooser$' "$LOG.user.bob" && fail "a choice in bob's session went to the machine's chooser ($LOG.user)"
 user_logged '\[chooser\] choice 1 for window [0-9]+: open "Open a text", starting in /home/bob$' "bob's choice did not start in his home"
 user_logged '\[chooser\] choice 2 for window [0-9]+: open "Open a text", starting in /home/bob$' "bob's second choice did not start in his home"
 grep -aE '\[(chooser|edit)\].*(secret\.txt|/home/ann)' "$LOG.user.bob" && fail "bob reached ann's file through the chooser ($LOG.user)"
@@ -318,7 +321,7 @@ user_logged '\[edit\] the chooser: refused' "edit was not told its choice was re
 user_logged "^\[login\] user 1000's session is the display's session 2, with its own file chooser$" "ann's session was not registered with the display (k279-chooser-1)"
 [ "$(grep -aEc '\[chooser\] ready \(for a session, through its files only\)' "$LOG.user.text")" -eq 2 ] || fail "ann's session's chooser did not start ($LOG.user)"
 user_logged '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser of session 2$' "ann's edit's Ctrl+O did not go to her session's chooser"
-grep -aEq '\[display\] window [0-9]+ asks for a file to (open|save): passed to the file chooser$' "$LOG.user.text" && fail "a choice in ann's session went to the machine's chooser ($LOG.user)"
+grep -aEq '\[display\] window [0-9]+ asks for a file to (open|save)( \(kinds [a-z0-9,]+\))?: passed to the file chooser$' "$LOG.user.text" && fail "a choice in ann's session went to the machine's chooser ($LOG.user)"
 user_logged '\[chooser\] choice 1 for window [0-9]+: open "Open a text", starting in /home/ann$' "ann's choice did not start in her home"
 # The walk: a link to nothing said and the choice kept; a link to a
 # folder entered; a file opened through it.
@@ -327,7 +330,7 @@ user_logged '\[chooser\] choice 1: in /home/ann/to-docs$' "the link to a folder 
 user_logged '\[chooser\] choice 1: picked /home/ann/to-docs/readme$' "readme was not picked through the link"
 user_logged '\[edit\] opened readme through the chooser: [0-9]+ lines, 23 bytes' "edit did not open /docs/readme through the link"
 # The save in another program, in the folder last used.
-user_logged '\[chooser\] choice 2 for window [0-9]+: save "Save the picture", starting in /home/ann/to-docs$' "paint's save did not start in the folder last used"
+user_logged '\[chooser\] choice 2 for window [0-9]+: save "Save the picture", kinds png, starting in /home/ann/to-docs$' "paint's save did not start in the folder last used"
 user_logged '\[chooser\] choice 2: /home/ann/to-docs/picture\.png saved' "paint's save through the link was not put in place"
 [ "$(grep -aEc '\[chooser\] choice [0-9]+: cancelled' "$LOG.user.text")" -eq 1 ] || fail "only bob's first choice was to be cancelled by Escape ($LOG.user)"
 [ "$(grep -aEc '\[chooser\] choice [0-9]+ for window' "$LOG.user.text")" -eq 5 ] \
