@@ -77,6 +77,12 @@ pub enum Object {
     /// READ_EXECUTE asks for it. Offered to init ("jit"), which serves it
     /// only to programs whose manifest says `uses jit`.
     Jit,
+    /// The authority to make clean paged objects (clean-pager-1):
+    /// MEMORY_PAGED's CLEAN asks for it. Offered to init ("clean-pages"),
+    /// which grants it to the file services alone (fs, mnt, packages):
+    /// a clean object's pages are counted against nobody, and its pager
+    /// is waited on by whoever starts or maps a program from it.
+    CleanPages,
     /// The authority to ask for platform devices (abi::device::PLATFORM,
     /// platform-dev-1): offered to init ("platform"), which gives a copy
     /// to power alone and keeps its own for the device table's `dt`
@@ -2474,7 +2480,11 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
 }
 
 /// MEMORY_PAGED (K88): a paged object, its pager asked through `channel`.
-pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<u64, Error> {
+///
+/// CLEAN only with `right`, the kernel's clean-pages handle
+/// (clean-pager-1): AccessDenied without it, whatever `right` is
+/// instead. Other kinds never look at `right`.
+pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64, right: Handle) -> Result<u64, Error> {
     let known = abi::pager::SWAP | abi::pager::ZERO | abi::pager::CLEAN | abi::pager::FILE;
     // ZERO only with SWAP (K208): a clean object's pages are its pager's.
     // CLEAN alone (J29 part 2). FILE with SWAP alone (j79-shared-1).
@@ -2490,6 +2500,12 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
         return Err(Error::InvalidArgument);
     }
     let process = me()?;
+    // A clean object's maker is a file service (clean-pager-1): holding
+    // the clean-pages handle is the authority, as the jit handle is.
+    let holds = clean && matches!(process.handles.lock().get(right, Rights(0)), Ok(Object::CleanPages));
+    if abi::pager::clean_refused(flags, holds) {
+        return Err(Error::AccessDenied);
+    }
     let pager = match process.handles.lock().get(channel, Rights(rights::SEND))? {
         end @ Object::Channel(_) => end.clone(),
         _ => return Err(Error::WrongType),
@@ -2661,7 +2677,7 @@ pub fn memory_attach(handle: Handle, channel: Handle, key: u64) -> Result<u64, E
 
 pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {
     let (writable, private) = match mode {
-        abi::memory_map::READ_ONLY | abi::memory_map::RESIDENT => (false, false),
+        abi::memory_map::READ_ONLY | abi::memory_map::RESIDENT | abi::memory_map::TRUSTED_PAGER => (false, false),
         abi::memory_map::WRITABLE => (true, false),
         abi::memory_map::PRIVATE => (false, true),
         _ => return Err(Error::InvalidArgument),
@@ -2674,7 +2690,14 @@ pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {
     // An alias of a clean paged object (J29 part 2) maps that object:
     // its pages, and its record of where it is mapped, are that one's -
     // what an eviction takes them out of.
-    let object = MemoryObject::clean_of(&object).unwrap_or(object);
+    let clean = MemoryObject::clean_of(&object);
+    // TRUSTED_PAGER (clean-pager-1): a pager may give the pages only if
+    // it is a clean object's - a file service's, the only makers of one -
+    // so no touch of the mapping waits on whoever handed the object over.
+    if mode == abi::memory_map::TRUSTED_PAGER && abi::memory_map::trusted_pager_refused(object.pager().is_some(), clean.is_some(), object.is_mixed()) {
+        return Err(Error::WrongType);
+    }
+    let object = clean.unwrap_or(object);
     // RESIDENT (k261-rest-1): nothing a pager gives, so no touch of the
     // mapping waits on another program.
     if mode == abi::memory_map::RESIDENT && abi::memory_map::resident_refused(object.pager().is_some(), object.is_mixed()) {
@@ -2766,6 +2789,15 @@ pub fn offer_jit(to_init: &Object) {
     let rights = Rights(rights::DUPLICATE | rights::TRANSFER);
     if let Err(error) = kernel_send(to_init, b"jit", alloc::vec![(Object::Jit, rights)]) {
         kprintln!("[kernel] could not hand the jit handle to init: {error:?}");
+    }
+}
+
+/// Offers init the clean-pages handle (clean-pager-1): a message
+/// "clean-pages" with it. init grants it to the file services alone.
+pub fn offer_clean_pages(to_init: &Object) {
+    let rights = Rights(rights::DUPLICATE | rights::TRANSFER);
+    if let Err(error) = kernel_send(to_init, b"clean-pages", alloc::vec![(Object::CleanPages, rights)]) {
+        kprintln!("[kernel] could not hand the clean-pages handle to init: {error:?}");
     }
 }
 

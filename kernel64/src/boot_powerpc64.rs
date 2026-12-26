@@ -207,6 +207,8 @@ fn start_init(command_line: Option<&str>) -> bool {
     // (ports-64-jit-1): init serves it to the programs whose manifest
     // says `uses jit`.
     ipc::offer_jit(&to_init);
+    // The clean-pages handle (clean-pager-1): the file services' alone.
+    ipc::offer_clean_pages(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
     let handles = alloc::vec![
