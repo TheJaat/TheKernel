@@ -886,13 +886,17 @@ pub mod call {
     /// memory_same_account(a, b) (K290, swap-limits-1) - 1 if the pages
     /// of the memory objects behind both handles are counted against one
     /// account, 0 if not (or if either is counted against none). A
-    /// process's account is its own (an exec keeps it), so this says
-    /// whether one program made both: swapd's budget per program, which
-    /// a program opening several sessions must not escape. Only "the
-    /// same or not" is said, never anything that names an account, so
-    /// nothing of the kernel's memory or of other programs is shown.
-    /// A pager's handle too (as MEMORY_SIZE); no right needed. PeerClosed
-    /// for a pager's handle whose object has gone. (115: 108 to 114 were
+    /// process's account is its own (an exec keeps it; a child started
+    /// gets a new one), so this says whether one process made both:
+    /// swapd's budget per process, which a program opening several
+    /// sessions must not escape. Only "the same or not" is said, never
+    /// anything that names an account, so nothing of the kernel's memory
+    /// or of other programs is shown. A pager's handle too (as
+    /// MEMORY_SIZE). WRITE needed on both (AccessDenied without): a
+    /// handle stripped of its rights, passed on as a token, must not say
+    /// where it came from; a pager holds WRITE, which MEMORY_SUPPLY
+    /// needs (TheJat-WSL's review, mail 492). PeerClosed for a pager's
+    /// handle whose object has gone. (115: 108 to 114 are
     /// taken on branches not yet merged - 108 k100-weight-1, 109
     /// k45-k253-1, 110 k88-restart-1, 111 k251-rings-1, 112 and 113
     /// k251-regs-1, 114 held for TheJat-WSL's j79 lane (mail 480). In

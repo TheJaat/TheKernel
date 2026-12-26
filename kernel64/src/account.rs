@@ -165,6 +165,34 @@ impl Account {
     }
 }
 
+/// The right MEMORY_SAME_ACCOUNT needs on both handles (K290, swap-
+/// limits-1, TheJat-WSL's review, mail 492): WRITE. The answer says
+/// whether two objects were made by one program - where a handle came
+/// from - and a handle stripped of its rights is often passed on as a
+/// token, which must not tell that. WRITE is what a pager holds: swapd
+/// is given each piece with WRITE and TRANSFER, the least it needs to
+/// answer FILLs (MEMORY_SUPPLY needs WRITE); a token has no WRITE, and
+/// whoever holds WRITE can already change the object's bytes, far more
+/// than learning who made it. Both handles, not only the first: the
+/// answer is as much about the second's maker as the first's.
+pub const SAME_ACCOUNT_NEEDS: u32 = abi::rights::WRITE;
+
+/// MEMORY_SAME_ACCOUNT's two objects, from handles `a` and `b` of
+/// `table`: each must carry SAME_ACCOUNT_NEEDS (AccessDenied if not).
+/// Here, and generic, so that the host tests check the refusal the call
+/// makes.
+pub fn same_account_objects<T>(table: &crate::cap::CapTable<T>, a: crate::cap::Handle, b: crate::cap::Handle) -> Result<(&T, &T), abi::Error> {
+    let needs = crate::cap::Rights(SAME_ACCOUNT_NEEDS);
+    Ok((table.get(a, needs)?, table.get(b, needs)?))
+}
+
+/// MEMORY_SAME_ACCOUNT's answer: both counted against one account. An
+/// object counted against none (the kernel's own) is the same as
+/// nothing.
+pub fn same_account(a: Option<&alloc::sync::Arc<Account>>, b: Option<&alloc::sync::Arc<Account>>) -> bool {
+    matches!((a, b), (Some(a), Some(b)) if alloc::sync::Arc::ptr_eq(a, b))
+}
+
 /// The limit a program gets when nothing lower was asked for: all the
 /// memory the machine had free when the kernel started, but a reserve -
 /// a sixteenth, at least 16 MiB - that no single program can take, so
@@ -231,6 +259,36 @@ mod tests {
         drop(first);
         assert_eq!(account.objects(Object::MessageBytes), 0);
         assert!(Charge::take(&account, Object::MessageBytes, 100).is_some());
+    }
+
+    /// MEMORY_SAME_ACCOUNT needs WRITE on both handles (mail 492): a
+    /// token - a copy without WRITE - is refused, either way round, and
+    /// tells nothing; swapd's copy (WRITE and TRANSFER) is answered.
+    #[test]
+    fn same_account_is_refused_without_write() {
+        use crate::cap::{CapTable, Rights};
+        use abi::rights::{READ, TRANSFER, WRITE};
+        use alloc::sync::Arc;
+        let one = Arc::new(Account::new(10));
+        let other = Arc::new(Account::new(10));
+        let mut t: CapTable<Option<Arc<Account>>> = CapTable::new(16);
+        let ask = |t: &CapTable<Option<Arc<Account>>>, a, b| same_account_objects(t, a, b).map(|(a, b)| same_account(a.as_ref(), b.as_ref()));
+        let pagers = t.insert(Some(Arc::clone(&one)), Rights(WRITE | TRANSFER)).unwrap();
+        let sibling = t.insert(Some(Arc::clone(&one)), Rights(WRITE | TRANSFER)).unwrap();
+        let stranger = t.insert(Some(Arc::clone(&other)), Rights(WRITE)).unwrap();
+        let kernels = t.insert(None, Rights(WRITE)).unwrap();
+        let token = t.insert(Some(Arc::clone(&one)), Rights(TRANSFER)).unwrap();
+        let bare = t.insert(Some(Arc::clone(&one)), Rights(0)).unwrap();
+        let reader = t.insert(Some(Arc::clone(&one)), Rights(READ | TRANSFER)).unwrap();
+        assert_eq!(ask(&t, pagers, sibling), Ok(true));
+        assert_eq!(ask(&t, pagers, pagers), Ok(true));
+        assert_eq!(ask(&t, pagers, stranger), Ok(false));
+        assert_eq!(ask(&t, kernels, kernels), Ok(false), "none is the same as nothing");
+        assert_eq!(ask(&t, pagers, kernels), Ok(false));
+        for weak in [token, bare, reader] {
+            assert_eq!(ask(&t, pagers, weak), Err(abi::Error::AccessDenied), "the second without WRITE");
+            assert_eq!(ask(&t, weak, pagers), Err(abi::Error::AccessDenied), "the first without WRITE");
+        }
     }
 
     #[test]
