@@ -94,6 +94,13 @@ for boot in $BOOTS; do
             || fail "$boot: the bench did not time: $part" "$log"
     done
     grep -aq '\[display\] compose-bench: done' "$log" || fail "$boot: the bench did not end" "$log"
+    # The doubling by hand taken (k234-k232-rest-1: first booted then):
+    # QEMU's 100 dpi made it 1, `display scale 2 0` 2 - the bench's
+    # desktop 1280x720, each pixel 2x2, as in the runs before the dpi.
+    if [ "$boot" = gpu-2560 ]; then
+        grep -aEq '\[display\] output 0: 2560x1440, [0-9]+x[0-9]+ mm, 100 dpi: scale 1' "$log" || fail "$boot: the 2560x1440 output of QEMU's 100 dpi was not at scale 1 first" "$log"
+        grep -aEq '\[display\] compose-bench: a 2560x1440 screen, the desktop 1280x720 \(each pixel 2x2\)' "$log" || fail "$boot: the bench's desktop was not the screen doubled by hand" "$log"
+    fi
     if [ "${boot%%-*}" = gpu ]; then
         for part in 10 11 12 13 14 15 16 17 18; do
             grep -aEq "\\[gpu\\] bench part $part: [0-9]+ batches" "$log" \
