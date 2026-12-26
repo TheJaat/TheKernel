@@ -292,7 +292,7 @@ pub(super) fn find(rsdp: u64) -> Option<Result<super::Units, &'static str>> {
 }
 
 fn start(unit: &amdvi::Unit, ivrs: &Ivrs, slot: usize) -> Result<(Amd, String), &'static str> {
-    let base = mm::map_mmio(unit.registers, reg::SIZE);
+    let base = mm::try_map_mmio(unit.registers, reg::SIZE).ok_or("its registers are past this machine's addresses")?;
     // Off, if the firmware left it on, before the tables change.
     write64(base, reg::CONTROL, 0);
     let features = read64(base, reg::EXTENDED_FEATURES);

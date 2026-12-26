@@ -112,6 +112,10 @@ pub fn start(line: Option<&str>) {
         kprintln!("[netdebug] {} {model}: its registers (BAR 0) are not memory - not used", device.address);
         return;
     };
+    let Some(mapped) = crate::mm::try_map_mmio(registers, size) else {
+        kprintln!("[netdebug] {}: its registers are past this machine's addresses - not used", device.address);
+        return;
+    };
     let pages = e1000::layout::NEEDED.div_ceil(PAGE_SIZE as usize);
     let Some(physical) = crate::mm::with_frames(|frames| frames.allocate_contiguous(pages)) else {
         kprintln!("[netdebug] no {pages} pages side by side for the card's rings - not used");
@@ -126,7 +130,6 @@ pub fn start(line: Option<&str>) {
         kprintln!("[netdebug] {}: the IOMMU gave the card no room - not used", device.address);
         return;
     }
-    let mapped = crate::mm::map_mmio(registers, size);
     let bus = Registers { base: mapped as *mut u8, size: size as usize };
     // SAFETY: the pages above, which only the card and this module use.
     let dma = unsafe { e1000::Dma::new(base, physical.as_u64(), e1000::layout::NEEDED) };

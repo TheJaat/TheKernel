@@ -112,14 +112,20 @@ pub fn find(info: &BootInfo) {
         kprintln!("[watchdog] the firmware's watchdog (WDAT) is not used: it lasts {} ms at most", wdat.lasts(HARDWARE_MS));
         return;
     }
-    let mapped = wdat
+    // A register past the machine's addresses: the watchdog is not
+    // used (platform-dev-1: refused, not mapped somewhere else).
+    let mapped: Option<Vec<u64>> = wdat
         .instructions
         .iter()
         .map(|i| match i.register.space {
-            Space::Memory => crate::mm::map_mmio(i.register.address, u64::from(i.register.bytes)),
-            Space::Port => 0,
+            Space::Memory => crate::mm::try_map_mmio(i.register.address, u64::from(i.register.bytes)),
+            Space::Port => Some(0),
         })
         .collect();
+    let Some(mapped) = mapped else {
+        kprintln!("[watchdog] the firmware's watchdog (WDAT) is not used: a register is past this machine's addresses");
+        return;
+    };
     FIRMWARE.store(Box::into_raw(Box::new(Firmware { wdat, mapped })), Ordering::Release);
 }
 
