@@ -87,9 +87,13 @@ rm -f "$DISK"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-tcc.sh" "$DISK" "$TCC_DIR" "$LIBC_A" || fail "cannot put tcc on the disk"
 put bin/ninja "$NINJA"
 put bin/sh "$SH"
-put append "$APPEND"
+put bin/append "$APPEND"
 "$TFSTOOL" mkdir "$DISK" proj > /dev/null || fail "cannot make proj on the disk"
 for file in build.ninja main.c util.c util.h bad.c; do put "proj/$file" "$WORK/$file"; done
+# In /bin and signed, as a real disk's programs are (K106,
+# big-disks-hib-1): the shell checks each program it starts there
+# against /bin/signed, rather than nothing on a disk with no key.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 # Each step is marked in the log by a line of its own, "== NAME ==".
 step() { # step NAME COMMAND...

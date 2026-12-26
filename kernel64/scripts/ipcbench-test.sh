@@ -27,7 +27,11 @@ fail() {
 keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 disk() { # disk FILE PROGRAM
     rm -f "$1"
-    "$TFSTOOL" mkfs "$1" 1024 > /dev/null && truncate -s 4M "$1" && "$TFSTOOL" put "$1" ipcbench "$2" > /dev/null || fail "cannot make $1"
+    "$TFSTOOL" mkfs "$1" 1024 > /dev/null && truncate -s 4M "$1" && "$TFSTOOL" mkdir "$1" bin > /dev/null \
+        && "$TFSTOOL" put "$1" bin/ipcbench "$2" > /dev/null || fail "cannot make $1"
+    # Its /bin signed, as a real disk's is (K106, big-disks-hib-1): the
+    # shell checks each program it starts there against /bin/signed.
+    "$HERE/sign-disk.sh" "$1" || fail "cannot sign $1"
 }
 # ~~ waits up to 90 s for the line just entered: well under a second
 # under KVM, many times that emulated.

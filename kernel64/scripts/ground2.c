@@ -14,7 +14,7 @@
  *   ground2 sleep-write N      sleeps 200 ms, writes "late" on N
  *   ground2 exec-to ...        execvp("ground2", the rest): exec's turn
  *   ground2 exec-closing N ... marks N close-on-exec, then as exec-to
- *   ground2 exec-env           execle("/ground2", env-answer) with
+ *   ground2 exec-env           execle("/bin/ground2", env-answer) with
  *                              ANSWER=42 as the whole environment */
 
 #include <dirent.h>
@@ -452,15 +452,16 @@ static void exec_checks(void)
     close(p[0]);
     close(p[1]);
 
-    /* PATH. */
-    setenv("PATH", "/nowhere:/", 1);
-    check(exited_with(run((char *[]){"exec-to", "exit-with", "3", NULL}), 3), "PATH=/nowhere:/ : found in the second");
+    /* PATH. The program is in /bin, as a real disk's are (K106: the
+     * test's disk is signed, big-disks-hib-1). */
+    setenv("PATH", "/nowhere:/bin", 1);
+    check(exited_with(run((char *[]){"exec-to", "exit-with", "3", NULL}), 3), "PATH=/nowhere:/bin : found in the second");
     setenv("PATH", "/nowhere", 1);
     pid_t child;
     char *argv[] = {"ground2", "exit-with", "0", NULL};
     check(posix_spawnp(&child, "ground2", NULL, NULL, argv, environ) == ENOENT, "PATH=/nowhere : posix_spawnp says ENOENT");
     unsetenv("PATH");
-    check(exited_with(run((char *[]){"exit-with", "4", NULL}), 4), "no PATH: the root, as before");
+    check(exited_with(run((char *[]){"exit-with", "4", NULL}), 4), "no PATH: the root, then /bin, as before");
 
     /* argv[0] is what the parent said. */
     check(exited_with(run_as("custom-name", (char *[]){"argv0", NULL}, environ), 0), "argv[0] is the name the parent gave");
@@ -471,14 +472,14 @@ static void exec_checks(void)
 static void file_checks(void)
 {
     struct stat s;
-    check(stat("ground2", &s) == 0 && S_ISREG(s.st_mode) && s.st_size > 10000, "stat: this program is a file");
+    check(stat("bin/ground2", &s) == 0 && S_ISREG(s.st_mode) && s.st_size > 10000, "stat: this program is a file");
     char where[256];
     check(getcwd(where, sizeof where) != NULL && strcmp(where, "/") == 0, "getcwd: /");
     errno = 0;
     char *real = realpath("no-such-file", NULL);
     check(real == NULL && errno == ENOENT, "realpath of nothing: ENOENT");
-    real = realpath("./ground2", NULL);
-    check(real != NULL && strcmp(real, "/ground2") == 0, "realpath: /ground2");
+    real = realpath("./bin/ground2", NULL);
+    check(real != NULL && strcmp(real, "/bin/ground2") == 0, "realpath: /bin/ground2");
     free(real);
 
     /* Directories as descriptors: with O_DIRECTORY, or opened only to
@@ -488,7 +489,7 @@ static void file_checks(void)
     if (root >= 0)
         close(root);
     errno = 0;
-    check(open("ground2", O_RDONLY | O_DIRECTORY) == -1 && errno == ENOTDIR, "a file with O_DIRECTORY: ENOTDIR");
+    check(open("bin/ground2", O_RDONLY | O_DIRECTORY) == -1 && errno == ENOTDIR, "a file with O_DIRECTORY: ENOTDIR");
     mkdir("gdir", 0755);
     int fd = open("gdir", O_RDONLY | O_DIRECTORY);
     check(fd >= 0, "a directory with O_DIRECTORY opens");
@@ -599,7 +600,7 @@ static int child(int argc, char **argv)
         return 97;
     }
     if (strcmp(what, "exec-env") == 0) {
-        execle("/ground2", "ground2", "env-answer", (char *)NULL, (char *[]){"ANSWER=42", NULL});
+        execle("/bin/ground2", "ground2", "env-answer", (char *)NULL, (char *[]){"ANSWER=42", NULL});
         return 97;
     }
     return 96;

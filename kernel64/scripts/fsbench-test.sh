@@ -38,6 +38,9 @@ disk() { # disk FILE PROGRAM: 8192 blocks of 4 KiB, the program in /bin
     rm -f "$1"
     "$TFSTOOL" mkfs "$1" 8192 > /dev/null && truncate -s 32M "$1" && "$TFSTOOL" mkdir "$1" bin > /dev/null \
         && "$TFSTOOL" put "$1" bin/fsbench "$2" > /dev/null || fail "cannot make $1"
+    # Its /bin signed, as a real disk's is (K106, big-disks-hib-1): the
+    # shell checks each program it starts there against /bin/signed.
+    "$HERE/sign-disk.sh" "$1" || fail "cannot sign $1"
 }
 # ~~ waits up to 90 s for the line just entered: each step is seconds
 # under KVM, many times that emulated.

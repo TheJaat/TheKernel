@@ -31,7 +31,12 @@ keys() {
 
 rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
-"$TFSTOOL" put "$DISK" ground2 "$GROUND2" > /dev/null || fail "cannot put ground2 on the disk"
+"$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
+"$TFSTOOL" put "$DISK" bin/ground2 "$GROUND2" > /dev/null || fail "cannot put ground2 on the disk"
+# In /bin and signed, as a real disk's programs are (K106,
+# big-disks-hib-1): the shell checks each program it starts there
+# against /bin/signed, rather than nothing on a disk with no key.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 steps="$(keys 'echo == checks ==') ret ~ $(keys 'with programs ground2') ret ~~"
 steps="$steps $(keys 'echo == end ==') ret ~ $(keys 'echo done') ret ~"

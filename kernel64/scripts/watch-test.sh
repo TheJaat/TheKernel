@@ -24,6 +24,9 @@ disk() { # disk FILE PROGRAM: 2048 blocks of 4 KiB, the program in /bin
     rm -f "$1"
     "$TFSTOOL" mkfs "$1" 2048 > /dev/null && truncate -s 8M "$1" && "$TFSTOOL" mkdir "$1" bin > /dev/null \
         && "$TFSTOOL" put "$1" bin/watchcheck "$2" > /dev/null || fail "cannot make $1"
+    # Its /bin signed, as a real disk's is (K106, big-disks-hib-1): the
+    # shell checks each program it starts there against /bin/signed.
+    "$HERE/sign-disk.sh" "$1" || fail "cannot sign $1"
 }
 # First (watch-sweep-1, MaK-WSL's finding): a watch on a quiet
 # directory made and closed with nothing changed after it, twice, `ps`

@@ -151,12 +151,17 @@ put() {
 
 rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 2048 > /dev/null && truncate -s 8M "$DISK" || fail "cannot make the disk"
-put pipes "$PIPES"
-put make "$MAKE"
-put cat "$CAT"
-put sh "$SH"
+"$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make bin on the disk"
+put bin/pipes "$PIPES"
+put bin/make "$MAKE"
+put bin/cat "$CAT"
+put bin/sh "$SH"
 "$TFSTOOL" mkdir "$DISK" t > /dev/null || fail "cannot make t on the disk"
 for file in Makefile in.txt env.mk script.sh posix.sh; do put "t/$file" "$WORK/$file"; done
+# In /bin and signed, as a real disk's programs are (K106,
+# big-disks-hib-1): the shell checks each program it starts there
+# against /bin/signed, rather than nothing on a disk with no key.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 steps="$(keys 'cd t') ret ~"
 steps="$steps $(keys 'echo == checks ==') ret ~ $(keys 'with programs pipes') ret ~~ ~~ ~~"
@@ -211,7 +216,7 @@ done
 has script '"sh" exited with code 3' "set -e did not stop the script at pipes exit 3"
 part script | grep -aq 'not reached' && fail "the script went on after a failure, with set -e"
 for line in 'said: alias' 'local: inner' 'after: outer' 'sh: r: is read only' 'readonly: kept' 'opt: v' 'opt: o out' \
-    'rest: file' '/pipes' 'cd is a special shell builtin' '0027' 'files: 256' 'pipefail: 3' 'trap: exit 4'; do
+    'rest: file' '/bin/pipes' 'cd is a special shell builtin' '0027' 'files: 256' 'pipefail: 3' 'trap: exit 4'; do
     has posix "^$line\$" "posix.sh did not say: $line"
 done
 has posix '"sh" exited with code 4' "posix.sh's exit 4 was not its status after the EXIT trap"
