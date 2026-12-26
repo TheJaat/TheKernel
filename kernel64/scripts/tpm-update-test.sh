@@ -617,7 +617,7 @@ boot "$LOG.dead" "see:[shell],ready see~~:[keyd],unlocked ~ \
 $(keys 'keyring state') ret ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.dead"
 has "$LOG.dead" '^== end ==$' "the dead boot's steps did not all run"
-has "$LOG.dead" '^'"$PROMPT"'\[keyd\] the copies a cut-off seal staged put in place: one unlocked the ring, and the TPM.s counter moved to them now$' \
+has "$LOG.dead" '^'"$PROMPT"'\[keyd\] the copies a cut-off seal staged put in place: the first \(this start.s\) unlocked the ring, and the TPM.s counter moved to them now$' \
     "dead: keyd did not unlock by the staged copy and roll it forward (fifth review): $(grep -a '\[keyd\]' "$LOG.dead.text" | head -3 | tr '\n' ' ')"
 has "$LOG.dead" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs as when it was sealed\)$' "dead: the ring was not unlocked by the TPM"
 has "$LOG.dead" '^keyring: unlocked$' "dead: keyring state did not say unlocked"
