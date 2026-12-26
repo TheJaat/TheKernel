@@ -470,6 +470,12 @@ pub enum Own {
     /// Nothing translates the function: its DMA reaches the memory as it
     /// is, and there is nothing to take back.
     Untranslated,
+    /// A unit claims the function but it has no domain there (`attach`
+    /// failed: no domain or memory left), so no entry: with translation
+    /// on its DMA reaches nothing (k221-rest-2 review: said to be
+    /// `Untranslated`, as if it reached all of memory). Nothing to take
+    /// back.
+    Blocked,
     /// Not mapped, and nothing of it left in the domain.
     Refused,
 }
@@ -487,7 +493,10 @@ pub enum Own {
 pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return Own::Untranslated };
-    let Some(unit) = state.domain(address).map(|domain| domain.unit) else { return Own::Untranslated };
+    let Some(unit) = state.domain(address).map(|domain| domain.unit) else {
+        let claimed = state.units.iter().any(|unit| unit.claims(address) != Claim::No);
+        return if claimed { Own::Blocked } else { Own::Untranslated };
+    };
     let coherent = state.units[unit].coherent();
     let Some(domain) = state.domain(address) else { return Own::Untranslated };
     if domain.tables.any_mapped(&Frames { coherent }, physical, pages) {

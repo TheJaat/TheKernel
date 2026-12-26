@@ -392,7 +392,7 @@ impl Device {
         for &(physical, run) in &runs {
             match if refused { crate::iommu::Own::Refused } else { map(address, physical, run) } {
                 crate::iommu::Own::Mapped => held.push((physical, run)),
-                crate::iommu::Own::Untranslated => {}
+                crate::iommu::Own::Untranslated | crate::iommu::Own::Blocked => {}
                 crate::iommu::Own::Refused => refused = true,
             }
         }
