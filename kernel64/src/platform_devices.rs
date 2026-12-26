@@ -212,7 +212,9 @@ fn read_pc(rsdp: u64, framebuffer: Option<Range<u64>>) -> Result<PcFacts, &'stat
     for table in each(b"MCFG", "ACPI's MCFG could not be read")? {
         devices.extend(rules::mcfg_ranges_checked(&table.bytes).ok_or("ACPI's MCFG could not be read")?);
     }
-    devices.extend(each(b"HPET", "ACPI's HPET could not be read")?.iter().filter_map(|t| rules::hpet_range(&t.bytes)));
+    for table in each(b"HPET", "ACPI's HPET could not be read")? {
+        devices.extend(rules::hpet_range(&table.bytes).ok_or("ACPI's HPET could not be read")?);
+    }
     for table in each(b"DMAR", "ACPI's DMAR could not be read")? {
         let dmar = kernel64::vtd::Dmar::parse(&table).map_err(|_| "ACPI's DMAR could not be read")?;
         // A unit's registers: 4 KiB in VT-d 1, up to 64 KiB since.
@@ -224,8 +226,9 @@ fn read_pc(rsdp: u64, framebuffer: Option<Range<u64>>) -> Result<PcFacts, &'stat
         devices.extend(ivrs.units.iter().map(|u| range(u.registers & !(PAGE - 1), 0x8_0000)));
     }
     for table in each(b"WDAT", "ACPI's WDAT could not be read")? {
-        let wdat = kernel64::wdat::Wdat::parse(&table.bytes, |_, _| false).map_err(|_| "ACPI's WDAT could not be read")?;
-        devices.extend(wdat.instructions.iter().filter(|i| i.register.space == kernel64::wdat::Space::Memory).map(|i| range(i.register.address & !(PAGE - 1), PAGE)));
+        // Whether or not the watchdog can use it (one switched off still
+        // names its registers): refused only if not read whole.
+        devices.extend(kernel64::wdat::Wdat::memory_pages(&table.bytes).map_err(|_| "ACPI's WDAT could not be read")?);
     }
     // The TPM: its whole place, a CRB TPM's control area and, read from
     // that, its command and response buffers.
@@ -237,7 +240,7 @@ fn read_pc(rsdp: u64, framebuffer: Option<Range<u64>>) -> Result<PcFacts, &'stat
     // Memory the SRAT names, whatever the loader's map says.
     let mut srat_memory = Vec::new();
     for table in each(b"SRAT", "ACPI's SRAT could not be read")? {
-        let srat = kernel64::topology::Srat::parse(&table.bytes).ok_or("ACPI's SRAT could not be read")?;
+        let srat = kernel64::topology::Srat::parse(&table.bytes).filter(|srat| !srat.cut).ok_or("ACPI's SRAT could not be read")?;
         srat_memory.extend(srat.memory.iter().map(|&(base, length, _)| range(base, length)));
     }
     // Every table's own pages: the RSDP, the root, each table it lists,
@@ -257,16 +260,16 @@ fn read_pc(rsdp: u64, framebuffer: Option<Range<u64>>) -> Result<PcFacts, &'stat
     Ok(PcFacts { devices, tpm, acpi_tables, srat_memory, sci })
 }
 
-/// A CRB TPM's control area's first bytes, through the direct map if it
-/// is memory, else mapped as device registers.
+/// A CRB TPM's control area's first bytes, read as the device registers
+/// they are: mapped uncached, a 32-bit read at a time (the fourth review:
+/// not through the direct map, which is cached and reads bytes - as
+/// Linux's tpm_crb maps it, even where the firmware keeps it in memory).
 #[cfg(target_arch = "x86_64")]
 fn read_crb_control(at: u64) -> Option<[u8; rules::CRB_CONTROL_SIZE]> {
-    use kernel64::acpi::PhysicalMemory;
     let mut control = [0u8; rules::CRB_CONTROL_SIZE];
-    if crate::mm::DirectMap.read(at, &mut control) {
-        return Some(control);
-    }
-    if at % 4 != 0 {
+    // Never usable memory (cached in the direct map; a lie anyway).
+    let end = at.checked_add(rules::CRB_CONTROL_SIZE as u64)?;
+    if at % 4 != 0 || usable_memory().iter().any(|m| m.start < end && at < m.end) {
         return None;
     }
     let mapped = crate::mm::try_map_mmio(at, rules::CRB_CONTROL_SIZE as u64)?;

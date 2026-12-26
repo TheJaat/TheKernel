@@ -157,6 +157,39 @@ impl Wdat {
         Ok(Wdat { period_ms, min, max, instructions })
     }
 
+    /// The pages of every system-memory register the table names, for
+    /// any action, whether or not the watchdog is usable (switched off,
+    /// odd times, actions missing: `parse` refuses those): what no
+    /// platform device may be given (platform-dev-1's fourth review).
+    /// Bad::Length only for entries that cannot be read whole.
+    pub fn memory_pages(table: &[u8]) -> Result<Vec<core::ops::Range<u64>>, Bad> {
+        const PAGE: u64 = 4096;
+        if table.len() < ENTRIES {
+            return Err(Bad::Length);
+        }
+        let count = u32_at(table, ENTRIES - 4) as usize;
+        if count.checked_mul(ENTRY).and_then(|n| n.checked_add(ENTRIES)).is_none_or(|n| table.len() < n) {
+            return Err(Bad::Length);
+        }
+        let mut pages = Vec::new();
+        for entry in table[ENTRIES..].chunks_exact(ENTRY).take(count) {
+            let address = u64::from(u32_at(entry, 8)) | u64::from(u32_at(entry, 12)) << 32;
+            if entry[4] != 0 || address == 0 {
+                continue;
+            }
+            // Its access size, or the widest (8 bytes) where it says none.
+            let bytes = match entry[7] {
+                1 => 1,
+                2 => 2,
+                3 => 4,
+                _ => 8,
+            };
+            let end = address.checked_add(bytes).and_then(|end| end.checked_next_multiple_of(PAGE)).ok_or(Bad::Length)?;
+            pages.push(address & !(PAGE - 1)..end);
+        }
+        Ok(pages)
+    }
+
     /// The count that lasts `ms`, or as near as this watchdog can.
     fn count(&self, ms: u64) -> u32 {
         let count = ms.div_ceil(u64::from(self.period_ms)).min(u64::from(u32::MAX)) as u32;
@@ -339,6 +372,22 @@ mod tests {
 
     fn tco() -> Wdat {
         Wdat::parse(&table(1, 1200, 0x3FF, 2, &TCO), memory).unwrap()
+    }
+
+    /// The fourth review: a WDAT the watchdog cannot use still says where
+    /// its registers are; only one whose entries cannot be read is bad.
+    #[test]
+    fn every_memory_register_is_found_even_in_a_table_not_used() {
+        let mut entries = TCO.to_vec();
+        entries.push((19, 0x55, 0, 0, 0, 0xFED2_0FFC, 0, 0)); // no access size: 8 bytes, two pages
+        let off = table(0, 1200, 0x3FF, 2, &entries);
+        assert_eq!(Wdat::parse(&off, memory), Err(Bad::Off));
+        assert_eq!(Wdat::memory_pages(&off), Ok(vec![0xFED1_F000..0xFED2_0000, 0xFED1_F000..0xFED2_0000, 0xFED2_0000..0xFED2_2000]));
+        let missing = table(1, 0, 0, 0, &entries[5..]);
+        assert!(Wdat::parse(&missing, memory).is_err());
+        assert_eq!(Wdat::memory_pages(&missing).map(|p| p.len()), Ok(3));
+        assert_eq!(Wdat::memory_pages(&off[..off.len() - 1]), Err(Bad::Length), "an entry cut short");
+        assert_eq!(Wdat::memory_pages(&off[..ENTRIES - 1]), Err(Bad::Length));
     }
 
     /// With one entry of the TCO's changed.

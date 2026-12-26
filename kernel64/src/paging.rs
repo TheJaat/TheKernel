@@ -1212,11 +1212,25 @@ mod tests {
         let last = tables.map(VirtAddr::new(0x80_0000), PhysAddr::new(limit - PAGE_SIZE), PageSize::Size4K, rw, &mut memory);
         let last_big = tables.map(VirtAddr::new(0xC0_0000), PhysAddr::new(limit - BIG), PageSize::Size2M, rw, &mut memory);
         let big_past = Format::X86_64.leaf_entry(PhysAddr::new(limit - PAGE_SIZE), PageSize::Size2M, rw);
+        let holds = [Format::X86_64.holds(limit - PAGE_SIZE, PAGE_SIZE), Format::X86_64.holds(limit - PAGE_SIZE, 2 * PAGE_SIZE), Format::X86_64.holds(limit, PAGE_SIZE)];
+        // A big page mapped before the limit was lowered under it: not
+        // split, and no frame taken for it.
+        set_physical_limit(u64::MAX);
+        let (mut memory, mut tables) = setup(16);
+        let at = VirtAddr::new(0x40_0000);
+        tables.map(at, PhysAddr::new(limit), PageSize::Size2M, rw, &mut memory).unwrap();
+        let used = memory.used();
+        set_physical_limit(limit);
+        let split = tables.split(at, &mut memory);
+        let used_after = memory.used();
         set_physical_limit(u64::MAX);
         assert_eq!(past, Err(MapError::BeyondAddress));
         assert_eq!(last, Ok(()));
         assert_eq!(last_big, Ok(()));
         assert_eq!(big_past, Err(MapError::BeyondAddress), "a big page reaching past the limit");
+        assert_eq!(holds, [true, false, false], "holds: the limit's last page, not one reaching past it");
+        assert_eq!(split, Err(MapError::BeyondAddress));
+        assert_eq!(used_after, used, "no frame taken for a split that is refused");
     }
 
     /// A few pages of "physical memory" for tests. Physical address p is

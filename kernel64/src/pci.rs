@@ -1134,6 +1134,7 @@ mod tests {
         assert_eq!(rom_bar(&mut bus, a, 0), Some(0xFEB4_0000..0xFEB5_0000));
         assert_eq!(bus.read32(a, ROM_BAR), 0xFEB4_0000, "the ROM BAR put back");
         assert_eq!(command(&mut bus, a), COMMAND_MEMORY, "decoding put back");
+        assert!(!bus.0[&a].rom_sized_decoding, "sized with decoding off");
         // Enabled: the same range.
         bus.0.get_mut(&a).unwrap().words[12] = 0xFEB4_0001;
         assert_eq!(rom_bar(&mut bus, a, 0), Some(0xFEB4_0000..0xFEB5_0000));
@@ -1145,6 +1146,19 @@ mod tests {
         bus.0.insert(b, device(0x1000, 0));
         assert_eq!(rom_bar(&mut bus, b, 0), None);
         assert_eq!(rom_bar(&mut bus, b, 2), None);
+        // A bridge's ROM BAR is at 0x38; its 0x30 is its I/O windows'
+        // upper halves.
+        let c = at(0, 5, 0);
+        let mut br = bridge();
+        br.rom = 0x800;
+        br.words[14] = 0xFEB8_0000;
+        br.words[12] = 0x1234_5678;
+        br.words[1] = u32::from(COMMAND_MEMORY);
+        bus.0.insert(c, br);
+        assert_eq!(rom_bar(&mut bus, c, 1), Some(0xFEB8_0000..0xFEB8_0800));
+        assert_eq!(bus.read32(c, BRIDGE_ROM_BAR), 0xFEB8_0000);
+        assert_eq!(bus.read32(c, ROM_BAR), 0x1234_5678, "its I/O windows' upper halves untouched");
+        assert!(!bus.0[&c].rom_sized_decoding, "sized with decoding off");
     }
 
     #[test]
@@ -1197,6 +1211,9 @@ mod tests {
         sizes: [u64; 6],
         /// Its expansion ROM's size (0 = none: the ROM BAR reads 0).
         rom: u32,
+        /// The ROM BAR was sized (all ones written) while the function
+        /// decoded memory: it would have answered at the probe's address.
+        rom_sized_decoding: bool,
     }
 
     #[derive(Default)]
@@ -1239,8 +1256,16 @@ mod tests {
                     let flags = f.words[word] & flags_mask;
                     f.words[word] = if size == 0 { 0 } else { (value & mask as u32) | flags };
                 }
-                // An ordinary function's ROM BAR: its size's bits stick.
-                12 if last_bar == 9 => f.words[12] = if f.rom == 0 { 0 } else { value & ((!(f.rom - 1) & ROM_ADDRESS) | 1) },
+                // The ROM BAR, an ordinary function's or a bridge's: its
+                // size's bits stick.
+                12 if last_bar == 9 => {
+                    f.rom_sized_decoding |= value & ROM_ADDRESS == ROM_ADDRESS && f.words[1] & u32::from(COMMAND_MEMORY) != 0;
+                    f.words[12] = if f.rom == 0 { 0 } else { value & ((!(f.rom - 1) & ROM_ADDRESS) | 1) };
+                }
+                14 if last_bar == 5 => {
+                    f.rom_sized_decoding |= value & ROM_ADDRESS == ROM_ADDRESS && f.words[1] & u32::from(COMMAND_MEMORY) != 0;
+                    f.words[14] = if f.rom == 0 { 0 } else { value & ((!(f.rom - 1) & ROM_ADDRESS) | 1) };
+                }
                 _ => f.words[word] = value,
             }
         }
@@ -1251,7 +1276,7 @@ mod tests {
         words[0] = u32::from(device) << 16 | u32::from(vendor);
         words[2] = class << 8;
         words[3] = if multi { 0x80 << 16 } else { 0 };
-        Function { words, sizes: [0; 6], rom: 0 }
+        Function { words, sizes: [0; 6], rom: 0, rom_sized_decoding: false }
     }
 
     fn at(bus: u8, device: u8, function: u8) -> Address {

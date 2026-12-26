@@ -324,6 +324,21 @@ pub fn x86_address_limit(maxphyaddr: u8, encryption: Option<(u8, u8)>, keyid_bit
     1u64 << bits
 }
 
+/// AMD's memory encryption as `x86_address_limit` takes it: the C-bit's
+/// place and the address bits it takes (CPUID 0x8000_001F's EBX) - only
+/// where it is on, not merely there (the fourth review: an SME-capable
+/// CPU with SME off keeps all its address bits). `leaf`: that leaf's
+/// (EAX, EBX), if the CPU has it; `syscfg`: SYSCFG (0xC001_0010), read
+/// where EAX says SME - its bit 23 is SME on; `sev_status`: SEV_STATUS
+/// (0xC001_0131), read where EAX says SEV - its bit 0 is this guest's
+/// memory encrypted.
+pub fn amd_encryption(leaf: Option<(u32, u32)>, syscfg: Option<u64>, sev_status: Option<u64>) -> Option<(u8, u8)> {
+    let (eax, ebx) = leaf?;
+    let sme = eax & 1 != 0 && syscfg.is_some_and(|v| v & (1 << 23) != 0);
+    let sev = eax & 2 != 0 && sev_status.is_some_and(|v| v & 1 != 0);
+    (sme || sev).then_some(((ebx & 0x3F) as u8, ((ebx >> 6) & 0x3F) as u8))
+}
+
 /// Where a PC's devices that only the firmware names may be (the third
 /// review of platform-dev-1): 0xFEC00000 to 4 GiB - the I/O APIC, HPET,
 /// TPM, LAPIC, the chipset's own (an AMD FCH's GPIO and I2C), the
@@ -379,13 +394,15 @@ pub fn mcfg_ranges(table: &[u8]) -> alloc::vec::Vec<Range<u64>> {
     ranges
 }
 
-/// The HPET's registers (its table's base address, a KiB), if in memory.
-pub fn hpet_range(table: &[u8]) -> Option<Range<u64>> {
-    if table.len() < 52 || table[40] != 0 {
+/// The HPET's registers (its table's base address, a KiB), if in
+/// memory: Some(None) for one in I/O space or at 0; None for a table too
+/// short to say (platform-dev-1's fourth review: refuses every ask).
+pub fn hpet_range(table: &[u8]) -> Option<Option<Range<u64>>> {
+    if table.len() < 52 {
         return None;
     }
     let base = u64::from_le_bytes(table[44..52].try_into().ok()?);
-    (base != 0).then(|| base..base.saturating_add(0x400))
+    Some((table[40] == 0 && base != 0).then(|| base..base.saturating_add(0x400)))
 }
 
 /// The TPM's registers whatever TPM2 says - every locality of the PC's
@@ -474,6 +491,22 @@ mod tests {
 
     fn ask(start: u64, size: u64, line: Option<u32>) -> Ask {
         Ask { start, size, line: line.map(|number| Line { number, level: true, active_low: true }) }
+    }
+
+    /// The third review: a range must lie wholly in one place - not
+    /// reach out of it at either end, nor span two places' gap.
+    #[test]
+    fn a_range_must_lie_wholly_in_one_place() {
+        let place = [0x9000_0000..0x9000_4000, 0x9000_5000..0x9000_6000];
+        with(&world(), |f| {
+            let f = Facts { place: Some(&place), ..*f };
+            for (start, size) in [(0x8FFF_F000, 2 * PAGE), (0x9000_3000, 2 * PAGE), (0x9000_3000, 3 * PAGE), (0x9000_5000, 2 * PAGE), (0x9000_4000, PAGE)] {
+                assert_eq!(check(&ask(start, size, None), &f), Err(Refusal::Placement), "{start:#x} + {size:#x}");
+            }
+            for (start, size) in [(0x9000_0000, 4 * PAGE), (0x9000_3000, PAGE), (0x9000_5000, PAGE)] {
+                assert!(check(&ask(start, size, None), &f).is_ok(), "{start:#x} + {size:#x}");
+            }
+        });
     }
 
     /// The third review: after the seal no new key is granted, and one
@@ -634,6 +667,20 @@ mod tests {
         assert_eq!(x86_address_limit(48, Some((47, 0)), 0), 1 << 47);
         // Intel TME-MK with 6 key-id bits at the top.
         assert_eq!(x86_address_limit(46, None, 6), 1 << 40);
+    }
+
+    /// The fourth review: AMD's encryption takes address bits only where
+    /// it is on - SME by SYSCFG's bit 23, SEV by SEV_STATUS's bit 0.
+    #[test]
+    fn amds_encryption_takes_bits_only_where_it_is_on() {
+        let leaf = Some((0b11, 47 | 5 << 6));
+        assert_eq!(amd_encryption(None, Some(1 << 23), Some(1)), None, "no leaf");
+        assert_eq!(amd_encryption(leaf, Some(0), Some(0)), None, "there, but off");
+        assert_eq!(amd_encryption(leaf, None, None), None, "not read");
+        assert_eq!(amd_encryption(leaf, Some(1 << 23), None), Some((47, 5)), "SME on");
+        assert_eq!(amd_encryption(leaf, None, Some(1)), Some((47, 5)), "a SEV guest");
+        assert_eq!(amd_encryption(Some((0b10, 47 | 5 << 6)), Some(1 << 23), None), None, "SYSCFG counts only where SME is");
+        assert_eq!(amd_encryption(Some((0b01, 47 | 5 << 6)), None, Some(1)), None, "SEV_STATUS counts only where SEV is");
     }
 
     #[test]
@@ -845,9 +892,10 @@ mod tests {
         assert!(mcfg_ranges(&mcfg[..50]).is_empty());
         let mut hpet = alloc::vec![0u8; 56];
         hpet[44..52].copy_from_slice(&0xFED0_0000u64.to_le_bytes());
-        assert_eq!(hpet_range(&hpet), Some(0xFED0_0000..0xFED0_0400));
+        assert_eq!(hpet_range(&hpet), Some(Some(0xFED0_0000..0xFED0_0400)));
+        assert_eq!(hpet_range(&hpet[..51]), None, "too short to say: refuses every ask");
         hpet[40] = 1; // in I/O space: not memory's
-        assert_eq!(hpet_range(&hpet), None);
+        assert_eq!(hpet_range(&hpet), Some(None));
         let mut tpm2 = alloc::vec![0u8; 52];
         assert_eq!(tpm2_control(&tpm2), None);
         tpm2[40..48].copy_from_slice(&0x7F80_0000u64.to_le_bytes());

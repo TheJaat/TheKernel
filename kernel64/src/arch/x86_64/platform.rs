@@ -753,10 +753,16 @@ pub fn address_limit() -> u64 {
     // reports are not read.
     let extended = __cpuid(0x8000_0000).eax;
     let maxphyaddr = if extended >= 0x8000_0008 { (__cpuid(0x8000_0008).eax & 0xFF) as u8 } else { 0 };
-    let encryption = (extended >= 0x8000_001F)
-        .then(|| __cpuid(0x8000_001F))
-        .filter(|leaf| leaf.eax & 0b11 != 0)
-        .map(|leaf| ((leaf.ebx & 0x3F) as u8, ((leaf.ebx >> 6) & 0x3F) as u8));
+    // AMD's encryption, only where it is on (the fourth review). SYSCFG
+    // is read on a machine of its own only (a hypervisor need not have
+    // it); SEV_STATUS is there wherever the leaf says SEV.
+    let leaf = (extended >= 0x8000_001F).then(|| __cpuid(0x8000_001F)).map(|leaf| (leaf.eax, leaf.ebx));
+    let guest = __cpuid(1).ecx & (1 << 31) != 0;
+    // SAFETY: SYSCFG is there on an AMD CPU whose leaf says SME, and
+    // SEV_STATUS where it says SEV.
+    let syscfg = leaf.filter(|&(eax, _)| eax & 1 != 0 && !guest).map(|_| unsafe { super::mmu::read_msr(0xC001_0010) });
+    let sev_status = leaf.filter(|&(eax, _)| eax & 2 != 0).map(|_| unsafe { super::mmu::read_msr(0xC001_0131) });
+    let encryption = kernel64::platform_check::amd_encryption(leaf, syscfg, sev_status);
     let basic = __cpuid(0).eax;
     let tme = basic >= 7 && __cpuid_count(7, 0).ecx & (1 << 13) != 0;
     // IA32_TME_ACTIVATE (0x982), there when CPUID says TME: its key-id
