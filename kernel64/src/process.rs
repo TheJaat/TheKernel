@@ -56,15 +56,25 @@ const USER_STACK_TOP: u64 = abi::stack::TOP;
 /// Where memory objects are mapped, and reserved memory is put: far from
 /// the program (which sits low, near 4 MiB) and the stack (at the very
 /// top). The page below it is never a program's (`load`), so the first
-/// region has an unmapped page under it like every other. Per CPU
-/// (`kernel64::memory::user_layout`): 96 TiB on the PC, 160 GiB in
-/// RISC-V's 256 GiB half (k169-sv39-1).
-const MAPPING_AREA: core::ops::Range<u64> = kernel64::memory::user_layout::NATIVE.mapping_area;
+/// region has an unmapped page under it like every other. Per address
+/// width, from abi (K175, k175-4), and per CPU on 64 bits (k169-sv39-1):
+/// 96 TiB on the PC, 160 GiB in RISC-V's 256 GiB half, 768 MiB on 32
+/// bits.
+const MAPPING_AREA: core::ops::Range<u64> = abi::MAPPING_AREA;
 
 // The build's own layout checked once more where it is used: in order,
-// aligned to this build's pages, inside the ABI's half.
-const _: () = assert!(kernel64::memory::user_layout::NATIVE.is_consistent(PAGE_SIZE));
-const _: () = assert!(kernel64::memory::user_layout::NATIVE.space.end == abi::USER_END);
+// aligned to this build's pages, inside the ABI's half - and on 64 bits
+// abi's areas are the kernel's `user_layout` ones (stack-night-1, where
+// k175-4's abi::layout met k169-sv39-2's user_layout).
+#[cfg(target_pointer_width = "64")]
+const _: () = {
+    use kernel64::memory::user_layout::{NATIVE, STACK_SLIDE};
+    assert!(NATIVE.is_consistent(PAGE_SIZE));
+    assert!(NATIVE.space.end == abi::USER_END && NATIVE.space.stack_top == abi::stack::TOP);
+    assert!(NATIVE.mapping_area.start == abi::MAPPING_AREA.start && NATIVE.mapping_area.end == abi::MAPPING_AREA.end);
+    assert!(NATIVE.program_area.start == abi::PROGRAM_AREA.start && NATIVE.program_area.end == abi::PROGRAM_AREA.end);
+    assert!(STACK_SLIDE == abi::stack::SHIFT_MAX);
+};
 
 /// What a region of the mapping area holds.
 enum Mapping {
@@ -2717,6 +2727,9 @@ fn load_from(
         // Or, if `shared` is given, that frame of the sealed object's.
         // And `fixes`, a movable program's relocations in it (K25),
         // written over what the file had there.
+        // In the program's own byte order (K172) and width (k175-3): its
+        // machine's.
+        let (byte_order, class) = (image.byte_order, image.class);
         let mut map_page = |virt: u64,
                             flags: Flags,
                             at: usize,
@@ -2772,10 +2785,11 @@ fn load_from(
             if bytes > 0 {
                 file.read(from, &mut contents[at..at + bytes]);
             }
-            // elf.rs checked each lies whole inside one page of the image.
+            // elf.rs checked each lies whole inside one page of the image:
+            // a word of the program's class (8 bytes, 4 for ELF32).
             for fix in fixes {
                 let at = (fix.address - virt) as usize;
-                contents[at..at + 8].copy_from_slice(&fix.value.to_le_bytes());
+                byte_order.put(class, &mut contents[at..], fix.value);
             }
             // Instructions, written as data: some CPUs must be told
             // before they will run what was written.
@@ -3196,7 +3210,7 @@ fn ready_pages(process: &Process, image: &elf::Image, object: &Arc<MemoryObject>
                 // writable segment of this image.
                 for fix in image.relocations_in(page) {
                     let at = (fix.address - page) as usize;
-                    contents[at..at + 8].copy_from_slice(&fix.value.to_le_bytes());
+                    image.byte_order.put(image.class, &mut contents[at..], fix.value);
                 }
                 if !flags.contains(Flags::NO_EXECUTE) {
                     mmu::code_written(contents.as_mut_ptr(), PAGE_SIZE as usize);
@@ -3217,10 +3231,11 @@ fn ready_pages(process: &Process, image: &elf::Image, object: &Arc<MemoryObject>
     }
 }
 
-/// Where position-independent programs go (K25): from 4 GiB, below the
-/// mapping area and far from a fixed program's 4 MiB - 1 TiB of it on
-/// the PC, 32 GiB on RISC-V (k169-sv39-1; `user_layout`).
-const PROGRAM_AREA: core::ops::Range<u64> = kernel64::memory::user_layout::NATIVE.program_area;
+/// Where position-independent programs go (K25): below the mapping area
+/// and far from a fixed program's 4 MiB - 1 TiB from 4 GiB on the PC,
+/// 32 GiB on RISC-V (k169-sv39-1). Per address width, from abi (K175,
+/// k175-4): on 32 bits 4 MiB to just under 1 GiB.
+const PROGRAM_AREA: core::ops::Range<u64> = abi::PROGRAM_AREA;
 
 /// ASLR (K25), on unless the kernel's command line says "aslr=off":
 /// then each program is where it was linked, and its stack and memory
@@ -3243,9 +3258,11 @@ fn program_base(image: &elf::Image) -> u64 {
     if !aslr() {
         return if span.start >= elf::LOWEST_ADDRESS { span.start } else { PROGRAM_AREA.start };
     }
-    // At most elf::MEMORY_MAX, so there is room.
+    // At most elf::MEMORY_MAX, so there is room on 64 bits. The 32-bit
+    // area is smaller than that (K175): a program bigger than it goes at
+    // its start, and `place` refuses it there, past the area's end.
     let size = (span.end - span.start).next_multiple_of(image.align);
-    let places = (PROGRAM_AREA.end - PROGRAM_AREA.start - size) / image.align + 1;
+    let places = (PROGRAM_AREA.end - PROGRAM_AREA.start).saturating_sub(size) / image.align + 1;
     PROGRAM_AREA.start + crate::random::number() % places * image.align
 }
 
@@ -3253,7 +3270,7 @@ fn program_base(image: &elf::Image) -> u64 {
 /// from a random base (K25). Page-aligned, as libc's `_start` relies on
 /// when it works out the top from its own frame.
 fn randomized_layout() -> (u64, Regions<Mapping>) {
-    const STACK_PAGES: u64 = kernel64::memory::user_layout::STACK_SLIDE / PAGE_SIZE; // 64 MiB, whatever the page size (K205)
+    const STACK_PAGES: u64 = abi::stack::SHIFT_MAX / PAGE_SIZE; // 64 MiB, whatever the page size (K205)
     let quarter = (MAPPING_AREA.end - MAPPING_AREA.start) / 4 / PAGE_SIZE;
     let (a, b) = (crate::random::number(), crate::random::number());
     let stack_top = USER_STACK_TOP - (a % STACK_PAGES) * PAGE_SIZE;
@@ -4192,7 +4209,8 @@ fn news_id(id: u64, pid: u64) -> u64 {
 pub fn program_headers(buffer: u64, length: u64) -> Result<u64, Error> {
     let process = current().ok_or(Error::InvalidArgument)?;
     let n = (process.headers.len() as u64).min(length) as usize;
-    let n = n - n % 56;
+    // Whole headers only: 56 bytes each, or ELF32's 32 on i686 (K175).
+    let n = n - n % elf::NATIVE_PROGRAM_HEADER;
     if n > 0 {
         copy_to_user(buffer, &process.headers[..n])?;
     }

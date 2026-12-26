@@ -144,7 +144,7 @@ mod tests {
     }
 }
 
-// KERNEL_PAGE for the linker scripts of AArch64, RISC-V 64 and LoongArch64
+// KERNEL_PAGE for the linker scripts of AArch64, RISC-V 64, LoongArch64 and i686
 // (`. = ALIGN(KERNEL_PAGE)` between the image's parts, which mm.rs maps
 // page by page with their own permissions): PAGE_SIZE itself, an absolute
 // symbol the linker reads - one value, chosen once, by the features above.
@@ -152,5 +152,5 @@ mod tests {
 // chose it again from the features and passed it as --defsym; a build
 // script is gone because cargo hashes the builder's `rustc -vV` host line
 // into the kernel's crate hashes (TheTaaJ's buildrs-1 journal entry).
-#[cfg(all(target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64")))]
+#[cfg(all(target_os = "none", any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "loongarch64", target_arch = "x86")))]
 core::arch::global_asm!(".globl KERNEL_PAGE", ".set KERNEL_PAGE, {page}", page = const PAGE_SIZE);

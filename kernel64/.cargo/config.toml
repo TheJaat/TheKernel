@@ -102,6 +102,21 @@ rustflags = [
     "-C", "link-arg=-Tlinker-loongarch64.ld",
 ]
 
+# i686 (K175, k175-5): `cargo build --target ../../targets/i686-unknown-none.json`
+# (TheTaaJ's own target - Rust has no bare-metal i686 one ready-built -
+# so core and alloc are built from rust-src: the Makefile's kernel-i686).
+# Soft float, as the others. Static: linked at 0x80100000 and loaded by
+# a multiboot loader at the physical addresses the linker script gives,
+# so nothing moves it. Code reaches all of 4 GiB with 32-bit addresses.
+[target.i686-unknown-none]
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "force-frame-pointers=yes",
+    # The linker script, as x86_64's above.
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-i686.ld",
+]
+
 # The release and dev profiles: in this crate's Cargo.toml until
 # repro-1, which made it a member of the top workspace (../../Cargo.toml).
 # No unwinding: there is nothing to unwind into. A panic prints and halts.

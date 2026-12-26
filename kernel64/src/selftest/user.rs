@@ -117,15 +117,18 @@ fn aslr() {
         kprintln!("[selftest] aslr: off - one program loaded 8 times, all in one place, its code at {:#x}", layouts[0].2);
         return;
     }
+    // The memory's base in the first quarter of the mapping area, the
+    // code in the program area: abi's areas for this width (K175,
+    // k175-4) and on 64 bits this CPU (k169-sv39-1: RISC-V's inside its
+    // 256 GiB half, the PC's as they always were; process.rs checks abi's
+    // agree with the kernel's user_layout). stack-night-1 joined the two.
+    let quarter = (abi::MAPPING_AREA.end - abi::MAPPING_AREA.start) / 4;
+    let (base_range, entry_range) = (abi::MAPPING_AREA.start..abi::MAPPING_AREA.start + quarter, abi::PROGRAM_AREA);
     for &(stack, base, entry) in &layouts {
         assert!(stack % 4096 == 0 && base % 4096 == 0, "ASLR: not page-aligned: {stack:#x}, {base:#x}");
-        // The ranges this CPU's layout gives (k169-sv39-1: RISC-V's are
-        // inside its 256 GiB half, the PC's as they always were).
-        let layout = kernel64::memory::user_layout::NATIVE;
-        let slide = kernel64::memory::user_layout::STACK_SLIDE;
-        assert!((abi::stack::TOP - slide..=abi::stack::TOP).contains(&stack), "ASLR: a stack top out of range: {stack:#x}");
-        assert!(layout.aslr_bases().contains(&base), "ASLR: a memory base out of range: {base:#x}");
-        assert!(layout.program_area.contains(&entry), "ASLR: code out of its range: {entry:#x}");
+        assert!((abi::stack::TOP - abi::stack::SHIFT_MAX..=abi::stack::TOP).contains(&stack), "ASLR: a stack top out of range: {stack:#x}");
+        assert!(base_range.contains(&base), "ASLR: a memory base out of range: {base:#x}");
+        assert!(entry_range.contains(&entry), "ASLR: code out of its range: {entry:#x}");
     }
     assert!(stacks > 1 && bases > 1 && entries > 1, "ASLR: 8 loads, {stacks} stack tops, {bases} memory bases, {entries} code places");
     kprintln!("[selftest] aslr: one program loaded 8 times: {stacks} stack tops, {bases} memory bases, {entries} places for its code");

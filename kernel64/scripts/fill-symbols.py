@@ -70,12 +70,20 @@ def short(name):
 def file_offset(elf, address):
     """Where in the file the loaded address `address` comes from: the
     program header (PT_LOAD) that holds it."""
-    if elf[:4] != b"\x7fELF" or elf[4] != 2 or elf[5] != 1:
-        sys.exit("fill-symbols: not a 64-bit little-endian ELF file")
-    phoff, = struct.unpack_from("<Q", elf, 0x20)
-    phentsize, phnum = struct.unpack_from("<HH", elf, 0x36)
+    if elf[:4] != b"\x7fELF" or elf[4] not in (1, 2) or elf[5] != 1:
+        sys.exit("fill-symbols: not a little-endian ELF file")
+    if elf[4] == 2:
+        phoff, = struct.unpack_from("<Q", elf, 0x20)
+        phentsize, phnum = struct.unpack_from("<HH", elf, 0x36)
+    else:
+        # ELF32 (i686, K175): the same block, its addresses still u64.
+        phoff, = struct.unpack_from("<I", elf, 0x1C)
+        phentsize, phnum = struct.unpack_from("<HH", elf, 0x2A)
     for i in range(phnum):
-        kind, _, offset, vaddr, _, filesz, _, _ = struct.unpack_from("<IIQQQQQQ", elf, phoff + i * phentsize)
+        if elf[4] == 2:
+            kind, _, offset, vaddr, _, filesz, _, _ = struct.unpack_from("<IIQQQQQQ", elf, phoff + i * phentsize)
+        else:
+            kind, offset, vaddr, _, filesz, _, _, _ = struct.unpack_from("<IIIIIIII", elf, phoff + i * phentsize)
         if kind == 1 and vaddr <= address < vaddr + filesz:
             return offset + (address - vaddr)
     sys.exit(f"fill-symbols: {address:#x} is in no loaded part of the file")

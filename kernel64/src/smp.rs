@@ -22,7 +22,12 @@ use crate::acpi::Processor;
 /// own descriptor tables; more than this are left asleep, and said so.
 /// 16 until K74 (journal entry 251); sets of CPUs were one `u64` until
 /// K102, which held it at 64. Now `CpuSet` is as wide as this says.
+/// 32 on a 32-bit CPU (K175, k175-design-1): the kernel's 2 GiB holds
+/// each CPU's temporary mappings (memory::windows) and stacks.
+#[cfg(target_pointer_width = "64")]
 pub const MAX_CPUS: usize = 256;
+#[cfg(target_pointer_width = "32")]
+pub const MAX_CPUS: usize = 32;
 
 /// Which CPU a device's interrupt entry `entry` is raised on (K79), of
 /// `cpus` started (numbered 0 up): entry n on CPU n, round the CPUs
