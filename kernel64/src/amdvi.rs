@@ -289,6 +289,19 @@ pub const fn remapped_message(index: u16) -> (u64, u32) {
 /// valid, mode 0, neither read nor write.
 pub const BLOCKED: [u64; 4] = [1 | 1 << 1, 0, 0, 0];
 
+/// The command ring, `bytes` long (a power of two), 16 bytes a command.
+pub mod ring {
+    /// How many commands may go in at byte offset `tail` without
+    /// reaching the head the unit reads from (`head`, COMMAND_HEAD as
+    /// read): one entry always stays empty, as head == tail is an empty
+    /// ring (k221-rest-2's fifth review: the tail went on past a head
+    /// that never moved, and a full ring then looked empty).
+    pub const fn room(head: u64, tail: u64, bytes: u64) -> u64 {
+        let (head, tail) = (head % bytes & !0xF, tail % bytes & !0xF);
+        (head + bytes - tail - 16) % bytes / 16
+    }
+}
+
 /// The commands used, each 16 bytes as two words. (The ring is read by
 /// the unit from the head to the tail the kernel writes.)
 pub mod command {
@@ -477,6 +490,14 @@ mod tests {
         assert_eq!(command::pages(5)[0], 0x3000_0005_0000_0000);
         assert_eq!(command::pages(5)[1] & 3, 3);
         assert_eq!(command::ALL[0] >> 60, 8);
+        let bytes = 4096;
+        assert_eq!(ring::room(0x50, 0x50, bytes), 255, "empty: every entry but one");
+        assert_eq!(ring::room(0x60, 0x50, bytes), 0, "full: the tail just behind the head");
+        assert_eq!(ring::room(0x50, 0x60, bytes), 254);
+        assert_eq!(ring::room(0, 0xFF0, bytes), 0, "full across the wrap");
+        assert_eq!(ring::room(0x20, 0xFF0, bytes), 2, "the free run wraps past the ring's end");
+        assert_eq!(ring::room(0x1_0000_0020, 0xFF0, bytes), 2, "COMMAND_HEAD's other bits are not the offset");
+        assert_eq!(ring::room(0x2F, 0xFF0, bytes), 2, "the low bits are not either");
         assert!(reg::invalidates_all(1 << 6) && !reg::invalidates_all(0));
     }
 
