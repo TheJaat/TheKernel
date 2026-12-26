@@ -57,6 +57,8 @@
 #              machine is suspended to RAM - QEMU's monitor says
 #              "suspended" - and three seconds more, so that it has
 #              slept a while; then "!system_wakeup" wakes it (K18).
+#              "pause" waits one second (keyd-lock-1: after a program
+#              says it is ready, for what it starts last to settle).
 #   DISK       a raw disk image, attached as a virtio block device -
 #              DISK_DEVICE's model, virtio-blk-pci if not given (a
 #              modern-only one: "virtio-blk-pci,disable-legacy=on")
@@ -420,6 +422,10 @@ if [ $finished -eq 0 ]; then
                 continue
             fi
             case $key in
+                pause)
+                    sleep 1
+                    continue
+                    ;;
                 asleep)
                     ticks=300
                     until echo "info status" | nc -U -N "$MONITOR" 2>/dev/null | grep -q suspended || [ $ticks -le 0 ]; do

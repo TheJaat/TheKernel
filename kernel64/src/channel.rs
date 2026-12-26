@@ -52,8 +52,135 @@ use alloc::vec::Vec;
 
 use abi::Error;
 
+/// A message's bytes (keyd-lock-1's review, point 7): zeroed when they
+/// are let go of - received, discarded at a close, refused - so that a
+/// password crossing the kernel (the screen lock's, on its way to the
+/// log-in and keyd) does not stay in freed heap, or in a hibernation
+/// snapshot of it. Written with volatile stores: a plain memset just
+/// before the free may be left out by the compiler.
+pub struct Bytes(Vec<u8>);
+
+impl Bytes {
+    /// Room for `length` bytes, none there yet: filled with `push`, so
+    /// that what a copy that fails half way got is wiped with it
+    /// (keyd-lock-1's second review). None: the heap has not the room.
+    pub fn reserved(length: usize) -> Option<Bytes> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).ok()?;
+        Some(Bytes(bytes))
+    }
+
+    /// `more` added - only inside the room reserved: growing would move
+    /// the bytes and leave the old copy unwiped. False, nothing added, if
+    /// it does not fit.
+    pub fn push(&mut self, more: &[u8]) -> bool {
+        if self.0.capacity() - self.0.len() < more.len() {
+            return false;
+        }
+        self.0.extend_from_slice(more);
+        true
+    }
+
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    /// The room it has, filled or not.
+    pub fn capacity(&self) -> usize {
+        self.0.capacity()
+    }
+
+    /// Room for `capacity` bytes in all (pipe-capacity-1's joined
+    /// messages, stack-night-2): the bytes moved to a new block and the
+    /// old one wiped as it is freed - never a Vec's own growth, which
+    /// would free the old copy unwiped. False, nothing changed, if the
+    /// heap has not the room.
+    pub fn grow_to(&mut self, capacity: usize) -> bool {
+        if capacity <= self.0.capacity() {
+            return true;
+        }
+        let Some(mut grown) = Bytes::reserved(capacity) else { return false };
+        grown.0.extend_from_slice(&self.0);
+        // The old block, now `grown`'s to drop: wiped there (`Drop`).
+        core::mem::swap(self, &mut grown);
+        true
+    }
+
+    /// Bytes `from..to` taken out, those after moved down in place
+    /// (pipe-capacity-1's partial receive, stack-night-2): the place they
+    /// leave at the end wiped first, as `Drop` would - a Vec's `drain`
+    /// would leave a copy of them past the new length, which no wipe
+    /// reaches.
+    pub fn cut(&mut self, from: usize, to: usize) {
+        let length = self.0.len();
+        let (from, to) = (from.min(length), to.min(length));
+        if from >= to {
+            return;
+        }
+        self.0.copy_within(to.., from);
+        let kept = length - (to - from);
+        for byte in &mut self.0[kept..] {
+            // SAFETY: a valid byte of this Vec, which is ours.
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        self.0.truncate(kept);
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<Vec<u8>> for Bytes {
+    fn from(bytes: Vec<u8>) -> Bytes {
+        Bytes(bytes)
+    }
+}
+
+impl core::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// For the host test: bytes found zero, and not zero, just before a
+/// message's bytes were freed.
+#[cfg(test)]
+static ZEROED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static LEFT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+impl Drop for Bytes {
+    fn drop(&mut self) {
+        // Eight bytes a store where they line up, then the rest: messages
+        // are mostly small, and the cost was measured on ipcbench64
+        // (keyd-lock-1's journal).
+        // SAFETY: any eight bytes are a valid u64, and a u64 any eight
+        // bytes; align_to_mut keeps the words aligned and inside the Vec.
+        let (head, words, tail) = unsafe { self.0.align_to_mut::<u64>() };
+        for byte in head.iter_mut().chain(tail.iter_mut()) {
+            // SAFETY: a valid byte of this Vec, which is ours.
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+        for word in words.iter_mut() {
+            // SAFETY: a valid, aligned u64 inside this Vec's bytes.
+            unsafe { core::ptr::write_volatile(word, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        {
+            use core::sync::atomic::Ordering;
+            let zero = self.0.iter().filter(|&&byte| byte == 0).count();
+            ZEROED.fetch_add(zero, Ordering::Relaxed);
+            LEFT.fetch_add(self.0.len() - zero, Ordering::Relaxed);
+        }
+    }
+}
+
 pub struct Message<H> {
-    pub data: Vec<u8>,
+    pub data: Bytes,
     pub handles: Vec<H>,
     /// Its bytes, counted against its sender until it is received or
     /// dropped (K103); None for the kernel's own.
@@ -183,13 +310,19 @@ impl<H> Channel<H> {
             return Err(message);
         }
         // Grown by doubling, as a Vec grows, but never past one message:
-        // a byte at a time is not a copy of the whole each time.
+        // a byte at a time is not a copy of the whole each time. Through
+        // `Bytes::grow_to` (keyd-lock-1's wipe, stack-night-2): the old
+        // block wiped as it goes; no room on the heap, and the message
+        // keeps its own place, not joined.
         let wanted = last.data.len() + data;
         if last.data.capacity() < wanted {
             let grown = (last.data.capacity() * 2).clamp(wanted, DATA_MAX + 1);
-            last.data.reserve_exact(grown - last.data.len());
+            if !last.data.grow_to(grown) {
+                return Err(message);
+            }
         }
-        last.data.extend_from_slice(&message.data[1..]);
+        let joined = last.data.push(&message.data[1..]);
+        debug_assert!(joined, "room made above");
         if let (Some(charge), Some(more)) = (last.charge.as_mut(), message.charge.take()) {
             charge.absorb(more);
         }
@@ -255,8 +388,8 @@ impl<H> Channel<H> {
             return self.receive(end);
         }
         let front = self.inbox[end].front_mut()?;
-        let part = front.data[..capacity].to_vec();
-        front.data.drain(1..capacity);
+        let part = Bytes::from(front.data[..capacity].to_vec());
+        front.data.cut(1, capacity);
         if let Some(charge) = front.charge.as_mut() {
             charge.give_back(capacity as u64 - 1);
         }
@@ -286,11 +419,11 @@ mod tests {
     use super::*;
 
     fn msg(text: &str) -> Message<u32> {
-        Message { data: text.as_bytes().to_vec(), handles: Vec::new(), charge: None, priority: None, client: None }
+        Message { data: text.as_bytes().to_vec().into(), handles: Vec::new(), charge: None, priority: None, client: None }
     }
 
     fn text(m: Message<u32>) -> String {
-        String::from_utf8(m.data).unwrap()
+        String::from_utf8(m.data.to_vec()).unwrap()
     }
 
     #[test]
@@ -312,7 +445,7 @@ mod tests {
         let mut c = Channel::new(2);
         c.send(0, msg("a")).ok().unwrap();
         c.send(0, msg("b")).ok().unwrap();
-        let (error, back) = c.send(0, Message { data: vec![], handles: vec![7], charge: None, priority: None, client: None }).err().unwrap();
+        let (error, back) = c.send(0, Message { data: Vec::new().into(), handles: vec![7], charge: None, priority: None, client: None }).err().unwrap();
         assert_eq!(error, Error::QueueFull);
         assert_eq!(back.handles, vec![7], "the handle comes back to the sender");
         c.receive(1);
@@ -338,7 +471,7 @@ mod tests {
     fn data(bytes: &[u8]) -> Message<u32> {
         let mut data = vec![abi::stream::DATA];
         data.extend_from_slice(bytes);
-        Message { data, handles: Vec::new(), charge: None, priority: None, client: None }
+        Message { data: data.into(), handles: Vec::new(), charge: None, priority: None, client: None }
     }
 
     fn payload(m: Message<u32>) -> Vec<u8> {
@@ -450,8 +583,8 @@ mod tests {
         lending.priority = Some(3);
         c.send(0, lending).ok().unwrap();
         c.send(0, data(b"e")).ok().unwrap();
-        c.send(0, Message { data: vec![abi::stream::DATA], handles: Vec::new(), charge: None, priority: None, client: None }).ok().unwrap();
-        c.send(0, Message { data: b"Xf".to_vec(), handles: Vec::new(), charge: None, priority: None, client: None }).ok().unwrap();
+        c.send(0, Message { data: vec![abi::stream::DATA].into(), handles: Vec::new(), charge: None, priority: None, client: None }).ok().unwrap();
+        c.send(0, Message { data: b"Xf".to_vec().into(), handles: Vec::new(), charge: None, priority: None, client: None }).ok().unwrap();
         c.send(0, data(b"g")).ok().unwrap();
         let lengths: Vec<(usize, usize)> = core::iter::from_fn(|| c.receive(1)).map(|m| (m.data.len(), m.handles.len())).collect();
         // a | b+handle | c | d (lends) | e | the tag alone (kept, not
@@ -571,11 +704,82 @@ mod tests {
         assert_eq!(ch.put_back(1, msg("d")).map(text), Some("d".into()));
     }
 
+    /// keyd-lock-1's review, point 7: a message's bytes are zero before
+    /// they are freed - received, or discarded at a close.
+    #[test]
+    fn a_message_s_bytes_are_wiped_before_they_are_freed() {
+        use core::sync::atomic::Ordering;
+        let before = ZEROED.load(Ordering::Relaxed);
+        let mut c = Channel::new(4);
+        c.send(0, msg("hunter2-secret")).ok().unwrap();
+        c.send(0, msg("unread-secret!")).ok().unwrap();
+        drop(c.receive(1).unwrap());
+        drop(c.close(1));
+        assert!(ZEROED.load(Ordering::Relaxed) - before >= 28, "both messages' 28 bytes zeroed when freed");
+        // No test here sends a message with a zero byte in it: whatever
+        // was left was some message's bytes, unwiped.
+        assert_eq!(LEFT.load(Ordering::Relaxed), 0, "bytes freed unwiped");
+    }
+
+    /// stack-night-2 (keyd-lock-1 x pipe-capacity-1): a stream's joined
+    /// message grows into a new block, the old one wiped, and a partial
+    /// receive moves the rest down and wipes the place it left - no copy
+    /// of a message's bytes past its length.
+    #[test]
+    fn a_stream_s_joins_and_parts_leave_no_copy_unwiped() {
+        let mut bytes = Bytes::reserved(4).unwrap();
+        assert!(bytes.push(b"\x01abc"));
+        assert!(bytes.grow_to(16));
+        assert!(bytes.capacity() >= 16);
+        assert!(bytes.push(b"defgh"));
+        assert_eq!(&bytes[..], b"\x01abcdefgh");
+        bytes.cut(1, 5);
+        assert_eq!(&bytes[..], b"\x01efgh");
+        // The four bytes past the new length: zero.
+        // SAFETY: inside the block's capacity; u8 has no invalid values,
+        // and these were written (by push, then wiped by cut).
+        let tail = unsafe { core::slice::from_raw_parts(bytes.as_ptr().add(bytes.len()), 4) };
+        assert_eq!(tail, &[0; 4]);
+        // Through the channel: joined and taken in part, nothing left.
+        use core::sync::atomic::Ordering;
+        let mut c = Channel::new_stream(4);
+        for chunk in [&b"one"[..], b"two", b"three"] {
+            c.send(0, data(chunk)).ok().unwrap();
+        }
+        assert_eq!(payload(c.receive_up_to(1, 4).unwrap()), b"one");
+        assert_eq!(payload(c.receive(1).unwrap()), b"twothree");
+        assert_eq!(LEFT.load(Ordering::Relaxed), 0, "bytes freed unwiped");
+    }
+
+    /// keyd-lock-1's second review: bytes copied in pieces stay in the
+    /// room reserved for them - never moved (the old copy unwiped) - and
+    /// what a copy that stopped half way got is wiped when dropped.
+    #[test]
+    fn bytes_filled_in_pieces_never_move() {
+        let mut bytes = Bytes::reserved(8).unwrap();
+        let at = bytes.as_ptr();
+        assert!(bytes.push(b"pass"));
+        assert!(bytes.push(b"word"));
+        assert_eq!(&bytes[..], b"password");
+        assert_eq!(bytes.as_ptr(), at);
+        assert!(!bytes.push(b"!"), "past the room: refused, not moved");
+        assert_eq!(bytes.as_ptr(), at);
+        assert_eq!(&bytes[..], b"password");
+        // Dropped half full: wiped (counted by the test's Drop).
+        use core::sync::atomic::Ordering;
+        let before = ZEROED.load(Ordering::Relaxed);
+        let mut half = Bytes::reserved(16).unwrap();
+        assert!(half.push(b"secret"));
+        drop(half);
+        assert!(ZEROED.load(Ordering::Relaxed) - before >= 6);
+        assert_eq!(LEFT.load(Ordering::Relaxed), 0);
+    }
+
     #[test]
     fn what_waits_at_both_ends_can_be_looked_at() {
         let mut c = Channel::new(4);
-        c.send(0, Message { data: vec![], handles: vec![1, 2], charge: None, priority: None, client: None }).ok().unwrap();
-        c.send(1, Message { data: vec![], handles: vec![3], charge: None, priority: None, client: None }).ok().unwrap();
+        c.send(0, Message { data: Vec::new().into(), handles: vec![1, 2], charge: None, priority: None, client: None }).ok().unwrap();
+        c.send(1, Message { data: Vec::new().into(), handles: vec![3], charge: None, priority: None, client: None }).ok().unwrap();
         let mut carried: Vec<u32> = c.queued().flat_map(|m| m.handles.iter().copied()).collect();
         carried.sort();
         assert_eq!(carried, vec![1, 2, 3]);
