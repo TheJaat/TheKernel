@@ -116,6 +116,37 @@ pub fn area(how: How, standard: u32, compacted: u32) -> u64 {
     size.next_multiple_of(64)
 }
 
+/// The compacted form's size for `parts` (XCR0 | IA32_XSS), added up
+/// from each part's own CPUID sub-leaf (SDM vol. 1, 13.4.3): the legacy
+/// area and the header (576 bytes), then each part i >= 2 that `parts`
+/// has, in order - `sub(i)` gives sub-leaf i's EAX (its size) and ECX
+/// (bit 1: it starts on a 64-byte boundary in the compacted form).
+pub fn compacted_size(parts: u64, sub: impl Fn(u32) -> (u32, u32)) -> u64 {
+    let mut end = HEADER_END;
+    for i in 2..63 {
+        if parts & (1 << i) == 0 {
+            continue;
+        }
+        let (size, ecx) = sub(i);
+        if ecx & 2 != 0 {
+            end = end.next_multiple_of(64);
+        }
+        end += u64::from(size);
+    }
+    end
+}
+
+/// The XSAVEC block's size (followups-1, as small-kernel-1 checks
+/// XSAVES's): the larger of CPUID 0xD,1:EBX (`reported`) and XCR0's
+/// parts' own sizes added up (`computed`, `compacted_size`), for `area`.
+/// XSAVEC has no other way to be used, so a CPUID that does not add up
+/// (a hypervisor's, say: EBX 0, or one part short) is not refused, only
+/// not believed past what the parts need - the block never smaller than
+/// what XSAVEC writes. At most u32::MAX.
+pub fn xsavec_area(reported: u32, computed: u64) -> u32 {
+    u32::try_from(u64::from(reported).max(computed)).unwrap_or(u32::MAX)
+}
+
 /// A new thread's header words (XSTATE_BV, XCOMP_BV): x87 and SSE as
 /// written in the legacy area (the reset values), every other part as
 /// at reset; in the compacted form, XCOMP_BV names the form and XCR0's
@@ -199,6 +230,43 @@ mod tests {
         assert_eq!(initial_header(How::Xsaveopt, X87 | SSE | AVX), (X87 | SSE, 0), "XSAVEOPT: the standard form");
         assert_eq!(initial_header(How::Xsave, X87 | SSE | AVX), (X87 | SSE, 0));
         assert_eq!(initial_header(How::Xsavec, X87 | SSE | AVX), (X87 | SSE, COMPACTED | X87 | SSE | AVX));
+    }
+
+    /// followups-1: XSAVEC's block is the larger of CPUID 0xD,1:EBX and
+    /// XCR0's parts added up (`compacted_size`, small-kernel-1's), so a
+    /// CPUID whose EBX is short or 0 never gives a block XSAVEC writes
+    /// past.
+    #[test]
+    fn the_xsavec_size_is_the_larger_of_cpuid_and_the_parts() {
+        let avx = |i: u32| match i {
+            2 => (256, 0),
+            _ => panic!("sub-leaf {i} asked for a part not in the set"),
+        };
+        assert_eq!(compacted_size(X87 | SSE | AVX, avx), 832);
+        assert_eq!(compacted_size(X87 | SSE, avx), 576, "x87 and SSE: the legacy area and the header");
+        // AVX-512 (5: 64, 6: 512, 7: 1024), as Skylake-SP; a part after
+        // an odd end, aligned (ECX bit 1): rounded up to 64 first.
+        let server = |i: u32| match i {
+            2 => (256, 0),
+            5 => (64, 0),
+            6 => (512, 0),
+            7 => (1024, 0),
+            8 => (8, 0),
+            9 => (8, 2),
+            _ => panic!("sub-leaf {i}"),
+        };
+        let full = compacted_size(X87 | SSE | AVX | AVX512, server);
+        assert_eq!(full, 2432);
+        assert_eq!(compacted_size(X87 | SSE | AVX | AVX512 | (1 << 8) | (1 << 9), server), 2432 + 8 + 56 + 8, "part 9 starts on 64");
+        assert_eq!(compacted_size(X87 | SSE | AVX | (1 << 9), server), 832 + 8, "832 is already on 64");
+        let size = |reported, computed| area(How::Xsavec, 0, xsavec_area(reported, computed));
+        assert_eq!(size(2440, full), 2496, "EBX the larger: it, rounded to 64");
+        assert_eq!(size(832, full), 2432, "EBX short of the parts: the parts'");
+        assert_eq!(size(0, full), 2432, "EBX 0: the parts'");
+        assert_eq!(size(0, 576), 576);
+        assert_eq!(size(2432, full), 2432);
+        assert_eq!(xsavec_area(100, u64::MAX), u32::MAX, "never wraps");
+        assert_eq!(xsavec_area(u32::MAX, 0), u32::MAX);
     }
 
     #[test]
