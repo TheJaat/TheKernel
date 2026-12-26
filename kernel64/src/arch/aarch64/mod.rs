@@ -230,6 +230,13 @@ pub fn restore_interrupts(were_enabled: bool) {
     }
 }
 
+// Always inlined: an interrupt that waited for the mask is taken on the
+// instruction after `msr daifclr`, so the idle loop's wake-ups are
+// sampled where this body is. Out of line (it grew pnmi::on(), k223-arm-1)
+// aarch64-profile-test found 43% of its samples here instead of in the
+// idle loop's own symbols. Inlining changes no behaviour: the same
+// instructions run in the caller.
+#[inline(always)]
 pub fn enable_interrupts() {
     // With pseudo-NMIs both masks open: PMR, and PSTATE.I, which every
     // exception sets (k223-arm-1).
