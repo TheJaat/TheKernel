@@ -2586,7 +2586,27 @@ pub mod stream {
     /// VTIME, so that keys typed are there when it looks) taken back, on
     /// a change of the mode or an exec. What was sent before it came
     /// stays sent; what is typed after it is kept for whoever asks next.
+    /// Always answered with UNWANTED (k45-tty-1's second review): until
+    /// then the reader counts its WANT as still asked, and asks no more.
     pub const UNWANT: u8 = 0x55;
+    /// To the reader, on its input (k45-tty-1's second review):
+    /// `[UNWANTED, ANSWER]` the answer to its UNWANT, `[UNWANTED, BG]`
+    /// the shell's own taking back at `bg` - either after every DATA
+    /// already sent for the WANT. A reader that still wants input asks
+    /// again (WANT) - after the answer, if an UNWANT of its own is on its
+    /// way - and one in the background is stopped by SIGTTIN then, as
+    /// POSIX's read is (input's `asking` has the rules, tested).
+    pub const UNWANTED: u8 = 0x75;
+    /// UNWANTED's second byte: the answer to the reader's UNWANT.
+    pub const UNWANTED_ANSWER: u8 = 1;
+    /// UNWANTED's second byte: the shell's own, at `bg`.
+    pub const UNWANTED_BG: u8 = 0;
+    /// From the reader, before an exec (k45-tty-1's second review):
+    /// GIVE_BACK, then bytes the shell sent it and nothing read - the
+    /// shell puts them back in front of what is typed ahead, for whoever
+    /// asks next (the next program, after the exec). Several messages go
+    /// last piece first, each put in front of the one before.
+    pub const GIVE_BACK: u8 = 0x47;
 
     /// On a shell's keys, from its terminal (K119): start a program, as
     /// the panel's menu asked - LAUNCH, then the program's name (letters,
@@ -2746,14 +2766,14 @@ pub mod stream {
         message
     }
 
-    /// From a terminal to its shell (k45-tty-1's review): a program set
-    /// the mode and the characters - MODE_TOLD, then the long MODE
-    /// message (`display::mode_message`) it sent. The shell keeps it with
-    /// the foreground job, and tells the terminal again when `fg` brings
-    /// the job back after Ctrl+Z: a POSIX job-control shell's tcsetattr
-    /// at a resume - the terminal was put back to the shell's own mode
-    /// meanwhile. Never a key: a reader skips what is not DATA (RESIZED's
-    /// note).
+    /// From a program to its shell, on its keyboard input (k45-tty-1's
+    /// review; on the input since its second review, so that the shell
+    /// knows whose it is): the program set the mode and the characters -
+    /// MODE_TOLD, then the long MODE message (`display::mode_message`) it
+    /// sent its terminal. The shell keeps it with that program's job, and
+    /// tells the terminal again when `fg` brings the job back after
+    /// Ctrl+Z: a POSIX job-control shell's tcsetattr at a resume - the
+    /// terminal was put back to the shell's own mode meanwhile.
     pub const MODE_TOLD: &[u8] = b"\0mode\0";
     /// A MODE_TOLD message's length.
     pub const MODE_TOLD_LEN: usize = MODE_TOLD.len() + super::display::MODE_LONG;
