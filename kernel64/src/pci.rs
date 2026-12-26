@@ -659,7 +659,9 @@ pub const NO_FLR: [(u16, u16); 11] = [
 /// the 100 ms the specification gives it, after which what the reset
 /// cleared is written back, as Linux's pci_restore_state does: its BARs
 /// and ROM BAR, its interrupt line, Express's Device Control (payload and
-/// read request sizes, relaxed ordering, no snoop), MSI's address, data,
+/// read request sizes, relaxed ordering, no snoop) and, in a version 2
+/// capability, Device Control 2 (completion timeout, ARI, LTR, 10-bit
+/// tags; k225-rest-2's fourth review), MSI's address, data,
 /// mask and control, MSI-X's control - and last its command, bus
 /// mastering still off - so its next driver finds it where it was.
 /// (MSI-X's table is in the function's own memory, not here: the next
@@ -698,6 +700,9 @@ pub fn quiesce(config: &mut impl ConfigSpace, address: Address, mut wait_ms: imp
     let saved: [u32; 8] = header.map(|at| config.read32(address, at));
     let command = command(config, address) & !COMMAND_BUS_MASTER;
     let control = express.map(|express| config.read16(address, express + 8) & !(1 << 15));
+    // Device Control 2 (+0x28), only in a version 2 capability (its
+    // Capabilities register's bits 0-3): in version 1 it is reserved.
+    let control2 = express.filter(|&express| config.read16(address, express + 2) & 0xF >= 2).map(|express| (express, config.read16(address, express + 0x28)));
     let msi = find(CAPABILITY_MSI).map(|msi| {
         let message = config.read16(address, msi + 2);
         // Address (and its high half, if 64-bit), data, and the mask if it
@@ -720,6 +725,9 @@ pub fn quiesce(config: &mut impl ConfigSpace, address: Address, mut wait_ms: imp
     }
     if let (Some(express), Some(control)) = (express, control) {
         config.write16(address, express + 8, control);
+    }
+    if let Some((express, control2)) = control2 {
+        config.write16(address, express + 0x28, control2);
     }
     if let Some((msi, message, words, body)) = msi {
         for (n, &word) in body[..words].iter().enumerate() {
@@ -1908,6 +1916,7 @@ mod tests {
             f.words[15] = 0;
             if !af {
                 f.words[0x48 / 4] &= 0xFFFF_0000;
+                f.words[0x68 / 4] &= 0xFFFF_0000;
             }
             // MSI's control (its read-only 64-bit and masking bits stay)
             // and registers; MSI-X's control (its table size stays).
@@ -1920,6 +1929,8 @@ mod tests {
     /// Max read request 512 (bits 12-14: 2), no snoop (11), max payload
     /// 256 (5-7: 1), relaxed ordering (4).
     const DEVICE_CONTROL: u16 = 0x2830;
+    /// LTR (bit 10), ARI forwarding (5), completion timeout range 5.
+    const DEVICE_CONTROL_2: u16 = 0x0425;
     const MSI_ADDRESS: u32 = 0xFEE0_1000;
 
     fn express_with(vendor: u16, device: u16, af: bool, flr: bool, pending: u32) -> (Express, Address) {
@@ -1934,9 +1945,11 @@ mod tests {
             // AF: TP and (if `flr`) FLR capable, at byte +3.
             f.words[0x40 / 4] = u32::from(CAPABILITY_AF) | 0x80 << 8 | 6 << 16 | (1 | if flr { 2 } else { 0 }) << 24;
         } else {
-            f.words[0x40 / 4] = u32::from(CAPABILITY_EXPRESS) | 0x80 << 8;
+            // Version 2, an endpoint.
+            f.words[0x40 / 4] = u32::from(CAPABILITY_EXPRESS) | 0x80 << 8 | 2 << 16;
             f.words[0x44 / 4] = if flr { 1 << 28 } else { 0 };
             f.words[0x48 / 4] = u32::from(DEVICE_CONTROL);
+            f.words[0x68 / 4] = u32::from(DEVICE_CONTROL_2);
         }
         // MSI at 0x80: 64-bit, per-vector masking (24 bytes), enabled;
         // MSI-X at 0xA0, its function mask set.
@@ -1975,6 +1988,13 @@ mod tests {
         assert_eq!(config.resets, 1);
         put_back(&mut config, address);
         assert_eq!(config.read16(address, 0x48), DEVICE_CONTROL, "Device Control back, without the reset's bit");
+        assert_eq!(config.read16(address, 0x68), DEVICE_CONTROL_2, "Device Control 2 back (k225-rest-2's fourth review)");
+        // A version 1 capability: its +0x28 is reserved, never written.
+        let (mut config, address) = express(true, 0);
+        config.bus.write32(address, 0x40, u32::from(CAPABILITY_EXPRESS) | 0x80 << 8 | 1 << 16);
+        config.bus.write32(address, 0x68, 0x0000_BEEF);
+        assert_eq!(quiesce(&mut config, address, |_| {}), Quiesced::Reset);
+        assert_eq!(config.read16(address, 0x68), 0, "version 1: +0x28 left as the reset left it");
         // Without FLR: drained only.
         let (mut config, address) = express(false, 0);
         assert_eq!(quiesce(&mut config, address, |_| {}), Quiesced::Drained);

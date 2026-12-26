@@ -21,17 +21,21 @@
 //! port (`target remote :PORT`) that it carries over UDP.
 //!
 //! gdb's session (k225-rest-2's third review): `netdebug=...,token=HEX`
-//! (8 to 32 bytes, as 16 to 64 hex digits) names a secret the host
+//! (16 to 32 bytes, as 32 to 64 hex digits) names a secret the host
 //! also has; the token itself never goes on the wire. The host says
-//! hello with a nonce of its own; the kernel answers with a fresh random
-//! nonce; the host proves it has the token with HMAC-SHA256(token,
-//! nonce || "taaj-gdb"). Then every datagram, both ways, carries a
+//! hello with a nonce of its own; the kernel answers with a fresh nonce
+//! (HMAC-SHA256 of a counter and the clock under a secret drawn from the
+//! kernel's generator when the card was started: no lock taken here,
+//! where the stub may have stopped a CPU that holds the generator's);
+//! the host proves it has the token with HMAC-SHA256(token, the kernel's
+//! nonce || the host's || "taaj-gdb"). Then every datagram, both ways, carries a
 //! sequence number and the first 16 bytes of an HMAC-SHA256 over the
 //! session's nonce, its direction, the number and the payload, under a
 //! key made from the token and both nonces: a datagram with a bad tag, or
 //! a number not above the last one taken, is dropped. Five minutes with
 //! no good datagram end the session (the host sends an empty one each
-//! minute to keep it). Without a token the kernel does not wait for gdb
+//! minute to keep it). Authenticated, not encrypted: what gdb reads
+//! of memory crosses the network in the clear. Without a token the kernel does not wait for gdb
 //! on the network at all, unless `netdebug=...,insecure` says it may:
 //! then the first gdb datagram's MAC is the session's, as before, and
 //! anyone on the network who sends first is gdb. `tools/netdebug.py`
@@ -108,11 +112,12 @@ impl core::fmt::Debug for Token {
 }
 
 /// A token's fewest and most bytes.
-pub const TOKEN_MIN: usize = 8;
+/// 16 bytes at least (k225-rest-2's fourth review): 128 bits.
+pub const TOKEN_MIN: usize = 16;
 pub const TOKEN_MAX: usize = 32;
 
 impl Token {
-    /// From hex digits: None unless an even 16 to 64 of them.
+    /// From hex digits: None unless an even 32 to 64 of them.
     pub fn from_hex(text: &[u8]) -> Option<Token> {
         if text.len() % 2 != 0 || !(2 * TOKEN_MIN..=2 * TOKEN_MAX).contains(&text.len()) {
             return None;
@@ -156,10 +161,13 @@ pub const FROM_KERNEL: u8 = b'k';
 pub const SESSION_TIMEOUT: u64 = 5 * 60 * 100;
 
 /// The host's proof that it has the token: HMAC-SHA256(token, the
-/// kernel's nonce || "taaj-gdb").
-pub fn answer(token: &Token, kernel_nonce: &[u8; NONCE]) -> [u8; 32] {
+/// kernel's nonce || the host's || "taaj-gdb"). Both nonces (k225-rest-2's
+/// fourth review): an answer to a challenge whose host nonce was changed
+/// on the way does not pass.
+pub fn answer(token: &Token, kernel_nonce: &[u8; NONCE], host_nonce: &[u8; NONCE]) -> [u8; 32] {
     let mut mac = crate::sha256::Hmac::new(token.secret());
     mac.update(kernel_nonce);
+    mac.update(host_nonce);
     mac.update(ANSWER_LABEL);
     mac.finish()
 }
@@ -247,7 +255,7 @@ fn parse(value: &str) -> Result<Options, &'static str> {
             if token.is_some() {
                 return Err("netdebug: token= twice");
             }
-            token = Some(Token::from_hex(hex.as_bytes()).ok_or("netdebug: token= is not 16 to 64 hex digits, an even number")?);
+            token = Some(Token::from_hex(hex.as_bytes()).ok_or("netdebug: token= is not 32 to 64 hex digits, an even number")?);
         } else if extra == "insecure" {
             insecure = true;
         } else {
@@ -324,8 +332,14 @@ pub struct Link {
     /// answers go. With `insecure`, its MAC is the session's: no other's
     /// datagrams are gdb's.
     gdb_peer: Option<([u8; 6], u16)>,
-    /// The kernel's random numbers, for its nonces (`random::number`).
-    random: fn() -> u64,
+    /// The nonces' secret, from the kernel's generator at `new`, and
+    /// their counter: a nonce is HMAC-SHA256(secret, counter || clock),
+    /// made with no lock (k225-rest-2's fourth review).
+    secret: [u8; 32],
+    nonces: u64,
+    /// Counted up each time a session begins or ends: the caller's
+    /// bytes for gdb from before are then not the new session's.
+    pub epoch: u64,
     /// The last hello's nonces, until its answer: one answer each.
     challenge: Option<Challenge>,
     /// gdb's session, once the host has answered (module docs).
@@ -358,8 +372,10 @@ struct Session {
 }
 
 impl Link {
-    /// `random`: the kernel's random numbers, for the session's nonces.
-    pub fn new(options: Options, mac: [u8; 6], random: fn() -> u64) -> Link {
+    /// `secret`: 32 bytes of the kernel's generator, for the session's
+    /// nonces - drawn by the caller, so that no lock is taken on the
+    /// stub's way.
+    pub fn new(options: Options, mac: [u8; 6], secret: [u8; 32]) -> Link {
         Link {
             options,
             mac,
@@ -371,7 +387,9 @@ impl Link {
             kept: 0,
             late: None,
             gdb_peer: None,
-            random,
+            secret,
+            nonces: 0,
+            epoch: 0,
             challenge: None,
             session: None,
             refused: 0,
@@ -598,7 +616,7 @@ impl Link {
         match payload.first() {
             Some(&HELLO) if payload.len() == 1 + NONCE => {
                 let host: [u8; NONCE] = payload[1..].try_into().ok()?;
-                let kernel = self.nonce();
+                let kernel = self.nonce(now);
                 // A hello replaces the last one's challenge, not the
                 // session: only a good answer does that.
                 self.challenge = Some(Challenge { kernel, host });
@@ -614,13 +632,16 @@ impl Link {
                 if !crate::sha256::same(&payload[1..1 + NONCE], &challenge.kernel) {
                     return None;
                 }
-                if !crate::sha256::same(&payload[1 + NONCE..], &answer(token, &challenge.kernel)) {
+                // Any answer to it uses the challenge up, a wrong one too
+                // (k225-rest-2's fourth review): one try per hello.
+                self.challenge = None;
+                if !crate::sha256::same(&payload[1 + NONCE..], &answer(token, &challenge.kernel, &challenge.host)) {
                     self.refused += 1;
                     return None;
                 }
-                self.challenge = None;
                 self.session = Some(Session { key: session_key(token, &challenge.kernel, &challenge.host), nonce: challenge.kernel, received: 0, sent: 0, last: now });
                 self.gdb_peer = Some((from, source));
+                self.epoch += 1;
                 // The kernel's word that it has the token too: the
                 // session's first datagram, empty.
                 self.send_data(&[], send);
@@ -647,24 +668,38 @@ impl Link {
     /// SESSION_TIMEOUT ticks.
     fn expire(&mut self, now: u64) {
         if self.session.is_some_and(|session| now.wrapping_sub(session.last) > SESSION_TIMEOUT) {
+            if let Some(session) = self.session.as_mut() {
+                crate::sha256::wipe(&mut session.key);
+            }
             self.session = None;
             self.gdb_peer = None;
+            self.epoch += 1;
         }
     }
 
     /// Whether gdb's session is on (with a token), or gdb has a peer
     /// (`insecure`).
-    pub fn gdb_session(&self) -> bool {
+    /// The session's time is checked first (`now`: the caller's ticks).
+    pub fn gdb_session(&mut self, now: u64) -> bool {
+        self.expire(now);
         match self.options.token {
             Some(_) => self.session.is_some(),
             None => self.gdb_peer.is_some(),
         }
     }
 
-    fn nonce(&mut self) -> [u8; NONCE] {
+    /// A new nonce: HMAC-SHA256(secret, counter || now), its first
+    /// NONCE bytes. Never the same twice for one secret (the counter), and
+    /// nobody without the secret can foretell it; no lock taken.
+    fn nonce(&mut self, now: u64) -> [u8; NONCE] {
+        self.nonces += 1;
+        let mut mac = crate::sha256::Hmac::new(&self.secret);
+        mac.update(&self.nonces.to_be_bytes());
+        mac.update(&now.to_be_bytes());
+        let mut whole = mac.finish();
         let mut nonce = [0u8; NONCE];
-        nonce[..8].copy_from_slice(&(self.random)().to_le_bytes());
-        nonce[8..].copy_from_slice(&(self.random)().to_le_bytes());
+        nonce.copy_from_slice(&whole[..NONCE]);
+        crate::sha256::wipe(&mut whole);
         nonce
     }
 

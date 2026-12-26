@@ -11,8 +11,8 @@
 //! On a panic, too. Not on a machine that enforces Secure Boot
 //! (k225-rest-2, `kernel64::gdbstub::stub_allowed`): there it says so
 //! and never waits. gdb's datagrams come to the card's UDP port 6667,
-//! the stub's answers go back; `tools/netdebug.py --gdb PORT` is gdb's
-//! TCP port on the host.
+//! the stub's answers go back; `tools/netdebug.py --gdb-socket PATH` is gdb's
+//! way in on the host.
 //!
 //! What differs from x86:
 //! - the breakpoint is `brk #0`, four bytes, and the address saved is

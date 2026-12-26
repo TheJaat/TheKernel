@@ -14,19 +14,15 @@ fn wanted() -> Options {
     Options { ours: OURS, host: HOST, port: 7000, token: None, insecure: false }
 }
 
-/// The kernel's random numbers, in the tests: a count, so each nonce is
-/// new.
-fn counting() -> u64 {
-    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-    NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
-}
+/// The nonces' secret, in the tests (the kernel draws its own).
+const NONCE_SECRET: [u8; 32] = [0x11; 32];
 
 fn new_link() -> Box<Link> {
-    Box::new(Link::new(wanted(), MAC, counting))
+    Box::new(Link::new(wanted(), MAC, NONCE_SECRET))
 }
 
 fn insecure_link() -> Box<Link> {
-    Box::new(Link::new(Options { insecure: true, ..wanted() }, MAC, counting))
+    Box::new(Link::new(Options { insecure: true, ..wanted() }, MAC, NONCE_SECRET))
 }
 
 /// What the card was given.
@@ -122,10 +118,13 @@ fn options_read_from_the_command_line() {
         "netdebug=10.0.2.15,10.0.2.2,token=0011223344556",
         "netdebug=10.0.2.15,10.0.2.2,token=00112233445566",
         "netdebug=10.0.2.15,10.0.2.2,token=0011223344556677x8",
+        // 15 bytes: under TOKEN_MIN, 16 since the fourth review (and 8, the old least).
+        "netdebug=10.0.2.15,10.0.2.2,token=00112233445566778899aabbccddee",
+        "netdebug=10.0.2.15,10.0.2.2,token=0011223344556677",
         "netdebug=10.0.2.15,10.0.2.2,token=",
-        "netdebug=10.0.2.15,10.0.2.2,token=0011223344556677,insecure",
-        "netdebug=10.0.2.15,10.0.2.2,insecure,token=0011223344556677",
-        "netdebug=10.0.2.15,10.0.2.2,token=0011223344556677,token=0011223344556677",
+        "netdebug=10.0.2.15,10.0.2.2,token=00112233445566778899aabbccddeeff,insecure",
+        "netdebug=10.0.2.15,10.0.2.2,insecure,token=00112233445566778899aabbccddeeff",
+        "netdebug=10.0.2.15,10.0.2.2,token=00112233445566778899aabbccddeeff,token=00112233445566778899aabbccddeeff",
         "netdebug=10.0.2.15,10.0.2.2,secure",
         "netdebug=10.0.2.15,10.0.2.2,",
     ] {
@@ -370,7 +369,7 @@ fn token() -> Token {
 }
 
 fn link_with_token() -> Box<Link> {
-    Box::new(Link::new(Options { token: Some(token()), ..wanted() }, MAC, counting))
+    Box::new(Link::new(Options { token: Some(token()), ..wanted() }, MAC, NONCE_SECRET))
 }
 
 fn from_mac(mut frame: Vec<u8>, mac: [u8; 6]) -> Vec<u8> {
@@ -384,7 +383,7 @@ fn a_token_on_the_command_line_is_read_and_never_shown() {
     assert_eq!((read.ours, read.host, read.port, read.insecure), (OURS, HOST, 7000, false));
     assert_eq!(read.token, Some(token()));
     assert!(!format!("{read:?}").contains("0011"), "{read:?}");
-    assert_eq!(options("netdebug=10.0.2.15,10.0.2.2,token=0011223344556677").unwrap().unwrap().port, LOG_PORT);
+    assert_eq!(options("netdebug=10.0.2.15,10.0.2.2,token=00112233445566778899aabbccddeeff").unwrap().unwrap().port, LOG_PORT);
 }
 
 /// The line the boot log prints (k225-rest-2's third review): what the
@@ -433,7 +432,8 @@ fn the_sessions_hmacs_are_the_hosts() {
     let kernel: [u8; NONCE] = core::array::from_fn(|n| n as u8);
     let host: [u8; NONCE] = core::array::from_fn(|n| 16 + n as u8);
     let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
-    assert_eq!(hex(&answer(&token(), &kernel)), "795c0c3a8275f4203e42043ab18b0832dbb752a982639306dc3bf653c38ae217");
+    // Both nonces in the answer (k225-rest-2's fourth review).
+    assert_eq!(hex(&answer(&token(), &kernel, &host)), "50d24a81657a63bbd838a53c5545dbd48524d0ab99b2683cb0800a54ea2f9e99");
     let key = session_key(&token(), &kernel, &host);
     assert_eq!(hex(&key), "b82266edab534936404d685b2a0bf3bbd37a90689123a95014425af3e0bc87f1");
     assert_eq!(hex(&tag(&key, &kernel, FROM_HOST, 7, b"$g#67")), "fc1552fdab468ed0bb236ce9e70bd66b");
@@ -462,7 +462,7 @@ impl Host {
         assert_eq!(&challenge[1..1 + NONCE], &self.nonce, "the host's nonce sent back");
         self.kernel.copy_from_slice(&challenge[1 + NONCE..]);
         self.key = session_key(token, &self.kernel, &self.nonce);
-        [&[ANSWER][..], &self.kernel, &answer(token, &self.kernel)].concat()
+        [&[ANSWER][..], &self.kernel, &answer(token, &self.kernel, &self.nonce)].concat()
     }
 
     fn data(&mut self, payload: &[u8]) -> Vec<u8> {
@@ -498,7 +498,7 @@ fn session(link: &mut Link, now: u64) -> Host {
     assert_eq!(link.received(&host_udp(40000, GDB_PORT, &answer, true), now, &mut wire.send()), None);
     assert_eq!(wire.frames.len(), 1, "the kernel's word that the session is on");
     assert_eq!(host.read(&host_reads(&wire.frames[0]).2), b"");
-    assert!(link.gdb_session());
+    assert!(link.gdb_session(now));
     host
 }
 
@@ -513,7 +513,7 @@ fn with_a_token_the_host_proves_it_and_every_datagram_is_tagged() {
     let old = [&b"taaj-gdb-token:"[..], SECRET, b"\n", packet].concat();
     assert_eq!(link.received(&host_udp(40000, GDB_PORT, &old, true), 0, &mut wire.send()), None);
     assert!(!link.gdb_send(b"+", 0, &mut wire.send()));
-    assert!(!link.gdb_session());
+    assert!(!link.gdb_session(0));
     let mut host = session(&mut link, 0);
     // The session's data, both ways.
     let data = host.data(packet);
@@ -581,19 +581,29 @@ fn only_the_tokens_answer_to_this_challenge_starts_a_session() {
     let (mut host, hello) = Host::hello(1);
     link.received(&host_udp(40000, GDB_PORT, &hello, true), 0, &mut wire.send());
     let challenge = host_reads(wire.frames.last().unwrap()).2;
-    // The answer under another token; for another nonce; cut short.
+    // The answer under another token: refused, and the challenge used up
+    // with it (k225-rest-2's fourth review) - the right answer to it then
+    // does not pass either; a new hello is needed.
     let wrong = host.answer(&challenge, &Token::from_hex(b"00112233445566778899aabbccddeefe").unwrap());
     assert_eq!(link.received(&host_udp(40000, GDB_PORT, &wrong, true), 0, &mut wire.send()), None);
+    let late = host.answer(&challenge, &token());
+    link.received(&host_udp(40000, GDB_PORT, &late, true), 0, &mut wire.send());
+    assert!(!link.gdb_session(0), "a second try at one challenge");
+    let (mut host, hello) = Host::hello(1);
+    wire.frames.clear();
+    link.received(&host_udp(40000, GDB_PORT, &hello, true), 0, &mut wire.send());
+    let challenge = host_reads(wire.frames.last().unwrap()).2;
+    // For another nonce; cut short: not answers to it, so not used up.
     let mut elsewhere = host.answer(&challenge, &token());
     elsewhere[1] ^= 1;
     assert_eq!(link.received(&host_udp(40000, GDB_PORT, &elsewhere, true), 0, &mut wire.send()), None);
     let right = host.answer(&challenge, &token());
     assert_eq!(link.received(&host_udp(40000, GDB_PORT, &right[..right.len() - 1], true), 0, &mut wire.send()), None);
-    assert!(!link.gdb_session());
+    assert!(!link.gdb_session(0));
     // The right one: on.
     wire.frames.clear();
     link.received(&host_udp(40000, GDB_PORT, &right, true), 0, &mut wire.send());
-    assert!(link.gdb_session());
+    assert!(link.gdb_session(0));
     // The same answer again (a replay): the challenge was used up, and the
     // session's numbers go on.
     let data = host.data(b"$g#67");
@@ -635,7 +645,7 @@ fn a_quiet_session_ends() {
     assert!(link.gdb_send(b"+", 1000 + 2 * SESSION_TIMEOUT, &mut wire.send()), "SESSION_TIMEOUT after the last: still on");
     // A tick more: over, both ways.
     assert!(!link.gdb_send(b"+", 1001 + 2 * SESSION_TIMEOUT, &mut wire.send()));
-    assert!(!link.gdb_session());
+    assert!(!link.gdb_session(1001 + 2 * SESSION_TIMEOUT));
     let late = host.data(b"$g#67");
     assert_eq!(link.received(&host_udp(40000, GDB_PORT, &late, true), 1001 + 2 * SESSION_TIMEOUT, &mut wire.send()), None);
     // A new session starts as the first did.
@@ -672,4 +682,61 @@ fn gdb_over_the_network_needs_a_token_or_insecure() {
     assert!(gdb_over_network_allowed(true, false));
     assert!(gdb_over_network_allowed(false, true), "said on the command line");
     assert!(!gdb_over_network_allowed(false, false), "a virtual machine is not guessed any more");
+}
+
+/// k225-rest-2's fourth review: the answer binds the host's nonce too -
+/// a hello whose nonce was changed on the way gets a challenge the host
+/// cannot answer for (its answer is over its own nonce).
+#[test]
+fn the_answer_binds_the_hosts_nonce() {
+    let mut link = link_with_token();
+    let mut wire = Wire::default();
+    let (mut host, _) = Host::hello(1);
+    // On the way, its nonce changed to another.
+    let changed = [&[HELLO][..], &[2u8; NONCE]].concat();
+    link.received(&host_udp(40000, GDB_PORT, &changed, true), 0, &mut wire.send());
+    let mut challenge = host_reads(wire.frames.last().unwrap()).2;
+    // ...and back again on the way out, so the host sees its own.
+    challenge[1..1 + NONCE].copy_from_slice(&host.nonce);
+    let answer = host.answer(&challenge, &token());
+    link.received(&host_udp(40000, GDB_PORT, &answer, true), 0, &mut wire.send());
+    assert!(!link.gdb_session(0));
+    assert_eq!(link.refused, 1);
+}
+
+/// k225-rest-2's fourth review: a nonce is HMAC-SHA256(secret, counter ||
+/// clock) - no lock, nothing but the link's own state.
+#[test]
+fn nonces_come_from_the_links_secret_a_counter_and_the_clock() {
+    let challenge_of = |link: &mut Link, now: u64| {
+        let mut wire = Wire::default();
+        let (_, hello) = Host::hello(1);
+        link.received(&host_udp(40000, GDB_PORT, &hello, true), now, &mut wire.send());
+        host_reads(wire.frames.last().unwrap()).2[1 + NONCE..].to_vec()
+    };
+    let hex = |bytes: &[u8]| bytes.iter().map(|b| format!("{b:02x}")).collect::<String>();
+    let mut link = link_with_token();
+    let first = challenge_of(&mut link, 1000);
+    // Python: hmac.new(bytes([0x11] * 32), struct.pack(">QQ", 1, 1000), sha256)
+    assert_eq!(hex(&first), "38d1b1a9f9366786c6e1d941bb1b079d");
+    assert_ne!(challenge_of(&mut link, 1000), first, "the counter: never the same twice");
+    let mut other = Box::new(Link::new(Options { token: Some(token()), ..wanted() }, MAC, [0x22; 32]));
+    assert_ne!(challenge_of(&mut other, 1000), first, "another secret, another nonce");
+}
+
+/// k225-rest-2's fourth review: the epoch says when a session began or
+/// ended, so the bytes kept for gdb are dropped; and gdb_session asks
+/// the clock.
+#[test]
+fn a_session_begun_or_ended_moves_the_epoch() {
+    let mut link = link_with_token();
+    assert_eq!(link.epoch, 0);
+    let _host = session(&mut link, 10);
+    assert_eq!(link.epoch, 1);
+    assert!(link.gdb_session(10 + SESSION_TIMEOUT));
+    assert_eq!(link.epoch, 1);
+    assert!(!link.gdb_session(11 + SESSION_TIMEOUT), "over, with no datagram to say so");
+    assert_eq!(link.epoch, 2);
+    assert!(!link.gdb_session(12 + SESSION_TIMEOUT));
+    assert_eq!(link.epoch, 2, "once");
 }

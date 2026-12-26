@@ -44,6 +44,18 @@ impl Default for Sha256 {
     }
 }
 
+/// Its state wiped when done with (k225-rest-2's fourth review): an
+/// HMAC's holds its key's pads.
+impl Drop for Sha256 {
+    fn drop(&mut self) {
+        wipe(&mut self.block);
+        for word in self.state.iter_mut() {
+            // SAFETY: a write to a word of our own.
+            unsafe { core::ptr::write_volatile(word, 0) };
+        }
+    }
+}
+
 impl Sha256 {
     pub fn new() -> Sha256 {
         Sha256::default()
@@ -138,6 +150,8 @@ impl Hmac {
             *p = k ^ 0x5c;
         }
         outer.update(&pad);
+        wipe(&mut pad);
+        wipe(&mut block);
         Hmac { inner, outer }
     }
 
@@ -158,6 +172,16 @@ pub fn hmac(key: &[u8], data: &[u8]) -> [u8; 32] {
     let mut mac = Hmac::new(key);
     mac.update(data);
     mac.finish()
+}
+
+/// Zeros written over a secret's bytes, in a way the compiler keeps
+/// though nothing reads them after.
+pub fn wipe(bytes: &mut [u8]) {
+    for byte in bytes.iter_mut() {
+        // SAFETY: a write to a byte of the caller's.
+        unsafe { core::ptr::write_volatile(byte, 0) };
+    }
+    core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
 }
 
 /// Whether `a` and `b` are the same bytes, in time that depends on

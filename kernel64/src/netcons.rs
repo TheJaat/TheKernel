@@ -484,6 +484,9 @@ struct Net {
     gdb: Box<[u8; GDB_IN]>,
     gdb_at: usize,
     gdb_kept: usize,
+    /// The link's `epoch` when `gdb` was last filled: another, and its
+    /// bytes are an old session's, dropped (`work`, `gdb_byte`).
+    gdb_epoch: u64,
 }
 
 /// gdb's bytes kept for the stub: more than its biggest packet.
@@ -640,10 +643,17 @@ fn start_pci(options: netdebug::Options) -> Option<(Box<Net>, Kept)> {
 
 /// The link over a card just started, and what its line says.
 fn made(card: Box<dyn Wire>, address: String, model: &'static str, mac: [u8; 6], options: netdebug::Options) -> (Box<Net>, Kept) {
-    // The kernel's generator for gdb's nonces: seeded by now (`start_clock`
-    // runs before the card is started).
-    let link = Link::new(options, mac, crate::random::number);
-    let net = Box::new(Net { card, link, inbox: Box::new([[0; 1536]; 4]), lengths: [0; 4], gdb: Box::new([0; GDB_IN]), gdb_at: 0, gdb_kept: 0 });
+    // The secret of gdb's nonces, from the kernel's generator now - seeded
+    // by now (`start_clock` runs before the card is started) - and never
+    // from the stub's way, where a stopped CPU may hold its lock
+    // (k225-rest-2's fourth review).
+    let mut secret = [0u8; 32];
+    for piece in secret.chunks_exact_mut(8) {
+        piece.copy_from_slice(&crate::random::number().to_le_bytes());
+    }
+    let link = Link::new(options, mac, secret);
+    kernel64::sha256::wipe(&mut secret);
+    let net = Box::new(Net { card, link, inbox: Box::new([[0; 1536]; 4]), lengths: [0; 4], gdb: Box::new([0; GDB_IN]), gdb_at: 0, gdb_kept: 0, gdb_epoch: 0 });
     (net, Kept { address, model, mac, options })
 }
 
@@ -853,7 +863,7 @@ fn tell_losses(dropped: u64) {
 /// What the card received handled, then `bytes` sent (or kept).
 fn work(net: &mut Net, bytes: Option<&[u8]>) {
     let now = crate::clock::monotonic() / 10_000_000;
-    let Net { card, link, inbox, lengths, gdb, gdb_at, gdb_kept } = net;
+    let Net { card, link, inbox, lengths, gdb, gdb_at, gdb_kept, gdb_epoch } = net;
     // Received first: the host's answer to the question this boot asked
     // is often the first frame, and the kept log goes out on it.
     loop {
@@ -870,7 +880,14 @@ fn work(net: &mut Net, bytes: Option<&[u8]>) {
             break;
         }
         for at in 0..count {
-            if let Some(bytes) = link.received(&inbox[at][..lengths[at]], now, &mut |frame| give(&mut **card, frame)) {
+            let bytes = link.received(&inbox[at][..lengths[at]], now, &mut |frame| give(&mut **card, frame));
+            // A session begun or ended: what was kept for gdb was the
+            // last one's (k225-rest-2's fourth review).
+            if link.epoch != *gdb_epoch {
+                *gdb_epoch = link.epoch;
+                *gdb_kept = 0;
+            }
+            if let Some(bytes) = bytes {
                 // For the stub; what does not fit is lost, and gdb, which
                 // waits for its '+', sends the packet again.
                 for &byte in bytes {
@@ -937,6 +954,12 @@ fn hold_for_gdb<R>(work: impl FnOnce(&mut Net) -> R) -> Option<R> {
 #[cfg_attr(not(feature = "gdb-stub"), allow(dead_code))]
 pub fn gdb_byte() -> Option<u8> {
     hold_for_gdb(|net| {
+        // The session over (its time run out on a send): nothing kept
+        // from it is given (k225-rest-2's fourth review).
+        if net.link.epoch != net.gdb_epoch {
+            net.gdb_epoch = net.link.epoch;
+            net.gdb_kept = 0;
+        }
         if net.gdb_kept == 0 {
             work(net, None);
         }

@@ -177,8 +177,8 @@ const NOT_FOUND: u64 = 1 << 63 | 14;
 static UEFI_BOOT: AtomicBool = AtomicBool::new(true);
 
 /// What the boot said of its firmware: a PC's loader, BIOS or UEFI
-/// (the boot info's method); on AArch64, whether TheTaaJBoot's or
-/// Linux's UEFI properties are in /chosen.
+/// (the boot info's method); on AArch64, UEFI unless the tree is QEMU's
+/// `virt` with no `taaj,uefi` (`efiruntime::booted_by_uefi`).
 #[cfg_attr(not(feature = "gdb-stub"), allow(dead_code))]
 pub fn set_uefi_boot(uefi: bool) {
     UEFI_BOOT.store(uefi, Ordering::Relaxed);

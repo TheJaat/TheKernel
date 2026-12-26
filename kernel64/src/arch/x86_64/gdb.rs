@@ -8,10 +8,14 @@
 //! With `netdebug=` on the command line (K225, netdebug-2) gdb's bytes
 //! go over the kernel's network card instead (crate::netcons): its
 //! datagrams to port 6667, the stub's answers back, a packet's worth at
-//! a time; `tools/netdebug.py --gdb PORT` is gdb's TCP port on the host.
+//! a time; `tools/netdebug.py --gdb-socket PATH` is gdb's way in on the host.
 //!
 //! Polled, with interrupts off, on the CPU that stopped: the other CPUs
-//! run on (a stop is this CPU's). No locks but the stub's own: memory
+//! run on (a stop is this CPU's). No locks but the stub's own and the
+//! card's (`netcons`, waited for) - and the allocator's, for the stub's
+//! packets (a known limit, k225-rest-2's journal). Not the generator's:
+//! gdb's nonces are made from a secret drawn when the card was started
+//! (k225-rest-2's fourth review). Memory
 //! is reached by walking the page tables by hand, so that an address
 //! with nothing there is an `E14` and not a fault inside the stub - and
 //! only the machine's memory (k225-rest-2, `mm::is_ram`), mapped
