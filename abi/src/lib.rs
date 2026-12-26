@@ -887,7 +887,9 @@ pub mod call {
     /// boot CPU, every other CPU parked for it (k245-smp-1): TimedOut
     /// if one did not stop within a second (all run on, nothing made).
     /// On x86 only (UnknownCall on AArch64), and with as much memory
-    /// free as is used (OutOfMemory). 76: claimed in the mailbox with
+    /// free as is used (OutOfMemory). Ok(hibernate::REFUSED_FOR_IOMMU),
+    /// not a handle, while an IOMMU unit translates or remaps interrupts
+    /// (k221-rest-2): nothing made. 76: claimed in the mailbox with
     /// this branch.
     pub const HIBERNATE_SNAPSHOT: u64 = 76;
     /// HIBERNATE_RESTORE(system, memory) (K245's resume, power-4): on the
@@ -899,8 +901,11 @@ pub mod call {
     /// kernel (its text's hash), of a machine with other memory, or made
     /// with other CPUs than this boot runs (their count and APIC ids,
     /// k245-smp-1); TimedOut if this boot's other CPUs did not all stop
-    /// for it; OutOfMemory without room to work. x86 only (UnknownCall elsewhere). 77: claimed in the
-    /// mailbox with power-4.
+    /// for it; OutOfMemory without room to work;
+    /// Ok(hibernate::REFUSED_FOR_IOMMU) while an IOMMU unit translates or
+    /// remaps interrupts here (k221-rest-2: the image would overwrite its
+    /// tables; this boot goes on). x86 only (UnknownCall elsewhere). 77:
+    /// claimed in the mailbox with power-4.
     pub const HIBERNATE_RESTORE: u64 = 77;
     /// SUSPEND(system, types) (K18, suspend-1): on the system handle,
     /// suspends the machine to RAM - ACPI S3, with `types` the `\_S3`
