@@ -3789,17 +3789,20 @@ mod hibernate {
             return Err(Error::InvalidArgument);
         }
 
-        // Frames to work in that no image page goes to: the copies of
-        // the pages (the object's own frames may be among those
-        // destinations), the list, the trampoline, its tables.
-        let mut taken = alloc::vec![0u64; (total as usize).div_ceil(64)];
-        for &n in &numbers {
-            taken[n as usize / 64] |= 1 << (n % 64);
-        }
+        // Frames to work in that no image page goes to: copies of the
+        // object's pages that lie in frames the image goes to, the list,
+        // the trampoline, its tables. A page of the object in any other
+        // frame is copied from where it is (fs-cache-2): nothing is
+        // written there. A copy of every page took as many free frames
+        // again as the image - twice the image in all, beside this boot's
+        // own memory - and a 92 MiB image did not resume at 256 MiB.
+        let taken = layout::destinations(&numbers, total);
+        let copies = &pages[header.index as usize..(header.index + count) as usize];
+        let aside = copies.iter().filter(|frame| layout::is_destination(&taken, frame.as_u64() / PAGE_SIZE)).count() as u64;
         let list_pages = layout::list_pages(count, PAGE_SIZE);
         let gigabytes = (total * PAGE_SIZE).div_ceil(1 << 30);
         let tables = 1 + 2 + gigabytes + 3 + 2;
-        let needed = (count + list_pages + 1 + tables) as usize;
+        let needed = (aside + list_pages + 1 + tables) as usize;
         // Both reserved before the frames' lock is taken: the heap may
         // need frames itself.
         let mut safe = Safe { frames: Vec::with_capacity(needed), used: 0 };
@@ -3807,8 +3810,7 @@ mod hibernate {
         crate::mm::with_frames(|f| {
             while safe.frames.len() < needed && passed.len() < passed.capacity() {
                 let Some(frame) = f.allocate() else { break };
-                let n = frame.as_u64() / PAGE_SIZE;
-                if taken.get(n as usize / 64).is_some_and(|w| w & (1 << (n % 64)) != 0) {
+                if layout::is_destination(&taken, frame.as_u64() / PAGE_SIZE) {
                     passed.push(frame);
                 } else {
                     safe.frames.push(frame);
@@ -3822,7 +3824,7 @@ mod hibernate {
         // own tables, loaded there, map its code): not this boot's, when
         // the loader moved the two boots' kernels differently (K135).
         let entry = header.resume.entry;
-        let built = build(&header, pages, &numbers, &mut safe, entry, entry_code.len() as u64);
+        let built = build(&header, pages, &numbers, &taken, &mut safe, entry, entry_code.len() as u64);
         let Some((list, trampoline, root)) = built else {
             give_back(&safe, &passed);
             return Err(Error::OutOfMemory);
@@ -3855,6 +3857,7 @@ mod hibernate {
         for address in endpoints {
             crate::devices::bus_master(address, false);
         }
+        kprintln!("[hibernate] {aside} of the image's pages were in frames it goes to, and were copied aside; the other {} are read where they are", count - aside);
         kprintln!("[hibernate] restoring {count} pages: this boot ends here");
         // Sent before this boot goes, as at a power-off: what is still
         // queued sits in memory the image overwrites. It came out only
@@ -3885,16 +3888,26 @@ mod hibernate {
         }
     }
 
-    /// The pages copied into safe frames, the list of where each goes,
-    /// the trampoline's code and its tables: (the list's first page,
-    /// the trampoline's, the tables' root). None if out of frames, or
-    /// the mappings collide.
-    fn build(header: &layout::Header, pages: &[PhysAddr], numbers: &[u64], safe: &mut Safe, entry: u64, entry_bytes: u64) -> Option<(PhysAddr, PhysAddr, PhysAddr)> {
+    /// The pages that lie in frames the image goes to (`taken`) copied
+    /// into safe frames - the others stay where they are, the list's
+    /// sources as they are - the list of where each goes, the
+    /// trampoline's code and its tables: (the list's first page, the
+    /// trampoline's, the tables' root). None if out of frames, or the
+    /// mappings collide.
+    #[allow(clippy::too_many_arguments)]
+    fn build(header: &layout::Header, pages: &[PhysAddr], numbers: &[u64], taken: &[u64], safe: &mut Safe, entry: u64, entry_bytes: u64) -> Option<(PhysAddr, PhysAddr, PhysAddr)> {
         let mut pairs = Vec::with_capacity(numbers.len());
         for (k, &n) in numbers.iter().enumerate() {
-            let to = safe.take()?;
             let from = pages[header.index as usize + k];
-            // SAFETY: two distinct frames, through the direct map.
+            if !layout::is_destination(taken, from.as_u64() / PAGE_SIZE) {
+                // No page goes to this frame: read by the trampoline
+                // where it is, untouched until then.
+                pairs.push((n * PAGE_SIZE, from.as_u64()));
+                continue;
+            }
+            let to = safe.take()?;
+            // SAFETY: two distinct frames (`to` is no image page's
+            // destination, `from` is one), through the direct map.
             unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(from).as_ptr::<u8>(), phys_to_virt(to).as_mut_ptr::<u8>(), PAGE_SIZE as usize) };
             pairs.push((n * PAGE_SIZE, to.as_u64()));
         }

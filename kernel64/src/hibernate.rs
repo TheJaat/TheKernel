@@ -107,6 +107,25 @@ pub fn index_valid(numbers: &[u64], frames: u64) -> bool {
     })
 }
 
+/// The frames an image's pages go to, one bit a frame, for a machine of
+/// `frames` frames (the restore's `taken`): numbers past the end are
+/// left out (`index_valid` refuses them first).
+pub fn destinations(numbers: &[u64], frames: u64) -> alloc::vec::Vec<u64> {
+    let mut taken = alloc::vec![0u64; (frames as usize).div_ceil(64)];
+    for &n in numbers.iter().filter(|&&n| n < frames) {
+        taken[n as usize / 64] |= 1 << (n % 64);
+    }
+    taken
+}
+
+/// Whether frame `n` is one an image page goes to (`destinations`).
+/// Only a page of the image that lies in such a frame is copied to a
+/// frame of its own before the restore (fs-cache-2): any other is copied
+/// from where it is, since nothing is written there.
+pub fn is_destination(taken: &[u64], n: u64) -> bool {
+    taken.get((n / 64) as usize).is_some_and(|w| w & (1 << (n % 64)) != 0)
+}
+
 /// (destination, source) pairs a page of the restore's list holds: the
 /// page's first two words are its count and the next page.
 pub fn pairs_per_list_page(page: u64) -> u64 {
@@ -173,6 +192,20 @@ mod tests {
         assert!(!index_valid(&[300, 1000], 1000), "past the end");
         assert!(!index_valid(&[300, 300], 1000), "twice");
         assert!(!index_valid(&[301, 300], 1000), "out of order");
+    }
+
+    #[test]
+    fn only_the_frames_an_image_goes_to_are_destinations() {
+        let taken = destinations(&[256, 257, 319, 320, 999], 1000);
+        assert_eq!(taken.len(), 16);
+        for n in [256, 257, 319, 320, 999] {
+            assert!(is_destination(&taken, n), "frame {n}");
+        }
+        for n in [0, 255, 258, 318, 321, 998, 1000, 1 << 40] {
+            assert!(!is_destination(&taken, n), "frame {n}");
+        }
+        assert!(destinations(&[1000, 5000], 1000).iter().all(|&w| w == 0), "past the end: left out");
+        assert!(!is_destination(&destinations(&[], 64), 0));
     }
 
     #[test]
