@@ -2801,6 +2801,24 @@ pub mod init {
     /// off before the program starts.
     pub const CARRY_CODE: u16 = 1 << 14;
 
+    /// The rights of the process handle init answers a start with when it
+    /// handed build-code (k261-cargo-2's third review): KILL - to wait
+    /// for it, end it, signal it and set when it runs, all a parent does
+    /// - and TRANSFER, without which init could not send it (a message's
+    /// handles need it, and keep their rights). Not DEBUG, with which the
+    /// asker could change rustc's memory and registers while it holds
+    /// build-code; not DUPLICATE. Handed on, it is that handle still: a
+    /// program it is handed to can wait for rustc and end it, no more.
+    pub const CODE_PROCESS_RIGHTS: u32 = crate::rights::KILL | crate::rights::TRANSFER;
+
+    /// init's answer to a start asking for build-code on
+    /// `carried.build-code`'s channel when it cannot check one more now
+    /// (k261-cargo-2's third review: every thread it checks starts on is
+    /// taken, or it is shutting down): sent on the asker's reply channel
+    /// with the request's handles, all but that channel, back in their
+    /// order - nothing started, nothing kept. The asker may ask again.
+    pub const BUSY: &[u8] = b"error: busy";
+
     /// `arguments` and `environment` as one Run's `arguments`, for a
     /// `kind` with ENVIRONMENT: the arguments' length in two bytes
     /// (little-endian), the arguments, the environment. Its length, or
@@ -7184,6 +7202,16 @@ mod tests {
             assert_eq!(super::ProcessEntry::from_words(entry.to_words()), entry);
         }
         assert_eq!(super::ProcessEntry::default().name(), "");
+    }
+
+    /// k261-cargo-2's third review: the process handle of a program
+    /// given build-code lets its asker wait and end it, nothing more -
+    /// and init send it (TRANSFER).
+    #[test]
+    fn a_process_given_build_code_cannot_be_debugged() {
+        use crate::rights::{KILL, TRANSFER};
+        assert_eq!(crate::init::CODE_PROCESS_RIGHTS, KILL | TRANSFER, "no DEBUG, no DUPLICATE: a copy can only narrow");
+        assert!(crate::init::BUSY.starts_with(b"error: "), "an error to an asker that does not retry");
     }
 
     #[test]

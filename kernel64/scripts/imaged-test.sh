@@ -420,14 +420,20 @@ part carry | grep -a 'cargo gave rustc:' | grep -q . || fail "the carrier did no
 part carry | grep -a 'cargo gave rustc:' | grep -aq 'build-code' && fail "the carrier handed /bin/rustc a build-code name: $(part carry | grep -a 'cargo gave rustc' | head -2)"
 [ "$(part carry | grep -ac '^\[init\] build-code handed to rustc: asked on carried.build-code.s channel, /bin/rustc as /bin/signed lists it, linked against shared libraries$')" -eq 1 ] ||
     fail "init did not hand build-code once, to the signed /bin/rustc the carrier started: $(part carry | grep -a 'init\] build-code' | head -4)"
-has carry "^\[init\] build-code not handed to rustc: not asked on carried.build-code's channel" "init did not refuse build-code to /bin/rustc asked on its own channel (rustc's child): $(part carry | grep -a 'init\] build-code' | head -4)"
+# rustc's own /bin/rustc child: rustc holds no carried.build-code, so
+# libc asks nothing (and init ignores CARRY_CODE on its own channel):
+# no line for it at all (the third review).
+[ "$(part carry | grep -ac '^\[init\] build-code')" -eq 2 ] || fail "init decided build-code for other than the carrier's two /bin/rustc starts: $(part carry | grep -a 'init\] build-code' | head -4)"
 has carry '^\[init\] build-code not handed to rustc: the program is not /bin/rustc as /bin/signed lists it' "init did not refuse build-code to the changed /bin/rustc: $(part carry | grep -a 'init\] build-code' | head -4)"
 has carry '\[imaged\] linked the unsigned file libunsigned.so for a running process, against its 1 images, with \[liblatedep.so\]' "imaged did not link the unsigned libunsigned.so (with liblatedep.so) for codecheck: $(part carry | grep -a 'imaged\|code' | head -3)"
 has carry '^codecheck: an unsigned library loaded with build-code: 42 from it$' "codecheck did not load the unsigned library with build-code: $(part carry | grep -a '^code' | head -3)"
 has carry 'refused loading the unsigned liblate.so later: an unsigned library may not take the name of a library in /system/lib' "imaged did not refuse an unsigned file named as a signed library"
 has carry '^codecheck: a program it starts is given no build-code$' "the signed /bin/rustc's children were given build-code: $(part carry | grep -a 'WRONG\|^code' | head -4)"
 has carry '^codecarry: carried, not used: .*build-code' "the carrier's own dlopen was not refused for want of build-code: $(part carry | grep -a '^code' | head -3)"
-has carry '^codecarry: build-code handed to the signed /bin/rustc alone$' "build-code was not handed to the signed /bin/rustc alone: $(part carry | grep -a 'WRONG\|^code' | head -4)"
+# Its starter cannot debug it (the third review): init answered that
+# start with a process handle with KILL alone - codecarry found no handle
+# to copy with DEBUG while it ran, and one while /codecheck ran.
+has carry '^codecarry: build-code handed to the signed /bin/rustc alone, its starter unable to debug it$' "build-code was not handed to the signed /bin/rustc alone, or its starter could debug it: $(part carry | grep -a 'WRONG\|^code' | head -4)"
 has carry '^codecarry: an unsigned /bin/rustc is given nothing carried$' "an unsigned /bin/rustc was given build-code: $(part carry | grep -a 'WRONG\|^code' | head -4)"
 [ "$(part carry | grep -ac '^codecarry: all passed$')" -eq 2 ] || fail "codecarry did not pass its two runs: $(part carry | grep -a 'WRONG' | head -3)"
 [ "$(part carry | grep -ac '^codecheck: without build-code an unsigned library is refused$')" -eq 5 ] || fail "codecheck was not refused five times in the carrier's runs (two by the carrier, two by rustc's children, one as the unsigned /bin/rustc)"

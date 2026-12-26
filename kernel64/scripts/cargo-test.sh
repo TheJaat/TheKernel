@@ -258,9 +258,9 @@ part version | grep -a '\[registry\] shell gave rustc:' | grep -aq 'build-code' 
 # And cargo's rustc - the same static one, signed - is refused build-code
 # by init (the second review's design, init's checks on the object it
 # starts): started `with programs`, cargo holds no carried.build-code, so
-# it was not asked on that channel; started by name, it was, and a static
-# program is refused - it could not load a library anyway.
-has build "^\\[init\\] build-code not handed to rustc: not asked on carried.build-code's channel" "init did not refuse build-code to the rustc of cargo started with programs: $(part build | grep -a 'init\\] build-code' | head -2)"
+# nothing is asked (the third review); started by name, it is, and a
+# static program is refused - it could not load a library anyway.
+part build | grep -aq '^\[init\] build-code' && fail "build-code was decided for the rustc of cargo started with programs: $(part build | grep -a 'init\] build-code' | head -2)"
 has test "^\\[init\\] build-code not handed to rustc: the program is not linked against shared libraries" "init did not refuse build-code to cargo's static rustc: $(part test | grep -a 'init\\] build-code' | head -2)"
 grep -aq '^\[init\] build-code handed' "$WORK/log" && fail "init handed build-code to the static rustc: $(grep -a 'init\] build-code' "$WORK/log" | head -2)"
 has build 'Compiling itoa v1\.' "cargo did not compile itoa from vendor/"

@@ -398,14 +398,17 @@ if [ -n "$CARGO" ]; then
     has cargo '^cargo 1\.100\.0' "cargo -V did not say 1.100.0"
     # cargo given build-code to carry, by its manifest: the shell's own
     # carried.build-code, init's channel to ask on (k261-cargo-2's second
-    # review). init hands rustc build-code; the build script's rustc,
-    # asked on init's own channel, not - and no namespace has either name
-    # but cargo's.
+    # review). init hands rustc build-code; the build script's rustc asks
+    # nothing - and no namespace has either name but cargo's.
     has cargo '\[registry\] shell gave cargo: .* carried\.build-code( |$)' "the shell did not give cargo build-code to carry: $(part cargo | grep -a 'registry\] shell gave' | head -2)"
     part cargo | grep -aq 'cargo gave rustc:' || fail "cargo did not give rustc a namespace of its own: $(part cargo | grep -a 'cargo gave' | head -3)"
     part cargo | grep -a 'cargo gave' | grep -aq 'build-code' && fail "cargo handed a build-code name on: $(part cargo | grep -a 'cargo gave' | grep -a 'build-code' | head -2)"
     has cargo '^\[init\] build-code handed to rustc: asked on carried.build-code.s channel' "init did not hand build-code to cargo's rustc: $(part cargo | grep -a 'init\] build-code' | head -3)"
-    has cargo "^\\[init\\] build-code not handed to rustc: not asked on carried.build-code's channel" "init did not refuse build-code to the build script's rustc: $(part cargo | grep -a 'init\] build-code' | head -3)"
+    # Every rustc cargo starts is decided by init, and nothing else is:
+    # the build script's rustc, started by a program holding no
+    # carried.build-code, asks nothing (the third review).
+    [ "$(part cargo | grep -ac '^\[init\] build-code')" -eq "$(part cargo | grep -ac 'cargo gave rustc:')" ] ||
+        fail "init decided build-code for other than cargo's rustc starts: $(part cargo | grep -ac '^\[init\] build-code') decisions, $(part cargo | grep -ac 'cargo gave rustc:') rustc"
     part cargo | grep -aq 'cargo gave build-script' || fail "cargo started no build script (or not in its own namespace)"
     has cargo 'Compiling hello_derive v0\.1\.0 \(/app/hello_derive\)' "cargo did not compile hello_derive: $(part cargo | grep -a 'error' | head -3)"
     has cargo 'Compiling app v0\.1\.0 \(/app\)' "cargo did not compile app: $(part cargo | grep -a 'error' | head -5)"
