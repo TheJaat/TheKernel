@@ -4374,9 +4374,25 @@ pub fn check_writable_waiting(pointer: u64, length: u64) -> Result<(), Error> {
 
 /// `copy_to_user` for a call that holds no lock: its pages waited for
 /// first (`check_writable_waiting`).
+///
+/// The check and the copy are two steps, each taking the locks itself:
+/// a page taken away between them (swapped, discarded) fails the copy,
+/// and the pages are waited for again - a few times, then the copy's
+/// error (ports-64-jit-1, from review: `dispatch_block`'s write-back
+/// lost a message taken already when the copy failed once).
 pub fn copy_to_user_waiting(pointer: u64, bytes: &[u8]) -> Result<(), Error> {
-    check_writable_waiting(pointer, bytes.len() as u64)?;
-    copy_to_user(pointer, bytes)
+    /// Each round needs a page to be taken away again between its two
+    /// steps: a few are as good as an endless loop, without the risk.
+    const ROUNDS: usize = 8;
+    let mut last = Error::BadAddress;
+    for _ in 0..ROUNDS {
+        check_writable_waiting(pointer, bytes.len() as u64)?;
+        match copy_to_user(pointer, bytes) {
+            Ok(()) => return Ok(()),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
 }
 
 /// `check_writable` for a call holding IrqLocks (a channel's receive),
