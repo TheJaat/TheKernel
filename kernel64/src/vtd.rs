@@ -626,27 +626,22 @@ impl Space {
         Space { window: Window::new(start, end), held: Held::new() }
     }
 
-    /// [start, end) about to be mapped one to one: out of the window.
-    pub fn own(&mut self, start: u64, end: u64) {
-        self.window.remove(start, end);
-    }
-
-    /// ... and mapped: whatever part of it was held is in use again.
-    pub fn own_mapped(&mut self, start: u64, end: u64) {
-        self.held.take_out(start, end);
-    }
-
-    /// ... or refused, and taken out of the tables again: as it was
-    /// before `own`. A part held stays held, out of the window, until
-    /// its time - given to the window now, the addresses an old ring of
-    /// the device's may still hold would be lent to a client's page.
-    pub fn own_refused(&mut self, start: u64, end: u64) {
-        self.window.give_own(start, end);
-        for &(s, e, _) in &self.held.runs {
-            if s < end && e > start {
-                self.window.remove(s, e);
-            }
+    /// [start, end) mapped one to one by `map` (true if it did; refused,
+    /// it leaves nothing of it in the tables): out of the window, and
+    /// whatever part of it was held in use again. Refused, neither is
+    /// changed (k221-rest-2's second review: the range was taken out of
+    /// the window first and a refusal gave it all back but the runs
+    /// still held - a run kept out for good, past HELD_RUNS_MAX, came
+    /// back to the window while the device might remember it). Nothing
+    /// else reads the window meanwhile: `iommu`'s state lock is held
+    /// throughout.
+    pub fn own(&mut self, start: u64, end: u64, map: impl FnOnce() -> bool) -> bool {
+        if !map() {
+            return false;
         }
+        self.window.remove(start, end);
+        self.held.take_out(start, end);
+        true
     }
 
     /// Memory mapped one to one, freed and taken out of the tables: back
@@ -1304,13 +1299,11 @@ mod tests {
         let (start, end) = (0x100_0000u64, 0x200_0000u64);
         let mut space = Space::new(start, end);
         // Memory a driver's device could reach, freed: held.
-        space.own(0x140_0000, 0x144_0000);
-        space.own_mapped(0x140_0000, 0x144_0000);
+        assert!(space.own(0x140_0000, 0x144_0000, || true));
         space.own_freed(0x140_0000, 0x144_0000, Some(3));
         let free = space.window.free_bytes();
         // New memory over half of it and a page past it, refused.
-        space.own(0x142_0000, 0x145_0000);
-        space.own_refused(0x142_0000, 0x145_0000);
+        assert!(!space.own(0x142_0000, 0x145_0000, || false));
         assert_eq!(space.held.held_bytes(), 0x4_0000, "still held, all of it");
         assert_eq!(space.window.free_bytes(), free, "the window as before: only the page that was free");
         let mut seen = alloc::vec::Vec::new();
@@ -1324,16 +1317,32 @@ mod tests {
         assert_eq!(space.window.free_bytes(), 0x4_0000);
         // Mapped for real over held memory: in use, never given back.
         let mut space = Space::new(start, end);
-        space.own(0x140_0000, 0x144_0000);
-        space.own_mapped(0x140_0000, 0x144_0000);
+        assert!(space.own(0x140_0000, 0x144_0000, || true));
         space.own_freed(0x140_0000, 0x144_0000, Some(3));
-        space.own(0x142_0000, 0x143_0000);
-        space.own_mapped(0x142_0000, 0x143_0000);
+        assert!(space.own(0x142_0000, 0x143_0000, || true));
         space.release(3);
         assert_eq!(space.window.free_bytes(), end - start - 0x1_0000);
         // Freed where no driver could reach it: back at once.
         space.own_freed(0x142_0000, 0x143_0000, None);
         assert_eq!(space.window.free_bytes(), end - start);
+    }
+
+    #[test]
+    fn a_refused_own_mapping_gives_back_nothing_it_did_not_take() {
+        let (start, end) = (0x100_0000u64, 0x200_0000u64);
+        let mut space = Space::new(start, end);
+        // One run more than are held: the first stays out for good.
+        for n in 0..=HELD_RUNS_MAX as u64 {
+            let at = start + n * 0x2000;
+            assert!(space.own(at, at + 0x1000, || true));
+            space.own_freed(at, at + 0x1000, Some(5));
+        }
+        let free = space.window.free_bytes();
+        assert_eq!(free, end - start - (HELD_RUNS_MAX as u64 + 1) * 0x1000);
+        // New memory there and on the free page after, refused.
+        assert!(!space.own(start, start + 0x2000, || false));
+        assert_eq!(space.window.free_bytes(), free, "the page out for good stays out");
+        assert!(space.window.take(1, start + 0x1000).is_none());
     }
 
     #[test]

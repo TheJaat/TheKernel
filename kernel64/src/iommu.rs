@@ -327,17 +327,6 @@ impl State {
         self.domains.iter_mut().find(|d| d.address == address)
     }
 
-    /// Maps into `address`'s tables, one to one; flushed if translation
-    /// is on.
-    fn map_one_to_one(&mut self, address: Address, physical: u64, pages: u64) -> bool {
-        let Some(domain) = self.domains.iter().find(|d| d.address == address) else { return false };
-        let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
-        let mapped = tables.map(&mut Frames { coherent: self.units[unit].coherent() }, physical, physical, pages, true);
-        if self.on {
-            self.units[unit].added(address, id);
-        }
-        mapped
-    }
 }
 
 /// The PC's units, from the firmware's tables, translation still off:
@@ -503,25 +492,30 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
         return Own::Refused;
     }
     let end = physical + pages * PAGE;
-    domain.space.own(physical, end);
-    let mapped = state.map_one_to_one(address, physical, pages);
-    if !mapped {
+    let (id, tables, on) = (domain.id, domain.tables, state.on);
+    let device = &mut state.units[unit];
+    // Out of the window, and out of `Held` (frames freed earlier, in use
+    // again), only once mapped (`Space::own`, k221-rest-2).
+    let map = || {
+        let mut frames = Frames { coherent };
+        if tables.map(&mut frames, physical, physical, pages, true) {
+            if on {
+                device.added(address, id);
+            }
+            return true;
+        }
         // Some of it mapped before the unit's table memory ran out: taken
         // back whole (none of it was mapped before, checked above), so
         // that a refusal leaves nothing behind for the memory's grant to
         // miss.
-        take_out_own(state, address, physical, pages);
-    }
-    let Some(domain) = state.domain(address) else { return Own::Refused };
-    if mapped {
-        // Frames freed earlier and held out of the window (k221-rest-2)
-        // are in use again: never given back from there.
-        domain.space.own_mapped(physical, end);
+        tables.unmap(&mut frames, physical, pages);
+        device.flush(address, id);
+        false
+    };
+    let Some(domain) = state.domains.iter_mut().find(|d| d.address == address) else { return Own::Refused };
+    if domain.space.own(physical, end, map) {
         Own::Mapped
     } else {
-        // Held, they stay held (k221-rest-2 review: given to the window
-        // here, before a whole driver had run, as a refusal once did).
-        domain.space.own_refused(physical, end);
         Own::Refused
     }
 }
