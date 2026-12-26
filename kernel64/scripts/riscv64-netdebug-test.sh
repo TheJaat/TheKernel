@@ -97,7 +97,9 @@ echo "Booting it again, the places' version 2 interface (log: $LOG.modern)..."
 boot modern -global virtio-mmio.force-legacy=false
 check modern modern
 echo "Booting it again, its tree saying dma-noncoherent: the card must be left alone (log: $LOG.noncoherent)..."
-qemu-system-riscv64 -M virt -m 512M -smp 2 -display none -nic none -append "$LINE" -machine dumpdtb="$LOG.virt.dtb" 2> /dev/null \
+# With -kernel and -append, as the boot has them: the tree QEMU writes
+# then has /chosen's bootargs (and -append is refused without -kernel).
+qemu-system-riscv64 -M virt -m 512M -smp 2 -display none -nic none -kernel "$IMAGE" -append "$LINE" -machine dumpdtb="$LOG.virt.dtb" 2> /dev/null \
     || fail "QEMU did not write out its device tree"
 python3 -I "$HERE/dtb-add.py" "$LOG.virt.dtb" "$LOG.noncoherent.dtb" / dma-noncoherent \
     || fail "the tree with dma-noncoherent could not be made"
