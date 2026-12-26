@@ -442,6 +442,16 @@ pub mod queue {
     pub const fn tail(index: u32) -> u64 {
         ((index % ENTRIES) as u64) << 4
     }
+    /// IQH as read: the index of the next descriptor the unit fetches.
+    pub const fn head(register: u64) -> u32 {
+        ((register >> 4) as u32) % ENTRIES
+    }
+    /// How many descriptors may go in at `tail` without reaching `head`
+    /// (k221-rest-2's fourth review): one slot always stays empty, as
+    /// head == tail is an empty queue.
+    pub const fn room(head: u32, tail: u32) -> u32 {
+        (head % ENTRIES + ENTRIES - tail % ENTRIES - 1) % ENTRIES
+    }
 }
 
 /// The index into a level's table (level 1 = the last, 4 KiB pages).
@@ -1228,6 +1238,14 @@ mod tests {
         assert_eq!(queue::wait(0x2000_0040, 7), [0x25 | 7 << 32, 0x2000_0040]);
         assert_eq!(queue::tail(1), 0x10);
         assert_eq!(queue::tail(256), 0, "the queue wraps");
+        assert_eq!(queue::head(0x10), 1);
+        assert_eq!(queue::head(0xFF0), 255);
+        assert_eq!(queue::head(0x1_0000_0FF0), 255, "IQH's other bits are not the index");
+        assert_eq!(queue::room(5, 5), 255, "empty: every slot but one");
+        assert_eq!(queue::room(6, 5), 0, "full: the tail just behind the head");
+        assert_eq!(queue::room(5, 6), 254);
+        assert_eq!(queue::room(0, 255), 0, "full across the wrap");
+        assert_eq!(queue::room(2, 255), 2, "the free run wraps past the page's end");
         assert!(reg::queued(1 << 1) && reg::remaps_interrupts(1 << 3));
         assert!(!reg::remaps_interrupts(1 << 1));
     }

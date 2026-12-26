@@ -77,6 +77,13 @@ struct Remap {
     /// writes its own, so that a wait that timed out and completes late
     /// cannot pass for a later one.
     sequence: u32,
+    /// It did not do what it was given (k221-rest-2's fourth review): a
+    /// wait that never came, a queue that never had room, an
+    /// invalidation by its registers that never finished. Nothing more
+    /// is put on its queue - descriptors behind ones it never fetched
+    /// could lap them - and the shared code's DMA calls refuse it too
+    /// (`Intel::flush` false, then `iommu::broke`).
+    broken: bool,
     /// The interrupt remapping table (physical), once made, and the
     /// entries given out, by index.
     table: u64,
@@ -168,6 +175,9 @@ impl Intel {
     /// first: on a unit that does not see the caches, the CPU's lines
     /// written back.)
     fn invalidate(&self) {
+        if self.broken() {
+            return;
+        }
         if !reg::coherent(self.ecap) {
             // SAFETY: wbinvd writes back and drops every cache line;
             // nothing is lost, only slow - and table changes are rare.
@@ -185,10 +195,24 @@ impl Intel {
             return;
         }
         write64(self.base, reg::CONTEXT_COMMAND, reg::CONTEXT_INVALIDATE_ALL);
-        until(|| read64(self.base, reg::CONTEXT_COMMAND) & (1 << 63) == 0);
+        let context = until(|| read64(self.base, reg::CONTEXT_COMMAND) & (1 << 63) == 0);
         let iotlb = reg::iotlb(self.ecap) + 8;
         write64(self.base, iotlb, reg::IOTLB_INVALIDATE_ALL);
-        until(|| read64(self.base, iotlb) & reg::IOTLB_BUSY == 0);
+        if !(until(|| read64(self.base, iotlb) & reg::IOTLB_BUSY == 0) && context) {
+            self.broke();
+        }
+    }
+
+    /// Whether it is broken (`Remap::broken`).
+    fn broken(&self) -> bool {
+        REMAP.lock().get(self.slot).is_some_and(|r| r.broken)
+    }
+
+    /// Marks it broken (`Remap::broken`).
+    fn broke(&self) {
+        if let Some(remap) = REMAP.lock().get_mut(self.slot) {
+            remap.broke();
+        }
     }
 
     /// Forgets domain `domain`'s translations only: after a change to
@@ -198,6 +222,9 @@ impl Intel {
     /// False if the unit did not confirm it (k221-rest-2's second review:
     /// a timeout was only said, or not even that).
     fn invalidate_domain(&self, domain: u16) -> bool {
+        if self.broken() {
+            return false;
+        }
         if !reg::coherent(self.ecap) {
             // SAFETY: as in `invalidate`.
             unsafe { core::arch::asm!("wbinvd", options(nostack)) };
@@ -210,7 +237,11 @@ impl Intel {
         }
         let iotlb = reg::iotlb(self.ecap) + 8;
         write64(self.base, iotlb, reg::iotlb_invalidate_domain(domain));
-        until(|| read64(self.base, iotlb) & reg::IOTLB_BUSY == 0)
+        let done = until(|| read64(self.base, iotlb) & reg::IOTLB_BUSY == 0);
+        if !done {
+            self.broke();
+        }
+        done
     }
 
     /// Its write buffers flushed, if it says it needs that (RWBF): false
@@ -220,7 +251,11 @@ impl Intel {
             return true;
         }
         self.command(reg::WRITE_BUFFER, 0);
-        until(|| read32(self.base, reg::STATUS) & reg::WRITE_BUFFER == 0)
+        let done = until(|| read32(self.base, reg::STATUS) & reg::WRITE_BUFFER == 0);
+        if !done {
+            self.broke();
+        }
+        done
     }
 }
 
@@ -286,6 +321,9 @@ impl Unit for Intel {
     fn added(&mut self, _address: Address, domain: u16) -> bool {
         if !self.on {
             return true;
+        }
+        if self.broken() {
+            return false;
         }
         if reg::caching_mode(self.cap) {
             return self.invalidate_domain(domain);
@@ -387,7 +425,7 @@ fn start(registers: u64, all: bool, (scope, below): (Vec<(u8, u8, u8)>, Vec<(u8,
     // Its RMRRs: those for the functions it claims. (With several units
     // a function's RMRR is kept by each; only the claiming unit maps.)
     let reserved = dmar.reserved.clone();
-    let remap = Remap { base, ecap, all, scope: scope.clone(), below: below.clone(), io_apics, queue: None, sequence: 0, table: 0, entries: Vec::new() };
+    let remap = Remap { base, ecap, all, scope: scope.clone(), below: below.clone(), io_apics, queue: None, sequence: 0, broken: false, table: 0, entries: Vec::new() };
     let unit = Intel { base, cap, ecap, levels, root, all, scope, below, reserved, on: false, slot };
     // Off, if the firmware left it on, before the tables change.
     if read32(base, reg::STATUS) & reg::TRANSLATION != 0 {
@@ -480,8 +518,22 @@ fn faults_of(base: u64, cap: u64) {
 impl Remap {
     /// Puts `descriptors` on the invalidation queue, then a wait, and
     /// waits for the unit to have done them. False if it did not.
+    ///
+    /// Never on a broken unit; and the descriptors only once the queue
+    /// has room for them all, the tail never lapping ones the unit has
+    /// not fetched (k221-rest-2's fourth review). A unit that never makes
+    /// room, or never writes the wait, is broken from then on.
     fn submit(&mut self, descriptors: &[[u64; 2]]) -> bool {
         let Some((queue, mut tail, status)) = self.queue else { return false };
+        if self.broken {
+            return false;
+        }
+        let needed = descriptors.len() as u32 + 1;
+        let base = self.base;
+        if !until(|| vtd::queue::room(vtd::queue::head(read64(base, reg::QUEUE_HEAD)), tail) >= needed) {
+            self.broke();
+            return false;
+        }
         // Never 0: the word as it starts.
         self.sequence = self.sequence.wrapping_add(1).max(1);
         let sequence = self.sequence;
@@ -503,7 +555,19 @@ impl Remap {
         }
         write64(self.base, reg::QUEUE_TAIL, vtd::queue::tail(tail));
         // SAFETY: as above.
-        until(|| unsafe { (phys_to_virt(PhysAddr::new(status)).as_ptr::<u32>()).read_volatile() } == sequence)
+        let done = until(|| unsafe { (phys_to_virt(PhysAddr::new(status)).as_ptr::<u32>()).read_volatile() } == sequence);
+        if !done {
+            self.broke();
+        }
+        done
+    }
+
+    /// Broken from now on, said once.
+    fn broke(&mut self) {
+        if !self.broken {
+            self.broken = true;
+            kprintln!("[iommu] the unit at {:#x} did not do what it was given: nothing more is put on its queue", self.base);
+        }
     }
 
     fn command(&self, bit: u32, wanted: u32) -> bool {
@@ -619,6 +683,11 @@ pub fn interrupt_entry(io_apic: Option<u8>, source: Source, apic: u8, vector: u8
     let entry = vtd::interrupt_entry(apic, vector, level, source);
     if let Some(index) = remap.entries.iter().position(|&e| e == entry) {
         return u16::try_from(index).ok();
+    }
+    // A broken unit is given nothing more (k221-rest-2's fourth review):
+    // the new entry could not be made sure of.
+    if remap.broken {
+        return None;
     }
     let index = remap.entries.len();
     if index >= 1 << vtd::INTERRUPT_ENTRIES_LOG2 {
