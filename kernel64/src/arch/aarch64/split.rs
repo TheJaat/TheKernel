@@ -7,11 +7,9 @@
 //! own tree) and TTBR1 for the high half (the kernel's). So no process
 //! needs a second tree of its own, as each does on x86. One tree, the
 //! *trampoline's*, stands in for the kernel's in TTBR1 while any program
-//! runs. It maps two things, at their usual addresses:
-//!
-//!   - the trampoline's code (`.text.tramp`, below): the vector table
-//!     VBAR_EL1 points at, and the way out;
-//!   - the trampoline's data (`.data.tramp`): the two TTBR1 values.
+//! runs. It maps one thing, at its usual address: the trampoline's code
+//! (`.text.tramp`, below), the vector table VBAR_EL1 points at and the
+//! way out. No data: the way in and out read nothing but TTBR1.
 //!
 //! Nothing else: not the kernel's stacks, not its data, not the direct
 //! map. A program's read of a kernel address finds no translation at all
@@ -19,17 +17,52 @@
 //! permission fault), so there is nothing for the CPU to read ahead of
 //! the check.
 //!
+//! # ASIDs: in TTBR1, so tree and ASID change in one write
+//!
+//! The kernel's pages are not global when this is on (mm.rs,
+//! `set_no_global`): a global entry would stay in the TLB when TTBR1
+//! changes, and the kernel's page would be as reachable as before. So
+//! every entry - leaf or walk cache, which keeps the tables met on the
+//! way down - is kept under the ASID the CPU had when it walked the tree.
+//! Each process has two, from its tag (spaces.rs):
+//!
+//!   K = tag             its time in the kernel: TTBR1 the kernel's tree
+//!   U = tag | 0x80      its time in user mode: TTBR1 the trampoline's
+//!
+//! so tags are 1 to 127 (`spaces::keep_back_from`). Forgetting a tag
+//! forgets both (mmu.rs). Forgetting a page is `tlbi vaae1is`, every
+//! ASID, as before. No TLB is emptied at any switch.
+//!
+//! The ASID is TTBR1's (TCR_EL1.A1 is 1, for every kernel, this on or
+//! off - mmu.rs, `activate_space`). So the way in and out change the tree
+//! and the ASID in one `msr ttbr1_el1`: no ASID is ever in use with
+//! both trees in TTBR1, and no walk-cache entry of one tree can be found
+//! under the other's ASID. (k94-a64-1 kept the ASID in TTBR0, and two
+//! writes left a moment where one ASID had both trees: the kernel's
+//! ASID could keep the trampoline's level-2 table and its next fetch
+//! fault for ever. k94-a64-2's first fix, a third ASID for that moment,
+//! still let one ASID hold two walk-cache chains for one address - an
+//! Arm CPU may report that as a TLB conflict. This is Linux's way.)
+//!
+//! Two, not one: TTBR0, the process's tree, is the same under K and U,
+//! but TTBR1 is not, and an ASID must see one TTBR1 tree only.
+//!
+//! The two top tables lie a page apart in the image (`ROOTS`), so the
+//! write's value is TTBR1's own, a page down or up, bit 55 cleared or
+//! set - as Linux's `tramp_map_kernel` does it. Nothing is read from
+//! memory, and no address of the kernel's tables is stored where a
+//! program's tree maps it.
+//!
 //! # The way in
 //!
 //! VBAR_EL1 points at `tramp_vectors` for good. Its eight slots for the
 //! kernel's own exceptions are one branch each, to the same slot of the
 //! real table (vectors.rs) - the kernel's tree is loaded then. Its eight
 //! slots for a program's (64-bit and 32-bit; synchronous, IRQ, FIQ,
-//! SError) load the kernel's tree first: with every register the
-//! program's, x30 is parked in TPIDRRO_EL0 (a register the kernel's
-//! own code never needs at that point; Linux parks it there too), the
-//! ASID switched to the kernel's, the kernel's tree put in TTBR1, x30
-//! taken back, and the real slot entered as if the CPU had gone there.
+//! SError) park x30 in TPIDRRO_EL0 (a register the kernel's own code
+//! never needs at that point; Linux parks it there too), write TTBR1
+//! (the kernel's tree and K), `isb`, take x30 back, and enter the real
+//! slot as if the CPU had gone there.
 //!
 //! # The way out
 //!
@@ -37,33 +70,10 @@
 //! tables on, restores every register and branches to `tramp_exit`
 //! instead of running `eret` itself. That masks every interrupt (an
 //! exception taken there, at EL1 with the trampoline's tree, would find
-//! the kernel's vectors unmapped), parks x30, puts the trampoline's tree
-//! in TTBR1, switches to the program's ASID, takes x30 back, clears
-//! TPIDRRO_EL0 (a program can read it: it must not see another
-//! program's x30) and returns.
-//!
-//! # ASIDs
-//!
-//! The kernel's pages are not global when this is on (mm.rs,
-//! `set_no_global`): a global entry would stay in the TLB when TTBR1
-//! changes, and the kernel's page would be as reachable as before. So
-//! each entry is kept under the ASID the CPU had when it walked the
-//! tree, and each process has two: its tag (spaces.rs) for its time in
-//! the kernel, and the tag with bit 7 set for its time in user mode.
-//! An entry of the kernel's tree is only ever made under the first, so
-//! a program never finds one. Switching the tag is changing TTBR0's
-//! ASID field (TCR_EL1.A1 is 0: the ASID is TTBR0's): no TLB is emptied
-//! at any switch. Tags 128 to 255 are not given (`spaces::keep_back_from`).
-//! Forgetting a tag forgets both halves (mmu.rs). Forgetting a page is
-//! `tlbi vaae1is`, every ASID, as before.
-//!
-//! The order of the two register writes matters. On the way in the ASID
-//! changes first, then TTBR1, with an `isb` between: for a moment the
-//! kernel's ASID walks the trampoline's tree, which maps nothing the
-//! kernel's does not map the same way. Done the other way round, the
-//! CPU could walk the kernel's tree under the program's ASID, and leave
-//! entries a program would then find. On the way out the same: TTBR1
-//! first, then the ASID.
+//! the kernel's vectors unmapped), parks x30, writes TTBR1 (the
+//! trampoline's tree and U; `eret` synchronises it), takes x30 back,
+//! clears TPIDRRO_EL0 (a program can read it: it must not see another
+//! program's x30), and returns.
 //!
 //! # When
 //!
@@ -73,22 +83,33 @@
 //! QEMU has). Never on a ThunderX with erratum 27456. Decided on the
 //! boot CPU before the kernel's tables are made, since they must be made
 //! without global pages.
+//!
+//! The other CPUs cannot be asked then: a CPU's MIDR_EL1 and ID registers
+//! are read on it, and it runs only once started. The device tree does
+//! not say enough either (an SDM845's eight cores are all "qcom,kryo385",
+//! its gold ones leaking and its silver ones not), nor do PSCI and ACPI's
+//! MADT. So each CPU checks itself as it starts (`refused`, k94-a64-2):
+//! one that would leak into tables not kept apart - or that cannot run
+//! with them apart - is left out, as Linux leaves out a CPU that comes
+//! late, and the boot says why.
 
 use core::arch::{asm, global_asm};
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering};
 
 use kernel64::aarch64::{meltdown, Meltdown};
-use kernel64::memory::addr::{VirtAddr, PAGE_SIZE};
-use kernel64::paging::{Flags, PageTables};
+use kernel64::memory::addr::{PhysAddr, VirtAddr, PAGE_SIZE};
+use kernel64::paging::{Flags, Format, PageTables};
 
 use crate::irqlock::IrqLock;
 use crate::mm;
 
-/// The bit of TTBR0 that makes a tag the user side's ASID: ASID bit 7
-/// (bits 48-55 are the 8-bit ASID).
+/// The bit of TTBR1 that makes a tag the user side's ASID (U): ASID bit 7
+/// (bits 48-55 are the 8-bit ASID; TCR_EL1.A1 is 1, so TTBR1's is the
+/// one in use).
 pub const USER_ASID: u64 = 1 << 55;
 
-/// The first tag never given to a process when this is on.
+/// The first tag never given to a process when this is on: the tag's
+/// bits stop below U's.
 const FIRST_KEPT_BACK: u16 = 128;
 
 /// Decided: separate tables (set before the kernel's tables are made).
@@ -105,10 +126,28 @@ pub static K94_SEPARATE: AtomicU64 = AtomicU64::new(0);
 /// The trampoline's tree, kept for the selftest.
 static TRAMPOLINE: IrqLock<Option<PageTables>> = IrqLock::new(None);
 
+/// The two top tables, side by side in the kernel's image: the kernel's
+/// (used when this is on, mm.rs), then the trampoline's, one page
+/// further. The way in and out find one from the other by that page,
+/// with TTBR1 the only register they have (Linux keeps `tramp_pg_dir`
+/// and `swapper_pg_dir` together for the same reason). Aligned to the
+/// biggest page (K205): a table is aligned to its size. Zero, as .bss
+/// is: two empty trees.
+#[repr(C, align(65536))]
+struct Roots([u8; 2 * PAGE_SIZE as usize]);
+static mut ROOTS: Roots = Roots([0; 2 * PAGE_SIZE as usize]);
+
+/// The physical address of the kernel's top table when this is on (the
+/// first of `ROOTS`); the trampoline's is one page above.
+pub fn kernel_root_frame() -> PhysAddr {
+    PhysAddr::new(super::mmu::kernel_physical(&raw const ROOTS as u64))
+}
+
 global_asm!(
     r#"
     // ---- the trampoline: the only kernel code a program's TTBR1 maps ----
-    // Pages of its own: nothing else of the kernel shares them.
+    // A page of its own: nothing else of the kernel shares it. It reads
+    // no memory: TTBR1's value is all it needs.
     .section .text.tramp, "ax"
     .balign {page}
     .global tramp_vectors
@@ -120,18 +159,17 @@ tramp_vectors:
     .endr
 
     // A program's: the kernel's tree first. Every register is the
-    // program's, and must reach the real slot as it was.
+    // program's, and must reach the real slot as it was. TTBR1 holds
+    // the trampoline's tree and U; one write makes it the kernel's tree
+    // and K, together (TCR_EL1.A1 is 1: the ASID is TTBR1's).
     .irp    n, 8,9,10,11,12,13,14,15
     .balign 0x80
     msr     tpidrro_el0, x30
-    mrs     x30, ttbr0_el1
-    bic     x30, x30, #{user_asid}  // the kernel's ASID first...
-    msr     ttbr0_el1, x30
-    isb
-    adrp    x30, tramp_kernel_root
-    ldr     x30, [x30, :lo12:tramp_kernel_root]
-    msr     ttbr1_el1, x30          // ...then the kernel's tree
-    isb
+    mrs     x30, ttbr1_el1
+    sub     x30, x30, #{page}       // the kernel's top table, a page below
+    bic     x30, x30, #{user_asid}  // U to K
+    msr     ttbr1_el1, x30
+    isb                             // K and the kernel's tree from here
     mrs     x30, tpidrro_el0
     b       exception_vectors + \n * 0x80
     .endr
@@ -144,31 +182,16 @@ tramp_vectors:
 tramp_exit:
     msr     daifset, #0xf           // nothing taken with the kernel unmapped
     msr     tpidrro_el0, x30
-    adrp    x30, tramp_user_root
-    ldr     x30, [x30, :lo12:tramp_user_root]
-    msr     ttbr1_el1, x30          // the trampoline's tree first...
-    isb
-    mrs     x30, ttbr0_el1
-    orr     x30, x30, #{user_asid}  // ...then the program's ASID
-    msr     ttbr0_el1, x30
+    mrs     x30, ttbr1_el1
+    add     x30, x30, #{page}       // the trampoline's top table
+    orr     x30, x30, #{user_asid}  // K to U
+    msr     ttbr1_el1, x30
     mrs     x30, tpidrro_el0
     msr     tpidrro_el0, xzr        // a program reads it: nothing left in it
-    eret                            // synchronises: TTBR0 applies from here
+    eret                            // synchronises: TTBR1 applies from here
     .balign {page}
     .global tramp_text_end
 tramp_text_end:
-
-    // ---- what the trampoline reads: a page of its own ----
-    .section .data.tramp, "aw"
-    .balign {page}
-    .global tramp_kernel_root
-tramp_kernel_root:
-    .quad   0                       // TTBR1 in the kernel
-tramp_user_root:
-    .quad   0                       // TTBR1 in user mode
-    .balign {page}
-    .global tramp_data_end
-tramp_data_end:
 "#,
     page = const PAGE_SIZE,
     user_asid = const USER_ASID,
@@ -177,8 +200,6 @@ tramp_data_end:
 extern "C" {
     static tramp_vectors: u8;
     static tramp_text_end: u8;
-    static mut tramp_kernel_root: u64;
-    static tramp_data_end: u8;
 }
 
 /// Where the trampoline's vectors are: VBAR_EL1 when this is on.
@@ -190,13 +211,7 @@ pub fn vectors() -> u64 {
 /// CPU, first of all - before the vectors are loaded and before the
 /// memory manager makes the kernel's tables.
 pub fn decide() {
-    let midr: u64;
-    let pfr0: u64;
-    // SAFETY: reading ID registers changes nothing.
-    unsafe {
-        asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack, preserves_flags));
-        asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack, preserves_flags));
-    }
+    let (midr, pfr0) = this_cpu();
     let found = meltdown(midr, pfr0);
     FOUND.store(found as u8, Ordering::Relaxed);
     let on = found != Meltdown::CannotSeparate && (found == Meltdown::Leaks || cfg!(feature = "separate-tables"));
@@ -205,6 +220,27 @@ pub fn decide() {
         crate::spaces::keep_back_from(FIRST_KEPT_BACK);
     }
     DECIDED.store(on, Ordering::Relaxed);
+}
+
+/// This CPU's MIDR_EL1 if it must be left out (k94-a64-2): it may leak
+/// kernel memory and the kernel's tables are not kept apart, or it
+/// cannot run with them apart (`kernel64::aarch64::refuse_cpu`). Asked by
+/// every CPU after the first as it starts, and again when it is brought
+/// back (K256), before it touches anything shared.
+pub fn refused() -> Option<u64> {
+    let (midr, pfr0) = this_cpu();
+    kernel64::aarch64::refuse_cpu(meltdown(midr, pfr0), decided()).then_some(midr)
+}
+
+fn this_cpu() -> (u64, u64) {
+    let midr: u64;
+    let pfr0: u64;
+    // SAFETY: reading ID registers changes nothing.
+    unsafe {
+        asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack, preserves_flags));
+        asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack, preserves_flags));
+    }
+    (midr, pfr0)
 }
 
 /// Separate tables were decided on (`decide`).
@@ -221,12 +257,9 @@ fn found() -> Meltdown {
     }
 }
 
-/// The trampoline's code and data, as address ranges.
-fn ranges() -> [core::ops::Range<u64>; 2] {
-    [
-        &raw const tramp_vectors as u64..&raw const tramp_text_end as u64,
-        &raw const tramp_kernel_root as u64..&raw const tramp_data_end as u64,
-    ]
+/// The trampoline's code, as an address range.
+fn text() -> core::ops::Range<u64> {
+    &raw const tramp_vectors as u64..&raw const tramp_text_end as u64
 }
 
 /// Makes the trampoline's tree and turns the way out through it on. On
@@ -242,40 +275,36 @@ pub fn init() {
         kprintln!("[memory] separate tables for programs (K94): {why}");
         return;
     }
-    let [text, data] = ranges();
-    // SAFETY: the direct map reaches every frame.
-    let mut tree = mm::with_frames(|frames| unsafe { PageTables::new(frames, mm::DIRECT_MAP) }).expect("no frame for the trampoline's tables");
+    let text = text();
+    let kernel_root = kernel_root_frame().as_u64();
+    let ttbr1: u64;
+    // SAFETY: reading the register this CPU's kernel tree is in.
+    unsafe { asm!("mrs {}, ttbr1_el1", out(reg) ttbr1, options(nomem, nostack, preserves_flags)) };
+    // The way in and out count on these: the kernel's tree is the first
+    // of `ROOTS` (mm.rs made it there), and is what TTBR1 holds.
+    assert_eq!(mm::kernel_root(), kernel_root, "the kernel's top table is not the first of ROOTS");
+    assert_eq!(ttbr1 & 0x0000_FFFF_FFFF_FFFF, kernel_root, "TTBR1 is not the kernel's tree");
+    // SAFETY: the second of `ROOTS`, zero (.bss), in no CPU's TTBR yet,
+    // and only this value changes it. Every table of the tree, the root
+    // too, is written at its physical address + DIRECT_MAP: the direct
+    // map covers the frames and the image's memory alike.
+    let mut tree = unsafe { PageTables::adopt(PhysAddr::new(kernel_root + PAGE_SIZE), mm::DIRECT_MAP, Format::native()) };
     tree.set_no_global();
-    // The flags the kernel's own tree has for these pages (mm.rs,
-    // `map_kernel`): the trampoline's tree is walked under the kernel's
-    // ASID too, for a moment on each way in and out, and two entries of
-    // one ASID for one address must agree.
+    // The flags the kernel's own tree has for this page (mm.rs,
+    // `map_kernel`): the same page, as the kernel sees it.
     mm::with_memory(|kernel, frames| {
         tree.mirror(kernel, text.clone(), Flags::NONE, frames).expect("mapping the trampoline's code");
-        tree.mirror(kernel, data.clone(), Flags::WRITABLE | mm::no_execute(), frames).expect("mapping the trampoline's data");
     });
-    let kernel_root: u64;
-    // SAFETY: reading the register this CPU's kernel tree is in.
-    unsafe { asm!("mrs {}, ttbr1_el1", out(reg) kernel_root, options(nomem, nostack, preserves_flags)) };
-    assert_eq!(kernel_root, mm::kernel_root(), "TTBR1 is not the kernel's tree");
-    // SAFETY: the trampoline's data, in .data, read only by the
-    // trampoline - and no program has run yet, so no CPU is in it.
-    unsafe {
-        let words = &raw mut tramp_kernel_root;
-        words.write_volatile(kernel_root);
-        words.add(1).write_volatile(tree.root().as_u64());
-        // The tree's tables and the two words are written before any CPU
-        // can go to a program through them.
-        asm!("dsb ish", options(nostack, preserves_flags));
-    }
+    // SAFETY: only orders memory: the tree's tables are written before
+    // any CPU can go to a program through them.
+    unsafe { asm!("dsb ish", options(nostack, preserves_flags)) };
     *TRAMPOLINE.lock() = Some(tree);
     K94_SEPARATE.store(1, Ordering::Release);
     kprintln!(
-        "[memory] separate tables for programs (K94): {}; a program's TTBR1 maps the trampoline only ({:#x}, {} KiB code, {} KiB data)",
+        "[memory] separate tables for programs (K94): {}; a program's TTBR1 maps the trampoline only ({:#x}, {} KiB of code, no data)",
         if found() == Meltdown::Leaks { "this CPU may leak kernel memory (Meltdown)" } else { "forced on (`separate-tables`)" },
         text.start,
         (text.end - text.start) / 1024,
-        (data.end - data.start) / 1024,
     );
     selftest();
 }
@@ -284,16 +313,16 @@ pub fn init() {
 /// frames, and nothing else of the upper half - counted page by page by
 /// walking the tree, and some of the kernel's places looked up.
 fn selftest() {
-    let [text, data] = ranges();
+    let text = text();
     let boxed = alloc::boxed::Box::new(0u64);
     let stack = 0u64;
     let guard = TRAMPOLINE.lock();
     let tree = guard.as_ref().expect("made");
-    let pages = ((text.end - text.start) + (data.end - data.start)) / PAGE_SIZE;
+    let pages = (text.end - text.start) / PAGE_SIZE;
     let mapped = tree.count_mapped(0xFFFF_0000_0000_0000..u64::MAX);
     assert_eq!(mapped as u64, pages, "the trampoline's tree maps more of the kernel than the trampoline");
     mm::with_memory(|kernel, _| {
-        for at in [text.start, text.end - 8, data.start] {
+        for at in [text.start, text.end - 8] {
             let here = tree.translate(VirtAddr::new(at)).map(|found| found.physical);
             assert_eq!(here, kernel.translate(VirtAddr::new(at)).map(|found| found.physical), "the trampoline at {at:#x} is not the kernel's");
         }

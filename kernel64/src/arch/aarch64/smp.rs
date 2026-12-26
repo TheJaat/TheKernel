@@ -122,11 +122,13 @@ const STARTING: usize = 0;
 const AWAKE: usize = 1;
 const ABANDONED: usize = 2;
 const ARRIVED: usize = 3;
+const REFUSED: usize = 4;
 /// Where the CPU being started has got to: STARTING until it says
 /// ARRIVED (its first act, before it touches anything shared) or the
 /// boot CPU, tired of waiting, says ABANDONED; then ARRIVED until it
-/// says AWAKE, set up, or the boot CPU says ABANDONED. Whoever changes
-/// it first wins, so a CPU that comes too late does nothing at all.
+/// says AWAKE, set up, or REFUSED, not fit to run (K94, `split::refused`:
+/// it halts), or the boot CPU says ABANDONED. Whoever changes it first
+/// wins, so a CPU that comes too late does nothing at all.
 static STATE: AtomicUsize = AtomicUsize::new(STARTING);
 
 /// How long a CPU is given to arrive, and again to set itself up. On
@@ -268,7 +270,10 @@ pub unsafe fn start(machine: &Machine) {
             options(nomem, nostack, preserves_flags),
         );
     }
-    START.tables.store(tables, Ordering::Relaxed);
+    // The tree only: the ASID is TTBR1's (TCR_EL1.A1, K94), and a CPU
+    // starts under ASID 0, as the boot CPU did, whichever ASID this one
+    // has now.
+    START.tables.store(tables & 0x0000_FFFF_FFFF_FFFF, Ordering::Relaxed);
     // The boot CPU has its low half off (bit 7) unless a program is
     // running; the starting CPU needs it, for a moment.
     START.translation.store(translation & !(1 << 7), Ordering::Relaxed);
@@ -309,7 +314,12 @@ pub unsafe fn start(machine: &Machine) {
         // Awake or only slow, the CPU has its stack for as long as the
         // machine is on.
         core::mem::forget(stack);
-        if answered {
+        if answered && STATE.load(Ordering::Acquire) == REFUSED {
+            // It halted on its own, having read all of START it reads:
+            // the next CPU may be started, with the number it did not
+            // take.
+            say_refused(name);
+        } else if answered {
             if !others.is_empty() {
                 others.push_str(", ");
             }
@@ -344,6 +354,25 @@ pub unsafe fn start(machine: &Machine) {
     }
     count_together(awake);
 }
+
+/// What the boot CPU says of a CPU that refused itself (K94): it may
+/// leak kernel memory (Meltdown) while the kernel's tables are not kept
+/// from programs - decided on the boot CPU, which does not - or cannot
+/// run with them kept apart (a ThunderX with erratum 27456). Linux
+/// leaves such a CPU out when it comes late, and so does TheTaaJ.
+fn say_refused(name: u64) {
+    let midr = REFUSED_MIDR.load(Ordering::Acquire);
+    let why = if super::split::decided() {
+        "it cannot run with the kernel's tables kept from programs (a ThunderX with erratum 27456), and they are"
+    } else {
+        "it may leak kernel memory (Meltdown), and the boot CPU does not, so the kernel's tables are not kept from programs"
+    };
+    kprintln!("[smp] the CPU named {name:#x} (MIDR {midr:#010x}) left out (K94): {why}");
+}
+
+/// The MIDR_EL1 of the CPU that last refused itself, for the boot CPU's
+/// line: the refusing CPU writes nothing else that is shared.
+static REFUSED_MIDR: AtomicU64 = AtomicU64::new(0);
 
 /// Waits, up to START_TIMEOUT_US, for the CPU being started to leave
 /// state `from`; then gives up on it if it has not. True if it moved
@@ -504,6 +533,22 @@ extern "C" fn secondary_main(index: u64) -> ! {
     // have SRE set from the start). A CPU switched on again (K256)
     // comes this way too, its registers reset by the firmware.
     super::pnmi::system_registers_here();
+    // Then, still touching nothing shared: may this CPU run with the
+    // kernel's tables as the boot CPU decided them (K94, k94-a64-2)?
+    // On a big.LITTLE part (an SDM845's silver cores safe, its gold
+    // ones not) the boot CPU may have decided for a core unlike this
+    // one. Asked again when it is brought back (K256): this is that
+    // path too. The boot CPU says why; this one halts, as one too late.
+    if let Some(midr) = super::split::refused() {
+        REFUSED_MIDR.store(midr, Ordering::Relaxed);
+        // Release: the boot CPU, seeing REFUSED, sees the MIDR too.
+        // (If it was given up on meanwhile, this fails, and the boot
+        // CPU has already said it did not answer.)
+        let _ = STATE.compare_exchange(ARRIVED, REFUSED, Ordering::AcqRel, Ordering::Acquire);
+        // k223-arm-2's halt for a CPU that is not the kernel's: its
+        // vectors are not set yet (stack-night-1, where the two met).
+        super::halt_unready();
+    }
     // SAFETY: this CPU is being set up for the first time, with
     // interrupts off; the low half was needed only to get here.
     unsafe {
@@ -635,6 +680,13 @@ pub fn power_on(cpu: usize) -> Result<(), psci::Refusal> {
     if !(wait_for(STARTING) && wait_for(ARRIVED)) {
         // Late, it halts where it is (`secondary_main`): not started.
         return Err(psci::Refusal::InternalFailure);
+    }
+    if STATE.load(Ordering::Acquire) == REFUSED {
+        // The same CPU as before cannot have changed its mind; but
+        // should the firmware have put another core behind the name,
+        // it is checked as at the first start (K94).
+        say_refused(name);
+        return Err(psci::Refusal::Denied);
     }
     let mut waited = 0;
     while !BACK[cpu].load(Ordering::Acquire) && waited < START_TIMEOUT_US {

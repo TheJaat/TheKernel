@@ -9,7 +9,7 @@
 //!
 //! Both CPUs can tag what they remember with a number for the address
 //! space - a PCID on x86 (12 bits of CR3), an ASID on AArch64 (bits
-//! 48-55 of TTBR0) - and keep the entries of several tags at once. A
+//! 48-55 of TTBR1: TCR_EL1.A1 is 1, K94) - and keep the entries of several tags at once. A
 //! switch then loads the new tables with their tag and forgets nothing.
 //!
 //! Each process gets a tag from a pool of 255 (1 to 255) while it lives,
