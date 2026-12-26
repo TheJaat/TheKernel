@@ -391,14 +391,20 @@ pub const BRIDGE_VGA_ENABLE: u16 = 1 << 3;
 pub const LEGACY_VGA: core::ops::Range<u64> = 0xA_0000..0xC_0000;
 
 /// Whether function `address` is the device that shows the boot
-/// framebuffer at `framebuffer` (a CPU physical address): one of its
-/// memory BARs, `bars` (CPU addresses, as sized), holds it - or, for
-/// the legacy VGA window, it is a VGA-compatible controller (class 03,
-/// subclass 00) decoding memory, with every bridge above it forwarding
-/// VGA. Its bus mastering is the one the firmware's is kept for
+/// framebuffer at `framebuffer` (a CPU physical address): it decodes
+/// memory, and one of its memory BARs, `bars` (CPU addresses, as sized),
+/// holds it - or, for the legacy VGA window, it is a VGA-compatible
+/// controller (class 03, subclass 00) with every bridge above it, at
+/// most `BRIDGES_MAX`, forwarding VGA (the tenth review: as the pin
+/// swizzle's walk). Its bus mastering is the one the firmware's is kept for
 /// (k221-rest-2's ninth review): an integrated GPU may scan its screen
 /// out of memory.
 pub fn shows_framebuffer(config: &mut impl ConfigSpace, address: Address, bars: &[Option<Bar>; 6], framebuffer: u64) -> bool {
+    // A function not decoding memory shows nothing (k221-rest-2's tenth
+    // review: its BAR may still say an address the screen is at).
+    if command(config, address) & COMMAND_MEMORY == 0 {
+        return false;
+    }
     let in_bar = bars.iter().any(|bar| match *bar {
         Some(Bar::Memory { base, size, .. }) => (base..base.saturating_add(size)).contains(&framebuffer),
         _ => false,
@@ -410,12 +416,11 @@ pub fn shows_framebuffer(config: &mut impl ConfigSpace, address: Address, bars: 
         return false;
     }
     let class = config.read32(address, 0x08) >> 16;
-    if class != 0x0300 || command(config, address) & COMMAND_MEMORY == 0 {
+    if class != 0x0300 {
         return false;
     }
     let mut bus = address.bus;
-    // At most 255 bridges above: a loop in firmware's numbering ends.
-    for _ in 0..256 {
+    for _ in 0..=BRIDGES_MAX {
         match bridge_above(config, bus) {
             None => return true,
             Some(bridge) => {
@@ -1176,6 +1181,8 @@ mod tests {
         let gpu = at(0, 2, 0);
         bus.0.insert(gpu, function(0x1234, 0x1111, 0x03_00_00, false));
         let bars = [Some(Bar::Memory { base: 0x8000_0000, size: 0x100_0000, prefetchable: true }), None, None, None, None, None];
+        assert!(!shows_framebuffer(&mut bus, gpu, &bars, 0x8000_0000), "not decoding memory");
+        bus.write16(gpu, COMMAND, COMMAND_MEMORY);
         assert!(shows_framebuffer(&mut bus, gpu, &bars, 0x8000_0000), "at its BAR's start");
         assert!(shows_framebuffer(&mut bus, gpu, &bars, 0x80FF_FFFF), "at its last byte");
         assert!(!shows_framebuffer(&mut bus, gpu, &bars, 0x8100_0000), "just past it");
@@ -1183,6 +1190,7 @@ mod tests {
         // The legacy window: a VGA controller decoding memory, on the
         // root bus.
         let none = [None; 6];
+        bus.write16(gpu, COMMAND, 0);
         assert!(!shows_framebuffer(&mut bus, gpu, &none, 0xB8000), "memory decoding off");
         bus.write16(gpu, COMMAND, COMMAND_MEMORY);
         assert!(shows_framebuffer(&mut bus, gpu, &none, 0xB8000), "VGA on the root bus");
@@ -1202,6 +1210,20 @@ mod tests {
         assert!(!shows_framebuffer(&mut bus, behind, &none, 0xA0000), "its bridge does not forward VGA");
         bus.write16(port, BRIDGE_CONTROL, BRIDGE_VGA_ENABLE);
         assert!(shows_framebuffer(&mut bus, behind, &none, 0xA0000), "its bridge forwards VGA");
+        // Bridges that loop (each one's secondary bus the next one's
+        // own): the walk ends after BRIDGES_MAX, and says no.
+        let mut looping = Bus::default();
+        for n in 0..4u8 {
+            let mut b = bridge();
+            let below = (n + 1) % 4;
+            b.words[6] = u32::from(below) << 16 | u32::from(below) << 8 | u32::from(n);
+            b.words[0x3C / 4] |= u32::from(BRIDGE_VGA_ENABLE) << 16;
+            looping.0.insert(at(n, 0, 0), b);
+        }
+        let vga = at(2, 5, 0);
+        looping.0.insert(vga, function(0x1234, 0x4444, 0x03_00_00, false));
+        looping.write16(vga, COMMAND, COMMAND_MEMORY);
+        assert!(!shows_framebuffer(&mut looping, vga, &none, 0xA0000), "bridges that loop");
     }
 
     /// A PCI-to-PCI bridge, as QEMU's pcie-root-port: header type 1,

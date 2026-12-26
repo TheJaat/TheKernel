@@ -165,9 +165,10 @@ pub fn offer(to_init: &Object, framebuffer: Option<u64>) {
         // function whose `attach` failed for want of a domain id or
         // memory is behind no context entry, and would DMA untranslated
         // all boot. Before its BARs are sized and moved, so its DMA does
-        // not run meanwhile. Not a bridge's: it carries its devices'
-        // DMA. A display controller's is decided once its BARs are
-        // known, below: the one showing the boot framebuffer keeps it.
+        // not run meanwhile - but a display controller's, which is
+        // decided once its BARs are known, below (the one showing the
+        // boot framebuffer keeps it; it is sized with the firmware's bit
+        // still on). Not a bridge's: it carries its devices' DMA.
         let endpoint = d.header_type & 0x7F == 0 && d.class != 0x06;
         if endpoint && d.class != 0x03 {
             firmware_master_off(d.address);
@@ -176,12 +177,28 @@ pub fn offer(to_init: &Object, framebuffer: Option<u64>) {
         if d.class == 0x03 {
             say_display(&mut config, d, &bars);
             if endpoint {
-                match framebuffer.filter(|&at| pci::shows_framebuffer(&mut config, d.address, &bars, at)) {
-                    Some(at) if pci::command(&mut config, d.address) & pci::COMMAND_BUS_MASTER != 0 => {
-                        *BOOT_DISPLAY.lock() = Some(d.address);
-                        kprintln!("[pci] {}: shows the boot framebuffer (at {at:#x}) - the bus mastering the firmware left on is kept, for its screen", d.address);
+                let shows = framebuffer.filter(|&at| pci::shows_framebuffer(&mut config, d.address, &bars, at));
+                // The first that shows it is the one (k221-rest-2's tenth
+                // review: the last won); a second is a firmware's mistake,
+                // said, and gets no exemption.
+                let first = shows.is_some() && {
+                    let mut display = BOOT_DISPLAY.lock();
+                    let first = display.is_none();
+                    if first {
+                        *display = Some(d.address);
                     }
-                    Some(_) => *BOOT_DISPLAY.lock() = Some(d.address),
+                    first
+                };
+                match shows {
+                    Some(at) if first => {
+                        if pci::command(&mut config, d.address) & pci::COMMAND_BUS_MASTER != 0 {
+                            kprintln!("[pci] {}: shows the boot framebuffer (at {at:#x}) - the bus mastering the firmware left on is kept, for its screen", d.address);
+                        }
+                    }
+                    Some(at) => {
+                        kprintln!("[pci] {}: also claims the boot framebuffer (at {at:#x}), which another function shows - not kept", d.address);
+                        firmware_master_off(d.address);
+                    }
                     None => firmware_master_off(d.address),
                 }
             }
