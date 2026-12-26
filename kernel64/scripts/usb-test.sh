@@ -206,6 +206,12 @@ has "$LOG.pc" '^\[usbstorage\] port [0-9]+: served as usb\.disk\.2 and usb\.disk
 has "$LOG.pc" '^\[init\] usb\.disk and usb\.disk\.look: usbstorage.s$' "init did not register the first stick's names"
 has "$LOG.pc" '^\[init\] usb\.disk\.2 and usb\.disk\.2\.look: usbstorage.s$' "init did not register the second stick's names"
 text "$LOG.pc" | grep -aq '^\[init\] usbstorage asked for a name it may not have' && fail "$LOG.pc: init refused a stick's name"
+# Every name registered (usb-hotplug-fix-1): with the registry's table
+# full, a stick's second name was dropped with one line, and only its
+# withdrawal said "and was not registered".
+for machine in pc hotstick; do
+    text "$LOG.$machine" | grep -aq '^\[registry\] no room, or a bad name' && fail "$LOG.$machine: the registry dropped a registration"
+done
 text "$LOG.pc" | grep -aq "^\[usbstorage\] .*the system's disk" && fail "$LOG.pc: a stick was taken for the system's disk beside a virtio one"
 # A serial adapter (usbserial-1): QEMU's usb-serial, an FTDI FT232,
 # set up by usb and handed to usbserial, which writes the system log
@@ -287,13 +293,15 @@ step_has write '^copy: 300 lines, 1200 words, 4692 bytes$' "the copy, written to
 step_has stall '\[usbstorage\] asked to stall' "usbstorage did not stall"
 step_has stall '\[init\] usbstorage has not answered for 2 s - stopping it' "init did not notice that usbstorage stopped answering"
 step_has stall '\[init\] usbstorage ended with code -1001 - restarting it' "init did not restart usbstorage"
-order=$(grep -aoE '^\[init\] stopped (shell|kbd|fs|usb|usbhid|usbstorage)$' "$S" | sed 's/.* //' | paste -sd ' ')
+order=$(grep -aoE '^\[init\] stopped (shell|kbd|logd|vconsole|fs|usb|usbhid|usbstorage)$' "$S" | sed 's/.* //' | paste -sd ' ')
 # The reverse of the start order (K149), each service first stopped
 # before what it uses (stop-order-1): the shell - which uses names of
 # services started after it, audio and bluetooth - then the keyboards,
-# then the file service, and usbstorage and usb - the disk's drivers
-# here - after it.
-[ "$order" = "shell usbhid kbd fs usbstorage usb" ] || fail "$S: at poweroff the services stopped in the order: $order"
+# then the log and its console - vconsole after logd, or logd's last
+# batches are never written and the lines before them are lost
+# (usb-hotplug-fix-1) - then the file service, and usbstorage and usb -
+# the disk's drivers here - after it.
+[ "$order" = "shell usbhid kbd logd vconsole fs usbstorage usb" ] || fail "$S: at poweroff the services stopped in the order: $order"
 # K78: the stick's driver restarted alone - the bus and the keyboard's
 # driver never stopped, and the keyboard typed every step after it.
 [ "$(grep -ac '^\[usb\] xHCI ' "$S")" = 1 ] || fail "$S: usb, the bus driver, started more than once"
