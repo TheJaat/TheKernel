@@ -1508,6 +1508,15 @@ mod tests {
         assert_eq!(space.window.free_bytes(), all - 0x1_0000);
         space.release(10);
         assert_eq!(space.window.free_bytes(), all);
+        // Freed again with an earlier time than it had: the one it had.
+        assert!(space.own(0x170_0000, 0x171_0000, || true));
+        space.own_freed(0x170_0000, 0x171_0000, Some(13));
+        assert!(space.own(0x170_0000, 0x171_0000, || true));
+        space.own_freed(0x170_0000, 0x171_0000, Some(12));
+        space.release(12);
+        assert_eq!(space.window.free_bytes(), all - 0x1_0000, "the later of the two");
+        space.release(13);
+        assert_eq!(space.window.free_bytes(), all);
         // Its time passed while mapped: freed with no driver, back at once.
         assert!(space.own(0x160_0000, 0x161_0000, || true));
         space.own_freed(0x160_0000, 0x161_0000, Some(11));
