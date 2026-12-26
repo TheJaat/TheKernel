@@ -487,7 +487,9 @@ fn selftest() -> Result<String, String> {
     let usable = g.usable.iter().find(|r| r.end - r.start >= PAGE).map(|r| r.start.next_multiple_of(PAGE)).unwrap_or(0);
     let kernel = g.kernel[0].start & !(PAGE - 1);
     // Lines: a kept one, a held one (wired already, or a stand-in grant's).
-    let kernel_line = [0u32, 1, 2, 4, 12, 16, 25, 27, 30].into_iter().find(|&n| line_exists(n) && line_kernels(n));
+    // A line the kernel keeps: none on RISC-V (the timer and the IPIs
+    // are not the PLIC's), where KernelLine cannot be asked for.
+    let kernel_line = (0..1024u32).find(|&n| line_exists(n) && line_kernels(n));
     let held_line = (0..crate::interrupts::DEVICE_LINES)
         .map(crate::interrupts::device_source)
         .filter(|&s| s != 0)
@@ -521,7 +523,8 @@ fn selftest() -> Result<String, String> {
     ];
     match kernel_line {
         Some(n) => cases.push((on_free(n), Refusal::KernelLine)),
-        None => return Err(String::from("no kernel's line found to ask for")),
+        None if (0..1024u32).any(line_kernels) => return Err(String::from("no kernel's line found to ask for")),
+        None => {}
     }
     for (asked, refusal) in &cases {
         let got = check_with(asked, &g);
@@ -530,7 +533,7 @@ fn selftest() -> Result<String, String> {
         }
     }
     let counted = cases.iter().map(|(_, r)| *r).collect::<Vec<_>>();
-    if Refusal::ALL.iter().any(|r| !counted.contains(r)) {
+    if Refusal::ALL.iter().any(|r| !counted.contains(r) && !(*r == Refusal::KernelLine && kernel_line.is_none())) {
         return Err(String::from("a refusal is not tested"));
     }
     let pass = Ask { start: free, size: PAGE, line: free_line.map(|number| Line { number, level: true, active_low: false }) };
@@ -565,9 +568,10 @@ fn selftest() -> Result<String, String> {
         return Err(String::from("something was granted by the self-test"));
     }
     Ok(alloc::format!(
-        "{} refusals, each for its reason ({} stand-ins for what this machine lacks); a free page {}granted dry; nothing granted",
+        "{} refusals, each for its reason ({} stand-ins for what this machine lacks{}); a free page {}granted dry; nothing granted",
         cases.len(),
         stand_ins,
+        if kernel_line.is_none() { "; no line is the kernel's here" } else { "" },
         if free_line.is_some() { "and line " } else { "" }
     ))
 }
