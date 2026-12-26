@@ -60,6 +60,9 @@ static SERVERS: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
 static OTHERS: AtomicUsize = AtomicUsize::new(0);
 /// The kernel's number of the CPU being started, once it has arrived.
 static ARRIVED: AtomicUsize = AtomicUsize::new(0);
+/// What ARRIVED holds once the boot CPU has given up on the CPU it
+/// started (`start`).
+const GAVE_UP: usize = usize::MAX;
 /// Set by `release`: the scheduler is ready for them.
 static RELEASED: AtomicBool = AtomicBool::new(false);
 /// How many of them have started their decrementers and begun to idle.
@@ -158,7 +161,11 @@ pub unsafe fn start(cpus: u16) {
         // Arrived or only slow, the CPU has its stack for as long as the
         // machine is on.
         core::mem::forget(stack);
-        if ARRIVED.load(Ordering::Acquire) != cpu {
+        // Given up on - unless it arrived in the last moment: one word
+        // decides (k171-3's review, RISC-V's handshake). A CPU that comes
+        // after this finds GAVE_UP and halts, never counted, never in the
+        // scheduler, its PID never used.
+        if ARRIVED.compare_exchange(0, GAVE_UP, Ordering::AcqRel, Ordering::Acquire).is_ok() {
             kprintln!("[smp] CPU id {id} was started and did not answer: left out");
             // It may still come, late, as CPU `cpu`: so no other is
             // started (RISC-V's reasoning, smp.rs there).
@@ -242,8 +249,15 @@ pub extern "C" fn secondary_main(cpu: u64) -> ! {
     let pid: u64;
     // SAFETY: reads PIDR.
     unsafe { core::arch::asm!("mfspr {}, 48", out(reg) pid, options(nomem, nostack, preserves_flags)) };
+    // Arrived in time, or too late (the boot CPU gave up and wrote
+    // GAVE_UP): then it halts here, before anything shared is touched
+    // (k171-3's review: it joined the count, the remap and the scheduler
+    // with no idle thread, and a PID outside the shootdowns').
+    if ARRIVED.compare_exchange(0, cpu, Ordering::AcqRel, Ordering::Acquire).is_err() {
+        kprintln!("[smp] CPU {cpu}: too late - the boot CPU had stopped waiting. Halted.");
+        super::halt_forever();
+    }
     kprintln!("[smp] CPU {cpu} awake: server {}, PID {pid}, translation on", server(cpu));
-    ARRIVED.store(cpu, Ordering::Release);
 
     count();
     remap_read();
