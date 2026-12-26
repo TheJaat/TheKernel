@@ -304,10 +304,14 @@ impl Device {
         }
     }
 
-    /// Whether a driver holds its bus mastering now (a `BusMaster`
-    /// alive).
-    pub fn mastering(&self) -> bool {
-        self.master.lock().upgrade().is_some()
+    /// `f`, told whether a driver holds its bus mastering (a `BusMaster`
+    /// alive), under the lock `bus_master` and `BusMaster::drop` take to
+    /// switch it (k221-rest-2's eighth review): a driver's handle made or
+    /// closed meanwhile then waits, and what `f` writes is not undone by
+    /// it, nor undoes it.
+    pub fn with_mastering<R>(&self, f: impl FnOnce(bool) -> R) -> R {
+        let held = self.master.lock();
+        f(held.strong_count() > 0)
     }
 
     /// Records where its wired interrupt arrives (K14): once, and not

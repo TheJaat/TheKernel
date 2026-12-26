@@ -66,6 +66,11 @@ run="$run $(step files 'cat welcome' 'wc long' 'cp long copy' 'wc copy')"
 # command rings to the codec.
 if [ "${DISK_ON:-nvme}" = nvme ]; then
     run="$run $(step sound 'beep 1000 300')"
+    # S3 refused while the IOMMU translates (k221-rest-2's eighth
+    # review): the firmware resets the unit on the wake, and nothing
+    # puts it back yet. (Were it not refused, the machine would sleep,
+    # nothing here wakes it, and the steps after would never run.)
+    run="$run $(step suspend 'suspend')"
 fi
 # The network card's DHCP answer (below), waited for before the end.
 run="$run see~~:[net],this,machine,is $(keys 'echo == end ==') ret ~"
@@ -155,7 +160,7 @@ case $CONTROLLER in
         ;;
     nvme)
         rm -f "$LOG.wav"
-        ARGS="$ARGS -vga none -device virtio-gpu-pci,disable-legacy=on,iommu_platform=on -audiodev wav,id=snd0,path=$LOG.wav -device intel-hda -device hda-output,audiodev=snd0"
+        ARGS="$ARGS -global ICH9-LPC.disable_s3=0 -vga none -device virtio-gpu-pci,disable-legacy=on,iommu_platform=on -audiodev wav,id=snd0,path=$LOG.wav -device intel-hda -device hda-output,audiodev=snd0"
         ;;
 esac
 ARGS="$ARGS -device edu,dma_mask=0xffffffff"
@@ -245,6 +250,7 @@ except Exception:
     sys.exit(1)
 sys.exit(0 if any(frames) else 1)
 PY
+    logged '^\[acpi\] suspend: an IOMMU unit translates, and its state is not put back after a wake yet - not suspended$' "S3 was not refused while the IOMMU translates"
 fi
 grep -aE '\[edu\] FAILED' "$TEXT" && fail "edu failed"
 # Exactly one refusal: edu's write after its mapping closed, at the

@@ -557,6 +557,11 @@ pub unsafe fn park_for_snapshot() -> Result<Parked, &'static str> {
     if super::cpu() != 0 {
         return Err("not on the boot CPU");
     }
+    // As `sleep` (k221-rest-2's eighth review): the image would wake on
+    // units the restoring kernel set up with its own tables, not these.
+    if crate::iommu::translating_any() {
+        return Err("an IOMMU unit translates, and its state is not put back after a restore yet - no snapshot");
+    }
     let others = crate::threads::cpus() - 1;
     if others == 0 {
         return Ok(Parked { others, routes: Vec::new() });
@@ -634,6 +639,14 @@ pub unsafe fn stop_for_restore() -> Result<(), &'static str> {
 pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<u64, &'static str> {
     if super::cpu() != 0 {
         return Err("not on the boot CPU");
+    }
+    // Refused while an IOMMU translates (k221-rest-2's eighth review):
+    // the firmware resets the units on the wake, nothing puts them back
+    // yet (root tables, queues, interrupt tables, translation), and the
+    // devices' bus mastering, restored with their configuration, would
+    // then reach all of memory.
+    if crate::iommu::translating_any() {
+        return Err("an IOMMU unit translates, and its state is not put back after a wake yet - not suspended");
     }
     let others = crate::threads::cpus() - 1;
     let control = |port: u16, typ: u8| {

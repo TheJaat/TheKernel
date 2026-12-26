@@ -227,6 +227,10 @@ pub(crate) trait Unit: Send {
     fn broken(&self) -> bool {
         false
     }
+    /// Whether it was started at all (false for a `Dead` unit).
+    fn started(&self) -> bool {
+        true
+    }
     /// Pages of the top table, aligned to their size: RISC-V's second
     /// stage has four (16 KiB).
     fn top_pages(&self) -> u64 {
@@ -240,6 +244,43 @@ pub(crate) trait Unit: Send {
     fn allow_message(&mut self, _address: Address, _domain: u16, _at: u64) -> bool {
         true
     }
+}
+
+/// The unit that claims function `address`: the one with the strongest
+/// claim (one naming it over one taking "all the rest"), the first of
+/// those on a tie (k221-rest-2's eighth review: `max_by_key` took the
+/// last - a `Dead` unit, appended after the started ones, over a
+/// started one - where the interrupt side, `amdvi::unit_for` and VT-d's
+/// `unit_of`, takes the first). None if none claims it.
+fn claimer(units: &[Box<dyn Unit>], address: Address) -> Option<usize> {
+    let mut best: Option<(usize, Claim)> = None;
+    for (n, unit) in units.iter().enumerate() {
+        let claim = unit.claims(address);
+        if claim != Claim::No && best.is_none_or(|(_, b)| claim > b) {
+            best = Some((n, claim));
+        }
+    }
+    best.map(|(n, _)| n)
+}
+
+/// Whether any unit translates now: S3 is then refused (k221-rest-2's
+/// eighth review, `arch::suspend::sleep`) - the firmware resets the
+/// units on the wake, and nothing here sets them up again yet, so the
+/// devices' bus mastering, put back with their configuration, would
+/// reach all of memory.
+pub fn translating_any() -> bool {
+    STATE.lock().as_ref().is_some_and(|state| state.units.iter().any(|unit| unit.translating()))
+}
+
+/// Whether function `address`'s DMA will be confined by a unit that
+/// works (k221-rest-2's eighth review): its unit claims it, started, and
+/// is not broken - from `enable` on, a function with nothing mapped
+/// reaches nothing. False with no unit, for a function no unit claims,
+/// and behind a unit that is broken or never started.
+pub fn will_confine(address: Address) -> bool {
+    let held = STATE.lock();
+    let Some(state) = held.as_ref() else { return false };
+    claimer(&state.units, address).is_some_and(|n| !state.broken[n] && !state.units[n].broken() && (!state.enabled || state.units[n].translating()))
 }
 
 /// A unit the firmware names that could not be started (k221-rest-2's
@@ -287,6 +328,9 @@ impl Unit for Dead {
     }
     fn broken(&self) -> bool {
         true
+    }
+    fn started(&self) -> bool {
+        false
     }
 }
 
@@ -491,15 +535,16 @@ pub fn attach(address: Address) -> bool {
     if state.domain(address).is_some() {
         return true;
     }
-    let best = (0..state.units.len()).max_by_key(|&n| state.units[n].claims(address));
-    let Some(unit) = best.filter(|&n| state.units[n].claims(address) != Claim::No) else {
+    let Some(unit) = claimer(&state.units, address) else {
         // Units are in use, but none claims this function: a PC whose
-        // DMAR has no catch-all unit and does not name it, a unit that
-        // could not be started, or one past the most used (K27). Its DMA
+        // DMAR has no catch-all unit and does not name it (K27). Its DMA
         // is not translated - it may reach any memory - so that is said,
         // once, as everything else the IOMMU does not confine is. Not
         // refused: firmware leaves out a function no unit sits in front
-        // of, and its device must still work.
+        // of, and its device must still work. (A unit that could not be
+        // started, or one past the most used, is a `Dead` unit, which
+        // claims its functions and refuses them: k221-rest-2's seventh
+        // review.)
         if !state.unclaimed.contains(&address) {
             state.unclaimed.push(address);
             kprintln!("[iommu] {address}: in no remapping unit's scope - its DMA is not translated (it may reach all of memory)");
@@ -826,7 +871,17 @@ pub fn enable() -> bool {
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return false };
     let mut all = true;
+    let mut started = 0;
     for (n, unit) in state.units.iter_mut().enumerate() {
+        // One that never started is named, and does not keep the others'
+        // "translation on" from being said (k221-rest-2's eighth review);
+        // its functions were refused all along.
+        if !unit.started() {
+            state.broken[n] = true;
+            kprintln!("[iommu] remapping unit {n} never started: its functions get no DMA memory and may not master the bus");
+            continue;
+        }
+        started += 1;
         // A unit that would not translate, or is broken, never has
         // anything mapped through it (k221-rest-2's fifth review: it
         // went on lending its window's addresses, which a device not
@@ -840,6 +895,7 @@ pub fn enable() -> bool {
         }
     }
     state.enabled = true;
+    let all = all && started > 0;
     // The functions whose bus mastering will be refused, said once
     // here (`may_master`): their unit does not translate. Their bus
     // mastering off now, if anything switched it on (k221-rest-2's
@@ -853,12 +909,8 @@ pub fn enable() -> bool {
             kprintln!("[iommu] {}: kept by the kernel, behind a unit that does not translate - its DMA is not confined", domain.address);
             continue;
         }
-        let was_on = crate::devices::clear_bus_master(domain.address);
-        kprintln!(
-            "[iommu] {}: its unit does not translate - its bus mastering will be refused{}",
-            domain.address,
-            if was_on { ", and was switched off" } else { "" }
-        );
+        kprintln!("[iommu] {}: its unit does not translate - its bus mastering will be refused", domain.address);
+        crate::devices::master_off_unconfined(domain.address);
     }
     drop(held);
     // Translating now (or, if a unit would not, never going to be):
@@ -883,11 +935,7 @@ fn may_master_in(state: &State, address: Address) -> bool {
     if !state.enabled {
         return true;
     }
-    let best = (0..state.units.len()).max_by_key(|&n| state.units[n].claims(address));
-    match best.filter(|&n| state.units[n].claims(address) != Claim::No) {
-        Some(n) => state.units[n].translating(),
-        None => true,
-    }
+    claimer(&state.units, address).is_none_or(|n| state.units[n].translating())
 }
 
 /// VT-d's fault interrupt: each fault recorded, said, and cleared.

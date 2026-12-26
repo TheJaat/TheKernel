@@ -158,14 +158,6 @@ pub fn offer(to_init: &Object) {
             kprintln!("[pci] {}: kept by the kernel (its IOMMU, or its card for debugging), not handed to init", d.address);
             continue;
         }
-        // Bus mastering the firmware left on (a USB controller's legacy
-        // emulation, a network card's PXE, a disk controller) off until
-        // a driver asks for it (`BusMaster`; k221-rest-2's seventh
-        // review: a refusal there did not stop a device already
-        // mastering). Not a bridge's: it carries its devices' DMA.
-        if d.header_type & 0x7F == 0 && d.class != 0x06 && clear_bus_master(d.address) {
-            kprintln!("[pci] {}: bus mastering left on by the firmware - off until its driver asks", d.address);
-        }
         let bars = size_bars(&mut config, d);
         if d.class == 0x03 {
             say_display(&mut config, d, &bars);
@@ -188,6 +180,18 @@ pub fn offer(to_init: &Object) {
         // (K27, K221); nothing to do without one.
         if !crate::iommu::attach(d.address) {
             kprintln!("[iommu] {}: no domain (none left, or its unit is not working) - it will reach nothing", d.address);
+        }
+        // Bus mastering the firmware left on (a USB controller's legacy
+        // emulation, a network card's PXE, a disk controller) off until
+        // a driver asks for it (`BusMaster`; k221-rest-2's seventh
+        // review: a refusal there did not stop a device already
+        // mastering) - where no working unit will confine its DMA
+        // (the eighth review: behind one, a function with nothing mapped
+        // reaches nothing, and the firmware's bit is kept, as it was).
+        // After `attach`, which marks a unit that refused it broken. Not
+        // a bridge's: it carries its devices' DMA.
+        if d.header_type & 0x7F == 0 && d.class != 0x06 && !crate::iommu::will_confine(d.address) {
+            master_off_unconfined(d.address);
         }
         let device = Arc::new(Device::new(Bus::Pci(d.address), bus::coherent()));
         // A display controller's screens' budget comes back when their
@@ -372,9 +376,17 @@ fn power(address: Address, state: u8) -> Result<u8, Error> {
         };
         if let (Some(saved), false) = (saved, pm.no_soft_reset) {
             // Bus mastering back only for a driver that holds it, and
-            // may (k221-rest-2's seventh review).
-            let master = offered(address).is_some_and(|device| device.mastering()) && crate::iommu::may_master(address);
-            pci::restore_config(&mut config, address, &saved, master);
+            // may (k221-rest-2's seventh review) - decided and written
+            // under the device's master lock (the eighth review: a
+            // driver's last handle closing in between switched it off,
+            // and this on again).
+            match offered(address) {
+                Some(device) => device.with_mastering(|held| {
+                    let master = held && crate::iommu::may_master(address);
+                    pci::restore_config(&mut config, address, &saved, master);
+                }),
+                None => pci::restore_config(&mut config, address, &saved, false),
+            }
         }
     }
     kprintln!("[pci] {address}: D{from} -> D{state}, for its driver");
@@ -522,6 +534,25 @@ pub fn clear_bus_master(address: Address) -> bool {
     }
     pci::set_command(&mut config, address, command & !pci::COMMAND_BUS_MASTER);
     true
+}
+
+/// The bus mastering of a function nothing confines switched off, and
+/// said, if it was on (k221-rest-2's seventh and eighth reviews) - but
+/// a display controller's (class 03) kept: the boot framebuffer it
+/// scans out may be in memory (an integrated GPU's), and the screen
+/// would go dark until its driver asks.
+pub fn master_off_unconfined(address: Address) {
+    let mut config = Config;
+    let class = (config.read32(address, 0x08) >> 24) as u8;
+    if class == 0x03 {
+        if pci::command(&mut config, address) & pci::COMMAND_BUS_MASTER != 0 {
+            kprintln!("[pci] {address}: a display controller - the bus mastering the firmware left on is kept, for its boot framebuffer, though nothing confines its DMA");
+        }
+        return;
+    }
+    if clear_bus_master(address) {
+        kprintln!("[pci] {address}: bus mastering left on by the firmware - off until its driver asks (no IOMMU unit confines it)");
+    }
 }
 
 /// Whether the kernel keeps `address` (its IOMMU, its card for
