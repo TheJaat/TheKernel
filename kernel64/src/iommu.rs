@@ -250,8 +250,9 @@ pub(crate) trait Unit: Send {
 /// claim (one naming it over one taking "all the rest"), the first of
 /// those on a tie (k221-rest-2's eighth review: `max_by_key` took the
 /// last - a `Dead` unit, appended after the started ones, over a
-/// started one - where the interrupt side, `amdvi::unit_for` and VT-d's
-/// `unit_of`, takes the first). None if none claims it.
+/// started one - where `amdvi::unit_for`, `Dmar::unit_for` and the
+/// interrupt side's `unit_of` and `vtd::remap::unit_of_device` take the
+/// first). None if none claims it.
 fn claimer(units: &[Box<dyn Unit>], address: Address) -> Option<usize> {
     let mut best: Option<(usize, Claim)> = None;
     for (n, unit) in units.iter().enumerate() {

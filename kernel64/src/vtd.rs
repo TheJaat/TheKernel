@@ -978,11 +978,20 @@ pub mod remap {
     }
 
     /// The unit a device's messages pass through: the one that
-    /// translates the function they say they come from.
+    /// translates the function they say they come from - the first of
+    /// the strongest claims, as `Dmar::unit_for` and the kernel's DMA
+    /// side take it (k221-rest-2's eighth review: `max_by_key` took the
+    /// last on a tie).
     pub fn unit_of_device(units: &[Unit], source: Source) -> Option<usize> {
         let at = function_of(source);
-        let best = (0..units.len()).max_by_key(|&n| claim(units[n].all, units[n].scope, units[n].below, at))?;
-        (claim(units[best].all, units[best].scope, units[best].below, at) != Claim::No).then_some(best)
+        let mut best: Option<(usize, Claim)> = None;
+        for (n, unit) in units.iter().enumerate() {
+            let claim = claim(unit.all, unit.scope, unit.below, at);
+            if claim != Claim::No && best.is_none_or(|(_, b)| claim > b) {
+                best = Some((n, claim));
+            }
+        }
+        best.map(|(n, _)| n)
     }
 
     /// Why remapping is not used: then it is off on every unit.
@@ -1773,6 +1782,16 @@ mod tests {
         assert_eq!(unit_of_device(&units, Source::Exact(0x0010)), Some(1), "all the rest");
         assert_eq!(unit_of_device(&units, Source::Buses { first: 5, last: 6 }), Some(0), "an alias below a named bridge");
         assert_eq!(unit_of_device(&units, Source::Exact(0x0608)), Some(0), "a bus below a named bridge");
+        // A function two units name (firmware's mistake): the first, as
+        // `Dmar::unit_for` and the DMA side take it.
+        let twice = [
+            Unit { ecap: both, all: true, scope: &[], below: &[], io_apics: &[] },
+            Unit { ecap: both, all: false, scope: &[(3, 0, 0)], below: &[], io_apics: &[] },
+            Unit { ecap: both, all: false, scope: &[(3, 0, 0)], below: &[], io_apics: &[] },
+            Unit { ecap: both, all: true, scope: &[], below: &[], io_apics: &[] },
+        ];
+        assert_eq!(unit_of_device(&twice, Source::Exact(0x0300)), Some(1), "named twice: the first");
+        assert_eq!(unit_of_device(&twice, Source::Exact(0x0010)), Some(0), "two take all the rest: the first");
         assert_eq!(unit_of_io_apic(&units, 0), Some(1));
         assert_eq!(unit_of_io_apic(&units, 1), Some(2));
         let sources = [(0x0300, Source::Exact(0x0300)), (0x0010, Source::Exact(0x0010)), (0x0600, Source::Buses { first: 5, last: 6 })];
