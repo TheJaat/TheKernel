@@ -4404,16 +4404,49 @@ pub mod display {
     /// one for good after a restart (suspend64's "zJJJJ...") and took the
     /// key's next press for one more repeat. The code bytes are 0.
     ///
-    /// The display cannot tell which driver a key came from, so a USB
-    /// keyboard's driver starting lets go of a PS/2 key held at that
-    /// moment too - pressed again, it is down again. A display older
-    /// than this passes the message over (its last byte is not 0 or 1).
+    /// In this four-byte form the display cannot tell which driver a key
+    /// came from, so it lets go of every driver's keys; the drivers send
+    /// the five-byte forms (`key_from_message`, `keys_up_from_message`),
+    /// and a restart lets go of its own driver's keys only. A display
+    /// older than this passes the message over (its last byte is not 0
+    /// or 1).
     pub const KEYS_UP: u8 = 2;
 
     /// The KEYS_UP message: sent by each keyboard driver once, as it
     /// starts, before any key of its own.
     pub fn keys_up_message() -> [u8; KEY_SIZE] {
         [KEY, 0, 0, KEYS_UP]
+    }
+
+    /// KEY with its driver (K285, small-display-1): the four bytes of
+    /// `key_message` or `keys_up_message`, then the driver's number (a
+    /// KEY_FROM_* below). The display keeps each driver's keys apart, so
+    /// a driver that starts again lets go of its own keys only - a USB
+    /// keyboard's restart no longer lets go of a key held on the PS/2
+    /// one. The four-byte forms stay what they were (driver 0, unknown):
+    /// a KEYS_UP without a driver lets go of every driver's keys.
+    pub const KEY_FROM_SIZE: usize = 5;
+    /// The drivers' numbers: kbd (PS/2), hid (virtio input), usbhid,
+    /// btd (Bluetooth). One process each, however many keyboards it
+    /// drives - a restart is the process's.
+    pub const KEY_FROM_PS2: u8 = 1;
+    pub const KEY_FROM_VIRTIO: u8 = 2;
+    pub const KEY_FROM_USB: u8 = 3;
+    pub const KEY_FROM_BLUETOOTH: u8 = 4;
+    /// How many drivers' numbers there are, 0 (unknown) included: a
+    /// KEY whose fifth byte is this or more is not one.
+    pub const KEY_SOURCES: usize = 5;
+
+    /// A KEY message with its driver's number.
+    pub fn key_from_message(code: u16, down: bool, source: u8) -> [u8; KEY_FROM_SIZE] {
+        let [kind, low, high, down] = key_message(code, down);
+        [kind, low, high, down, source]
+    }
+
+    /// The KEYS_UP message with its driver's number: that driver's keys
+    /// let go, no other's.
+    pub fn keys_up_from_message(source: u8) -> [u8; KEY_FROM_SIZE] {
+        [KEY, 0, 0, KEYS_UP, source]
     }
 
     /// Followed by a keyboard layout's name (ASCII, 1 to LAYOUT_NAME_MAX
@@ -9229,6 +9262,29 @@ mod tests {
         }
         // KEYS_UP: a KEY of code 0 whose last byte no key has.
         assert_eq!(crate::display::keys_up_message(), [KEY, 0, 0, crate::display::KEYS_UP]);
+    }
+
+    // K285's KEY with its driver: the four-byte form, then the driver.
+    #[test]
+    fn a_key_from_message_is_the_key_then_its_driver() {
+        use crate::display::{key_from_message, key_message, keys_up_from_message, keys_up_message, KEY_FROM_BLUETOOTH, KEY_FROM_PS2, KEY_FROM_SIZE, KEY_FROM_USB, KEY_FROM_VIRTIO, KEY_SOURCES};
+        assert_eq!(key_from_message(0x0160, true, KEY_FROM_USB), [crate::display::KEY, 0x60, 0x01, 1, 3]);
+        for source in [KEY_FROM_PS2, KEY_FROM_VIRTIO, KEY_FROM_USB, KEY_FROM_BLUETOOTH] {
+            assert!(source != 0 && usize::from(source) < KEY_SOURCES);
+            for (code, down) in [(0u16, false), (30, true), (u16::MAX, true)] {
+                let message = key_from_message(code, down, source);
+                assert_eq!(message.len(), KEY_FROM_SIZE);
+                assert_eq!(message[..4], key_message(code, down));
+                assert_eq!(message[4], source);
+            }
+            assert_eq!(keys_up_from_message(source)[..4], keys_up_message());
+            assert_eq!(keys_up_from_message(source)[4], source);
+        }
+        // Four numbers, all different.
+        let all = [KEY_FROM_PS2, KEY_FROM_VIRTIO, KEY_FROM_USB, KEY_FROM_BLUETOOTH];
+        for (i, a) in all.iter().enumerate() {
+            assert!(!all[i + 1..].contains(a));
+        }
     }
 
     #[test]

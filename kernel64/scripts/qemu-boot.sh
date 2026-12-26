@@ -51,6 +51,8 @@
 #              and types those digits: what a program shows and the
 #              test is to type back (bt-sim-1: the passkey a simulated
 #              keyboard shows, typed at `bt pair`'s prompt).
+#              "hold:KEY" sends only KEY's down (QMP), "letgo:KEY" only
+#              its up: a key held across a driver's restart (K285).
 #              "ask:COMMAND" is a monitor command whose answer is wanted:
 #              added to LOG.asked ("ask:i,/h,0x668" reads a port).
 #              "asleep" waits (thirty seconds at most) until the
@@ -444,6 +446,21 @@ if [ $finished -eq 0 ]; then
                     ;;
                 ask:*)
                     echo "${key#ask:}" | tr ',+' ' ,' | nc -U -N "$MONITOR" >> "$LOG.asked"
+                    continue
+                    ;;
+                hold:*|letgo:*)
+                    # A key's down alone, or its up alone (K285,
+                    # small-display-1): one QMP event, so a key can be
+                    # held across a driver's restart - `sendkey`'s hold
+                    # sends the up itself when its time is up.
+                    mark=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
+                    if [ "${key#hold:}" != "$key" ]; then name=${key#hold:}; down=true; else name=${key#letgo:}; down=false; fi
+                    said=$(printf '{"execute":"qmp_capabilities"}\n{"execute":"input-send-event","arguments":{"events":[{"type":"key","data":{"down":%s,"key":{"type":"qcode","data":"%s"}}}]}}\n' "$down" "$name" \
+                        | nc -U -N "$QMP" 2>/dev/null)
+                    case $said in
+                        *'"error"'*|'') echo "qemu-boot: QMP did not take $key" >&2 ;;
+                    esac
+                    sleep 0.2
                     continue
                     ;;
                 digits:*)
