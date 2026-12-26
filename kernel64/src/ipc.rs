@@ -2323,20 +2323,18 @@ pub fn memory_size(handle: Handle) -> Result<u64, Error> {
 }
 
 /// MEMORY_SAME_ACCOUNT (K290, swap-limits-1): whether both objects'
-/// pages are counted against one account - one program's. Only the
-/// answer leaves the kernel, never the account itself. An object
-/// counted against none (the kernel's own) is the same as nothing.
+/// pages are counted against one account - one process's. Only the
+/// answer leaves the kernel, never the account itself. WRITE needed on
+/// both handles (`account::SAME_ACCOUNT_NEEDS`, mail 492): a token
+/// stripped of its rights does not say where it came from.
 pub fn memory_same_account(a: Handle, b: Handle) -> Result<u64, Error> {
     let (a, b) = {
         let process = me()?;
         let handles = process.handles.lock();
-        (pager_side(handles.get(a, Rights(0))?)?, pager_side(handles.get(b, Rights(0))?)?)
+        let (a, b) = account::same_account_objects(&handles, a, b)?;
+        (pager_side(a)?, pager_side(b)?)
     };
-    let same = match (a.account(), b.account()) {
-        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
-        _ => false,
-    };
-    Ok(u64::from(same))
+    Ok(u64::from(account::same_account(a.account(), b.account())))
 }
 
 /// The memory object behind `handle` for MEMORY_READ or MEMORY_WRITE
