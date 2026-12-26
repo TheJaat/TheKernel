@@ -355,6 +355,15 @@ fn power(address: Address, state: u8) -> Result<u8, Error> {
         };
         if let (Some(saved), false) = (saved, pm.no_soft_reset) {
             pci::restore_config(&mut config, address, &saved);
+            // Its MSI-X table is in its BAR's memory, which the reset
+            // emptied and the configuration does not hold (as after S3,
+            // `restore_msix`): its entries written again, now that its
+            // memory decodes. A driver running on (big-pm-1: runtime
+            // power management) keeps the lines it had.
+            let rewritten = restore_msix_of(address);
+            if rewritten > 0 {
+                kprintln!("[pci] {address}: {rewritten} MSI-X entries written again after D3hot");
+            }
         }
     }
     kprintln!("[pci] {address}: D{from} -> D{state}, for its driver");
@@ -620,7 +629,7 @@ fn msix_entry_to_new_line(address: Address, index: u16, _entries: u16, at: u64) 
     let (line, message_address, message_data) = crate::arch::interrupt_controller().message(usize::from(index), address.requester())?;
     // The table: in the BAR's memory, device registers, uncached.
     let table = mm::map_mmio(at, pci::MSIX_ENTRY_SIZE) as *mut u32;
-    let entry = MsixEntry { table: table as u64, address: message_address, data: message_data };
+    let entry = MsixEntry { function: address, table: table as u64, address: message_address, data: message_data };
     // SAFETY: entry `index` of the table, just mapped; volatile, as for
     // any device register. The vector control word last: it unmasks.
     unsafe { entry.write() };
@@ -643,9 +652,11 @@ fn msix_entry_to_new_line(address: Address, index: u16, entries: u16, at: u64) -
     Some((line, u64::from(source)))
 }
 
-/// One MSI-X table entry the kernel wrote: where (its mapping, kept
-/// for good, as the line is) and what.
+/// One MSI-X table entry the kernel wrote: whose, where (its mapping,
+/// kept for good, as the line is) and what.
 struct MsixEntry {
+    #[cfg_attr(target_arch = "powerpc64", allow(dead_code))]
+    function: Address,
     table: u64,
     address: u64,
     data: u32,
@@ -787,6 +798,20 @@ pub fn restore_msix() -> usize {
         unsafe { entry.write() };
     }
     written.len()
+}
+
+/// `restore_msix` for one function (K83, big-pm-1: back in D0 from
+/// D3hot, reset): its entries written again. How many.
+fn restore_msix_of(function: Address) -> usize {
+    let _placing = PLACING.lock();
+    let written = MSIX_WRITTEN.lock();
+    let mut count = 0;
+    for entry in written.iter().filter(|entry| entry.function == function) {
+        // SAFETY: each was made by `msix_to_new_line`, its mapping kept.
+        unsafe { entry.write() };
+        count += 1;
+    }
+    count
 }
 
 /// Points the device's MSI message at a new device line, and turns MSI
