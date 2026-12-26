@@ -13,9 +13,11 @@
 //! switch then loads the new tables with their tag and forgets nothing.
 //!
 //! Each process gets a tag from a pool of 255 (1 to 255) while it lives,
-//! and gives it back when it ends. Tag 0 is the kernel's tables, and any
-//! process's past the 255th: those are forgotten at every switch, as
-//! before.
+//! and gives it back when it ends - 127 (1 to 127) on AArch64 with
+//! separate tables (K94): each process's user side has the tag with bit
+//! 7 set, and tags 128 to 255 are kept back (`keep_back_from`). Tag 0 is
+//! the kernel's tables, and any process's past the last: those are
+//! forgotten at every switch, as before.
 //!
 //! What must still be forgotten:
 //!

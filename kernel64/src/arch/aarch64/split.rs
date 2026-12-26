@@ -174,6 +174,36 @@ tramp_vectors:
     b       exception_vectors + \n * 0x80
     .endr
 
+    // The same for a CPU with Qualcomm's erratum 1003 (`falkor_e1003`),
+    // 2 KiB on, so that VBAR's bit 11 tells `tramp_exit` which it is:
+    // after the switch, K's entries are forgotten, since the CPU may
+    // have tagged a walk-cache entry of U's - the trampoline's tree - as
+    // K's. (Linux forgets the trampoline's 2 MiB only, by address: its
+    // trampoline has a 2 MiB of its own. Here the trampoline shares its
+    // 2 MiB with the kernel's code, and one register is all there is to
+    // name what to forget with; so all of K.)
+    .balign 0x800
+    .global tramp_vectors_e1003
+tramp_vectors_e1003:
+    .irp    n, 0,1,2,3,4,5,6,7
+    .balign 0x80
+    b       exception_vectors + \n * 0x80
+    .endr
+    .irp    n, 8,9,10,11,12,13,14,15
+    .balign 0x80
+    msr     tpidrro_el0, x30
+    mrs     x30, ttbr1_el1
+    sub     x30, x30, #{page}
+    bic     x30, x30, #{user_asid}
+    msr     ttbr1_el1, x30
+    isb
+    tlbi    aside1, x30             // K, from bits 48-63: erratum 1003
+    dsb     nsh
+    isb
+    mrs     x30, tpidrro_el0
+    b       exception_vectors + \n * 0x80
+    .endr
+
     // Reached from `exception_return` with every register the
     // program's, ELR and SPSR set, and the kernel's stack pointer back
     // at the top of the thread's stack.
@@ -182,6 +212,8 @@ tramp_vectors:
 tramp_exit:
     msr     daifset, #0xf           // nothing taken with the kernel unmapped
     msr     tpidrro_el0, x30
+    mrs     x30, vbar_el1
+    tbnz    x30, #11, 1f            // this CPU has erratum 1003
     mrs     x30, ttbr1_el1
     add     x30, x30, #{page}       // the trampoline's top table
     orr     x30, x30, #{user_asid}  // K to U
@@ -189,6 +221,23 @@ tramp_exit:
     mrs     x30, tpidrro_el0
     msr     tpidrro_el0, xzr        // a program reads it: nothing left in it
     eret                            // synchronises: TTBR1 applies from here
+1:
+    mrs     x30, ttbr1_el1
+    add     x30, x30, #{page}
+    orr     x30, x30, #{user_asid}
+    msr     ttbr1_el1, x30
+    isb
+    // U's entries forgotten: the CPU may have tagged a walk-cache entry
+    // of the kernel's tree as U's - the very thing these tables keep
+    // from a program. (Linux does not do this on its way out; its
+    // trampoline's 2 MiB holds nothing else. Here it is the kernel's
+    // code's 2 MiB.)
+    tlbi    aside1, x30
+    dsb     nsh
+    isb
+    mrs     x30, tpidrro_el0
+    msr     tpidrro_el0, xzr
+    eret
     .balign {page}
     .global tramp_text_end
 tramp_text_end:
@@ -199,12 +248,32 @@ tramp_text_end:
 
 extern "C" {
     static tramp_vectors: u8;
+    static tramp_vectors_e1003: u8;
     static tramp_text_end: u8;
 }
 
-/// Where the trampoline's vectors are: VBAR_EL1 when this is on.
+// The user side's ASID is bit 7 of an 8-bit ASID only while TCR_EL1.AS
+// is clear (8-bit ASIDs): with 16-bit ASIDs, bit 55 would be the middle
+// of the ASID, and K and U would no longer be one tag's pair. (Linux's
+// USER_ASID_FLAG is bit 48, the ASID's lowest bit, which holds at either
+// width; here the tag is the low bits and the flag the top one.)
+const _: () = assert!(
+    kernel64::aarch64::translation_control(0) & 1 << 36 == 0 && USER_ASID == 1 << (48 + 7),
+    "USER_ASID is ASID bit 7 only with 8-bit ASIDs"
+);
+
+/// Where the trampoline's vectors are, for this CPU: VBAR_EL1 when this
+/// is on. A CPU with Qualcomm's erratum 1003 gets the table that
+/// forgets the new ASID's entries after each switch, 2 KiB on; asked on
+/// each CPU (vectors.rs's `init`), so one table per CPU, as Linux applies
+/// the erratum per CPU.
 pub fn vectors() -> u64 {
-    &raw const tramp_vectors as u64
+    let (midr, _) = this_cpu();
+    if kernel64::aarch64::falkor_e1003(midr) {
+        &raw const tramp_vectors_e1003 as u64
+    } else {
+        &raw const tramp_vectors as u64
+    }
 }
 
 /// Decides, from this CPU and the `separate-tables` feature. On the boot
@@ -276,6 +345,13 @@ pub fn init() {
         return;
     }
     let text = text();
+    // `tramp_exit` tells the tables apart by VBAR's bit 11 (the assembler
+    // cannot check this itself: it lays the code out after the check).
+    assert_eq!(
+        (&raw const tramp_vectors as u64 & 0xFFF, &raw const tramp_vectors_e1003 as u64 - &raw const tramp_vectors as u64),
+        (0, 0x800),
+        "the erratum's vectors must be 2 KiB after the others, on a page"
+    );
     let kernel_root = kernel_root_frame().as_u64();
     let ttbr1: u64;
     // SAFETY: reading the register this CPU's kernel tree is in.

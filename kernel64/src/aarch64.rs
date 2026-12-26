@@ -422,6 +422,22 @@ pub const fn meltdown(midr: u64, pfr0: u64) -> Meltdown {
     Meltdown::Leaks
 }
 
+/// Qualcomm's erratum 1003 (Falkor v1 and the first Kryo; Linux's
+/// `qcom_erratum_1003_list`, cpu_errata.c, v6.6): after an ASID change
+/// the CPU may use a walk-cache entry made under the old one, tagged as
+/// the new. Falkor v1 is r0p0 of part 0x800; Kryo is every part 0x2XX
+/// (`is_kryo_midr`: implementer, architecture and the part's top four
+/// bits, variant and revision ignored). (Part 0x800 in other variants is
+/// the Kryo 2XX gold, on the safe list above.) With separate tables such
+/// a CPU forgets the new ASID's entries after each switch (K94,
+/// arch/aarch64/split.rs, k94-a64-2).
+pub const fn falkor_e1003(midr: u64) -> bool {
+    let midr = midr & 0xFFFF_FFFF;
+    let falkor_v1 = 0x51 << 24 | 0xF << 16 | 0x800 << 4;
+    let kryo = 0x51 << 24 | 0xF << 16 | 0x200 << 4;
+    midr == falkor_v1 || midr & (0xFF << 24 | 0xF00 << 4 | 0xF << 16) == kryo
+}
+
 /// Whether a CPU found `found` must be left out, the kernel's tables
 /// being kept apart (`separated`) or not - decided on the boot CPU, before
 /// the others run (k94-a64-2). Another CPU's MIDR_EL1 and ID registers
@@ -602,6 +618,30 @@ pub mod id_registers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn falkor_erratum_1003_is_matched_as_linux_matches_it() {
+        let midr = |imp: u64, var: u64, arch: u64, part: u64, rev: u64| imp << 24 | var << 20 | arch << 16 | part << 4 | rev;
+        // Falkor v1: r0p0 only. Its part number in other variants is
+        // the Kryo 2XX gold, not affected.
+        assert!(falkor_e1003(midr(0x51, 0, 0xF, 0x800, 0)));
+        assert!(!falkor_e1003(midr(0x51, 0, 0xF, 0x800, 1)));
+        assert!(!falkor_e1003(midr(0x51, 0xA, 0xF, 0x800, 2)));
+        assert!(!falkor_e1003(midr(0x51, 1, 0xF, 0x800, 0)));
+        // Kryo: any 0x2XX part, any variant and revision.
+        assert!(falkor_e1003(midr(0x51, 0, 0xF, 0x201, 0)));
+        assert!(falkor_e1003(midr(0x51, 2, 0xF, 0x205, 1)));
+        assert!(falkor_e1003(midr(0x51, 1, 0xF, 0x211, 3)));
+        // Not: the later Falkor, the Kryo 3XX/4XX, another implementer
+        // with the same part, an architecture field other than 0xF.
+        assert!(!falkor_e1003(midr(0x51, 0, 0xF, 0xC00, 0)));
+        assert!(!falkor_e1003(midr(0x51, 7, 0xF, 0x803, 0)));
+        assert!(!falkor_e1003(midr(0x51, 0xD, 0xF, 0x805, 0xE)));
+        assert!(!falkor_e1003(midr(0x41, 0, 0xF, 0x201, 0)));
+        assert!(!falkor_e1003(midr(0x51, 0, 0xE, 0x201, 0)));
+        // The upper half of the register is not part of it.
+        assert!(falkor_e1003(1 << 40 | midr(0x51, 0, 0xF, 0x800, 0)));
+    }
 
     #[test]
     fn a_cpu_is_refused_when_it_does_not_fit_the_boot_cpus_decision() {

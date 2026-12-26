@@ -238,7 +238,12 @@ unsafe fn call(root: u64, table: u64, name: *const u16, vendor: &[u8; 16], attri
 //    changes, both ways, so that neither ASID walks the other's low
 //    half. The TLB's ASID 0 entries are dropped before (another tree may
 //    have left some) and after (these must not outlive the call). A
-//    process with an ASID of its own keeps its entries.
+//    process with an ASID of its own keeps its entries. On the way back
+//    TCR comes back before TTBR0 (k94-a64-2, bug 4): with the low half
+//    off, the caller's TTBR0 may be the boot's identity tables, whose
+//    blocks are global - EPD0 clear with them in TTBR0, for even a
+//    moment, would let the CPU walk and keep them, and no `tlbi aside1`
+//    would ever drop them.
 // 4. SetVariable's pointer is read from the table through the new tables
 //    (the table is runtime data, mapped where it is), then called with
 //    x0-x4 as the caller gave them.
@@ -304,9 +309,9 @@ efi_set_variable_through:  // (x0-x4 SetVariable's, x5 root, x6 &table.SetVariab
     isb
     msr     ttbr1_el1, x22          // the ASID as it was
     isb
-    msr     ttbr0_el1, x19
+    msr     tcr_el1, x20            // EPD0 as it was, before TTBR0 is
     isb
-    msr     tcr_el1, x20
+    msr     ttbr0_el1, x19          // the caller's low half, walked only if it was on
     isb
     ldr     x9, [sp, #560]
     ldr     x10, [sp, #568]
