@@ -906,7 +906,7 @@ said '\[display\] menu: [0-9]+ entries, 2 from /system/apps' "the notes package'
 said '\[display\] menu search "notes": Notes - chosen Notes' "the menu's search did not find the notes package's entry (k275-capi-1)"
 said '\[display\] menu: start notes' "the menu did not start notes from its package's entry (k275-capi-1)"
 said "\\[display\\] window [0-9]+ \"notes\" opened, 520x340 at \\($NOTES_X, $NOTES_Y\\)" "notes' window did not open where expected (K275)"
-said '\[notes\] libtaajui 1\.1' "notes did not start, or not on libtaajui 1.1 (K275)"
+said '\[notes\] libtaajui 1\.2' "notes did not start, or not on libtaajui 1.2 (K275, k275-chooser-1)"
 said '\[notes\] window open, 520x340; sketch at \(216, 252\) 296x80' "notes' sketch is not where the test presses it (K275)"
 said '\[notes\] new note 3: shop' "Enter in notes' title field made no note (K275)"
 said '\[notes\] note 3 has 2 lines and 8 chars' "what was typed did not reach notes' text (K275)"
