@@ -616,21 +616,26 @@ fn selftest() -> Result<String, String> {
         return Err(String::from("no free 20 pages below 2^39 to test with"));
     };
     let mut stand_ins = 0;
-    let mut stand_in = |list: &mut Vec<Range<u64>>, at: u64| -> u64 {
-        if list.is_empty() {
-            list.push(at..at + PAGE);
-            stand_ins += 1;
+    // Each kind's page: the first of its ranges that is refused for that
+    // reason - another fact may come first (a framebuffer that is a PCI
+    // BAR too) - or a stand-in in the free stretch where none is.
+    let mut pick = |g: &mut Gathered, list: fn(&mut Gathered) -> &mut Vec<Range<u64>>, refusal: Refusal, at: u64| -> u64 {
+        let pages: Vec<u64> = list(g).iter().map(|r| r.start & !(PAGE - 1)).collect();
+        if let Some(found) = pages.into_iter().find(|&p| check_with(&Ask { start: p, size: PAGE, line: None }, g) == Err(refusal)) {
+            return found;
         }
-        list[0].start & !(PAGE - 1)
+        list(g).push(at..at + PAGE);
+        stand_ins += 1;
+        at
     };
-    let tpm = stand_in(&mut g.tpm, free + 2 * PAGE);
-    let opregion = stand_in(&mut g.opregion, free + 4 * PAGE);
-    let granted = stand_in(&mut g.granted, free + 6 * PAGE);
-    let bar = stand_in(&mut g.bars, free + 8 * PAGE);
-    let kernel_device = stand_in(&mut g.kernel_devices, free + 10 * PAGE);
-    let controller = stand_in(&mut g.controllers, free + 12 * PAGE);
-    let firmware = stand_in(&mut g.firmware, free + 14 * PAGE);
-    let neighbour = stand_in(&mut g.neighbours, free + 17 * PAGE);
+    let tpm = pick(&mut g, |g| &mut g.tpm, Refusal::Tpm, free + 2 * PAGE);
+    let opregion = pick(&mut g, |g| &mut g.opregion, Refusal::OpRegion, free + 4 * PAGE);
+    let granted = pick(&mut g, |g| &mut g.granted, Refusal::Granted, free + 6 * PAGE);
+    let bar = pick(&mut g, |g| &mut g.bars, Refusal::PciBar, free + 8 * PAGE);
+    let kernel_device = pick(&mut g, |g| &mut g.kernel_devices, Refusal::KernelDevice, free + 10 * PAGE);
+    let controller = pick(&mut g, |g| &mut g.controllers, Refusal::InterruptController, free + 12 * PAGE);
+    let firmware = pick(&mut g, |g| &mut g.firmware, Refusal::FirmwareRuntime, free + 14 * PAGE);
+    let neighbour = pick(&mut g, |g| &mut g.neighbours, Refusal::SharedPage, free + 17 * PAGE);
     // Memory the map covers and does not call reserved, other than
     // usable: ACPI's, the loader's (a PC's map alone says).
     // Its first page, where no other fact is (the kernel's image is in
