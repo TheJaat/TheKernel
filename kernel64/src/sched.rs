@@ -125,6 +125,43 @@ pub enum State {
     Exited,
 }
 
+/// A thread's state as the state dump says it (`state_for_report`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Reported {
+    /// On this CPU now.
+    Running(usize),
+    Ready,
+    /// Until this instant (nanoseconds of uptime); None if its record's
+    /// lock was held, so its time was not read.
+    Sleeping(Option<u64>),
+    Blocked,
+    Exited,
+    /// Not in the scheduler's directory.
+    Unknown,
+    /// The directory's lock was held: not read.
+    Busy,
+}
+
+/// Written where printed, allocating nothing (K223).
+impl core::fmt::Display for Reported {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        match *self {
+            Reported::Running(cpu) => write!(f, "running on CPU {cpu}"),
+            Reported::Ready => f.write_str("ready"),
+            // A wait with no time limit is kept as the last instant there
+            // is: "for ever", not 18446744073709 ms (seen in the
+            // watchdog's record, K223).
+            Reported::Sleeping(Some(until)) if until > u64::MAX / 2 => f.write_str("sleeping, with no time to wake"),
+            Reported::Sleeping(Some(until)) => write!(f, "sleeping until {} ms after boot", until / 1_000_000),
+            Reported::Sleeping(None) => f.write_str("sleeping (its time not read: its record's lock is held)"),
+            Reported::Blocked => f.write_str("blocked (waiting)"),
+            Reported::Exited => f.write_str("ended"),
+            Reported::Unknown => f.write_str("not known to the scheduler"),
+            Reported::Busy => f.write_str("not read (the scheduler's lock is held)"),
+        }
+    }
+}
+
 /// How many ticks a thread may run before others get a turn: abi's, so
 /// that what libc's `sched_rr_get_interval` says is what this does (K253).
 pub const SLICE: u64 = abi::sched::SLICE_TICKS;
@@ -1653,6 +1690,23 @@ impl Scheduler {
 
     pub fn thread_count(&self) -> usize {
         self.threads.lock().len()
+    }
+
+    /// `state`, for the state dump (K223, k223-arm-2's leftover): no
+    /// lock waited for and nothing allocated or counted - the dump is
+    /// also the watchdog's report, made in an NMI on a CPU that may hold
+    /// the directory's or the thread's lock further up. Only `try_lock`,
+    /// and the record read under the directory's guard (no Arc cloned,
+    /// so none dropped - a last reference let go here would free).
+    pub fn state_for_report(&self, id: ThreadId) -> Reported {
+        let Some(threads) = self.threads.try_lock() else { return Reported::Busy };
+        let Some(rec) = threads.get(&id) else { return Reported::Unknown };
+        match rec.kind.load(SeqCst) {
+            RUNNABLE => self.cpu_of(id).map_or(Reported::Ready, Reported::Running),
+            BLOCKED => Reported::Blocked,
+            SLEEPING => Reported::Sleeping(rec.settings.try_lock().map(|settings| settings.until)),
+            _ => Reported::Exited,
+        }
     }
 
     /// A new thread, ready to run, at the default priority on any CPU.
@@ -3616,6 +3670,56 @@ mod tests {
         assert_eq!(s.state(1), Some(State::Ready));
         assert!(s.take_reschedule(0), "the idle CPU should switch at once");
         assert_eq!(next(&s), 1);
+    }
+
+    /// K223: the dump's reading of a state - the same as `state`'s, but
+    /// nothing waited for: a lock held gives "not read", and no Arc is
+    /// cloned (nor a look-up counted).
+    #[test]
+    fn the_dumps_state_waits_for_no_lock() {
+        let s = Scheduler::new(IDLE);
+        for id in 1..=4 {
+            s.add(id, 0);
+        }
+        assert_eq!(next(&s), 1);
+        s.suspend_current(0, State::Blocked);
+        assert_eq!(next(&s), 2);
+        s.suspend_current(0, State::Sleeping(7_000_000));
+        assert_eq!(next(&s), 3);
+        s.suspend_current(0, State::Sleeping(u64::MAX));
+        assert_eq!(next(&s), 4);
+        let lookups = || LOOKUPS.with(|n| n.get());
+        let before = lookups();
+        assert_eq!(s.state_for_report(1), Reported::Blocked);
+        assert_eq!(s.state_for_report(2), Reported::Sleeping(Some(7_000_000)));
+        assert_eq!(s.state_for_report(4), Reported::Running(0));
+        assert_eq!(s.state_for_report(99), Reported::Unknown);
+        assert_eq!(lookups(), before, "the dump's reading looked up (cloned) a record");
+        // The texts the dump prints.
+        let text = |r: Reported| std::format!("{r}");
+        assert_eq!(text(s.state_for_report(2)), "sleeping until 7 ms after boot");
+        assert_eq!(text(s.state_for_report(3)), "sleeping, with no time to wake");
+        assert_eq!(text(s.state_for_report(4)), "running on CPU 0");
+        assert_eq!(text(s.state_for_report(1)), "blocked (waiting)");
+        // A record's lock held: its time not read, the rest read.
+        {
+            let rec = s.rec(2).unwrap();
+            let _held = rec.settings.lock();
+            assert_eq!(s.state_for_report(2), Reported::Sleeping(None));
+            assert_eq!(s.state_for_report(1), Reported::Blocked);
+        }
+        // The directory's lock held (by this CPU, further up): not read,
+        // at once.
+        {
+            let _held = s.threads.lock();
+            for id in [1, 2, 4, 99] {
+                assert_eq!(s.state_for_report(id), Reported::Busy);
+            }
+        }
+        assert_eq!(s.state_for_report(2), Reported::Sleeping(Some(7_000_000)));
+        // Ready: runnable, on no CPU.
+        s.wake(1, 0);
+        assert_eq!(s.state_for_report(1), Reported::Ready);
     }
 
     /// K194: a wake-up by a waker, and a sleeper's at its tick, look

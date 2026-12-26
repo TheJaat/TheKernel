@@ -2378,48 +2378,90 @@ impl core::fmt::Display for RunningOn {
 }
 
 /// Every thread and its state, to the log, for the state dump (K222).
-/// The table's lock is waited for only so long: a machine that looks
-/// frozen may be frozen holding it, and the dump must not freeze too.
+///
+/// Nothing allocated and no lock waited for (K223, k223-arm-2's
+/// leftover): the dump is also the watchdog's report, made in an NMI
+/// (x86) or a pseudo-NMI (AArch64) on a CPU that may have hung inside
+/// the allocator or holding the table's lock. The table is read a few
+/// threads at a time into a buffer on this stack - its lock only tried,
+/// so many times, and let go before printing (printing under it would
+/// keep every other CPU from starting or ending a thread for as long as
+/// the serial line takes) - then the next few after the last one listed.
+/// Each state is the scheduler's `state_for_report`, which only tries
+/// its locks too. A program's name is copied up to `NAME` bytes.
 pub fn report_all() {
+    const BATCH: usize = 8;
+    const NAME: usize = 32;
+    #[derive(Clone, Copy)]
+    struct Line {
+        id: ThreadId,
+        name: &'static str,
+        /// The program's pid and name's first bytes (how many), or none
+        /// for the kernel's own threads.
+        process: Option<(u64, [u8; NAME], usize)>,
+        state: kernel64::sched::Reported,
+    }
     let Some(policy) = try_policy() else { return };
-    let mut spins = 0u64;
-    while THREADS.is_locked() {
-        if spins > 20_000_000 {
-            kprintln!("[dump] threads: the table's lock is held and was not let go - not listed");
+    let mut after: Option<ThreadId> = None;
+    let mut first = true;
+    loop {
+        let mut lines = [None::<Line>; BATCH];
+        let mut spins = 0u64;
+        let guard = loop {
+            if let Some(guard) = THREADS.try_lock() {
+                break guard;
+            }
+            if spins > 20_000_000 {
+                kprintln!("[dump] threads: the table's lock is held and was not let go - {}", if first { "not listed" } else { "the rest not listed" });
+                return;
+            }
+            core::hint::spin_loop();
+            spins += 1;
+        };
+        let Some(threads) = guard.as_ref() else { return };
+        if first {
+            kprintln!("[dump] {} threads:", threads.table.len());
+            first = false;
+        }
+        let from = after.map_or(core::ops::Bound::Unbounded, core::ops::Bound::Excluded);
+        let mut count = 0;
+        for ((&id, t), slot) in threads.table.range((from, core::ops::Bound::Unbounded)).zip(lines.iter_mut()) {
+            let process = t.process.as_ref().map(|p| {
+                let mut name = [0u8; NAME];
+                let length = prefix(&p.name, NAME);
+                name[..length].copy_from_slice(&p.name.as_bytes()[..length]);
+                (p.pid, name, length)
+            });
+            *slot = Some(Line { id, name: t.name, process, state: policy.state_for_report(id) });
+            count += 1;
+        }
+        drop(guard);
+        for line in lines.iter().flatten() {
+            let (id, name, state) = (line.id, line.name, line.state);
+            match &line.process {
+                // Whole characters only (`prefix`), so this is UTF-8.
+                Some((pid, program, length)) => {
+                    let program = core::str::from_utf8(&program[..*length]).unwrap_or("?");
+                    kprintln!("[dump]   thread {id} \"{name}\" of {program} (process {pid}): {state}");
+                }
+                None => kprintln!("[dump]   thread {id} \"{name}\" (the kernel's): {state}"),
+            }
+            after = Some(id);
+        }
+        if count < BATCH {
             return;
         }
-        core::hint::spin_loop();
-        spins += 1;
     }
-    // Copied out first, the lock let go, then printed: printing with it
-    // held would keep every other CPU from starting or ending a thread
-    // for as long as the serial line takes.
-    let listed: alloc::vec::Vec<(ThreadId, &'static str, Option<(u64, alloc::string::String)>)> = {
-        let guard = THREADS.lock();
-        let Some(threads) = guard.as_ref() else { return };
-        threads.table.iter().map(|(&id, t)| (id, t.name, t.process.as_ref().map(|p| (p.pid, p.name.clone())))).collect()
-    };
-    kprintln!("[dump] {} threads:", listed.len());
-    for (id, name, process) in listed {
-        let state = match policy.state(id) {
-            Some(State::Running) => alloc::format!("running on CPU {}", policy.cpu_of(id).unwrap_or(usize::MAX)),
-            Some(State::Ready) => alloc::string::String::from("ready"),
-            // The scheduler keeps a sleeper's time in nanoseconds of
-            // uptime (`now_ns`), not ticks.
-            // A wait with no time limit is kept as the last instant there
-            // is: "for ever", not 18446744073709 ms (seen in the watchdog's
-            // record, K223).
-            Some(State::Sleeping(until)) if until > u64::MAX / 2 => alloc::string::String::from("sleeping, with no time to wake"),
-            Some(State::Sleeping(until)) => alloc::format!("sleeping until {} ms after boot", until / 1_000_000),
-            Some(State::Blocked) => alloc::string::String::from("blocked (waiting)"),
-            Some(State::Exited) => alloc::string::String::from("ended"),
-            None => alloc::string::String::from("not known to the scheduler"),
-        };
-        match process {
-            Some((pid, program)) => kprintln!("[dump]   thread {id} \"{name}\" of {program} (process {pid}): {state}"),
-            None => kprintln!("[dump]   thread {id} \"{name}\" (the kernel's): {state}"),
-        }
+}
+
+/// How many of `text`'s first bytes, at most `most`, end on a character's
+/// boundary.
+fn prefix(text: &str, most: usize) -> usize {
+    let mut length = text.len().min(most);
+    while !text.is_char_boundary(length) {
+        length -= 1;
     }
+    length
 }
 
 /// The thread running on this CPU, by name and number - for a panic's
