@@ -254,7 +254,9 @@ off=$(grep -n 'battery critical: 3% - switching off' "$LOG.8" | head -1 | cut -d
 
 echo "Booting on a battery that notifies at its trip (log: $LOG.9)..."
 STEPS="see~~:notify,at,24750 ~ $(keys 'poweroff') ret"
-DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.trip.aml -acpitable file=$LOG.touchpad.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.9" 180 > /dev/null 2> "$LOG.9.err"
+# AMD's touchpad: AMD's I2C window is given on an AMD PC only (the
+# sixth review of platform-dev-1), and QEMU's host bridge is Intel's.
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.trip.aml -acpitable file=$LOG.touchpad.aml -cpu ${TAAJ_CPU:-qemu64},vendor=AuthenticAMD" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.9" 180 > /dev/null 2> "$LOG.9.err"
 # Each read drains 1000: the first says 29000 (64 %), and the trip is
 # set where the reading next moves - under 60 %.
 has "$LOG.9" '\[power\] battery \\_SB_\.BAT0: FAKE1 at 64%, 29000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the notifying battery was not read"

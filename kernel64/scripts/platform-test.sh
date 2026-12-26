@@ -26,6 +26,11 @@
 #   GPH0  in the PCI hole (0x90000000): refused, no platform device's
 #         place
 #
+# The window is AMD's, given only on an AMD or Hygon PC (the sixth
+# review): QEMU's host bridge is Intel's, so the CPU says AuthenticAMD
+# (`-cpu ...,vendor=AuthenticAMD`, KVM's too). A second, short boot
+# says GenuineIntel, and GPF0 and I2CF are then outside every window.
+#
 # The kernel's self-test of every refusal runs on this boot too. And
 # (the review of platform-dev-1) a program at the shell holding
 # power.watch asks for the platform devices (`powerwatch platform`):
@@ -59,7 +64,7 @@ python3 -I "$TOOL" "$LOG.aml" --platform 0xfedc4000 || fail "the SSDT could not 
 
 echo "Booting x86_64 with controllers only the AML describes (log: $LOG)..."
 MEMORY="512M" DISK=$DISK \
-QEMU_ARGS="-acpitable file=$LOG.aml" \
+QEMU_ARGS="-acpitable file=$LOG.aml -cpu ${TAAJ_CPU:-qemu64},vendor=AuthenticAMD" \
 KEYS="see~~:waiting,on,its,line see~~:[i2chid] ~ $(keys 'powerwatch platform') ret ~" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 180 > /dev/null 2> "$LOG.err"
 
 has "$LOG" '^\[selftest\] platform: 23 refusals, each for its reason' "the kernel's self-test of the refusals did not pass"
@@ -94,4 +99,11 @@ has "$LOG" '^\[platform\] 0xfedc4000: line 5 set up for its driver, off until it
 has "$LOG" '^\[i2chid\] \\_SB_\.I2CF\.TPF0: not started - ' "i2chid did not try the touchpad on the ACPI-only controller"
 hasnt "$LOG" '^\[i2chid\] no I2C controller given' "i2chid was not told of the ACPI-only controller"
 hasnt "$LOG" 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "the kernel stopped"
-echo "platform-test: two controllers only the AML describes granted (whole pages, their lines) and driven by gpio and i2chid; one in a granted page, one in RAM, one on the IO APIC and one outside the PC's place refused, each said; the handles sealed by power; a program on power.watch refused them, a long message before its ask dropped"
+echo "Booting it again on an Intel PC (log: $LOG.intel)..."
+MEMORY="512M" DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.aml -cpu ${TAAJ_CPU:-qemu64},vendor=GenuineIntel" "$HERE/qemu-boot.sh" "$ISO" "$LOG.intel" 180 > /dev/null 2> "$LOG.intel.err"
+has "$LOG.intel" '^\[platform\] ACPI.s \(0xfedc4000, 0x1000 bytes\) asked by power \([0-9]+\): refused - outside the windows this machine.s platform devices are known to be in$' "on an Intel PC GPF0 was not refused as outside the windows"
+has "$LOG.intel" '^\[platform\] ACPI.s \(0xfedc6000, 0x1000 bytes\) asked by power \([0-9]+\): refused - outside the windows this machine.s platform devices are known to be in$' "on an Intel PC I2CF was not refused as outside the windows"
+hasnt "$LOG.intel" '^\[platform\] ACPI.s granted to power' "on an Intel PC a platform device was granted"
+hasnt "$LOG.intel" '\[selftest\] platform: FAILED' "the kernel's self-test of the refusals failed on an Intel PC"
+
+echo "platform-test: two controllers only the AML describes granted (whole pages, their lines) and driven by gpio and i2chid; one in a granted page, one in RAM, one on the IO APIC and one outside the PC's place refused, each said; the handles sealed by power; a program on power.watch refused them, a long message before its ask dropped; on an Intel PC none granted, AMD's window not given"
