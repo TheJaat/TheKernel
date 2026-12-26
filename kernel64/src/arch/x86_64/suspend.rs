@@ -557,10 +557,11 @@ pub unsafe fn park_for_snapshot() -> Result<Parked, &'static str> {
     if super::cpu() != 0 {
         return Err("not on the boot CPU");
     }
-    // As `sleep` (k221-rest-2's eighth review): the image would wake on
-    // units the restoring kernel set up with its own tables, not these.
-    if crate::iommu::translating_any() {
-        return Err("an IOMMU unit translates, and its state is not put back after a restore yet - no snapshot");
+    // As `sleep` (k221-rest-2's eighth and ninth reviews): the image
+    // would wake on units the restoring kernel set up with its own
+    // tables, not these.
+    if iommu_on() {
+        return Err("an IOMMU unit translates or remaps interrupts, and its state is not put back after a restore yet - no snapshot");
     }
     let others = crate::threads::cpus() - 1;
     if others == 0 {
@@ -603,6 +604,14 @@ pub unsafe fn stop_for_restore() -> Result<(), &'static str> {
     if super::cpu() != 0 {
         return Err("not on the boot CPU");
     }
+    // Refused while this boot's IOMMU translates or remaps (k221-rest-2's
+    // ninth review): the units would go on walking this boot's root and
+    // interrupt tables, which the image overwrites, and the image's
+    // kernel would find units it did not set up. This boot goes on
+    // instead, the image left as it is.
+    if iommu_on() {
+        return Err("an IOMMU unit translates or remaps interrupts here, and the image would overwrite its tables - this boot goes on");
+    }
     let others = crate::threads::cpus() - 1;
     if others == 0 {
         return Ok(());
@@ -628,6 +637,14 @@ pub unsafe fn stop_for_restore() -> Result<(), &'static str> {
     Ok(())
 }
 
+/// Whether any IOMMU unit translates DMA or remaps interrupts: S3, a
+/// snapshot and a restore are then refused (k221-rest-2's eighth and
+/// ninth reviews). VT-d's interrupt remapping (IRE) is on from early in
+/// the boot and stays on when `enable` fails to turn translation on.
+fn iommu_on() -> bool {
+    crate::iommu::translating_any() || crate::iommu::remapping()
+}
+
 /// Puts the machine in S3 with PM1 control's sleep types `types` (a,
 /// b), and returns once it is back: the seconds slept. Err if it did
 /// not sleep (and then nothing was lost).
@@ -640,13 +657,14 @@ pub unsafe fn sleep(types: (u8, u8), pm1a: u16, pm1b: u16, facs: u64) -> Result<
     if super::cpu() != 0 {
         return Err("not on the boot CPU");
     }
-    // Refused while an IOMMU translates (k221-rest-2's eighth review):
-    // the firmware resets the units on the wake, nothing puts them back
-    // yet (root tables, queues, interrupt tables, translation), and the
-    // devices' bus mastering, restored with their configuration, would
-    // then reach all of memory.
-    if crate::iommu::translating_any() {
-        return Err("an IOMMU unit translates, and its state is not put back after a wake yet - not suspended");
+    // Refused while an IOMMU translates or remaps interrupts
+    // (k221-rest-2's eighth and ninth reviews): the firmware resets the
+    // units on the wake, nothing puts them back yet (root tables,
+    // queues, interrupt tables, translation), and the devices' bus
+    // mastering, restored with their configuration, would then reach
+    // all of memory, their interrupts no longer remapped.
+    if iommu_on() {
+        return Err("an IOMMU unit translates or remaps interrupts, and its state is not put back after a wake yet - not suspended");
     }
     let others = crate::threads::cpus() - 1;
     let control = |port: u16, typ: u8| {

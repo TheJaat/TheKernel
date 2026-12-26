@@ -3145,7 +3145,9 @@ mod hibernate {
             Err(why) => {
                 arch::restore_interrupts(were_enabled);
                 kprintln!("[hibernate] no snapshot: {why}");
-                return Err(Error::TimedOut);
+                // Refused for the IOMMU (k221-rest-2's ninth review): not
+                // a CPU that did not stop, so not "try again".
+                return Err(if why.contains("IOMMU") { Error::AccessDenied } else { Error::TimedOut });
             }
         };
         let copied = crate::mm::with_frames(|f| {
@@ -3404,7 +3406,7 @@ mod hibernate {
             arch::restore_interrupts(were_enabled);
             give_back(&safe, &passed);
             kprintln!("[hibernate] not restored: {why}");
-            return Err(Error::TimedOut);
+            return Err(if why.contains("IOMMU") { Error::AccessDenied } else { Error::TimedOut });
         }
         // No device may write memory from here: the image's drivers
         // will find their devices stopped, not writing into memory

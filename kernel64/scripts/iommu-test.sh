@@ -250,7 +250,7 @@ except Exception:
     sys.exit(1)
 sys.exit(0 if any(frames) else 1)
 PY
-    logged '^\[acpi\] suspend: an IOMMU unit translates, and its state is not put back after a wake yet - not suspended$' "S3 was not refused while the IOMMU translates"
+    logged '^\[acpi\] suspend: an IOMMU unit translates or remaps interrupts, and its state is not put back after a wake yet - not suspended$' "S3 was not refused while the IOMMU translates"
 fi
 grep -aE '\[edu\] FAILED' "$TEXT" && fail "edu failed"
 # Exactly one refusal: edu's write after its mapping closed, at the
