@@ -3162,8 +3162,10 @@ mod hibernate {
             crate::clock::resume_at(clock_ns);
             // The random numbers stirred again (keyd-lock-1's third
             // review): the image's generator is the one that went on
-            // after the snapshot in the boot that made it.
-            let reseeded = crate::random::resumed();
+            // after the snapshot in the boot that made it. Under its lock
+            // (fourth review): here, before the parked CPUs go on, if it
+            // is free - else after, as the one that held it lets it go.
+            let early = crate::random::resumed(false);
             // Each CPU's NMI watchdog counter set again at its next tick:
             // the restoring boot stopped its own before the copy, or had
             // none, while this image's NMI_ARMED says what the saving boot
@@ -3185,10 +3187,15 @@ mod hibernate {
             // go when the closure above returned.
             let back = unsafe { arch::suspend::unpark_after_snapshot(&parked) };
             arch::restore_interrupts(were_enabled);
+            let late = match early {
+                Some(_) => None,
+                None => crate::random::resumed(true),
+            };
             kprintln!("[hibernate] resumed: the snapshot made at {} ms of uptime goes on", clock_ns / 1_000_000);
-            match reseeded {
-                Some(from_cpu) => kprintln!("[hibernate] resumed: random numbers stirred again ({from_cpu} from the CPU)"),
-                None => kprintln!("[hibernate] resumed: random numbers stirred again through the pool (the generator was busy at the snapshot)"),
+            match (early, late) {
+                (Some(from_cpu), _) => kprintln!("[hibernate] resumed: random numbers stirred again ({from_cpu} from the CPU)"),
+                (None, Some(from_cpu)) => kprintln!("[hibernate] resumed: random numbers stirred again ({from_cpu} from the CPU), after the other CPUs went on: the generator was busy at the snapshot"),
+                (None, None) => {}
             }
             if cpus > 1 {
                 kprintln!("[hibernate] resumed: {back} of {} other CPUs started again", cpus - 1);

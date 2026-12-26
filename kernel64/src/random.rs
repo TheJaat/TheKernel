@@ -87,11 +87,19 @@ pub fn init(date: u64, seed: &mut kernel64::bootseed::Seed) -> (&'static str, us
 /// third review): the generator came back from the disk exactly as it
 /// was at the snapshot, and would otherwise hand out what it handed out
 /// after the snapshot in the boot that made the image. The CPU's random
-/// numbers, the new boot's counter, and loop timings go in. Returns how
-/// many came from the CPU, for the log; None if the generator's lock was
-/// taken at the snapshot (a parked CPU held it) - then the samples go to
-/// the pool, which the next request stirs in.
-pub fn resumed() -> Option<usize> {
+/// numbers, the new boot's counter, and loop timings go in, under the
+/// generator's own lock - never only into the 64-bit pool (fourth
+/// review). Returns how many came from the CPU, for the log.
+///
+/// Called first with `wait` false while the other CPUs are still parked:
+/// the lock taken at once if it is free, and stirred before anything
+/// else runs. None if a parked CPU held it at the snapshot - then called
+/// again with `wait` true after they are started again, as that CPU lets
+/// it go when it goes on. In that case a split in flight on that CPU at
+/// the snapshot, and any request on the other CPUs before the lock comes
+/// here, still hand out keys from the image's generator; every split
+/// after this one is from the stirred generator.
+pub fn resumed(wait: bool) -> Option<usize> {
     let mut samples = [0u64; 8 + 2 + 64];
     let mut from_cpu = 0;
     for slot in samples.iter_mut().take(8) {
@@ -110,20 +118,19 @@ pub fn resumed() -> Option<usize> {
         }
         *slot = arch::clock().wrapping_sub(before) ^ before.rotate_left(32) ^ x;
     }
-    match GENERATOR.try_lock() {
-        Some(mut generator) => {
-            for &sample in &samples {
-                generator.stir(sample);
-            }
-            Some(from_cpu)
+    let locked = if wait { Some(GENERATOR.lock()) } else { GENERATOR.try_lock() };
+    let stirred = locked.map(|mut generator| {
+        for &sample in &samples {
+            generator.stir(sample);
         }
-        None => {
-            for &sample in &samples {
-                add(sample);
-            }
-            None
-        }
+    });
+    // The samples are no secret worth more than the generator they went
+    // into, but are not left on the stack either.
+    for slot in samples.iter_mut() {
+        // SAFETY: a valid, aligned u64 of this frame.
+        unsafe { core::ptr::write_volatile(slot, 0) };
     }
+    stirred.map(|()| from_cpu)
 }
 
 /// A random number for the kernel's own use: where a program's stack
