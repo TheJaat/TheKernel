@@ -162,22 +162,46 @@ impl Paged {
         if !self.file || pages.checked_mul(PAGE_SIZE).is_none_or(|size| size > abi::MEMORY_MAX) {
             return Err(abi::Error::InvalidArgument);
         }
-        if pages <= self.pages() {
+        let now = self.pages();
+        if pages <= now {
             return Ok(());
         }
-        let room = Room::new(pages, self.file, self.swap).ok_or(abi::Error::OutOfMemory)?;
+        // Charged before anything is allocated (the fifth review): the
+        // most it can cost - the object only grows meanwhile - settled
+        // under the lock. A grow refused never holds uncharged memory.
+        let most = Paged::lists_cost(pages, self.file, self.swap).saturating_sub(Paged::lists_cost(now, self.file, self.swap));
+        if self.lists_account.as_ref().is_some_and(|account| !account.charge(most)) {
+            return Err(abi::Error::OutOfMemory);
+        }
+        let give_back = |count: u64| {
+            if let Some(account) = &self.lists_account {
+                account.uncharge(count);
+            }
+        };
+        let Some(room) = Room::new(pages, self.file, self.swap) else {
+            give_back(most);
+            return Err(abi::Error::OutOfMemory);
+        };
         let (freed, result) = {
             let mut list = self.pages.lock();
             let now = self.pages();
-            let more = Paged::lists_cost(pages, self.file, self.swap).saturating_sub(Paged::lists_cost(now, self.file, self.swap));
             if pages <= now {
+                give_back(most);
                 (room, Ok(()))
-            } else if self.lists_account.as_ref().is_some_and(|account| !account.charge(more)) {
-                (room, Err(abi::Error::OutOfMemory))
             } else {
-                let old = list.grow_with(pages, room);
-                self.size.store(pages * PAGE_SIZE, Ordering::Release);
-                (old, Ok(()))
+                match list.grow_with(pages, room) {
+                    // Its size never past its lists.
+                    Ok(old) if list.len() as u64 == pages => {
+                        let cost = Paged::lists_cost(pages, self.file, self.swap).saturating_sub(Paged::lists_cost(now, self.file, self.swap));
+                        give_back(most.saturating_sub(cost));
+                        self.size.store(pages * PAGE_SIZE, Ordering::Release);
+                        (old, Ok(()))
+                    }
+                    Ok(old) | Err(old) => {
+                        give_back(most);
+                        (old, Err(abi::Error::OutOfMemory))
+                    }
+                }
             }
         };
         // The old lists (or the room unused) freed with the lock let go.

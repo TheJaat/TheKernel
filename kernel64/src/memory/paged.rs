@@ -302,16 +302,18 @@ impl Pages {
     /// third review: one object per file, as long as its longest
     /// mapping): the new pages Missing, clean, never sent, in the lists
     /// `room` made ready outside any lock (`Room::new` for `count`). Never
-    /// shorter - a mapping made before keeps every page it maps. Gives
-    /// back the lists to free once the lock is let go: the old ones, or
-    /// `room` itself if it is not longer.
-    pub fn grow_with(&mut self, count: u64, mut room: Room) -> Room {
+    /// shorter - a mapping made before keeps every page it maps. Ok with
+    /// the old lists, to free once the lock is let go, if it is `count`
+    /// pages long now; Err with `room` itself, unused, if it was not made
+    /// longer (it was as long already, or `room` is too short for a list:
+    /// filling it would allocate here, under the lock).
+    pub fn grow_with(&mut self, count: u64, mut room: Room) -> Result<Room, Room> {
         let count = count as usize;
         let short = room.list.capacity() < count
             || (self.tracked && room.dirty.capacity() < count.div_ceil(64))
             || (!self.stores.is_empty() && room.stores.capacity() < count);
         if count <= self.list.len() || short {
-            return room;
+            return Err(room);
         }
         // Within the room made: nothing is allocated here.
         room.list.extend_from_slice(&self.list);
@@ -327,7 +329,7 @@ impl Pages {
             room.stores.resize(count, 0);
             core::mem::swap(&mut self.stores, &mut room.stores);
         }
-        room
+        Ok(room)
     }
 
     /// The pages a new mapping of `count` pages maps at once (premap):
@@ -857,7 +859,7 @@ mod dirty_tests {
         pages[3] = Page::Present(FRAME);
         assert!(matches!(pages.touch(3, true, Entry::Empty), Touch::Map(_)));
         pages.store_sent(69);
-        let old = pages.grow_with(200, Room::new(200, true, true).unwrap());
+        let old = pages.grow_with(200, Room::new(200, true, true).unwrap()).ok().unwrap();
         assert_eq!(old.list.len(), 70, "the old lists given back, to free outside the lock");
         assert_eq!(pages.len(), 200);
         assert_eq!((pages[3], pages.is_dirty(3), pages.stores(69)), (Page::Present(FRAME), true, 1));
@@ -870,13 +872,13 @@ mod dirty_tests {
         assert_eq!((pages.next_dirty(4), pages.stores(199)), (Some(150), 1));
         // Never shorter; and a room too small for the lists is not used
         // (it would allocate under the lock).
-        let unused = pages.grow_with(10, Room::new(10, true, true).unwrap());
+        let unused = pages.grow_with(10, Room::new(10, true, true).unwrap()).err().unwrap();
         assert_eq!((pages.len(), unused.list.capacity()), (200, 10));
-        let unused = pages.grow_with(300, Room::new(300, true, false).unwrap());
-        assert_eq!((pages.len(), unused.list.capacity()), (200, 300), "no room for the STORE counts");
+        let unused = pages.grow_with(300, Room::new(300, true, false).unwrap()).err().unwrap();
+        assert_eq!((pages.len(), unused.list.capacity()), (200, 300), "no room for the STORE counts: not grown, told so");
         // An object without counts gets none.
         let mut plain = Pages::new_tracked(1, false, true).unwrap();
-        plain.grow_with(65, Room::new(65, true, false).unwrap());
+        assert!(plain.grow_with(65, Room::new(65, true, false).unwrap()).is_ok());
         plain.store_sent(64);
         assert_eq!((plain.len(), plain.stores(64)), (65, 0));
     }
@@ -886,7 +888,7 @@ mod dirty_tests {
         // The fourth review: a mapping as long as the object was when it
         // was made (3 pages); the object grows to 8 before the premap.
         let mut pages = Pages::new_tracked(3, false, true).unwrap();
-        pages.grow_with(8, Room::new(8, true, false).unwrap());
+        assert!(pages.grow_with(8, Room::new(8, true, false).unwrap()).is_ok());
         for n in [0, 2, 5, 7] {
             pages[n] = Page::Present(FRAME);
         }
