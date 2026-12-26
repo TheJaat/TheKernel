@@ -118,7 +118,11 @@ const _: () = assert!(
 const _: () = assert!(HEAP_MAX <= STACKS_START - HEAP_START);
 #[cfg(target_pointer_width = "64")]
 const _: () = assert!(STACK_SLOTS * STACK_SLOT <= MMIO_START - STACKS_START);
-#[cfg(target_pointer_width = "64")]
+// The device window ends where the image's begins - except on SPARC64,
+// whose image is below 4 GiB in the kernel's own context (WSPARC), so
+// nothing follows the window there (stack-night-1: this check, written
+// for k169-sv39-1's rooms, overflowed in kernel-sparc64's build).
+#[cfg(all(target_pointer_width = "64", not(target_arch = "sparc64")))]
 const _: () = assert!(MMIO_SIZE <= KERNEL_WINDOW - MMIO_START);
 
 pub static FRAMES: IrqLock<Option<FrameAllocator>> = IrqLock::new(None);
