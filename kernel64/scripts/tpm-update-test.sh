@@ -77,7 +77,17 @@
 #               records the epoch, so keyd tries no copy and says why;
 #               the passphrase unlocks the ring, and keyd seals again
 #   redefined   the copy sealed then unlocks the ring by the TPM; and
-#               `tpmcheck pcrs` says PCRs 0 and 7, for the upgrade's copies
+#               `tpmcheck pcrs` says PCRs 0, 4 and 7, for the host's copies
+#   planted     fifth review: the host stages a first copy for the epoch
+#               above the counter holding another ring's master key (as
+#               one planted would): keyd does not roll it forward - it
+#               unseals, but not to this ring - so the counter does not
+#               move, and the copy in place unlocks the ring
+#   dead        the host increments the counter (the copy in place ended,
+#               as a seal cut off part of the way through its increments
+#               leaves it) and stages a first copy above it: keyd unlocks
+#               the ring by the staged copy and rolls it forward - no
+#               passphrase
 #
 # Then an upgrade (fourth review), on a disk and a TPM of its own: the
 # host (tools/tpm-legacy, through swtpm's TCP port) makes a version 2 ring
@@ -562,6 +572,57 @@ pcr() { grep -a "^tpmcheck: PCR $2 " "$1.text" | head -1 | grep -oE '[0-9a-f]{64
 PCR0=$(pcr "$LOG.redefined" 0)
 PCR7=$(pcr "$LOG.redefined" 7)
 [ -n "$PCR0" ] && [ -n "$PCR7" ] || fail "redefined: tpmcheck pcrs did not say PCRs 0 and 7"
+PCR4=$(pcr "$LOG.redefined" 4)
+[ -n "$PCR4" ] || fail "redefined: tpmcheck pcrs did not say PCR 4"
+[ "$(pcr "$LOG.redefined" 9)" = "$A" ] || fail "redefined: tpmcheck's PCR 9 is not A's"
+
+# host_stage [bump] [forged]: a first copy staged for the epoch above the
+# counter, sealed to A's PCRs as they are (fifth review: tools/tpm-legacy
+# through swtpm's TCP port, the ring opened with the passphrase), put on
+# the drive as /var/keys/ring.tpm.new - as a seal cut off before its
+# increment leaves one.
+host_stage() {
+    rm -rf "$WORK/stage"
+    mkdir -p "$WORK/stage/var/keys" || fail "cannot make $WORK/stage"
+    fsget var/keys/ring "$WORK/stage/var/keys/ring"
+    PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    swtpm socket --tpm2 --tpmstate "dir=$TPMSTATE" --server "type=tcp,port=$PORT,bindaddr=127.0.0.1" \
+        --ctrl "type=tcp,port=$((PORT + 1)),bindaddr=127.0.0.1" --flags not-need-init,startup-clear --log "file=$WORK/swtpm.log" &
+    swtpm=$!
+    printf '%s\n' "$PASSPHRASE" > "$WORK/pass"
+    "$TPM_LEGACY" stage "$PORT" "$WORK/pass" "$WORK/stage" "$PCR0" "$PCR4" "$PCR7" "$A" "$@" || { rm -f "$WORK/pass"; fail "tpm-legacy could not stage a copy"; }
+    rm -f "$WORK/pass"
+    kill -TERM "$swtpm" 2>/dev/null
+    wait "$swtpm" 2>/dev/null
+    swtpm=
+    fsput var/keys/ring.tpm.new "$WORK/stage/var/keys/ring.tpm.new"
+    rm -rf "$WORK/stage"
+}
+
+echo "tpm-update-test: a staged copy planted - another ring's, for the epoch above the counter (log: $LOG.planted)..."
+host_stage forged
+boot "$LOG.planted" "see:[shell],ready see~~:[keyd],unlocked ~ \
+$(keys 'keyring state') ret ~ $(keys 'echo == end ==') ret ~"
+stopped "$LOG.planted"
+has "$LOG.planted" '^== end ==$' "the planted boot's steps did not all run"
+has "$LOG.planted" '^'"$PROMPT"'\[keyd\] the copies a cut-off seal staged for epoch [0-9]* kept: neither unseals to this ring at this start, so the TPM.s counter is not moved for them$' \
+    "planted: keyd did not refuse to roll the planted copy forward (fifth review): $(grep -a '\[keyd\]' "$LOG.planted.text" | head -3 | tr '\n' ' ')"
+has "$LOG.planted" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs as when it was sealed\)$' "planted: the copy in place did not unlock the ring - the counter was moved for the planted copy?"
+has "$LOG.planted" '^keyring: unlocked$' "planted: keyring state did not say unlocked"
+echo "  the planted copy not rolled forward: the counter not moved, the copy in place unlocked the ring"
+
+echo "tpm-update-test: a seal cut off part of the way - the counter past the copy in place, a staged copy above it (log: $LOG.dead)..."
+host_stage bump
+boot "$LOG.dead" "see:[shell],ready see~~:[keyd],unlocked ~ \
+$(keys 'keyring state') ret ~ $(keys 'echo == end ==') ret ~"
+stopped "$LOG.dead"
+has "$LOG.dead" '^== end ==$' "the dead boot's steps did not all run"
+has "$LOG.dead" '^'"$PROMPT"'\[keyd\] the copies a cut-off seal staged put in place: one unlocked the ring, and the TPM.s counter moved to them now$' \
+    "dead: keyd did not unlock by the staged copy and roll it forward (fifth review): $(grep -a '\[keyd\]' "$LOG.dead.text" | head -3 | tr '\n' ' ')"
+has "$LOG.dead" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs as when it was sealed\)$' "dead: the ring was not unlocked by the TPM"
+has "$LOG.dead" '^keyring: unlocked$' "dead: keyring state did not say unlocked"
+fsthere var/keys/ring.tpm.new && fail "dead: the staged copy is still staged"
+echo "  unlocked by the staged copy, rolled forward: no passphrase though the copy in place was ended"
 echo "tpm-update-test: an older keyd's ring and copies, made from the host (tools/tpm-legacy)..."
 TPMSTATE=$WORK/upgrade-state
 VARS=$WORK/upgrade-vars
@@ -627,7 +688,7 @@ has "$LOG.upgraded" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs as when it 
 has "$LOG.upgraded" '^keyring: unlocked$' "upgraded: keyring state did not say unlocked"
 echo "  unlocked by the TPM: no passphrase after the upgrade"
 
-for f in "$LOG.seal.err" "$LOG.hang.err" "$LOG.hangback.err" "$LOG.next.err" "$LOG.old.err" "$LOG.back.err" "$LOG.cut.err" "$LOG.fallback.err" "$LOG.unforeseen.err" "$LOG.attack.err" "$LOG.evil.err" "$LOG.loader.err" "$LOG.control.err" "$LOG.undefined.err" "$LOG.redefined.err" "$LOG.upgrade.err" "$LOG.upgraded.err"; do
+for f in "$LOG.seal.err" "$LOG.hang.err" "$LOG.hangback.err" "$LOG.next.err" "$LOG.old.err" "$LOG.back.err" "$LOG.cut.err" "$LOG.fallback.err" "$LOG.unforeseen.err" "$LOG.attack.err" "$LOG.evil.err" "$LOG.loader.err" "$LOG.control.err" "$LOG.undefined.err" "$LOG.redefined.err" "$LOG.planted.err" "$LOG.dead.err" "$LOG.upgrade.err" "$LOG.upgraded.err"; do
     grep -aq "$PASSPHRASE" "$f" && fail "the passphrase is in $f"
 done
 rm -rf "$WORK"
