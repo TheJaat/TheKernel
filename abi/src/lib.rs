@@ -873,6 +873,21 @@ pub mod call {
     /// fellows. 108: after 106 (THROTTLE_STATES) and 107
     /// (PORT_REPLY_RECEIVE); 109 is JOB_TERMINAL.
     pub const SCHED_GROUP_WEIGHT: u64 = 108;
+    /// memory_same_account(a, b) (K290, swap-limits-1) - 1 if the pages
+    /// of the memory objects behind both handles are counted against one
+    /// account, 0 if not (or if either is counted against none). A
+    /// process's account is its own (an exec keeps it), so this says
+    /// whether one program made both: swapd's budget per program, which
+    /// a program opening several sessions must not escape. Only "the
+    /// same or not" is said, never anything that names an account, so
+    /// nothing of the kernel's memory or of other programs is shown.
+    /// A pager's handle too (as MEMORY_SIZE); no right needed. PeerClosed
+    /// for a pager's handle whose object has gone. (115: 108 to 114 were
+    /// taken on branches not yet merged - 108 k100-weight-1, 109
+    /// k45-k253-1, 110 k88-restart-1, 111 k251-rings-1, 112 and 113
+    /// k251-regs-1, 114 held for TheJat-WSL's j79 lane (mail 480). In
+    /// the night stack stack-night-1: 108 and 109 are in, 110-114 not.)
+    pub const MEMORY_SAME_ACCOUNT: u64 = 115;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -995,8 +1010,9 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    /// (JOB_TERMINAL, 109; SCHED_GROUP_WEIGHT, k100-weight-1, is 108.)
-    pub const LAST: u64 = JOB_TERMINAL;
+    /// (MEMORY_SAME_ACCOUNT, 115, swap-limits-1: the highest; 109 is
+    /// JOB_TERMINAL, 108 SCHED_GROUP_WEIGHT; 110-114 free in this stack.)
+    pub const LAST: u64 = MEMORY_SAME_ACCOUNT;
     /// job_terminal(handle, op, value) (K45, k45-k253-1, k45-2): a job's
     /// place at its terminal, which its shell keeps on the job's group of
     /// processes - `job_terminal`'s module says each op. SET and SIGNAL

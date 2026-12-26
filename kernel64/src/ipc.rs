@@ -2255,7 +2255,12 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64) ->
     if given_back != 0 {
         let stores = u16::try_from(given_back - 1).map_err(|_| Error::InvalidArgument)?;
         return match paged.give_back(offset / size, &bytes, object.account(), stores)? {
-            crate::memory_object::GiveBack::Taken => Ok(0),
+            crate::memory_object::GiveBack::Taken => {
+                // The pager keeps nothing now: its pages are not sent to
+                // it for a second (`Paged::held_until`, swap-limits-1).
+                paged.hold(crate::interrupts::ticks() + abi::TICKS_PER_SECOND);
+                Ok(0)
+            }
             crate::memory_object::GiveBack::Stale => Ok(1),
         };
     }
@@ -2451,6 +2456,23 @@ pub fn memory_size(handle: Handle) -> Result<u64, Error> {
     // A pager's handle too (swapd's check of a piece, K208).
     let object = pager_side(me()?.handles.lock().get(handle, Rights(0))?)?;
     Ok(object.size())
+}
+
+/// MEMORY_SAME_ACCOUNT (K290, swap-limits-1): whether both objects'
+/// pages are counted against one account - one program's. Only the
+/// answer leaves the kernel, never the account itself. An object
+/// counted against none (the kernel's own) is the same as nothing.
+pub fn memory_same_account(a: Handle, b: Handle) -> Result<u64, Error> {
+    let (a, b) = {
+        let process = me()?;
+        let handles = process.handles.lock();
+        (pager_side(handles.get(a, Rights(0))?)?, pager_side(handles.get(b, Rights(0))?)?)
+    };
+    let same = match (a.account(), b.account()) {
+        (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+        _ => false,
+    };
+    Ok(u64::from(same))
 }
 
 /// The memory object behind `handle` for MEMORY_READ or MEMORY_WRITE

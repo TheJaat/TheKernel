@@ -99,6 +99,18 @@ pub struct Paged {
     /// count which bytes are the latest: `give_back` takes its copy only
     /// if the counts agree. Empty for every other object.
     stores: Vec<AtomicU16>,
+    /// A swap object's (K288, TheTaaJ's swap-limits-1): reclaim passes
+    /// it over until this tick. Set when its pager gives a page back -
+    /// the pager keeps nothing now (the disk full), so a page sent would
+    /// come straight back: sending them anyway was a loop, every frame
+    /// freed taken again a moment later, memory never really short and
+    /// the program never ended for it (swaplimit64-test's first boot:
+    /// three million STOREs in four minutes, all given back). Passed
+    /// over, the shortage is real and the kernel's own answer to it
+    /// comes (memd). A tick, not a flag, so that no call is needed to
+    /// end it: once the pager keeps pages again it gives none back, and
+    /// the hold runs out.
+    held_until: AtomicU64,
 }
 
 /// What `give_back` did (K288).
@@ -346,6 +358,16 @@ impl Paged {
                 return Err(abi::Error::Interrupted);
             }
         }
+    }
+
+    /// Reclaim passes it over until tick `until` (K288, `held_until`).
+    pub fn hold(&self, until: u64) {
+        self.held_until.fetch_max(until, Ordering::Relaxed);
+    }
+
+    /// Whether reclaim passes it over at tick `now`.
+    pub fn held(&self, now: u64) -> bool {
+        self.held_until.load(Ordering::Relaxed) > now
     }
 
     /// Notes a mapping of the object at `start` in `process`.
@@ -791,6 +813,7 @@ impl MemoryObject {
             mapped_count: AtomicU64::new(0),
             hand: AtomicU64::new(0),
             stores,
+            held_until: AtomicU64::new(0),
         };
         Some(MemoryObject {
             frames: Vec::new(),
