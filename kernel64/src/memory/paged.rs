@@ -198,6 +198,13 @@ pub struct Pages {
     /// (`MapClean`), or taken out by whoever cleared the bit.
     dirty: Vec<u64>,
     tracked: bool,
+    /// A swap object's (K288): how many times each page was sent to the
+    /// pager in a STORE or DROP and dropped, wrapping - changed only by an
+    /// eviction's end, under this lock (`store_sent`). A pager that counts
+    /// the STOREs it reads (in order, on one channel) knows from the same
+    /// count which bytes are the latest: `give_back` takes its copy only
+    /// if the counts agree. Empty for every other object (`keep_stores`).
+    stores: Vec<u16>,
     /// A ZERO object's (K208): Fresh pages are its own to fill.
     zero: bool,
     /// Whether a touch ever mapped the zero page for a page of this
@@ -230,7 +237,54 @@ impl Pages {
             dirty.try_reserve_exact(words).ok()?;
             dirty.resize(words, 0);
         }
-        Some(Pages { list, dirty, tracked, zero, shown: false })
+        Some(Pages { list, dirty, tracked, zero, stores: Vec::new(), shown: false })
+    }
+
+    /// Its pages' STORE counts kept from now on (a swap object's, K288),
+    /// all 0. False if there is no room for them.
+    pub fn keep_stores(&mut self) -> bool {
+        if self.stores.try_reserve_exact(self.list.len()).is_err() {
+            return false;
+        }
+        self.stores.resize(self.list.len(), 0);
+        true
+    }
+
+    /// Page `n`'s STOREs and DROPs sent so far (K288), wrapping; 0 if its
+    /// counts are not kept.
+    pub fn stores(&self, n: u64) -> u16 {
+        self.stores.get(n as usize).copied().unwrap_or(0)
+    }
+
+    /// One more STORE or DROP of page `n` sent.
+    pub fn store_sent(&mut self, n: u64) {
+        if let Some(count) = self.stores.get_mut(n as usize) {
+            *count = count.wrapping_add(1);
+        }
+    }
+
+    /// Longer, to `count` pages (a FILE object grown by its pager, the
+    /// third review: one object per file, as long as its longest
+    /// mapping): the new pages Missing, clean, never sent. Never shorter -
+    /// a mapping made before keeps every page it maps. False, and nothing
+    /// changed, if there is no room.
+    pub fn grow(&mut self, count: u64) -> bool {
+        let count = count as usize;
+        if count <= self.list.len() {
+            return true;
+        }
+        let more = count - self.list.len();
+        let words = if self.tracked { count.div_ceil(64) } else { 0 };
+        let stores = if self.stores.is_empty() { 0 } else { more };
+        if self.list.try_reserve_exact(more).is_err() || self.dirty.try_reserve_exact(words.saturating_sub(self.dirty.len())).is_err() || self.stores.try_reserve_exact(stores).is_err() {
+            return false;
+        }
+        self.list.resize(count, if self.zero { Page::Fresh } else { Page::Missing });
+        self.dirty.resize(words, 0);
+        if stores > 0 {
+            self.stores.resize(count, 0);
+        }
+        true
     }
 
     /// Whether its pages' writes are tracked (a FILE object's).
@@ -739,6 +793,33 @@ mod dirty_tests {
         assert_eq!(pages.touch(3, false, Entry::Empty), Touch::MapClean(PhysAddr::new(0x4000)));
         assert_eq!(pages.touch(3, true, Entry::Other), Touch::Upgrade(PhysAddr::new(0x4000)));
         assert!(pages.is_dirty(3));
+    }
+
+    #[test]
+    fn a_grown_object_keeps_its_pages_marks_and_counts_and_adds_clean_missing_ones() {
+        let mut pages = Pages::new_tracked(70, false, true).unwrap();
+        assert!(pages.keep_stores());
+        pages[3] = Page::Present(FRAME);
+        assert!(matches!(pages.touch(3, true, Entry::Empty), Touch::Map(_)));
+        pages.store_sent(69);
+        assert!(pages.grow(200));
+        assert_eq!(pages.len(), 200);
+        assert_eq!((pages[3], pages.is_dirty(3), pages.stores(69)), (Page::Present(FRAME), true, 1));
+        assert!((70..200).all(|n| pages[n as usize] == Page::Missing && !pages.is_dirty(n) && pages.stores(n) == 0));
+        assert_eq!(pages.next_dirty(4), None);
+        // Marks and counts reach the new pages.
+        pages[150] = Page::Present(FRAME);
+        assert!(matches!(pages.touch(150, true, Entry::Empty), Touch::Map(_)));
+        pages.store_sent(199);
+        assert_eq!((pages.next_dirty(4), pages.stores(199)), (Some(150), 1));
+        // Never shorter.
+        assert!(pages.grow(10));
+        assert_eq!(pages.len(), 200);
+        // An object without counts gets none.
+        let mut plain = Pages::new_tracked(1, false, true).unwrap();
+        assert!(plain.grow(65));
+        plain.store_sent(64);
+        assert_eq!((plain.len(), plain.stores(64)), (65, 0));
     }
 
     #[test]

@@ -2170,7 +2170,8 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
 
 /// MEMORY_SUPPLY (K88): the pager's answer, a page from its memory - or,
 /// with an op in the fourth word's top byte, a FILE object's pager's
-/// other work (j79-shared-1): `supply_write`, `supply_take_dirty`.
+/// other work (j79-shared-1): `supply_write`, `supply_take_dirty`,
+/// `supply_evict`, `Paged::grow`.
 pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64, length: u64) -> Result<u64, Error> {
     let object = pager_of(handle)?;
     let paged = object.pager().ok_or(Error::InvalidArgument)?;
@@ -2179,6 +2180,7 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64, le
         abi::pager::SUPPLY_WRITE if paged.file => return supply_write(paged, offset, page, length),
         abi::pager::SUPPLY_TAKE_DIRTY if paged.file => return supply_take_dirty(&object, offset, page),
         abi::pager::SUPPLY_EVICT if paged.file => return supply_evict(&object, offset),
+        abi::pager::SUPPLY_GROW if paged.file => return paged.grow(offset.div_ceil(kernel64::memory::addr::PAGE_SIZE)).map(|()| 0),
         _ => return Err(Error::InvalidArgument),
     }
     let size = kernel64::memory::addr::PAGE_SIZE;

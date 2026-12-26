@@ -51,7 +51,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU16, AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 use alloc::sync::{Arc, Weak};
 
@@ -79,7 +79,8 @@ pub enum ZeroRefused {
 
 /// A paged object's pages, and its pager (K88).
 pub struct Paged {
-    size: u64,
+    /// Bytes; only ever larger (`grow`).
+    size: AtomicU64,
     pages: IrqLock<Pages>,
     /// The channel end the kernel asks on; the pager reads the other.
     pager: crate::ipc::Object,
@@ -112,13 +113,6 @@ pub struct Paged {
     mapped_count: AtomicU64,
     /// Where the next eviction looks first.
     pub hand: AtomicU64,
-    /// A swap object's (K288): how many times each page was sent to the
-    /// pager in a STORE and dropped, wrapping - changed only by
-    /// `end_eviction`, under the pages' lock. A pager that counts the
-    /// STOREs it reads (in order, on one channel) knows from the same
-    /// count which bytes are the latest: `give_back` takes its copy only
-    /// if the counts agree. Empty for every other object.
-    stores: Vec<AtomicU16>,
 }
 
 /// What `give_back` did (K288).
@@ -134,7 +128,35 @@ pub enum GiveBack {
 
 impl Paged {
     pub fn pages(&self) -> u64 {
-        self.size / PAGE_SIZE
+        self.size() / PAGE_SIZE
+    }
+
+    /// Its size in bytes: only ever larger (`grow`). Stored under the
+    /// pages' lock after the lists grew, so a number below it is a page of
+    /// every list by the time the lock is taken to look at it.
+    pub fn size(&self) -> u64 {
+        self.size.load(Ordering::Acquire)
+    }
+
+    /// A FILE object made `pages` long by its pager (MEMORY_SUPPLY's
+    /// SUPPLY_GROW, the third review): one object per file, as long as
+    /// its longest mapping. Never shorter. The mappings made before keep
+    /// their lengths - each was as long as the object then - and lose no
+    /// page; a mapping made after maps the whole object. OutOfMemory if
+    /// the lists have no room.
+    pub fn grow(&self, pages: u64) -> Result<(), abi::Error> {
+        if !self.file || pages.checked_mul(PAGE_SIZE).is_none_or(|size| size > abi::MEMORY_MAX) {
+            return Err(abi::Error::InvalidArgument);
+        }
+        let mut list = self.pages.lock();
+        if pages <= self.pages() {
+            return Ok(());
+        }
+        if !list.grow(pages) {
+            return Err(abi::Error::OutOfMemory);
+        }
+        self.size.store(pages * PAGE_SIZE, Ordering::Release);
+        Ok(())
     }
 
     /// Page `n`'s state.
@@ -274,10 +296,10 @@ impl Paged {
         // Looked at under the lock, now and again at the end: what was
         // seen may change while the frame is made (a discard, a touch and
         // a new eviction on another CPU), and the count with it.
-        let latest = |pages: &[Page]| {
+        let latest = |pages: &Pages| {
             let page = pages[n as usize];
             let missing = matches!(page, Page::Missing | Page::Asked | Page::Refused | Page::Lost) || (page == Page::Fresh && !self.zero);
-            missing && self.stores[n as usize].load(Ordering::Relaxed) == stores
+            missing && pages.stores(n) == stores
         };
         if !latest(&self.pages.lock()) {
             return Ok(GiveBack::Stale);
@@ -555,9 +577,7 @@ impl Paged {
                 // now - its bytes the pager's (j79-shared-1) - and the
                 // object's count moves too.
                 if !kept {
-                    if let Some(count) = self.stores.get(n as usize) {
-                        count.fetch_add(1, Ordering::Relaxed);
-                    }
+                    pages.store_sent(n);
                     pages.evicted(n);
                     self.sent.fetch_add(1, Ordering::Relaxed);
                 }
@@ -588,7 +608,7 @@ impl Paged {
             let page = unsafe { core::slice::from_raw_parts_mut(phys_to_virt(frame).as_mut_ptr::<u8>(), PAGE_SIZE as usize) };
             page[within..within + bytes.len()].copy_from_slice(bytes);
         }
-        let stores = self.stores.get(n as usize).map_or(0, |count| count.load(Ordering::Relaxed));
+        let stores = pages.stores(n);
         (found, stores)
     }
 
@@ -885,15 +905,14 @@ impl MemoryObject {
     /// tracked.
     #[allow(clippy::too_many_arguments)]
     pub fn paged(pages: u64, pager: crate::ipc::Object, key: u64, swap: bool, zero: bool, clean: bool, file: bool) -> Option<MemoryObject> {
+        let mut list = Pages::new_tracked(pages, zero, file)?;
         // A swap object's STORE counts (K288): two bytes a page.
-        let mut stores = Vec::new();
-        if swap {
-            stores.try_reserve_exact(pages as usize).ok()?;
-            stores.resize_with(pages as usize, || AtomicU16::new(0));
+        if swap && !list.keep_stores() {
+            return None;
         }
         let paged = Paged {
-            size: pages * PAGE_SIZE,
-            pages: IrqLock::new(Pages::new_tracked(pages, zero, file)?),
+            size: AtomicU64::new(pages * PAGE_SIZE),
+            pages: IrqLock::new(list),
             pager,
             key,
             swap,
@@ -905,7 +924,6 @@ impl MemoryObject {
             mapped: IrqLock::new(Vec::new()),
             mapped_count: AtomicU64::new(0),
             hand: AtomicU64::new(0),
-            stores,
         };
         Some(MemoryObject {
             frames: Vec::new(),
@@ -1304,7 +1322,7 @@ impl MemoryObject {
             return (last.at + last.pages) * PAGE_SIZE;
         }
         match (&self.paged, self.alias()) {
-            (Some(paged), _) => paged.size,
+            (Some(paged), _) => paged.size(),
             (None, Some(clean)) => clean.size(),
             (None, None) => self.frames.len() as u64 * PAGE_SIZE,
         }

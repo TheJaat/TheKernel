@@ -538,8 +538,9 @@ pub mod call {
     /// `pager::FILE` object's pager (j79-shared-1): `pager::SUPPLY_WRITE`
     /// (bytes written in place, the page left clean),
     /// `pager::SUPPLY_TAKE_DIRTY` (the next written page's bytes, the
-    /// page clean again and write-protected everywhere) or
-    /// `pager::SUPPLY_EVICT` (a clean page dropped by its pager). 0 there:
+    /// page clean again and write-protected everywhere),
+    /// `pager::SUPPLY_EVICT` (a clean page dropped by its pager) or
+    /// `pager::SUPPLY_GROW` (the object made longer). 0 there:
     /// an answer or a give-back, as before; an answer is 0 if the page
     /// was placed, `pager::NOT_PLACED` if not. A FILE object's pager
     /// calls, every one of them, need `rights::PAGER` on the handle.
@@ -1311,6 +1312,14 @@ pub mod pager {
     pub const EVICTED: u64 = 0;
     /// the page left as it was.
     pub const NOT_EVICTED: u64 = 1;
+    /// MEMORY_SUPPLY's op (j79-shared-1, the third review): a FILE object
+    /// made `offset` bytes long (whole pages, at most `MEMORY_MAX`) by its
+    /// pager - one object per file, grown to its longest mapping. Never
+    /// shorter: a smaller `offset` changes nothing. The mappings made
+    /// before keep their lengths and every page they map; a mapping made
+    /// after maps the whole object. Answers 0; OutOfMemory if the kernel
+    /// has no room for the longer lists.
+    pub const SUPPLY_GROW: u64 = 4;
     /// MEMORY_SUPPLY's answer to a page (op 0, no give-back) that was not
     /// placed - there already, or on its way in or out (j79-shared-1):
     /// 0 is placed. A kernel before it answers 0 to both, so a pager that
