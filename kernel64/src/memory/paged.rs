@@ -47,7 +47,7 @@
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 
-use super::addr::PhysAddr;
+use super::addr::{PhysAddr, PAGE_SIZE};
 
 /// A page of a paged object (K88).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -137,6 +137,17 @@ pub enum Touch {
     /// Map the zero page, read-only and not owned: a read of a ZERO
     /// object's page never written (K92).
     MapZero,
+    /// Map the page's frame where there was nothing, **read-only**
+    /// whatever the mapping allows: a page of a FILE object not written
+    /// since its pager last took it (j79-shared-1) - the first write
+    /// must fault, to be marked.
+    MapClean(PhysAddr),
+    /// A write to a FILE object's page mapped read-only (j79-shared-1):
+    /// the page is marked dirty now, under the lock, and the entry made
+    /// writable - same frame, more rights, so no other CPU need be told
+    /// (one that remembers it read-only faults once more and lands here
+    /// again).
+    Upgrade(PhysAddr),
     /// The entry is right already: run the instruction again.
     Done,
     /// Not decided here: the fill, the pager, or a wait - the fault's
@@ -172,10 +183,67 @@ pub enum Discard {
     Passed,
 }
 
+/// What `begin_clean` found (j79-shared-1, MEMORY_SUPPLY's
+/// SUPPLY_TAKE_DIRTY).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Clean {
+    /// The page was dirty and there: its mark cleared, and it is
+    /// Evicting with this frame - touchers wait - until the caller has
+    /// taken it out of every mapping, copied it, and called `end_clean`.
+    Taken(PhysAddr),
+    /// Dirty, and on its way out (a STORE being made of it - that STORE
+    /// carries its bytes) or in: the pager asks again once it has read
+    /// what came.
+    Moving,
+    /// Not dirty: nothing to take.
+    NotDirty,
+}
+
+/// Lists for `Pages::grow_with`, made ready before its lock is taken:
+/// room for `count` pages (and their dirty bits and STORE counts if
+/// kept), empty. None if there is no memory for them.
+pub struct Room {
+    list: Vec<Page>,
+    dirty: Vec<u64>,
+    stores: Vec<u16>,
+}
+
+impl Room {
+    pub fn new(count: u64, tracked: bool, stores: bool) -> Option<Room> {
+        let count = count as usize;
+        let mut room = Room { list: Vec::new(), dirty: Vec::new(), stores: Vec::new() };
+        room.list.try_reserve_exact(count).ok()?;
+        if tracked {
+            room.dirty.try_reserve_exact(count.div_ceil(64)).ok()?;
+        }
+        if stores {
+            room.stores.try_reserve_exact(count).ok()?;
+        }
+        Some(room)
+    }
+}
+
 /// A paged object's pages, and whether the zero page was ever shown for
 /// one of them. A slice of pages to everything else (`Deref`).
 pub struct Pages {
     list: Vec<Page>,
+    /// A FILE object's (j79-shared-1): which pages were written since
+    /// their pager last took them, a bit each. Empty for every other
+    /// object. Set only by a write fault (`touch` with `writes`), under
+    /// this lock, as the entry is made writable; cleared only by
+    /// `begin_clean` (the pager taking the page) and by an eviction that
+    /// sent the page (`evicted`). A page whose bit is clear has no
+    /// writable entry anywhere: every mapping of it was made read-only
+    /// (`MapClean`), or taken out by whoever cleared the bit.
+    dirty: Vec<u64>,
+    tracked: bool,
+    /// A swap object's (K288): how many times each page was sent to the
+    /// pager in a STORE or DROP and dropped, wrapping - changed only by an
+    /// eviction's end, under this lock (`store_sent`). A pager that counts
+    /// the STOREs it reads (in order, on one channel) knows from the same
+    /// count which bytes are the latest: `give_back` takes its copy only
+    /// if the counts agree. Empty for every other object (`keep_stores`).
+    stores: Vec<u16>,
     /// A ZERO object's (K208): Fresh pages are its own to fill.
     zero: bool,
     /// Whether a touch ever mapped the zero page for a page of this
@@ -195,15 +263,251 @@ impl Pages {
     /// `count` pages, Fresh in a ZERO object, Missing in any other. None
     /// if the list has no room.
     pub fn new(count: u64, zero: bool) -> Option<Pages> {
+        Pages::new_tracked(count, zero, false)
+    }
+
+    /// `new`, and if `tracked` (a FILE object's, j79-shared-1) its dirty
+    /// marks, all clear. Never with `zero`: None.
+    pub fn new_tracked(count: u64, zero: bool, tracked: bool) -> Option<Pages> {
+        if tracked && zero {
+            return None;
+        }
         let mut list = Vec::new();
         list.try_reserve_exact(count as usize).ok()?;
         list.resize(count as usize, if zero { Page::Fresh } else { Page::Missing });
+        let mut dirty = Vec::new();
+        if tracked {
+            let words = count.div_ceil(64) as usize;
+            dirty.try_reserve_exact(words).ok()?;
+            dirty.resize(words, 0);
+        }
+        // A ZERO object's owed answers (K291); never tracked (above).
         let mut owed = Vec::new();
         if zero {
             owed.try_reserve_exact(count as usize).ok()?;
             owed.resize(count as usize, 0);
         }
-        Some(Pages { list, zero, shown: false, owed })
+        Some(Pages { list, dirty, tracked, zero, stores: Vec::new(), shown: false, owed })
+    }
+
+    /// Its pages' STORE counts kept from now on (a swap object's, K288),
+    /// all 0. False if there is no room for them.
+    pub fn keep_stores(&mut self) -> bool {
+        if self.stores.try_reserve_exact(self.list.len()).is_err() {
+            return false;
+        }
+        self.stores.resize(self.list.len(), 0);
+        true
+    }
+
+    /// Page `n`'s STOREs and DROPs sent so far (K288), wrapping; 0 if its
+    /// counts are not kept.
+    pub fn stores(&self, n: u64) -> u16 {
+        self.stores.get(n as usize).copied().unwrap_or(0)
+    }
+
+    /// One more STORE or DROP of page `n` sent.
+    pub fn store_sent(&mut self, n: u64) {
+        if let Some(count) = self.stores.get_mut(n as usize) {
+            *count = count.wrapping_add(1);
+        }
+    }
+
+    /// What the lists of `count` pages cost, in whole pages of kernel
+    /// memory (the fourth review): an entry a page, and if `tracked` a
+    /// dirty bit, and if `stores` a STORE count - charged to the object's
+    /// maker, so that no program can fill the kernel's heap with them.
+    pub fn cost(count: u64, tracked: bool, stores: bool) -> u64 {
+        let entries = count.saturating_mul(core::mem::size_of::<Page>() as u64);
+        let marks = if tracked { count.div_ceil(64).saturating_mul(8) } else { 0 };
+        let counts = if stores { count.saturating_mul(2) } else { 0 };
+        entries.saturating_add(marks).saturating_add(counts).div_ceil(PAGE_SIZE)
+    }
+
+    /// Longer, to `count` pages (a FILE object grown by its pager, the
+    /// third review: one object per file, as long as its longest
+    /// mapping): the new pages Missing, clean, never sent, in the lists
+    /// `room` made ready outside any lock (`Room::new` for `count`). Never
+    /// shorter - a mapping made before keeps every page it maps. Ok with
+    /// the old lists, to free once the lock is let go, if it is `count`
+    /// pages long now; Err with `room` itself, unused, if it was not made
+    /// longer (it was as long already, or `room` is too short for a list:
+    /// filling it would allocate here, under the lock).
+    pub fn grow_with(&mut self, count: u64, mut room: Room) -> Result<Room, Room> {
+        let count = count as usize;
+        let short = room.list.capacity() < count
+            || (self.tracked && room.dirty.capacity() < count.div_ceil(64))
+            || (!self.stores.is_empty() && room.stores.capacity() < count);
+        // A ZERO object never grows (only a FILE object does, never
+        // ZERO): its owed answers (K291) have no room in `room`, and
+        // would be left short.
+        if count <= self.list.len() || short || self.zero {
+            return Err(room);
+        }
+        // Within the room made: nothing is allocated here.
+        room.list.extend_from_slice(&self.list);
+        room.list.resize(count, if self.zero { Page::Fresh } else { Page::Missing });
+        core::mem::swap(&mut self.list, &mut room.list);
+        if self.tracked {
+            room.dirty.extend_from_slice(&self.dirty);
+            room.dirty.resize(count.div_ceil(64), 0);
+            core::mem::swap(&mut self.dirty, &mut room.dirty);
+        }
+        if !self.stores.is_empty() {
+            room.stores.extend_from_slice(&self.stores);
+            room.stores.resize(count, 0);
+            core::mem::swap(&mut self.stores, &mut room.stores);
+        }
+        Ok(room)
+    }
+
+    /// The pages a new mapping of `count` pages maps at once (premap):
+    /// each one there, with whether it may be writable now
+    /// (`writable_now`). Never one past `count`, however long the object
+    /// has grown since the mapping's length was read (the fourth review:
+    /// a page past it would be an entry outside the mapping).
+    pub fn premapped(&self, count: u64) -> impl Iterator<Item = (u64, PhysAddr, bool)> + '_ {
+        self.list.iter().take(count as usize).enumerate().filter_map(|(n, page)| match *page {
+            Page::Present(frame) => Some((n as u64, frame, self.writable_now(n as u64))),
+            _ => None,
+        })
+    }
+
+    /// Whether its pages' writes are tracked (a FILE object's).
+    pub fn tracked(&self) -> bool {
+        self.tracked
+    }
+
+    /// Whether page `n` was written since its pager last took it. False
+    /// for an untracked object, or a number past the end.
+    pub fn is_dirty(&self, n: u64) -> bool {
+        self.dirty.get((n / 64) as usize).is_some_and(|word| word & (1 << (n % 64)) != 0)
+    }
+
+    fn set_dirty(&mut self, n: u64, on: bool) {
+        if let Some(word) = self.dirty.get_mut((n / 64) as usize) {
+            if on {
+                *word |= 1 << (n % 64);
+            } else {
+                *word &= !(1 << (n % 64));
+            }
+        }
+    }
+
+    /// Whether a mapping that may write may map page `n` writable now
+    /// (`process::map_object`'s first mappings): always, but for a
+    /// tracked object's clean page - read-only, so that its first write
+    /// faults and marks it.
+    pub fn writable_now(&self, n: u64) -> bool {
+        !self.tracked || self.is_dirty(n)
+    }
+
+    /// The first dirty page at or after `from`, if any.
+    pub fn next_dirty(&self, from: u64) -> Option<u64> {
+        let count = if self.tracked { self.list.len() as u64 } else { 0 };
+        let mut n = from;
+        while n < count {
+            let word = self.dirty[(n / 64) as usize] >> (n % 64);
+            if word != 0 {
+                let found = n + u64::from(word.trailing_zeros());
+                return (found < count).then_some(found);
+            }
+            n = (n / 64 + 1) * 64;
+        }
+        None
+    }
+
+    /// The pager takes page `n` if it is dirty (SUPPLY_TAKE_DIRTY's first
+    /// step, `Clean`): the mark cleared and the page Evicting at once,
+    /// under this lock - so no touch maps it until `end_clean`, and a
+    /// write after the caller's copy faults and marks it again.
+    pub fn begin_clean(&mut self, n: u64) -> Clean {
+        if !self.is_dirty(n) {
+            return Clean::NotDirty;
+        }
+        match self.list.get(n as usize).copied() {
+            Some(Page::Present(frame)) => {
+                self.set_dirty(n, false);
+                self.list[n as usize] = Page::Evicting(frame);
+                Clean::Taken(frame)
+            }
+            Some(Page::Evicting(_) | Page::Filling(_)) => Clean::Moving,
+            // A dirty page that is not there: not met (an eviction that
+            // sends it clears the mark); dropped as a guard.
+            _ => {
+                self.set_dirty(n, false);
+                Clean::NotDirty
+            }
+        }
+    }
+
+    /// Ends a clean: page `n` Present again with its frame, if it is
+    /// still Evicting. Only the pager that took it calls this.
+    pub fn end_clean(&mut self, n: u64) -> bool {
+        match self.list.get(n as usize).copied() {
+            Some(Page::Evicting(frame)) => {
+                self.list[n as usize] = Page::Present(frame);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Ends a clean whose bytes never reached the pager (its buffer
+    /// failed): page `n` Present again and dirty, in one step under the
+    /// lock - so no eviction can see it clean in between and drop bytes
+    /// that are nowhere else. False if it was not Evicting.
+    pub fn end_clean_dirty(&mut self, n: u64) -> bool {
+        match self.list.get(n as usize).copied() {
+            Some(Page::Evicting(frame)) => {
+                self.list[n as usize] = Page::Present(frame);
+                self.set_dirty(n, true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The pager drops page `n` of a tracked object itself
+    /// (SUPPLY_EVICT, j79-shared-1: its room for pages full): only a
+    /// clean page that is there - its bytes are the file's - set
+    /// Evicting at once, under this lock, so no touch maps it and no
+    /// take or eviction starts on it; the caller takes it out of every
+    /// mapping and ends with `end_drop`. A dirty page is not dropped:
+    /// its bytes are not the file's yet (the pager writes it back first).
+    /// A clean page has no writable entry anywhere (one is made only with
+    /// the mark set), so nothing can write it once it is Evicting.
+    pub fn begin_drop(&mut self, n: u64) -> Option<PhysAddr> {
+        if !self.tracked || self.is_dirty(n) {
+            return None;
+        }
+        match self.list.get(n as usize).copied() {
+            Some(Page::Present(frame)) => {
+                self.list[n as usize] = Page::Evicting(frame);
+                Some(frame)
+            }
+            _ => None,
+        }
+    }
+
+    /// Ends `begin_drop`: page `n` Missing - its next touch asks the
+    /// pager. True if it was still Evicting (its frame the caller's to
+    /// free).
+    pub fn end_drop(&mut self, n: u64) -> bool {
+        match self.list.get(n as usize).copied() {
+            Some(Page::Evicting(_)) => {
+                self.list[n as usize] = Page::Missing;
+                self.set_dirty(n, false);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// Page `n` was sent to its pager and dropped (an eviction's end):
+    /// its bytes are the pager's now - clean.
+    pub fn evicted(&mut self, n: u64) {
+        self.set_dirty(n, false);
     }
 
     /// Whether the zero page was ever mapped for one of its pages.
@@ -220,6 +524,28 @@ impl Pages {
     pub fn touch(&mut self, n: u64, writes: bool, entry: Entry) -> Touch {
         let Some(&page) = crate::nospec::get(&self.list, n as usize) else { return Touch::Later };
         match page {
+            // A tracked object's (j79-shared-1): a write marks the page
+            // dirty, here, under the lock, as it gets a writable entry;
+            // a read of a clean page maps it read-only.
+            Page::Present(frame) if self.tracked => match entry {
+                Entry::Empty if writes => {
+                    self.set_dirty(n, true);
+                    Touch::Map(frame)
+                }
+                Entry::Empty if self.is_dirty(n) => Touch::Map(frame),
+                Entry::Empty => Touch::MapClean(frame),
+                Entry::Other if writes => {
+                    self.set_dirty(n, true);
+                    Touch::Upgrade(frame)
+                }
+                // Never met: a tracked object is never ZERO, so no zero
+                // entry is made for it. Taken out like any other.
+                Entry::Zero if writes => {
+                    self.set_dirty(n, true);
+                    Touch::Replace(frame)
+                }
+                Entry::Zero | Entry::Other => Touch::Done,
+            },
             Page::Present(frame) => match entry {
                 Entry::Empty => Touch::Map(frame),
                 Entry::Zero => Touch::Replace(frame),
@@ -467,6 +793,42 @@ pub fn orphan_deadline(orphaned: u64, patience: u64) -> Option<u64> {
     }
 }
 
+/// What the pager finds when it reads or writes a page of its own object
+/// in place (j79-shared-1, MEMORY_PAGED_ACCESS): a file's shared
+/// writable mapping, whose pages are the file's newest bytes.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum InPlace {
+    /// There: its frame read or written, under the pages' lock.
+    There(PhysAddr),
+    /// Not there - its bytes are the pager's (the file), or on their way
+    /// to it in a STORE: nothing done.
+    NotThere,
+    /// On its way out (a STORE being made of it) or in (a fill's zero
+    /// pages going): nothing done; the pager asks again in a moment.
+    Moving,
+}
+
+impl InPlace {
+    /// The pager's view of a page in state `page`.
+    pub fn of(page: Page) -> InPlace {
+        match page {
+            Page::Present(frame) => InPlace::There(frame),
+            Page::Evicting(_) | Page::Filling(_) => InPlace::Moving,
+            Page::Fresh | Page::Missing | Page::Asked | Page::Refused | Page::Lost => InPlace::NotThere,
+        }
+    }
+
+    /// MEMORY_PAGED_ACCESS's answer's low byte: 0 done, 1 not there, 2
+    /// moving (abi::pager::IN_PLACE_*).
+    pub fn code(self) -> u64 {
+        match self {
+            InPlace::There(_) => 0,
+            InPlace::NotThere => 1,
+            InPlace::Moving => 2,
+        }
+    }
+}
+
 #[cfg(test)]
 mod orphan_tests {
     use super::*;
@@ -502,6 +864,347 @@ mod orphan_tests {
         assert_eq!(orphan_deadline(orphaned_at(0), 20), Some(21));
         assert_eq!(orphaned_at(5), 5);
         assert_eq!(orphan_deadline(orphaned_at(u64::MAX), 20), Some(u64::MAX));
+    }
+}
+
+#[cfg(test)]
+mod dirty_tests {
+    //! A FILE object's dirty marks (j79-shared-1): a model of one page,
+    //! its mappings' entries in several processes (each entry's frame
+    //! and whether it is writable - what a CPU may use: an entry taken
+    //! out is gone from every CPU of its process, `take_out_paged`'s
+    //! shootdown), writers, and the pager's SUPPLY_TAKE_DIRTY in its
+    //! steps - mark cleared under the lock, every mapping's entry taken
+    //! out, the bytes copied, the page Present again - with writes put
+    //! between any two of those steps. The rules: an entry is writable
+    //! only while the page is dirty or being taken; and every byte
+    //! written is in the pager's copy, or the page is dirty still.
+
+    use super::*;
+
+    const FRAME: PhysAddr = PhysAddr::new(0x7000);
+
+    #[derive(Clone, Copy, Debug, PartialEq)]
+    struct Entry2 {
+        writable: bool,
+    }
+
+    struct Model {
+        pages: Pages,
+        /// Each mapping's entry for page 0 (None: not mapped), and
+        /// whether the mapping may write.
+        entries: Vec<(Option<Entry2>, bool)>,
+        /// The frame's byte.
+        byte: u8,
+        /// What the pager took last.
+        taken: Option<u8>,
+    }
+
+    impl Model {
+        fn new(mappings: &[bool]) -> Model {
+            let mut pages = Pages::new_tracked(1, false, true).unwrap();
+            pages[0] = Page::Present(FRAME);
+            Model { pages, entries: mappings.iter().map(|&w| (None, w)).collect(), byte: 0, taken: None }
+        }
+
+        /// `paged_fault`'s decision for mapping `m`, applied.
+        fn touch(&mut self, m: usize, writes: bool) -> Touch {
+            let entry = if self.entries[m].0.is_some() { Entry::Other } else { Entry::Empty };
+            let touch = self.pages.touch(0, writes, entry);
+            let may = self.entries[m].1;
+            match touch {
+                Touch::Map(_) | Touch::Upgrade(_) | Touch::Replace(_) => self.entries[m].0 = Some(Entry2 { writable: may }),
+                Touch::MapClean(_) => self.entries[m].0 = Some(Entry2 { writable: false }),
+                _ => {}
+            }
+            touch
+        }
+
+        /// A write of `byte` by mapping `m`: false if it waits (the page
+        /// being taken).
+        fn write(&mut self, m: usize, byte: u8) -> bool {
+            assert!(self.entries[m].1, "the model writes through writable mappings only");
+            for _ in 0..4 {
+                if self.entries[m].0.is_some_and(|e| e.writable) {
+                    self.byte = byte;
+                    return true;
+                }
+                if self.touch(m, true) == Touch::Later {
+                    return false;
+                }
+            }
+            panic!("a write that never lands");
+        }
+
+        fn read(&mut self, m: usize) -> Option<u8> {
+            if self.entries[m].0.is_none() && self.touch(m, false) == Touch::Later {
+                return None;
+            }
+            Some(self.byte)
+        }
+
+        fn check(&self) {
+            let taking = matches!(self.pages[0], Page::Evicting(_));
+            for (m, (entry, _)) in self.entries.iter().enumerate() {
+                if entry.is_some_and(|e| e.writable) {
+                    assert!(self.pages.is_dirty(0) || taking, "mapping {m} may write a clean page");
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn a_read_maps_a_clean_page_read_only_and_the_first_write_marks_it() {
+        let mut model = Model::new(&[true, false]);
+        assert_eq!(model.read(0), Some(0));
+        assert_eq!(model.entries[0].0, Some(Entry2 { writable: false }), "read-only until written");
+        assert!(!model.pages.is_dirty(0));
+        assert!(!model.pages.writable_now(0));
+        assert!(model.write(0, 5));
+        assert!(model.pages.is_dirty(0));
+        assert!(model.pages.writable_now(0));
+        assert_eq!(model.entries[0].0, Some(Entry2 { writable: true }));
+        // A read-only mapping's read of the dirty page: read-only still.
+        assert_eq!(model.read(1), Some(5));
+        assert_eq!(model.entries[1].0, Some(Entry2 { writable: false }));
+        model.check();
+        // An untracked object: every page writable at once, nothing marked.
+        let mut plain = Pages::new(1, false).unwrap();
+        plain[0] = Page::Present(FRAME);
+        assert_eq!(plain.touch(0, false, Entry::Empty), Touch::Map(FRAME));
+        assert_eq!(plain.touch(0, true, Entry::Other), Touch::Done);
+        assert!(!plain.is_dirty(0) && plain.writable_now(0) && plain.next_dirty(0).is_none());
+        assert_eq!(plain.begin_clean(0), Clean::NotDirty);
+        assert!(Pages::new_tracked(1, true, true).is_none(), "never ZERO and tracked");
+    }
+
+    /// The take's steps: 0 mark cleared (Evicting), 1..=M mapping k-1's
+    /// entry taken out, M+1 the bytes copied and the page Present again.
+    fn take_step(model: &mut Model, step: usize) {
+        let mappings = model.entries.len();
+        match step {
+            0 => assert_eq!(model.pages.begin_clean(0), Clean::Taken(FRAME)),
+            k if k <= mappings => model.entries[k - 1].0 = None,
+            _ => {
+                model.taken = Some(model.byte);
+                assert!(model.pages.end_clean(0));
+            }
+        }
+    }
+
+    #[test]
+    fn a_write_racing_the_take_is_in_the_copy_or_leaves_the_page_dirty() {
+        // Two writers and a reader; the page written first (dirty), every
+        // mapping holding an entry. Then one take, with two writes - each
+        // by either writer - put before any of its steps, or after all.
+        let mappings = [true, true, false];
+        let steps = mappings.len() + 2;
+        let mut cases = 0;
+        for first_at in 0..=steps {
+            for second_at in first_at..=steps {
+                for (a, b) in [(0, 0), (0, 1), (1, 0), (1, 1)] {
+                    let mut model = Model::new(&mappings);
+                    assert!(model.write(0, 1));
+                    assert_eq!(model.read(1), Some(1));
+                    assert!(model.write(1, 2));
+                    assert_eq!(model.read(2), Some(2));
+                    model.check();
+                    let mut waiting: Vec<(usize, u8)> = Vec::new();
+                    let mut written = 2;
+                    for step in 0..=steps {
+                        for (at, who, byte) in [(first_at, a, 10), (second_at, b, 11)] {
+                            if at == step {
+                                if model.write(who, byte) {
+                                    written = byte;
+                                } else {
+                                    waiting.push((who, byte));
+                                }
+                                model.check();
+                            }
+                        }
+                        if step < steps {
+                            take_step(&mut model, step);
+                            model.check();
+                        }
+                    }
+                    // The writers that waited run on, in order.
+                    for (who, byte) in waiting {
+                        assert!(model.write(who, byte), "a write still waiting after the take ended");
+                        written = byte;
+                        model.check();
+                    }
+                    assert_eq!(model.byte, written);
+                    // The rule: the pager's copy has every byte, or the
+                    // page is marked for the next take.
+                    if !model.pages.is_dirty(0) {
+                        assert_eq!(model.taken, Some(written), "case {first_at},{second_at},{a},{b}: a write lost, page clean");
+                    } else {
+                        take_step(&mut model, 0);
+                        for k in 1..=mappings.len() + 1 {
+                            take_step(&mut model, k);
+                        }
+                        assert_eq!(model.taken, Some(written), "the next take has it");
+                        assert!(!model.pages.is_dirty(0));
+                    }
+                    // And every mapping reads the frame's bytes.
+                    for m in 0..mappings.len() {
+                        assert_eq!(model.read(m), Some(written));
+                    }
+                    model.check();
+                    cases += 1;
+                }
+            }
+        }
+        assert_eq!(cases, 4 * (steps + 1) * (steps + 2) / 2);
+    }
+
+    #[test]
+    fn a_dirty_page_on_its_way_out_is_moving_and_its_eviction_clears_it() {
+        let mut pages = Pages::new_tracked(130, false, true).unwrap();
+        for n in [3u64, 64, 129] {
+            pages[n as usize] = Page::Present(PhysAddr::new(0x1000 * (n + 1)));
+            assert_eq!(pages.touch(n, true, Entry::Empty), Touch::Map(PhysAddr::new(0x1000 * (n + 1))));
+        }
+        assert_eq!(pages.next_dirty(0), Some(3));
+        assert_eq!(pages.next_dirty(4), Some(64));
+        assert_eq!(pages.next_dirty(65), Some(129));
+        assert_eq!(pages.next_dirty(130), None);
+        // Reclaim began evicting page 64 (its STORE carries its bytes).
+        pages[64] = Page::Evicting(PhysAddr::new(0x41000));
+        assert_eq!(pages.begin_clean(64), Clean::Moving);
+        assert!(pages.is_dirty(64), "still dirty until its STORE is sent");
+        pages[64] = Page::Missing;
+        pages.evicted(64);
+        assert!(!pages.is_dirty(64));
+        assert_eq!(pages.next_dirty(4), Some(129));
+        // A clean page is not taken; a taken page waits its touchers.
+        pages[5] = Page::Present(PhysAddr::new(0x6000));
+        assert_eq!(pages.begin_clean(5), Clean::NotDirty);
+        assert_eq!(pages.begin_clean(3), Clean::Taken(PhysAddr::new(0x4000)));
+        assert!(pages[3].waited());
+        assert_eq!(pages.touch(3, true, Entry::Empty), Touch::Later);
+        assert!(!pages.is_dirty(3), "a touch while taken marks nothing");
+        assert!(pages.end_clean(3));
+        assert!(!pages.end_clean(3), "only once");
+        assert_eq!(pages.touch(3, false, Entry::Empty), Touch::MapClean(PhysAddr::new(0x4000)));
+        assert_eq!(pages.touch(3, true, Entry::Other), Touch::Upgrade(PhysAddr::new(0x4000)));
+        assert!(pages.is_dirty(3));
+    }
+
+    #[test]
+    fn a_grown_object_keeps_its_pages_marks_and_counts_and_adds_clean_missing_ones() {
+        let mut pages = Pages::new_tracked(70, false, true).unwrap();
+        assert!(pages.keep_stores());
+        pages[3] = Page::Present(FRAME);
+        assert!(matches!(pages.touch(3, true, Entry::Empty), Touch::Map(_)));
+        pages.store_sent(69);
+        let old = pages.grow_with(200, Room::new(200, true, true).unwrap()).ok().unwrap();
+        assert_eq!(old.list.len(), 70, "the old lists given back, to free outside the lock");
+        assert_eq!(pages.len(), 200);
+        assert_eq!((pages[3], pages.is_dirty(3), pages.stores(69)), (Page::Present(FRAME), true, 1));
+        assert!((70..200).all(|n| pages[n as usize] == Page::Missing && !pages.is_dirty(n) && pages.stores(n) == 0));
+        assert_eq!(pages.next_dirty(4), None);
+        // Marks and counts reach the new pages.
+        pages[150] = Page::Present(FRAME);
+        assert!(matches!(pages.touch(150, true, Entry::Empty), Touch::Map(_)));
+        pages.store_sent(199);
+        assert_eq!((pages.next_dirty(4), pages.stores(199)), (Some(150), 1));
+        // Never shorter; and a room too small for the lists is not used
+        // (it would allocate under the lock).
+        let unused = pages.grow_with(10, Room::new(10, true, true).unwrap()).err().unwrap();
+        assert_eq!((pages.len(), unused.list.capacity()), (200, 10));
+        let unused = pages.grow_with(300, Room::new(300, true, false).unwrap()).err().unwrap();
+        assert_eq!((pages.len(), unused.list.capacity()), (200, 300), "no room for the STORE counts: not grown, told so");
+        // An object without counts gets none.
+        let mut plain = Pages::new_tracked(1, false, true).unwrap();
+        assert!(plain.grow_with(65, Room::new(65, true, false).unwrap()).is_ok());
+        plain.store_sent(64);
+        assert_eq!((plain.len(), plain.stores(64)), (65, 0));
+    }
+
+    #[test]
+    fn a_new_mapping_maps_at_once_only_its_own_pages_however_the_object_grew() {
+        // The fourth review: a mapping as long as the object was when it
+        // was made (3 pages); the object grows to 8 before the premap.
+        let mut pages = Pages::new_tracked(3, false, true).unwrap();
+        assert!(pages.grow_with(8, Room::new(8, true, false).unwrap()).is_ok());
+        for n in [0, 2, 5, 7] {
+            pages[n] = Page::Present(FRAME);
+        }
+        assert!(matches!(pages.touch(2, true, Entry::Empty), Touch::Map(_)));
+        let mapped: Vec<(u64, bool)> = pages.premapped(3).map(|(n, _, writable)| (n, writable)).collect();
+        assert_eq!(mapped, [(0, false), (2, true)], "page 5 and 7 are past the mapping; a clean page read-only");
+    }
+
+    #[test]
+    fn lists_cost_whole_pages_of_their_bytes() {
+        let entry = core::mem::size_of::<Page>() as u64;
+        assert_eq!(Pages::cost(0, true, true), 0);
+        assert_eq!(Pages::cost(1, false, false), 1);
+        assert_eq!(Pages::cost(1 << 20, true, true), ((1 << 20) * entry + (1 << 20) / 8 + (2 << 20)).div_ceil(PAGE_SIZE));
+        assert!(Pages::cost(1 << 20, true, true) > Pages::cost(1 << 20, false, false));
+        assert_eq!(Pages::cost(u64::MAX, true, true), u64::MAX.div_ceil(PAGE_SIZE), "never wraps");
+    }
+
+    #[test]
+    fn the_pager_drops_only_a_clean_page_that_is_there() {
+        // SUPPLY_EVICT (j79-shared-1, the second review): the file service
+        // makes room by dropping clean pages itself.
+        let mut pages = Pages::new_tracked(4, false, true).unwrap();
+        let frame = PhysAddr::new(0x4000);
+        pages[0] = Page::Present(frame);
+        pages[1] = Page::Present(PhysAddr::new(0x5000));
+        assert_eq!(pages.touch(1, true, Entry::Empty), Touch::Map(PhysAddr::new(0x5000)));
+        assert_eq!(pages.begin_drop(1), None, "dirty: its bytes are not the file's yet");
+        assert_eq!(pages.begin_drop(2), None, "not there");
+        assert_eq!(pages.begin_drop(0), Some(frame));
+        assert_eq!(pages.begin_drop(0), None, "once");
+        assert_eq!(pages.begin_clean(0), Clean::NotDirty);
+        assert_eq!(pages.touch(0, true, Entry::Empty), Touch::Later, "a touch waits for the drop");
+        assert!(!pages.is_dirty(0));
+        assert!(pages.end_drop(0));
+        assert_eq!(pages[0], Page::Missing, "asked for again at its next touch");
+        assert!(!pages.end_drop(0));
+        // Never for an untracked object: its pages' writes are not known.
+        let mut plain = Pages::new(1, false).unwrap();
+        plain[0] = Page::Present(frame);
+        assert_eq!(plain.begin_drop(0), None);
+    }
+
+    #[test]
+    fn a_take_whose_copy_failed_is_dirty_again_before_anyone_sees_it() {
+        // The second review: the mark put back in the same step that ends
+        // the take, so no eviction sees the page clean in between.
+        let mut pages = Pages::new_tracked(1, false, true).unwrap();
+        let frame = PhysAddr::new(0x4000);
+        pages[0] = Page::Present(frame);
+        assert_eq!(pages.touch(0, true, Entry::Empty), Touch::Map(frame));
+        assert_eq!(pages.begin_clean(0), Clean::Taken(frame));
+        assert_eq!(pages.begin_drop(0), None, "taken: not droppable");
+        assert!(pages.end_clean_dirty(0));
+        assert!(pages.is_dirty(0));
+        assert_eq!(pages[0], Page::Present(frame));
+        assert_eq!(pages.begin_drop(0), None, "dirty again: never dropped as clean");
+        assert!(!pages.end_clean_dirty(0), "only while taken");
+    }
+}
+
+#[cfg(test)]
+mod in_place_tests {
+    use super::*;
+
+    #[test]
+    fn only_a_page_there_is_read_or_written_in_place() {
+        let frame = PhysAddr::new(0x5000);
+        assert_eq!(InPlace::of(Page::Present(frame)), InPlace::There(frame));
+        assert_eq!(InPlace::of(Page::Evicting(frame)), InPlace::Moving, "its STORE is being made");
+        assert_eq!(InPlace::of(Page::Filling(frame)), InPlace::Moving, "not shown to anyone yet");
+        for page in [Page::Fresh, Page::Missing, Page::Asked, Page::Refused, Page::Lost] {
+            assert_eq!(InPlace::of(page), InPlace::NotThere, "{page:?}");
+        }
+        assert_eq!(InPlace::There(frame).code(), 0);
+        assert_eq!(InPlace::NotThere.code(), 1);
+        assert_eq!(InPlace::Moving.code(), 2);
     }
 }
 
@@ -627,6 +1330,7 @@ mod tests {
                 Touch::MapZero => {
                     self.maps[m].entries.insert(n, Pte { frame: ZERO, writable: false, owned: false });
                 }
+                Touch::MapClean(_) | Touch::Upgrade(_) => panic!("an untracked object's touch: {touch:?}"),
                 Touch::Done | Touch::Later => {}
             }
             touch

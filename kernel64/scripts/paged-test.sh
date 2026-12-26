@@ -12,7 +12,11 @@
 #   mmappaged             mmap of a big file through the same paged
 #                         objects (J79): read-only and private mappings,
 #                         compared with pread, a private write kept to its
-#                         mapping, the file written while mapped
+#                         mapping, the file written while mapped; then
+#                         mapped shared (j79-shared-1): a write through
+#                         one mapping seen in another and by pread, a
+#                         pwrite seen, kept after munmap, and the file
+#                         service read fewer of its pages than it has
 #
 #   usage: paged-test.sh ARCH IMAGE DISK LOG
 
@@ -70,6 +74,15 @@ echo "$lines" | sed -E 's/.*let go: ([0-9]+) of its ([0-9]+) pages asked for, ([
     [ $((asked + ahead)) -lt "$pages" ] || { echo "FAIL: /pagedrun: $asked pages asked for and $ahead read ahead, of $pages: all read (log: $LOG)"; exit 1; }
 done || exit 1
 has '^mmappaged: [0-9]+ of [0-9]+ pages compared, a private write kept to its mapping, the file written while mapped: 0 wrong$' "mmap through a paged object went wrong"
+has '^mmappaged: shared: [0-9]+ pages written through one mapping, seen in another and by pread; a pwrite seen; kept after munmap: 0 wrong$' "a shared mapping went wrong"
+# Its object read only what was touched (and read ahead after it).
+shared=$(grep -aE '\[fs\] /mapped.big: its shared object let go: [0-9]+ of its [0-9]+ pages read' "$text" | head -1)
+[ -n "$shared" ] || fail "the file service did not say how many pages of the shared object it read"
+echo "$shared" | sed -E 's/.*let go: ([0-9]+) of its ([0-9]+) pages read.*/\1 \2/' | {
+    read -r got pages
+    [ "$got" -lt "$pages" ] || fail "the shared object read all $pages pages"
+} || exit 1
+echo "$shared"
 echo "$lines"
 grep -a '^pagedprog: \|^mmappaged: ' "$text"
 echo "$ARCH: a program paged in from its file kept the file as it was while it was written over; the next start had the new one; mmap through the same objects"

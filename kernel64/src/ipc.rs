@@ -1473,12 +1473,41 @@ fn receive_serving(
             crate::tracing::point(abi::trace::kind::RECEIVE, length as u64);
             return Ok(length as u64);
         }
-        process::copy_to_user(buffer, &message.data)?;
-        process::copy_to_user(handles, &numbers[..count * 8])?;
+        // Taken: copied now, whatever it takes. A page of a file's shared
+        // object (j79-shared-1) its pager took back since the look above
+        // is brought in again and the copy tried again - the message is
+        // not lost for a copy that only had to wait (the second review).
+        // Only an address that is no writable memory at all fails.
+        copy_to_user_waiting(buffer, &message.data)?;
+        copy_to_user_waiting(handles, &numbers[..count * 8])?;
         crate::tracing::point(abi::trace::kind::RECEIVE, length as u64);
         return Ok(length as u64 | (count as u64) << 32);
     }
 }
+
+/// `process::copy_to_user`, again after each wait for the pages
+/// (`check_writable_waiting`) while that wait succeeds: for a copy whose
+/// source can no longer be put back. Each round needs another to have
+/// taken a page back meanwhile; an address that is not writable memory
+/// fails the wait, and so the copy. Bounded all the same (COPY_ROUNDS),
+/// so that no kernel loop rests on a pager's good behaviour.
+fn copy_to_user_waiting(pointer: u64, bytes: &[u8]) -> Result<(), Error> {
+    let mut rounds = 0;
+    loop {
+        match process::copy_to_user(pointer, bytes) {
+            Ok(()) => return Ok(()),
+            Err(error) if rounds >= COPY_ROUNDS => return Err(error),
+            Err(error) => {
+                rounds += 1;
+                process::check_writable_waiting(pointer, bytes.len() as u64).map_err(|_| error)?;
+            }
+        }
+    }
+}
+
+/// `copy_to_user_waiting`'s most rounds: each is already up to
+/// `user_pages`' own tries, each a pager's take in between.
+const COPY_ROUNDS: u32 = 64;
 
 pub fn close(handle: Handle) -> Result<u64, Error> {
     let process = me()?;
@@ -1525,6 +1554,23 @@ fn pager_side(object: &Object) -> Result<Arc<MemoryObject>, Error> {
         Object::PagerMemory(object) => object.upgrade().ok_or(Error::PeerClosed),
         _ => Err(Error::WrongType),
     }
+}
+
+/// The paged object behind `handle` for its pager's calls
+/// (MEMORY_SUPPLY): WRITE needed, and for a FILE object (j79-shared-1)
+/// `rights::PAGER` too - which only the handle MEMORY_PAGED returned has,
+/// and whatever copies of it its maker made with it. A program given a
+/// handle to map a file's shared object (with READ, maybe WRITE, never
+/// PAGER) cannot answer its pages, lose them for other programs' touches,
+/// or write or take them: AccessDenied.
+fn pager_of(handle: Handle) -> Result<Arc<MemoryObject>, Error> {
+    let process = me()?;
+    let handles = process.handles.lock();
+    let object = pager_side(handles.get(handle, Rights(rights::WRITE))?)?;
+    if object.pager().is_some_and(|paged| paged.file) && handles.get(handle, Rights(rights::PAGER)).is_err() {
+        return Err(Error::AccessDenied);
+    }
+    Ok(object)
 }
 
 pub fn interrupt_wait(handle: Handle) -> Result<u64, Error> {
@@ -2426,15 +2472,17 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
 
 /// MEMORY_PAGED (K88): a paged object, its pager asked through `channel`.
 pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<u64, Error> {
-    let known = abi::pager::SWAP | abi::pager::ZERO | abi::pager::CLEAN;
+    let known = abi::pager::SWAP | abi::pager::ZERO | abi::pager::CLEAN | abi::pager::FILE;
     // ZERO only with SWAP (K208): a clean object's pages are its pager's.
-    // CLEAN alone (J29 part 2).
+    // CLEAN alone (J29 part 2). FILE with SWAP alone (j79-shared-1).
     let clean = flags & abi::pager::CLEAN != 0;
+    let file = flags & abi::pager::FILE != 0;
     if size == 0
         || size > abi::MEMORY_MAX
         || flags & !known != 0
         || (flags & abi::pager::ZERO != 0 && flags & abi::pager::SWAP == 0)
         || (clean && flags != abi::pager::CLEAN)
+        || (file && flags != abi::pager::FILE | abi::pager::SWAP)
     {
         return Err(Error::InvalidArgument);
     }
@@ -2447,7 +2495,19 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
         return Err(Error::TooManyHandles);
     }
     let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
-    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0, flags & abi::pager::ZERO != 0, clean).ok_or(Error::OutOfMemory)?;
+    let swap = flags & abi::pager::SWAP != 0;
+    // Its lists' kernel memory (the fourth review): charged to its maker
+    // before they are made, so that no program fills the kernel's heap
+    // with paged objects - however big, none costs it nothing.
+    let lists = crate::memory_object::Paged::lists_cost(pages, file, swap);
+    if !process.account.charge(lists) {
+        return Err(Error::OutOfMemory);
+    }
+    let Some(mut object) = MemoryObject::paged(pages, pager, key, swap, flags & abi::pager::ZERO != 0, clean, file) else {
+        process.account.uncharge(lists);
+        return Err(Error::OutOfMemory);
+    };
+    object.lists_charged_to(Arc::clone(&process.account));
     // Its pages are counted against its maker as they arrive - but a
     // clean object's against nobody (J29 part 2): sealed, every page is
     // as its pager gave it, and reclaim gives those back first (K89),
@@ -2459,14 +2519,27 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
     object.made_at(process.sched_priority());
     let object = Arc::new(object);
     crate::reclaim::paged_made(&object);
-    let handle = process.handles.lock().insert(Object::Memory(object), Rights::ALL);
+    // A FILE object's pager right (j79-shared-1) on this handle alone.
+    let rights = if file { Rights(abi::rights::ALL | abi::rights::PAGER) } else { Rights::ALL };
+    let handle = process.handles.lock().insert(Object::Memory(object), rights);
     handle
 }
 
-/// MEMORY_SUPPLY (K88): the pager's answer, a page from its memory.
-pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64) -> Result<u64, Error> {
-    let object = pager_side(me()?.handles.lock().get(handle, Rights(rights::WRITE))?)?;
+/// MEMORY_SUPPLY (K88): the pager's answer, a page from its memory - or,
+/// with an op in the fourth word's top byte, a FILE object's pager's
+/// other work (j79-shared-1): `supply_write`, `supply_take_dirty`,
+/// `supply_evict`, `Paged::grow`.
+pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64, length: u64) -> Result<u64, Error> {
+    let object = pager_of(handle)?;
     let paged = object.pager().ok_or(Error::InvalidArgument)?;
+    match given_back >> abi::pager::SUPPLY_OP_SHIFT {
+        0 => {}
+        abi::pager::SUPPLY_WRITE if paged.file => return supply_write(paged, offset, page, length),
+        abi::pager::SUPPLY_TAKE_DIRTY if paged.file => return supply_take_dirty(&object, offset, page),
+        abi::pager::SUPPLY_EVICT if paged.file => return supply_evict(&object, offset),
+        abi::pager::SUPPLY_GROW if paged.file => return paged.grow(offset.div_ceil(kernel64::memory::addr::PAGE_SIZE)).map(|()| 0),
+        _ => return Err(Error::InvalidArgument),
+    }
     let size = kernel64::memory::addr::PAGE_SIZE;
     if offset % size != 0 {
         return Err(Error::InvalidArgument);
@@ -2497,8 +2570,67 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64) ->
             crate::memory_object::GiveBack::Stale => Ok(1),
         };
     }
-    paged.supply(offset / size, &bytes, object.account())?;
-    Ok(0)
+    // Whether it was placed (j79-shared-1): 0 as before, or
+    // `pager::NOT_PLACED` - there already, or on its way in or out - so a
+    // pager counting its pages there counts only placed ones.
+    match paged.supply(offset / size, &bytes, object.account())? {
+        true => Ok(0),
+        false => Ok(abi::pager::NOT_PLACED),
+    }
+}
+
+/// MEMORY_SUPPLY's SUPPLY_WRITE (j79-shared-1): the pager of a FILE
+/// object writes `length` bytes from `buffer` at `offset`, within one
+/// page, in place if the page is there (`Paged::write_in_place`), its
+/// dirty mark left alone. The answer: abi::pager::IN_PLACE_* in the low
+/// byte, the page's STORE count from bit IN_PLACE_STORES_SHIFT.
+fn supply_write(paged: &crate::memory_object::Paged, offset: u64, buffer: u64, length: u64) -> Result<u64, Error> {
+    let size = kernel64::memory::addr::PAGE_SIZE;
+    let within = offset % size;
+    if length == 0 || length > size - within || offset / size >= paged.pages() {
+        return Err(Error::InvalidArgument);
+    }
+    let bytes = process::copy_from_user(buffer, length)?;
+    let (found, stores) = paged.write_in_place(offset / size, within as usize, &bytes);
+    Ok(found.code() | (u64::from(stores) << abi::pager::IN_PLACE_STORES_SHIFT))
+}
+
+/// MEMORY_SUPPLY's SUPPLY_TAKE_DIRTY (j79-shared-1): the first dirty page
+/// of a FILE object at or after `offset` (a page's start) taken, its
+/// bytes copied to `buffer` (a page) - `process::take_dirty`. The buffer
+/// is checked writable first, waiting for its pages, so a bad one fails
+/// before a page is taken; taken, a copy that still fails puts the mark
+/// back, so nothing is lost.
+fn supply_take_dirty(object: &Arc<MemoryObject>, offset: u64, buffer: u64) -> Result<u64, Error> {
+    let size = kernel64::memory::addr::PAGE_SIZE;
+    let paged = object.pager().ok_or(Error::InvalidArgument)?;
+    if !offset.is_multiple_of(size) || offset / size > paged.pages() {
+        return Err(Error::InvalidArgument);
+    }
+    process::check_writable_waiting(buffer, size)?;
+    let mut failed = false;
+    let (what, n, sent) = process::take_dirty(object, offset / size, |bytes| {
+        failed = process::copy_to_user(buffer, bytes).is_err();
+        !failed
+    });
+    if failed {
+        return Err(Error::BadAddress);
+    }
+    Ok(abi::pager::take_encode(what, n, sent))
+}
+
+/// MEMORY_SUPPLY's SUPPLY_EVICT (j79-shared-1, the second review): the
+/// pager of a FILE object drops the clean page at `offset` itself
+/// (`process::drop_clean`) - the file service making room for other
+/// pages rather than ending anyone's touch. Answers `pager::EVICTED`, or
+/// `pager::NOT_EVICTED` for a page dirty, not there or moving.
+fn supply_evict(object: &Arc<MemoryObject>, offset: u64) -> Result<u64, Error> {
+    let size = kernel64::memory::addr::PAGE_SIZE;
+    let paged = object.pager().ok_or(Error::InvalidArgument)?;
+    if !offset.is_multiple_of(size) || offset / size >= paged.pages() {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(if process::drop_clean(object, offset / size) { abi::pager::EVICTED } else { abi::pager::NOT_EVICTED })
 }
 
 /// MEMORY_ATTACH (k88-restart-1): a new pager for a paged object whose
