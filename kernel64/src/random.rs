@@ -91,15 +91,21 @@ pub fn init(date: u64, seed: &mut kernel64::bootseed::Seed) -> (&'static str, us
 /// generator's own lock - never only into the 64-bit pool (fourth
 /// review). Returns how many came from the CPU, for the log.
 ///
-/// Called first with `wait` false while the other CPUs are still parked:
-/// the lock taken at once if it is free, and stirred before anything
-/// else runs. None if a parked CPU held it at the snapshot - then called
-/// again with `wait` true after they are started again, as that CPU lets
-/// it go when it goes on. In that case a split in flight on that CPU at
-/// the snapshot, and any request on the other CPUs before the lock comes
-/// here, still hand out keys from the image's generator; every split
-/// after this one is from the stirred generator.
-pub fn resumed(wait: bool) -> Option<usize> {
+/// Called first with `Resume::Now` while the other CPUs are still
+/// parked: the lock taken at once if it is free, and stirred before
+/// anything else runs. `Busy` if a parked CPU held it at the snapshot -
+/// which should not happen: CPUs are parked by an ordinary interrupt
+/// vector, and the lock is an IrqLock, held only with interrupts off, so
+/// no CPU is parked inside it. If it does, it is called again after they
+/// are started again: `Resume::Wait` when every parked CPU came back (the
+/// holder then lets it go), else `Resume::Tries` - a bounded number of
+/// tries (fifth review), then into the pool (`Pool`), rather than spin
+/// for ever on a lock a CPU that never came back holds. In those cases a
+/// split in flight on that CPU at the snapshot, and any request on the
+/// other CPUs before the lock comes here, still hand out keys from the
+/// image's generator; every split after this one is from the stirred
+/// generator (or, for `Pool`, from the pool stirred in at the next).
+pub fn resumed(how: Resume) -> Resumed {
     let mut samples = [0u64; 8 + 2 + 64];
     let mut from_cpu = 0;
     for slot in samples.iter_mut().take(8) {
@@ -118,19 +124,59 @@ pub fn resumed(wait: bool) -> Option<usize> {
         }
         *slot = arch::clock().wrapping_sub(before) ^ before.rotate_left(32) ^ x;
     }
-    let locked = if wait { Some(GENERATOR.lock()) } else { GENERATOR.try_lock() };
-    let stirred = locked.map(|mut generator| {
-        for &sample in &samples {
-            generator.stir(sample);
+    let locked = match how {
+        Resume::Now => GENERATOR.try_lock(),
+        Resume::Wait => Some(GENERATOR.lock()),
+        Resume::Tries(tries) => (0..tries).find_map(|_| {
+            let got = GENERATOR.try_lock();
+            if got.is_none() {
+                core::hint::spin_loop();
+            }
+            got
+        }),
+    };
+    let said = match locked {
+        Some(mut generator) => {
+            for &sample in &samples {
+                generator.stir(sample);
+            }
+            Resumed::Stirred(from_cpu)
         }
-    });
+        None if matches!(how, Resume::Tries(_)) => {
+            for &sample in &samples {
+                add(sample);
+            }
+            Resumed::Pool(from_cpu)
+        }
+        None => Resumed::Busy,
+    };
     // The samples are no secret worth more than the generator they went
     // into, but are not left on the stack either.
     for slot in samples.iter_mut() {
         // SAFETY: a valid, aligned u64 of this frame.
         unsafe { core::ptr::write_volatile(slot, 0) };
     }
-    stirred.map(|()| from_cpu)
+    said
+}
+
+/// How `resumed` takes the generator's lock.
+#[derive(Clone, Copy)]
+pub enum Resume {
+    /// Only if it is free now.
+    Now,
+    /// Waiting for it: every CPU is running, so its holder lets it go.
+    Wait,
+    /// Up to this many tries, then into the pool.
+    Tries(u32),
+}
+
+/// What `resumed` did; each with how many samples came from the CPU.
+#[derive(Clone, Copy)]
+pub enum Resumed {
+    Stirred(usize),
+    Pool(usize),
+    /// `Resume::Now` found the lock taken: nothing stirred.
+    Busy,
 }
 
 /// A random number for the kernel's own use: where a program's stack

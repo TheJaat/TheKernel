@@ -3030,6 +3030,10 @@ mod hibernate {
 
     /// What `copy` returns when more became used than the slack allowed.
     const NO_ROOM: u64 = u64::MAX;
+    /// Tries at the generator's lock at a resume when a parked CPU did
+    /// not come back (keyd-lock-1's fifth review): a few milliseconds of
+    /// `pause`, then the samples go to the pool instead.
+    const LATE_STIR_TRIES: u32 = 1_000_000;
 
     /// Runs `f` on the boot CPU (k245-smp-1), as S3's SUSPEND does: the
     /// image goes on as the CPU its snapshot was made on, so that must be
@@ -3165,7 +3169,7 @@ mod hibernate {
             // after the snapshot in the boot that made it. Under its lock
             // (fourth review): here, before the parked CPUs go on, if it
             // is free - else after, as the one that held it lets it go.
-            let early = crate::random::resumed(false);
+            let early = crate::random::resumed(crate::random::Resume::Now);
             // Each CPU's NMI watchdog counter set again at its next tick:
             // the restoring boot stopped its own before the copy, or had
             // none, while this image's NMI_ARMED says what the saving boot
@@ -3187,15 +3191,22 @@ mod hibernate {
             // go when the closure above returned.
             let back = unsafe { arch::suspend::unpark_after_snapshot(&parked) };
             arch::restore_interrupts(were_enabled);
-            let late = match early {
-                Some(_) => None,
-                None => crate::random::resumed(true),
+            // Should be unreachable (`random::resumed`): no CPU is parked
+            // holding an IrqLock. Waiting for the lock only when every
+            // parked CPU came back; else a bounded number of tries, then
+            // the pool (fifth review).
+            let said = match early {
+                crate::random::Resumed::Busy if back as u64 + 1 >= cpus => crate::random::resumed(crate::random::Resume::Wait),
+                crate::random::Resumed::Busy => crate::random::resumed(crate::random::Resume::Tries(LATE_STIR_TRIES)),
+                done => done,
             };
+            let late = matches!(early, crate::random::Resumed::Busy);
             kprintln!("[hibernate] resumed: the snapshot made at {} ms of uptime goes on", clock_ns / 1_000_000);
-            match (early, late) {
-                (Some(from_cpu), _) => kprintln!("[hibernate] resumed: random numbers stirred again ({from_cpu} from the CPU)"),
-                (None, Some(from_cpu)) => kprintln!("[hibernate] resumed: random numbers stirred again ({from_cpu} from the CPU), after the other CPUs went on: the generator was busy at the snapshot"),
-                (None, None) => {}
+            match said {
+                crate::random::Resumed::Stirred(from_cpu) if !late => kprintln!("[hibernate] resumed: random numbers stirred again ({from_cpu} from the CPU)"),
+                crate::random::Resumed::Stirred(from_cpu) => kprintln!("[hibernate] resumed: random numbers stirred again ({from_cpu} from the CPU), after the other CPUs went on: the generator was busy at the snapshot"),
+                crate::random::Resumed::Pool(from_cpu) => kprintln!("[hibernate] resumed: WARNING: the generator stayed busy (a CPU did not come back): random numbers stirred into the pool only ({from_cpu} from the CPU)"),
+                crate::random::Resumed::Busy => {}
             }
             if cpus > 1 {
                 kprintln!("[hibernate] resumed: {back} of {} other CPUs started again", cpus - 1);
