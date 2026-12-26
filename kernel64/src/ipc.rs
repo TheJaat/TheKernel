@@ -3106,6 +3106,14 @@ mod hibernate {
     }
 
     pub fn snapshot() -> Result<u64, Error> {
+        // Refused, before anything is copied, while an IOMMU unit
+        // translates or remaps (k221-rest-2's ninth and tenth reviews):
+        // answered with its own value, which the program tells apart.
+        // (`park_for_snapshot` checks too, as its own guard.)
+        if arch::suspend::iommu_on() {
+            kprintln!("[hibernate] no snapshot: an IOMMU unit translates or remaps interrupts, and its state is not put back after a restore yet");
+            return Ok(abi::hibernate::REFUSED_FOR_IOMMU);
+        }
         let process = me()?;
         if process.handles.lock().room() == 0 {
             return Err(Error::TooManyHandles);
@@ -3145,9 +3153,7 @@ mod hibernate {
             Err(why) => {
                 arch::restore_interrupts(were_enabled);
                 kprintln!("[hibernate] no snapshot: {why}");
-                // Refused for the IOMMU (k221-rest-2's ninth review): not
-                // a CPU that did not stop, so not "try again".
-                return Err(if why.contains("IOMMU") { Error::AccessDenied } else { Error::TimedOut });
+                return Err(Error::TimedOut);
             }
         };
         let copied = crate::mm::with_frames(|f| {
@@ -3303,6 +3309,13 @@ mod hibernate {
     }
 
     pub fn restore(memory: Handle) -> Result<u64, Error> {
+        // As `snapshot`: the units would go on walking this boot's
+        // tables, which the image overwrites (`stop_for_restore` checks
+        // too, as its own guard). This boot goes on.
+        if arch::suspend::iommu_on() {
+            kprintln!("[hibernate] not restored: an IOMMU unit translates or remaps interrupts here, and the image would overwrite its tables - this boot goes on");
+            return Ok(abi::hibernate::REFUSED_FOR_IOMMU);
+        }
         let object = match me()?.handles.lock().get(memory, Rights(abi::rights::READ))? {
             Object::Memory(object) => Arc::clone(object),
             _ => return Err(Error::WrongType),
@@ -3406,7 +3419,7 @@ mod hibernate {
             arch::restore_interrupts(were_enabled);
             give_back(&safe, &passed);
             kprintln!("[hibernate] not restored: {why}");
-            return Err(if why.contains("IOMMU") { Error::AccessDenied } else { Error::TimedOut });
+            return Err(Error::TimedOut);
         }
         // No device may write memory from here: the image's drivers
         // will find their devices stopped, not writing into memory

@@ -3232,6 +3232,13 @@ pub mod hibernate {
     /// What HIBERNATE_SNAPSHOT returns in the program that asked for the
     /// snapshot when a later boot restores it: no handle is this big.
     pub const RESUMED: u64 = 1 << 62;
+    /// What HIBERNATE_SNAPSHOT and HIBERNATE_RESTORE return when an
+    /// IOMMU unit translates or remaps interrupts (k221-rest-2): the
+    /// kernel cannot put the units back after a restore yet, so it makes
+    /// no image and restores none. Its own value, not an error another
+    /// refusal shares, so the program can say why (and drop an image
+    /// that will not be resumed). No handle is this big.
+    pub const REFUSED_FOR_IOMMU: u64 = 1 << 61;
 }
 
 /// Packs a result into RAX.

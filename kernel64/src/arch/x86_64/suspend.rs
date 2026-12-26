@@ -641,7 +641,7 @@ pub unsafe fn stop_for_restore() -> Result<(), &'static str> {
 /// snapshot and a restore are then refused (k221-rest-2's eighth and
 /// ninth reviews). VT-d's interrupt remapping (IRE) is on from early in
 /// the boot and stays on when `enable` fails to turn translation on.
-fn iommu_on() -> bool {
+pub fn iommu_on() -> bool {
     crate::iommu::translating_any() || crate::iommu::remapping()
 }
 
