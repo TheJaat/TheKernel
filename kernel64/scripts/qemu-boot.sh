@@ -136,7 +136,7 @@ MONITOR="$LOG.monitor"
 QMP="$LOG.qmp"
 
 start_qemu() {
-    rm -f "$LOG" "$LOG.ppm" "$LOG.hang.ppm" "$LOG.qemu" "$LOG.cpus" "$LOG.stall" "$LOG.asked" "$MONITOR" "$QMP"
+    rm -f "$LOG" "$LOG.ppm" "$LOG.hang.ppm" "$LOG.qemu" "$LOG.cpus" "$LOG.stall" "$LOG.starve" "$LOG.asked" "$MONITOR" "$QMP"
     : > "$LOG"
     # TAAJ_ACCEL: kvm or tcg, worked out by TheTaaJ's Makefile (KVM when
     # /dev/kvm can be opened); emulated when this script runs on its own.
@@ -207,8 +207,21 @@ cpus_now() {
         done
     } > "$LOG.stall" 2>&1
     dumps=$(grep -ac '^\[dump\] done' "$LOG")
+    keys=$(grep -ac 'Ctrl+Alt+SysRq: the kernel' "$LOG")
     press ctrl-alt-sysrq
     sleep 2
+    # The keyboard's driver took the keys: the kernel is running and its
+    # dump is on the way, only slow (a busy host) - waited for, up to 10 s
+    # more, not cut short by the NMI. An NMI outside a dump is claimed by
+    # nobody and stops the kernel (idt.rs: a CPU exception), so it is
+    # only for a machine that did not answer the keys at all.
+    if [ "$(grep -ac 'Ctrl+Alt+SysRq: the kernel' "$LOG")" -gt "$keys" ]; then
+        n=100
+        while [ "$(grep -ac '^\[dump\] done' "$LOG")" -le "$dumps" ] && [ $n -gt 0 ]; do
+            sleep 0.1
+            n=$((n - 1))
+        done
+    fi
     if [ "$(grep -ac '^\[dump\] done' "$LOG")" -le "$dumps" ]; then
         echo "nmi" | nc -U -N "$MONITOR" > /dev/null
         sleep 2
@@ -254,6 +267,40 @@ press() {
     esac
 }
 
+# Silence judged in the guest's time, not only the host's (gui64-stall-1).
+# A wait that runs out on a busy host may have been a machine that was
+# not run, not one that stopped: with a dozen boots on the host, a vCPU
+# waits for a host CPU, and a wall-clock timeout calls that a hang - and
+# the stall path's NMI then stopped a healthy kernel in its self-tests
+# (TheJat-WSL's stack-g7-1, mail 468). Each QEMU thread's run_delay
+# (/proc/PID/task/TID/schedstat, the second field: nanoseconds it was
+# ready to run and waited for a CPU) says how long it was kept waiting.
+# `starve_mark` notes them now; `starved SECONDS` is true if, since the
+# mark, one of QEMU's threads waited for the host for more than a
+# quarter of those SECONDS - then the wait is given again (twice at
+# most, `starve_left`), and said. A machine that is truly stuck spins
+# (it gets the CPU: little waiting) or halts (it asks for none): neither
+# is starved, so a real hang is still called one after SECONDS.
+starve_mark() {
+    for task in /proc/$qemu/task/*; do
+        echo "${task##*/} $(cut -d' ' -f2 "$task/schedstat" 2>/dev/null)"
+    done > "$LOG.starve" 2>/dev/null
+}
+starved() {
+    [ "$starve_left" -gt 0 ] || return 1
+    waited=$(for task in /proc/$qemu/task/*; do
+        echo "${task##*/} $(cut -d' ' -f2 "$task/schedstat" 2>/dev/null)"
+    done 2>/dev/null | awk 'NR == FNR { before[$1] = $2; next } ($1 in before) && $2 - before[$1] > most { most = $2 - before[$1] } END { printf "%d", most / 1000000 }' "$LOG.starve" -)
+    if [ "${waited:-0}" -gt $(($1 * 250)) ]; then
+        starve_left=$((starve_left - 1))
+        echo "qemu-boot: note: ${1}s waited, but QEMU was kept waiting for the host's CPUs ${waited} ms of it - a busy host, not a stopped machine: waiting again" >&2
+        starve_mark
+        return 0
+    fi
+    return 1
+}
+starve_left=2
+
 # Polls ten times a second until `pattern` appears in the log (true) or
 # the time runs out (false): for at most `ticks` tenths of a second
 # of SILENCE: the count starts again whenever the log grows. A kernel that
@@ -272,7 +319,8 @@ wait_for() {
     left=$ticks
     firmware=$(( ${FIRMWARE_SECONDS:-90} * 10 ))
     size=0
-    while [ "$left" -gt 0 ] && [ "$firmware" -gt 0 ]; do
+    starve_mark
+    while { [ "$left" -gt 0 ] || { starved $((ticks / 10)) && left=$ticks; }; } && [ "$firmware" -gt 0 ]; do
         grep -qE "$pattern" "$LOG" && return 0
         kill -0 $qemu 2>/dev/null || return 1   # QEMU quit (a triple fault resets; -no-reboot quits)
         now=$(wc -c < "$LOG" 2>/dev/null || echo 0)
@@ -282,6 +330,7 @@ wait_for() {
             if [ "$now" != "$size" ]; then
                 size=$now
                 left=$ticks
+                starve_mark
             fi
             left=$((left - 1))
         fi
@@ -425,7 +474,15 @@ if [ $finished -eq 0 ]; then
                         sleep 0.1
                         ticks=$((ticks - 1))
                     done
-                    [ $ticks -gt 0 ] || echo "qemu-boot: never saw \"$want\" after the last key" >&2
+                    if [ $ticks -le 0 ]; then
+                        echo "qemu-boot: never saw \"$want\" after the last key" >&2
+                        # Said, but before that key was sent: the wait came
+                        # too late, not the program (gui64-stall-1: the menu
+                        # starts its program at the press, and counter's
+                        # window opened before the release was sent).
+                        head -c "$mark" "$LOG" | grep -aqF -- "$want" &&
+                            echo "qemu-boot: \"$want\" was in the log before the last key (at byte $mark): the step waits after the wrong key" >&2
+                    fi
                     continue
                     ;;
                 !*)
@@ -499,7 +556,11 @@ if [ $finished -eq 0 ]; then
         # ended - the machine answers, and is sent no report's keys and
         # NMI (the NMI's "CPU EXCEPTION" failed a debug64-test whose
         # every step had passed: night-b8, 2026-12-13).
-        if ! has_run 100 && [ "$(grep -c '\[shell\] ran' "$LOG")" -le "$ran_before" ]; then
+        # (Given again while QEMU was kept waiting by a busy host:
+        # `starved`.)
+        starve_mark
+        until has_run 100 || ! starved 10; do :; done
+        if ! has_run 1 && [ "$(grep -c '\[shell\] ran' "$LOG")" -le "$ran_before" ]; then
             echo "qemu-boot: the last line typed did not run (each CPU's registers: $LOG.cpus)" >&2
             cpus_now
         fi
