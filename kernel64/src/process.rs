@@ -973,8 +973,12 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> 
             // pages of 4 KiB, as ever. And only where nothing is left
             // in the window: an earlier mapping of 4 KiB pages there
             // leaves its (empty) table behind, and the window's entry
-            // then is that table - the pages go into it instead.
+            // then is that table - the pages go into it instead. And
+            // only where the tables take big pages at all: not on an
+            // s390x without EDAT-1 (k172-3: `map` refuses them there,
+            // and the refusal read as "out of frames").
             let big = plain
+                && tables.big_pages()
                 && run.len() == BIG_PAGE_FRAMES
                 && page.is_aligned(BIG)
                 && run[0].is_aligned(BIG)

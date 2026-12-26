@@ -2,7 +2,7 @@
 # s390x-test.sh - boots the s390x kernel (K172, k172-2) in QEMU's
 # s390-ccw-virtio machine, and checks what it says.
 #
-#   usage: s390x-test.sh ELF OUT
+#   usage: s390x-test.sh ELF OUT [DISK]
 #
 # ELF is the kernel `make kernel-s390x` builds: QEMU's `-kernel` loads an
 # ELF file itself, at its segments' physical addresses, and IPLs the CPU
@@ -16,14 +16,35 @@
 # switches the machine off (a disabled wait at QEMU's address for that),
 # which ends QEMU.
 #
+# Then the channel subsystem (k172-3): every subchannel with a device
+# is enabled and asked what it is (Sense ID); a virtio disk is driven by
+# blk, in user mode, over virtio-ccw - channel commands through its
+# device handle, its I/O interruptions as its line - and checked by
+# blkcheck, twice.
+#
 # The boots:
 #   plain     the machine as QEMU makes it (one CPU, TCG's "max" model:
-#             no 1 MiB pages, execute protection on)
+#             no 1 MiB pages, execute protection on; its default network
+#             card on subchannel 0, no disk)
 #   smp2      two CPUs: the second is left stopped, and says so
+#   disk      a virtio-blk-ccw disk (disk-pattern.py's image): blk and
+#             blkcheck on it, and the image read back from outside
+#   init      the checks, then keeper and init with the serial driver on
+#             the SCLP's console (its input kept by the kernel, read
+#             through the console's device handle) and the shell; a
+#             command typed at the prompt through QEMU's console, and
+#             its answer. With DISK (a TaajFS image whose `welcome` says
+#             "echo Hello from the disk", as `make s390x-test` makes it)
+#             on a virtio-blk-ccw disk: init's blk drives it, fs mounts
+#             it, and the shell's `source welcome` runs that line. The other boots say `loadparm=NOINIT`, read
+#             from the SCLP (no command line reaches an ELF loaded at
+#             1 MiB): they end after the checks.
 set -eu
 
 ELF=$1
 OUT=$2
+HERE=$(cd "$(dirname "$0")" && pwd)
+DISK=${3:-}
 QEMU=${QEMU_S390X:-qemu-system-s390x}
 mkdir -p "$OUT"
 
@@ -51,7 +72,10 @@ EXPECT='Hello from TheTaaJ!
 [selftest] ipc: echo service and client
 [selftest] files: fs and fscheck, twice - every check passed
 [selftest] kill: spinning, yielding, sleeping, waiting and not yet started
-[kernel] s390x: the checks done
+[css] subchannel 0x0000: device 0.0.0000, virtio kind 1
+subchannel(s) with a device, each enabled in interruption subclass 3
+[selftest] disk: 
+[kernel] s390x: the checks done; no init (the load parameter says NOINIT)
 [kernel] switching the machine off'
 
 failed=0
@@ -62,7 +86,7 @@ boot() {
     rm -f "$log" "$log.text"
     # The kernel switches the machine off itself; the timeout is for a
     # kernel that does not get that far.
-    if ! timeout -k 10 120 "$QEMU" -M s390-ccw-virtio -cpu max -m 512M -nographic -monitor none -no-reboot "$@" -kernel "$ELF" > "$log" 2>&1; then
+    if ! timeout -k 10 120 "$QEMU" -M s390-ccw-virtio,loadparm=NOINIT -cpu max -m 512M -nographic -monitor none -no-reboot "$@" -kernel "$ELF" < /dev/null > "$log" 2>&1; then
         echo "s390x-test: $name: QEMU did not end by itself (the kernel never switched it off) - see $log"
         failed=1
         return
@@ -91,11 +115,104 @@ CHECK
     case $name in
     smp2) grep -qF "[smp] 1 more CPU(s) configured: left stopped" "$log.text" || { echo "s390x-test: $name: the second CPU was not named"; failed=1; return; } ;;
     esac
+    # The disk check: only the disk boot has a disk.
+    if [ "$name" = disk ]; then
+        for want in "[css] subchannel 0x0001: device 0.0.0001, virtio kind 2" \
+            "[blk] virtio disk on subchannel 0x10001 (device 0.0.0001), revision 1: 6143 sectors" \
+            "[blkcheck] 390 checks, all passed: 6143 sectors, 257 written at 1400 and the last one" \
+            "[selftest] disk: blk and blkcheck, twice on one device - every check passed;"; do
+            grep -qF "$want" "$log.text" || { echo "s390x-test: $name: missing: $want"; failed=1; return; }
+        done
+        if ! "$HERE/disk-pattern.py" check "$OUT/disk.img" 6143 written > /dev/null 2>&1; then
+            echo "s390x-test: $name: the disk image is not what the test should have left"
+            failed=1
+            return
+        fi
+    elif ! grep -qF "[selftest] disk: no block device a driver exists for - not run" "$log.text" || grep -q "^\[blk\]" "$log.text"; then
+        echo "s390x-test: $name: a disk check where there is no disk"
+        failed=1
+        return
+    fi
     echo "s390x-test: $name passed"
+}
+
+# The system runs until it is told otherwise, and nothing here tells it:
+# QEMU is stopped once the answer came back.
+init_boot() {
+    log=$OUT/init.log
+    rm -f "$log" "$log.text"
+    keys=$OUT/init.keys
+    rm -f "$keys"
+    mkfifo "$keys"
+    # A QEMU that ended early (a kernel that switched off, or stopped)
+    # makes the typing fail, not this script: the checks below say why.
+    trap '' PIPE
+    set --
+    if [ -n "$DISK" ]; then
+        cp "$DISK" "$OUT/init.img"
+        set -- -drive file="$OUT/init.img",if=none,format=raw,id=d0 -device virtio-blk-ccw,drive=d0
+    fi
+    "$QEMU" -M s390-ccw-virtio -cpu max -m 512M -nographic -monitor none -no-reboot "$@" -kernel "$ELF" < "$keys" > "$log" 2>&1 &
+    qemu=$!
+    exec 3> "$keys"
+    waited=0
+    # A panic ends the wait: the prompt will not come.
+    until grep -aq "\[shell\] ready\|KERNEL PANIC" "$log" 2>/dev/null || [ $waited -ge 300 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    sleep 2
+    printf 'echo s390x says hello\r' >&3 2>/dev/null || true
+    waited=0
+    until grep -aq "^s390x says hello" "$log" 2>/dev/null || [ $waited -ge 30 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    if [ -n "$DISK" ]; then
+        printf 'source welcome\r' >&3 2>/dev/null || true
+        waited=0
+        until grep -aq "^Hello from the disk" "$log" 2>/dev/null || [ $waited -ge 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+    fi
+    exec 3>&-
+    trap - PIPE
+    kill $qemu 2>/dev/null || true
+    wait $qemu 2>/dev/null || true
+    rm -f "$keys" "$OUT/init.img"
+    tr -d '\r' < "$log" > "$log.text"
+    for want in "[kernel] the SCLP's VT220 console: its input handed to init, for a driver" \
+        "[serial] serial port ready: keys in, text out" \
+        "[init] started: registry" \
+        "[shell] ready" \
+        "taaj:/> "; do
+        grep -qF "$want" "$log.text" || { echo "s390x-test: init: missing: $want - see $log"; failed=1; return; }
+    done
+    grep -q "^s390x says hello" "$log.text" || { echo "s390x-test: init: the shell did not answer what was typed - see $log"; failed=1; return; }
+    if [ -n "$DISK" ]; then
+        for want in "[blk] virtio disk on subchannel 0x10001 (device 0.0.0001), revision 1" \
+            "[fs] ready: TaajFS on the disk"; do
+            grep -qF "$want" "$log.text" || { echo "s390x-test: init: missing: $want - see $log"; failed=1; return; }
+        done
+        grep -q "^Hello from the disk" "$log.text" || { echo "s390x-test: init: source welcome did not run the disk's line - see $log"; failed=1; return; }
+    fi
+    for bad in "KERNEL PANIC" "panicked" "kernel stack overflow" "unexpected external" "unexpected I/O" "Guest crashed"; do
+        if grep -qF "$bad" "$log.text"; then
+            echo "s390x-test: init: the boot says \"$bad\" - see $log"
+            failed=1
+            return
+        fi
+    done
+    echo "s390x-test: init passed"
 }
 
 boot plain
 boot smp2 -smp 2
+"$HERE/disk-pattern.py" make "$OUT/disk.img" 6143
+boot disk -drive file="$OUT/disk.img",if=none,format=raw,id=d0 -device virtio-blk-ccw,drive=d0
+rm -f "$OUT/disk.img"
+init_boot
 
 if [ $failed -ne 0 ]; then
     exit 1

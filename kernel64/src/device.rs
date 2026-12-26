@@ -47,6 +47,17 @@ pub enum Bus {
     /// kernel64::tpm2 checks it is the PC's TPM range): one BAR, no
     /// interrupt, no DMA, no bus mastering, no configuration space.
     Fixed { start: u64, size: u64 },
+    /// A subchannel of s390x's channel subsystem (k172-3): no registers,
+    /// no configuration space - its driver starts channel commands
+    /// through the handle (arch/s390x/css.rs). `id`: the subchannel's id.
+    #[cfg(target_arch = "s390x")]
+    Subchannel { id: u32 },
+    /// The SCLP's VT220 console's input (s390x, k172-3): bytes typed,
+    /// kept by the kernel (arch/s390x/sclp.rs) until its driver reads
+    /// them (abi::device::CONSOLE_READ); its line fires when some come.
+    /// For init's terminal, as a serial port's registers are elsewhere.
+    #[cfg(target_arch = "s390x")]
+    Console,
 }
 
 /// One device, as handed out.
@@ -214,6 +225,15 @@ fn switch_bus_master(device: &Device, on: bool) {
             }
         }
         Bus::Fixed { .. } => {}
+        // As a virtio place in memory: reset when its driver has ended.
+        #[cfg(target_arch = "s390x")]
+        Bus::Subchannel { id } => {
+            if !on {
+                crate::arch::css::reset(id);
+            }
+        }
+        #[cfg(target_arch = "s390x")]
+        Bus::Console => {}
     }
 }
 
@@ -302,6 +322,8 @@ impl Device {
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             Bus::Mmio { .. } => return Err(Error::NotFound),
             Bus::Fixed { .. } => return Err(Error::NotFound),
+            #[cfg(target_arch = "s390x")]
+            Bus::Subchannel { .. } | Bus::Console => return Err(Error::NotFound),
         };
         if crate::devices::config_read(address, 0x0B, 1) != Ok(3) {
             return Err(Error::NotFound);
@@ -645,6 +667,8 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             Bus::Mmio { .. } => Err(Error::NotFound),
             Bus::Fixed { .. } => Err(Error::NotFound),
+            #[cfg(target_arch = "s390x")]
+            Bus::Subchannel { .. } | Bus::Console => Err(Error::NotFound),
         },
         op::PIN_AT_ROOT => crate::devices::pin_at_root(&device, argument),
         op::PCI_PATH => crate::devices::pci_path(&device),
@@ -680,8 +704,43 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
             Bus::Mmio { .. } => Err(Error::InvalidArgument),
             Bus::Fixed { .. } => Err(Error::InvalidArgument),
+            #[cfg(target_arch = "s390x")]
+            Bus::Subchannel { .. } | Bus::Console => Err(Error::InvalidArgument),
         },
+        #[cfg(target_arch = "s390x")]
+        op::CHANNEL_START | op::CHANNEL_STATUS | op::CHANNEL_NOTIFY => channel_call(&process, &device, which, argument, out),
+        #[cfg(target_arch = "s390x")]
+        op::CONSOLE_READ => {
+            let Bus::Console = device.bus else { return Err(Error::InvalidArgument) };
+            let mut bytes = [0u8; 256];
+            let room = (argument as usize).min(bytes.len());
+            crate::process::check_writable(out, room as u64)?;
+            let taken = crate::arch::sclp::read(&mut bytes[..room]);
+            crate::process::copy_to_user(out, &bytes[..taken])?;
+            Ok(taken as u64)
+        }
         _ => Err(Error::InvalidArgument),
+    }
+}
+
+/// abi::device's CHANNEL_ calls, on a subchannel's handle (k172-3).
+#[cfg(target_arch = "s390x")]
+fn channel_call(process: &crate::process::Process, device: &Device, which: u64, argument: u64, out: u64) -> Result<u64, Error> {
+    let Bus::Subchannel { id } = device.bus else { return Err(Error::InvalidArgument) };
+    match which {
+        op::CHANNEL_START => {
+            let (memory, rights) = {
+                let handles = process.handles.lock();
+                let rights = handles.rights(argument)?;
+                match handles.get(argument, Rights(0))? {
+                    Object::Memory(memory) => (Arc::clone(memory), rights),
+                    _ => return Err(Error::WrongType),
+                }
+            };
+            crate::arch::css::channel_start(id, memory, rights, out)
+        }
+        op::CHANNEL_STATUS => crate::arch::css::channel_status(id),
+        _ => crate::arch::css::channel_notify(id, argument),
     }
 }
 
@@ -692,6 +751,8 @@ fn config_read(device: &Device, argument: u64) -> Result<u64, Error> {
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
         Bus::Mmio { .. } => Err(Error::InvalidArgument),
         Bus::Fixed { .. } => Err(Error::InvalidArgument),
+        #[cfg(target_arch = "s390x")]
+        Bus::Subchannel { .. } | Bus::Console => Err(Error::InvalidArgument),
     }
 }
 
@@ -706,6 +767,9 @@ fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
             Ok((Object::Memory(Arc::new(registers)), Bar { base: start, size, io: false }))
         }
         Bus::Fixed { .. } => Err(Error::InvalidArgument),
+        // No registers: its driver's commands go through the handle.
+        #[cfg(target_arch = "s390x")]
+        Bus::Subchannel { .. } | Bus::Console => Err(Error::NotFound),
     }
 }
 
@@ -716,5 +780,11 @@ fn new_interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static Inte
         Bus::Mmio { .. } => crate::mmio_devices::interrupt(device, kind, index),
         // No interrupt: its driver polls (tpm2::tis).
         Bus::Fixed { .. } => Err(Error::NotFound),
+        #[cfg(target_arch = "s390x")]
+        Bus::Subchannel { id } => crate::arch::css::line(id, kind, index),
+        #[cfg(target_arch = "s390x")]
+        Bus::Console if kind == op::WIRED && index == 0 => crate::arch::sclp::line().ok_or(Error::NotFound),
+        #[cfg(target_arch = "s390x")]
+        Bus::Console => Err(Error::InvalidArgument),
     }
 }
