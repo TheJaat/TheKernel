@@ -170,6 +170,9 @@ done
 # K8: poweroff - the driver told the controller, and said so, before
 # init stopped it.
 logged q35 '^\[nvme\] shut down: the controller has saved its state$' "nvme did not tell the controller the power was going"
+# K281 (small-power-1): the I/O queues' doorbells counted - how many of
+# the tails and heads moved wrote the register (QEMU asks for each).
+logged q35 '^\[nvme\] the I/O doorbells: [0-9]+ of [1-9][0-9]* tail and head moves rung \([0-9]+%\)$' "nvme did not count its doorbells"
 logged q35 '^\[init\] the disk: shut down$' "init was not told the disk was shut down"
 
 has pc files '^Read me, from the host$' "a file in a directory could not be read"
