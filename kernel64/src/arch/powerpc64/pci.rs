@@ -61,6 +61,11 @@ static GIVEN: SpinLock<Vec<(Address, Vec<u32>)>> = SpinLock::new(Vec::new());
 /// line). Read by `external`, in an interrupt.
 type Routed = (u32, usize, &'static crate::interrupts::InterruptLine);
 static ROUTED: IrqLock<Vec<Routed>> = IrqLock::new(Vec::new());
+/// Device lines taken for a source whose routing RTAS refused (k171-3's
+/// review): kept for that source's next try - lines are never given
+/// back (`interrupts::allocate_device_line`), so a retry must not take
+/// another.
+static UNROUTED: SpinLock<Vec<(u32, usize, &'static crate::interrupts::InterruptLine)>> = SpinLock::new(Vec::new());
 /// Messages taken, all functions together.
 static MESSAGES: AtomicU64 = AtomicU64::new(0);
 
@@ -286,23 +291,54 @@ fn release_messages(config: u32, buid: u64) {
 }
 
 /// MSI-X entry `index` of function `address` (with `entries` in its
-/// table) on a new device line: its source routed to CPU `index`'s
-/// server (of those running) and turned on. The line, and the source.
-/// None if the hypervisor gives no messages, or no line is left.
+/// table) on a new device line: its source routed to `msi::entry_cpu`'s
+/// server and turned on. The line, and the source. None if the
+/// hypervisor gives no messages, no line is left, or RTAS refuses the
+/// routing - the device then polls.
+///
+/// A source is recorded as routed (`ROUTED`, which `message` and the
+/// next request read) only once `ibm,set-xive` has said yes, and taken
+/// back if `ibm,int-on` then refuses (k171-3's review: recorded first,
+/// a refused source was found by the next request and given back as
+/// routed, and blk waited on a line that never fires). A refused
+/// source's line is kept for its next try (`UNROUTED`).
+///
+/// An offline CPU (K256) keeps the sources routed to it: PowerPC64 never
+/// switches a CPU off (`can_power_off`), and an offline CPU idles with
+/// its interrupts let in, so it still takes them and fires their lines;
+/// the threads they wake run on the CPUs online.
 pub fn msix_line(address: Address, index: u16, entries: u16) -> Option<(&'static crate::interrupts::InterruptLine, u32)> {
     let source = *sources(address, entries)?.get(usize::from(index))?;
     if let Some(&(_, _, line)) = ROUTED.lock().iter().find(|&&(routed, ..)| routed == source) {
         return Some((line, source));
     }
-    let (n, line) = crate::interrupts::allocate_device_line()?;
-    ROUTED.lock().push((source, n, line));
-    let cpu = usize::from(index) % super::smp::running();
+    let kept = {
+        let mut unrouted = UNROUTED.lock();
+        unrouted.iter().position(|&(kept, ..)| kept == source).map(|at| unrouted.swap_remove(at))
+    };
+    let (n, line) = match kept {
+        Some((_, n, line)) => (n, line),
+        None => crate::interrupts::allocate_device_line()?,
+    };
+    let cpu = msi::entry_cpu(index, super::smp::running());
     let server = super::smp::server(cpu) as u32;
     let mut status = [0u32; 1];
     let routed = rtas::call(Token::SetXive, &[source, server, PRIORITY], &mut status);
-    let on = rtas::call(Token::IntOn, &[source], &mut status);
+    let on = if routed == Some(0) {
+        // Recorded before it is turned on, so that its first message is
+        // known as the function's (`message`).
+        ROUTED.lock().push((source, n, line));
+        let on = rtas::call(Token::IntOn, &[source], &mut status);
+        if on != Some(0) {
+            ROUTED.lock().retain(|&(routed, ..)| routed != source);
+        }
+        on
+    } else {
+        None
+    };
     if routed != Some(0) || on != Some(0) {
         kprintln!("[pci] {address}: XICS source {source:#x} not turned on (ibm,set-xive {routed:?}, ibm,int-on {on:?})");
+        UNROUTED.lock().push((source, n, line));
         return None;
     }
     kprintln!("[pci] {address}: MSI-X entry {index} is XICS source {source:#x}, to CPU {cpu} (server {server})");

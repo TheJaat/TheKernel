@@ -737,6 +737,14 @@ pub mod msi {
     pub fn wanted(entries: u16) -> u16 {
         entries.min(MOST)
     }
+
+    /// The CPU MSI-X entry `index` is routed to, of `running`: the one
+    /// after the boot CPU first (k171-3's review), so that with two CPUs
+    /// a disk's one message is taken by a started CPU, and the boots
+    /// with two check that path.
+    pub fn entry_cpu(index: u16, running: usize) -> usize {
+        (usize::from(index) + 1) % running.max(1)
+    }
 }
 
 /// The other CPUs (k171-3): starting one through RTAS, and the PID its
@@ -846,6 +854,11 @@ mod tests {
         assert_eq!(granted(&[(-3i32) as u32, 3, 1], 3), Granted::Nothing, "a refusal");
         assert_eq!(granted(&[0, 0], 0), Granted::Nothing);
         assert_eq!(granted(&[0], 1), Granted::Nothing, "too short");
+        // k171-3's review: entry 0 to a started CPU when there is one.
+        assert_eq!((entry_cpu(0, 1), entry_cpu(5, 1)), (0, 0), "one CPU takes them all");
+        assert_eq!((entry_cpu(0, 2), entry_cpu(1, 2), entry_cpu(2, 2)), (1, 0, 1));
+        assert_eq!((entry_cpu(0, 4), entry_cpu(3, 4)), (1, 0));
+        assert_eq!(entry_cpu(0, 0), 0, "no CPU count: the boot CPU");
         assert_eq!(wanted(3), 3);
         assert_eq!(wanted(2048), MOST);
     }
