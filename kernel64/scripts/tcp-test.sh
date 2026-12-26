@@ -182,12 +182,13 @@ said '^no answer from 10\.0\.2\.2: seq=1' "the filter did not drop the ping's an
 said '^netfilter: 0 rules' "netfilter did not clear the rules"
 said '^56 bytes from 10\.0\.2\.2: seq=1' "with no rules, the ping was not answered"
 said '^filtered [1-9][0-9]* packets dropped' "netinfo did not count what the filter dropped"
-# ntp-host.py's clock starts at 03:04:05 when the server does - before
-# the machine boots - and goes on from there. Any time in the ten
-# minutes after: on MaK-WSL timesync asked 67-69 s after the server
-# started (03:05:12, 03:05:14), every time, and 03:04:xx alone failed
-# there on every run (TheTaaJ entry 283). 2030 still cannot be had by
-# chance; a test's upper limit is generous (the timing rules).
+# ntp-host.py's clock starts at 03:04:05 at the first question (since
+# stack-night-1: it started with the server, before qemu-boot.sh's wait
+# for a CPU slot, and a 21.5-minute wait in test64 put the answer at
+# 03:28) and goes on from there. Any time in the ten minutes after: the
+# second ask comes seconds later; entry 283 saw 03:05:12 when the clock
+# started with the server. 2030 still cannot be had by chance; a test's
+# upper limit is generous (the timing rules).
 WINDOW='2030-01-02 03:(0[4-9]|1[0-3]):[0-5][0-9] UTC'
 said "^timesync: the clock is now $WINDOW" "timesync did not set the clock from the time server (K156)"
 said "\[clock\] set to $WINDOW by process [0-9]+ .*now says $WINDOW" "the real-time clock was not written (K156)"

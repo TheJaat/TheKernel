@@ -772,7 +772,9 @@ pub fn cpus_running(root: u64) -> kernel64::smp::CpuSet {
 /// 114). Time in interrupt handlers meanwhile is the CPU's, not the
 /// thread's (irq-time-1, `kernel64::irqtime`): left out of its process's
 /// time, its fair share's and its budget. The CPU's speed still counts
-/// it: the CPU was busy.
+/// it: the CPU was busy. The fair share and the budget are charged a
+/// slice at most per count (churn-hang-1); the process's time is all of
+/// it.
 fn charge(cpu: usize, now: u64) {
     if let (Some(ran), Some(policy)) = (charged(cpu, now), try_policy()) {
         policy.account(cpu, ran);
@@ -808,8 +810,13 @@ fn charged(cpu: usize, now: u64) -> Option<u64> {
     }
     // The budget it runs on (K97) - its client's while it serves one
     // that has one (K98).
+    // At most a slice of it (churn-hang-1): more since the last count
+    // is a host stop (or interrupts off that long), as for the fair
+    // share (`sched::MOST_COUNTED`) - a one-second stop used up a
+    // budgeted thread's budget and held it back for a period. Its
+    // process's CPU time above is the whole of it, as the clock says.
     if let Some(context) = thread.client.as_ref().or(thread.context.as_ref().map(|(c, _)| c)) {
-        context.charge(now, ran);
+        context.charge(now, kernel64::sched::charged_at_most(ran));
     }
     Some(ran)
 }
@@ -1310,6 +1317,12 @@ pub fn signal_stack() -> (u64, u64) {
     let stack = unsafe { (*here()).signal_stack };
     arch::restore_interrupts(were_enabled);
     stack
+}
+
+/// How many of `cpu`'s counts of running were over a slice, and charged
+/// a slice (churn-hang-1, `sched::MOST_COUNTED`).
+pub fn capped_counts(cpu: usize) -> u64 {
+    try_policy().map_or(0, |policy| policy.capped(cpu))
 }
 
 /// The thread running on this CPU.

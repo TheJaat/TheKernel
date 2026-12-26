@@ -5161,16 +5161,23 @@ pub fn copy_between(to: &Arc<Process>, into: u64, from: u64, length: u64) -> Res
                     let (s_phys, s_len) = sources[s];
                     let (t_phys, t_len) = targets[t];
                     let n = (s_len - s_off).min(t_len - t_off);
-                    // SAFETY: both pages are user memory of their processes
-                    // (checked, never the kernel's), mapped while both
-                    // processes' locks are held; read and written through
-                    // the direct map or temporary mappings (k175-8: two
-                    // slots, two pointers); different processes, so
-                    // different frames written than read unless they share
-                    // memory, which `copy` allows (one frame in two slots
-                    // is still one frame).
+                    // The SAFETY comment is in the inner closure, on the
+                    // unsafe block's own line before it: clippy's
+                    // undocumented_unsafe_blocks (unsafe-check) does not
+                    // see one above the outer call.
                     mm::with_page(PhysAddr::new(s_phys + s_off as u64), |source| {
-                        mm::with_page(PhysAddr::new(t_phys + t_off as u64), |target| unsafe { core::ptr::copy(source, target, n) })
+                        mm::with_page(PhysAddr::new(t_phys + t_off as u64), |target| {
+                            // SAFETY: both pages are user memory of their
+                            // processes (checked, never the kernel's),
+                            // mapped while both processes' locks are held;
+                            // read and written through the direct map or
+                            // temporary mappings (k175-8: two slots, two
+                            // pointers); different processes, so different
+                            // frames written than read unless they share
+                            // memory, which `copy` allows (one frame in two
+                            // slots is still one frame).
+                            unsafe { core::ptr::copy(source, target, n) }
+                        })
                     });
                     s_off += n;
                     t_off += n;
