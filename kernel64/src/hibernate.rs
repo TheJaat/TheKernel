@@ -138,6 +138,54 @@ pub fn list_pages(count: u64, page: u64) -> u64 {
     count.div_ceil(pairs_per_list_page(page)).max(1)
 }
 
+/// One page of the restore's list (hibernate-sim-1): the address of the
+/// frame it goes to (`to`), the one the trampoline reads it from
+/// (`from`), and - for a page of the image that lies in a frame some
+/// page goes to - the frame it is copied from into `from` before the
+/// trampoline runs (`aside`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Pair {
+    pub to: u64,
+    pub from: u64,
+    pub aside: Option<u64>,
+}
+
+/// The restore's pairs for an image whose page k is in the frame at
+/// address `source(k)` and goes to frame `numbers[k]` (fs-cache-2's
+/// rule): a source in a destination frame (`taken`) is copied aside
+/// into a frame `take` gives - none a destination - and any other is
+/// read where it is. None if `take` runs out. Every pair's `from` is
+/// then a frame no page goes to, so the trampoline's copies, in any
+/// order, never overwrite a page still to be read.
+pub fn restore_pairs(numbers: &[u64], source: impl Fn(usize) -> u64, taken: &[u64], page: u64, mut take: impl FnMut() -> Option<u64>) -> Option<alloc::vec::Vec<Pair>> {
+    let mut pairs = alloc::vec::Vec::with_capacity(numbers.len());
+    for (k, &n) in numbers.iter().enumerate() {
+        let from = source(k);
+        let pair = if is_destination(taken, from / page) {
+            Pair { to: n * page, from: take()?, aside: Some(from) }
+        } else {
+            // No page goes to this frame: read by the trampoline where
+            // it is, untouched until then.
+            Pair { to: n * page, from, aside: None }
+        };
+        pairs.push(pair);
+    }
+    Some(pairs)
+}
+
+/// List page `p`'s words for `pairs`, as the trampoline reads them: its
+/// count, the next page's address (`next`, 0 for the last), then its
+/// (destination, source) pairs - `pairs_per_list_page` at most.
+pub fn list_page_words(pairs: &[Pair], p: usize, next: u64, page: u64) -> alloc::vec::Vec<u64> {
+    let per = pairs_per_list_page(page) as usize;
+    let chunk = pairs.get(p * per..pairs.len().min((p + 1) * per)).unwrap_or(&[]);
+    let mut words = alloc::vec![chunk.len() as u64, next];
+    for pair in chunk {
+        words.extend_from_slice(&[pair.to, pair.from]);
+    }
+    words
+}
+
 /// The CPUs' local APIC ids, in the kernel's order, as one word
 /// (`Resume::apic_ids`).
 pub fn apic_ids_hash(ids: impl Iterator<Item = u32>) -> u64 {
@@ -206,6 +254,156 @@ mod tests {
         }
         assert!(destinations(&[1000, 5000], 1000).iter().all(|&w| w == 0), "past the end: left out");
         assert!(!is_destination(&destinations(&[], 64), 0));
+    }
+
+    /// xorshift64*: the simulation's numbers, the same every run.
+    struct Seeded(u64);
+
+    impl Seeded {
+        fn next(&mut self) -> u64 {
+            self.0 ^= self.0 >> 12;
+            self.0 ^= self.0 << 25;
+            self.0 ^= self.0 >> 27;
+            self.0.wrapping_mul(0x2545_f491_4f6c_dd1d)
+        }
+
+        fn below(&mut self, n: u64) -> u64 {
+            self.next() % n
+        }
+    }
+
+    /// The model's page: 64 bytes (3 pairs a list page), so that small
+    /// machines have lists of many pages.
+    const PAGE: u64 = 64;
+    const WORDS: usize = (PAGE / 8) as usize;
+
+    /// What image page `k` holds, word `w`.
+    fn image_word(k: usize, w: usize) -> u64 {
+        0x1111_0000_0000_0000 | (k as u64) << 16 | w as u64
+    }
+
+    /// One restore on a machine of `frames` frames: the image's page k
+    /// in frame `held[k]`, going to `numbers[k]`; free frames handed out
+    /// as the restore's allocator does (those that are destinations
+    /// passed over). `restore_pairs` and `list_page_words` build the
+    /// list into the free frames as ipc.rs's `build` does; the aside
+    /// copies are made; then the trampoline is run on the model's memory
+    /// as its assembly reads it - list pages followed by their next
+    /// word, each pair a page copy. Every destination must end with its
+    /// image page, and the list must be read intact to its end.
+    fn simulate(frames: u64, numbers: &[u64], held: &[u64], random: &mut Seeded) {
+        let mut memory: alloc::vec::Vec<[u64; WORDS]> = (0..frames).map(|_| core::array::from_fn(|_| random.next())).collect();
+        for (k, &f) in held.iter().enumerate() {
+            memory[f as usize] = core::array::from_fn(|w| image_word(k, w));
+        }
+        let taken = destinations(numbers, frames);
+        // The allocator's free frames, in a random order: from 1 MiB up
+        // (it has none below, so no list page is at 0, the list's end),
+        // neither held by the image's object nor a destination (those
+        // are passed).
+        let mut free: alloc::vec::Vec<u64> = (FIRST_FRAME..frames).filter(|f| !held.contains(f) && !is_destination(&taken, *f)).collect();
+        for i in (1..free.len()).rev() {
+            free.swap(i, random.below(i as u64 + 1) as usize);
+        }
+        let mut handed = free.into_iter();
+        let pairs = restore_pairs(numbers, |k| held[k] * PAGE, &taken, PAGE, || handed.next().map(|f| f * PAGE)).expect("enough free frames");
+        assert_eq!(pairs.len(), numbers.len());
+        for (k, pair) in pairs.iter().enumerate() {
+            assert_eq!(pair.to, numbers[k] * PAGE);
+            assert!(!is_destination(&taken, pair.from / PAGE), "page {k} read from a destination: {pair:?}");
+            assert_eq!(pair.aside.is_some(), is_destination(&taken, held[k]), "page {k}");
+            assert_eq!(pair.aside.unwrap_or(pair.from), held[k] * PAGE);
+        }
+        let list: alloc::vec::Vec<u64> = (0..list_pages(numbers.len() as u64, PAGE)).map(|_| handed.next().expect("a list frame")).collect();
+        for (p, &f) in list.iter().enumerate() {
+            let next = list.get(p + 1).map_or(0, |n| n * PAGE);
+            let words = list_page_words(&pairs, p, next, PAGE);
+            assert!(words.len() <= WORDS);
+            memory[f as usize] = [0; WORDS];
+            memory[f as usize][..words.len()].copy_from_slice(&words);
+        }
+        for pair in pairs.iter().filter(|p| p.aside.is_some()) {
+            memory[(pair.from / PAGE) as usize] = memory[(pair.aside.unwrap() / PAGE) as usize];
+        }
+        // The trampoline (hibernate.rs's assembly), page by page.
+        let mut at = Some(list[0]);
+        let mut copied = 0;
+        while let Some(page) = at {
+            let count = memory[page as usize][0];
+            for i in 0..count as usize {
+                let to = memory[page as usize][2 + 2 * i] / PAGE;
+                let from = memory[page as usize][3 + 2 * i] / PAGE;
+                memory[to as usize] = memory[from as usize];
+                copied += 1;
+            }
+            let next = memory[page as usize][1];
+            at = (next != 0).then_some(next / PAGE);
+        }
+        assert_eq!(copied, numbers.len(), "the list read to its end");
+        for (k, &n) in numbers.iter().enumerate() {
+            assert!(memory[n as usize].iter().enumerate().all(|(w, &v)| v == image_word(k, w)), "frame {n} does not hold image page {k}");
+        }
+    }
+
+    /// The model's random layouts: destinations among a machine's frames
+    /// from FIRST_FRAME, the image's object in frames that overlap them -
+    /// each page's frame a destination (its own, another page's: chains
+    /// and cycles) or a frame no page goes to.
+    #[test]
+    fn the_restore_puts_every_page_in_its_frame_whatever_the_layout() {
+        let mut random = Seeded(0x5eed_4b1b_e7a7_e001);
+        for round in 0..3000 {
+            let frames = FIRST_FRAME + 16 + random.below(240);
+            let mut free: alloc::vec::Vec<u64> = (FIRST_FRAME..frames).collect();
+            let count = 1 + random.below((frames - FIRST_FRAME) / 3) as usize;
+            let mut numbers: alloc::vec::Vec<u64> = (0..count).map(|_| free.swap_remove(random.below(free.len() as u64) as usize)).collect();
+            numbers.sort_unstable();
+            // How much of the object lies in destination frames: none,
+            // some, or all.
+            let overlap = random.below(3);
+            let mut spare: alloc::vec::Vec<u64> = numbers.clone();
+            let mut others: alloc::vec::Vec<u64> = (FIRST_FRAME..frames).filter(|f| numbers.binary_search(f).is_err()).collect();
+            let held: alloc::vec::Vec<u64> = (0..count)
+                .map(|_| {
+                    let pick_destination = !spare.is_empty() && (overlap == 2 || (overlap == 1 && random.below(2) == 0));
+                    let pool = if pick_destination || others.is_empty() { &mut spare } else { &mut others };
+                    pool.swap_remove(random.below(pool.len() as u64) as usize)
+                })
+                .collect();
+            simulate(frames, &numbers, &held, &mut random);
+            let _ = round;
+        }
+    }
+
+    /// The layouts a naive in-order copy gets wrong: a chain (page k in
+    /// the frame page k + 1 goes to), its reverse, a cycle, every page
+    /// in its own frame already, and pages swapped in pairs.
+    #[test]
+    fn chains_and_cycles_are_restored() {
+        let mut random = Seeded(7);
+        let numbers: alloc::vec::Vec<u64> = (FIRST_FRAME..FIRST_FRAME + 40).collect();
+        let n = numbers.len();
+        let frames = FIRST_FRAME + 100;
+        let layouts: [alloc::vec::Vec<u64>; 5] = [
+            (0..n).map(|k| if k + 1 < n { numbers[k + 1] } else { FIRST_FRAME + 60 }).collect(),
+            (0..n).map(|k| if k > 0 { numbers[k - 1] } else { FIRST_FRAME + 60 }).collect(),
+            (0..n).map(|k| numbers[(k + 1) % n]).collect(),
+            numbers.clone(),
+            (0..n).map(|k| numbers[k ^ 1]).collect(),
+        ];
+        for held in &layouts {
+            simulate(frames, &numbers, held, &mut random);
+        }
+        // With no frame to copy aside into, there is no list.
+        let taken = destinations(&numbers, frames);
+        assert_eq!(restore_pairs(&numbers, |k| layouts[2][k] * PAGE, &taken, PAGE, || None), None);
+        // Nothing needs one: every page read where it is.
+        let pairs = restore_pairs(&numbers, |k| (FIRST_FRAME + 50 + k as u64) * PAGE, &taken, PAGE, || None).unwrap();
+        assert!(pairs.iter().all(|p| p.aside.is_none()));
+        // A list page past the pairs: empty, as the trampoline expects
+        // of the one page an empty image still has.
+        assert_eq!(list_page_words(&pairs, 99, 0, PAGE), [0, 0]);
+        assert_eq!(list_page_words(&[], 0, 0, PAGE), [0, 0]);
     }
 
     #[test]
