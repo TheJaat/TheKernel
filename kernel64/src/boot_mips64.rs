@@ -59,7 +59,7 @@ extern "C" fn kernel_main(memory_size: u64, environment: u64) -> ! {
     arch::mmu::selftest();
 
     kprintln!();
-    let machine = malta(environment);
+    let mut machine = malta(environment);
     if let Some(line) = machine.command_line.get() {
         kprintln!("[malta] command line: {line}");
     }
@@ -100,10 +100,18 @@ extern "C" fn kernel_main(memory_size: u64, environment: u64) -> ! {
         }
     };
 
+    // The PCI bus (k173-5): its functions go to init as a PC's do - a
+    // virtio disk among them, which blk drives polled (no pin is routed
+    // through the PIIX4 yet). The description is only for start_init,
+    // which offers the bus's functions when there is one.
+    kprintln!();
+    if arch::pci::init() {
+        machine.pci = Some(kernel64::devicetree::PciHost { ecam: Range { start: kernel64::mips64::gt64120::REGISTERS, size: 0x1000 }, coherent: true, ..Default::default() });
+    }
+
     // Then init, and what it starts - the serial port's driver for a
-    // terminal, the file service, the shell - as on RISC-V (k173-4).
-    // No disk: Malta's IDE and PCI are not driven yet, and the file
-    // service runs from memory, as on a RISC-V machine without one.
+    // terminal, the file service on the disk if there is one, the shell
+    // - as on RISC-V (k173-4).
     let noinit = machine.command_line.get().is_some_and(|line| line.split_ascii_whitespace().any(|word| word == "noinit"));
     if threads_run && !noinit && crate::start_init(&machine, None, alloc::vec::Vec::new(), None) {
         crate::idle()

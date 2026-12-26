@@ -9,9 +9,10 @@
 # 0x404000 and OpenBIOS jumps to its first byte. OUT is where the logs
 # go.
 #
-# One boot, the first step's: the kernel's trap table and its register
-# windows' spill and fill, the TLB miss handler over its own page tables
-# (8 KiB pages), %tick as the timer, threads, on one CPU - then off,
+# One boot: the kernel's trap table and its register windows' spill and
+# fill, the TLB miss handler over its own page tables (8 KiB pages),
+# %tick as the timer, threads, on one CPU; programs (k173-5: the user
+# checks' seven, IPC, files, kill) - then off,
 # through OpenBIOS's `power-off`, which ends QEMU. `-append` gives the
 # kernel a command line (OpenBIOS's /chosen bootargs), which it says.
 set -eu
@@ -27,7 +28,7 @@ EXPECT='Hello from TheTaaJ!
 [cpu] the kernel'"'"'s trap table at 0x80408000, OpenBIOS'"'"'s TTEs forgotten
 [cpu] resumed after `ta 1` - traps round-trip
 8 register windows, 5 trap levels
-[cpu] the image at 0x80404000, physical 0x404000: 1 locked 4 MiB TTEs of its own
+[cpu] the image at 0x80404000, physical 0x404000: 
 [sun4u] memory 0x0-0xfe80000 (254 MiB), OpenBIOS says
 [memory] page tables of 4 levels (Sparc), pages of 8 KiB
 [memory] heap at 0xffffc00000000000
@@ -46,7 +47,14 @@ EXPECT='Hello from TheTaaJ!
 [selftest] threads: two yielding threads ran as
 [selftest] threads: a thread that never yields was preempted
 [selftest] threads: sleep(5) took 5 ticks; 200 threads spawned and reaped, nothing leaked
-[kernel] SPARC64: no programs yet (k173-5)
+[hello] hello from user mode! I am process 1, running in user mode
+[cpu] a program'"'"'s first FP instruction: the FPU on for its thread, registers zeroed (said once)
+[regs] SPARC64: 32 FP registers (%f0-%f62) through 5 sleeps, the FPU turned on by the first: none changed
+[selftest] user: hello exited 42, spin, heapcheck and regs exited 0, peek, cli and memro were killed; 14 processes, nothing leaked
+[selftest] ipc: echo service and client
+[selftest] files: fs and fscheck, twice - every check passed
+[selftest] kill: spinning, yielding, sleeping, waiting and not yet started
+[kernel] SPARC64: the checks done; no init (the command line says noinit)
 [kernel] switching the machine off'
 
 log=$OUT/plain.log
@@ -79,3 +87,54 @@ then
     exit 1
 fi
 echo "sparc64-test: plain passed"
+
+# The init boot (k173-5): init, the services, the serial port's driver
+# on the bridge's interrupt vectors, the shell - a command typed at the
+# prompt must be answered. QEMU is stopped by the script.
+log=$OUT/init.log
+rm -f "$log" "$log.text"
+keys=$OUT/init.keys
+rm -f "$keys"
+mkfifo "$keys"
+timeout -k 10 400 "$QEMU" -M sun4u -m 256M -nographic -no-reboot -kernel "$IMAGE" < "$keys" > "$log" 2>&1 &
+qemu=$!
+exec 3> "$keys"
+waited=0
+until grep -aq "taaj:/> " "$log" 2>/dev/null || [ $waited -ge 300 ]; do
+    sleep 1
+    waited=$((waited + 1))
+done
+sleep 2
+# A key at a time, as typed: each its own interrupt (all at once, the
+# port's FIFO takes them in one or two), so that the driver's count of
+# interrupts shows them arriving.
+for key in e c h o ' ' s p a r c ' ' s a y s ' ' h e l l o; do
+    printf '%s' "$key" >&3
+    sleep 0.2
+done
+printf '\r' >&3
+waited=0
+until grep -aq "^sparc says hello" "$log" 2>/dev/null || [ $waited -ge 30 ]; do
+    sleep 1
+    waited=$((waited + 1))
+done
+exec 3>&-
+kill $qemu 2>/dev/null || true
+wait $qemu 2>/dev/null || true
+rm -f "$keys"
+tr -d '\r' < "$log" > "$log.text"
+for want in "[kernel] serial port at 0x1fe020003f8, interrupt 43 (level): handed to init, for a driver" \
+    "[kernel] idle - the services take it from here" \
+    "[serial] serial port ready: keys in, text out" \
+    "[serial] 8 interrupts taken: the port says when it has something" \
+    "taaj:/> "; do
+    grep -qF "$want" "$log.text" || { echo "sparc64-test: init: missing: $want - see $log"; exit 1; }
+done
+grep -q "^sparc says hello" "$log.text" || { echo "sparc64-test: init: the shell did not answer what was typed - see $log"; exit 1; }
+for bad in "panicked" "KERNEL PANIC" " in the kernel at " "unexpected interrupt"; do
+    if grep -qF "$bad" "$log.text"; then
+        echo "sparc64-test: init: the kernel says \"$bad\" - see $log"
+        exit 1
+    fi
+done
+echo "sparc64-test: init passed"

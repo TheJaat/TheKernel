@@ -804,8 +804,9 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
 /// where AArch64's has a PL011 (`serial` drives either); its screen is
 /// ramfb too (rv-screen-1), and its power the SBI's. And on MIPS64
 /// (k173-4): Malta's 16550 (on the i8259 pair's line 4), no screen, no
-/// power handle yet.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "mips64"))]
+/// power handle yet; on SPARC64 (k173-5) sun4u's 16550, on the PCI
+/// bridge's line 0x2B.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "mips64", target_arch = "sparc64"))]
 pub(crate) fn start_init(
     machine: &kernel64::devicetree::Machine,
     screen: Option<(abi::FramebufferInfo, memory_object::MemoryObject)>,
