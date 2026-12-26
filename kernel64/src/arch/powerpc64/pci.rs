@@ -236,9 +236,19 @@ fn sources(address: Address, entries: u16) -> Option<Vec<u32>> {
         }
         match msi::granted(&out, wanted) {
             Granted::All(count) => break count,
-            Granted::AskFor(fewer) if fewer < wanted => wanted = fewer,
+            Granted::AskFor(fewer) if fewer < wanted => {
+                // Real PAPR has given the fewer already; QEMU, past the
+                // table, none (k171-3's review): given back either way
+                // before asking again - QEMU refuses to give back what
+                // it never gave, which changes nothing.
+                release_messages(config, bridge.buid);
+                wanted = fewer;
+            }
             _ => {
                 kprintln!("[pci] {address}: ibm,change-msi gave {} of {wanted} MSI-X messages", out[1]);
+                if out[1] != 0 {
+                    release_messages(config, bridge.buid);
+                }
                 return None;
             }
         }
@@ -250,6 +260,10 @@ fn sources(address: Address, entries: u16) -> Option<Vec<u32>> {
             Some(0) if out[1] != 0 => given.push(out[1]),
             answer => {
                 kprintln!("[pci] {address}: ibm,query-interrupt-source-number for message {n} answered {answer:?}");
+                // The messages change-msi gave go back (k171-3's review:
+                // they were kept, and the function's next try asked for
+                // more on top of them).
+                release_messages(config, bridge.buid);
                 return None;
             }
         }
@@ -261,6 +275,14 @@ fn sources(address: Address, entries: u16) -> Option<Vec<u32>> {
     );
     GIVEN.lock().push((address, given.clone()));
     Some(given)
+}
+
+/// A function's messages given back (`ibm,change-msi`'s reset, which
+/// releases what it gave). Its answer is not needed: nothing else can be
+/// done if it refuses.
+fn release_messages(config: u32, buid: u64) {
+    let mut out = [0u32; 4];
+    let _ = rtas::call(Token::ChangeMsi, &msi::change_inputs(config, buid, msi::FUNCTION_REMOVE, 0), &mut out);
 }
 
 /// MSI-X entry `index` of function `address` (with `entries` in its
