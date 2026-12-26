@@ -26,6 +26,9 @@
 #           says why - and the copy on the disk stays as it was
 #   fourth  no TPM: keyd stays locked, `keyring tpm unlock` says no TPM
 #           answers, `keyring tpm forget` removes the copy
+#   sixth   the TPM again (tpm-forget-2): a copy sealed, then forgotten -
+#           the TPM's counter moved on, said and exit 0 - and forgotten
+#           again with none here: the counter moved on all the same
 #
 # Then, from the host: the copy is gone, the passphrase's file is gone,
 # and the passphrase is in no log. Without swtpm it says so and passes.
@@ -185,7 +188,8 @@ echo "  PCR 9 zero: nothing unsealed, nothing sealed, and keyring tpm seal said 
 echo "keyring-tpm-test: fourth boot - no TPM (log: $LOG.fourth)..."
 boot "$LOG.fourth" "see:[shell],ready see:[keyd],ready ~ \
 $(keys 'keyring tpm unlock') ret see~~:keyring: ~ $(keys 'keyring state') ret ~ \
-$(keys 'keyring tpm forget') ret see~~:keyring: ~ $(keys 'keyring tpm forget') ret see~~:keyring: ~ \
+$(keys 'keyring tpm forget') ret see~~:keyring: ~ $(keys 'echo forget $?') ret ~ \
+$(keys 'keyring tpm forget') ret see~~:keyring: ~ $(keys 'echo again $?') ret ~ \
 $(keys 'rm pass') ret ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.fourth"
 has "$LOG.fourth" '^== end ==$' "the fourth boot's steps did not all run"
@@ -194,10 +198,46 @@ has "$LOG.fourth" '^keyring: no TPM answers$' "keyring tpm unlock did not say no
 has "$LOG.fourth" '^keyring: locked$' "the ring was not locked with no TPM"
 has "$LOG.fourth" '^keyring: the TPM.s copy forgotten' "keyring tpm forget did not forget the copy"
 has "$LOG.fourth" '^keyring: no TPM copy \(keyring tpm seal makes one\)$' "a second forget did not say there is none"
+# tpm-forget-2: no TPM, no counter - nothing sealed with an epoch
+# unseals: the copy forgotten exits 0; none to forget exits 1.
+has "$LOG.fourth" '^forget 0$' "keyring tpm forget with no TPM did not exit 0"
+has "$LOG.fourth" '^again 1$' "a second forget with no TPM did not exit 1"
 "$TFSTOOL" get "$DISK" var/keys/ring.tpm > /dev/null 2>&1 && fail "the TPM copy is still on the disk"
 "$TFSTOOL" get "$DISK" pass > /dev/null 2>&1 && fail "the passphrase's file was not removed"
-for f in "$LOG.first.err" "$LOG.second.err" "$LOG.third.err" "$LOG.bios.err" "$LOG.fourth.err"; do
+echo "  no TPM: locked; the copy forgotten, a second forget says there is none"
+
+# tpm-forget-2: with the TPM, TpmForget moves its epoch counter past
+# every copy, and says so - the copy forgotten, and with none here too
+# (a copy kept elsewhere ends): both exit 0. (The counter not moved -
+# NOT_MOVED, exit 1 - is checked on the host: keyring's
+# tpm_forget_answers_whether_the_counter_moved.)
+echo "keyring-tpm-test: sixth boot - forgotten with the TPM (log: $LOG.sixth)..."
+printf '%s\n' "$PASSPHRASE" > "$WORK/pass"
+"$TFSTOOL" put "$DISK" pass "$WORK/pass" > /dev/null || fail "cannot put the passphrase's file on the disk again"
+rm -f "$WORK/pass"
+boot "$LOG.sixth" "see:[shell],ready see~~:[tpmd],a,TPM,2.0 \
+$(keys 'keyring unlock < pass') ret see~~:keyring:,unlocked $(keys 'keyring tpm seal') ret see~~:keyring: ~ \
+$(keys 'keyring tpm forget') ret see~~:keyring: ~ $(keys 'echo forget $?') ret ~ \
+$(keys 'keyring tpm forget') ret see~~:keyring: ~ $(keys 'echo again $?') ret ~ \
+$(keys 'rm pass') ret ~ $(keys 'echo == end ==') ret ~" tpm
+stopped "$LOG.sixth"
+has "$LOG.sixth" '^== end ==$' "the sixth boot's steps did not all run"
+has "$LOG.sixth" '^keyring: the master key sealed to the TPM' "the sixth boot did not seal a copy to forget: $(grep -a '^keyring: ' "$LOG.sixth.text" | sed -n 2p)"
+has "$LOG.sixth" '^keyring: the TPM.s copy forgotten: the passphrase alone unlocks the ring \(the TPM.s counter moved on: no copy of it kept elsewhere unseals\)$' \
+    "keyring tpm forget with the TPM did not say the counter moved: $(grep -a '^keyring: ' "$LOG.sixth.text" | sed -n 3p)"
+has "$LOG.sixth" '^'"$PROMPT"'\[keyd\] the TPM.s copy forgotten: the passphrase alone unlocks the ring \(the TPM.s counter moved on' "keyd did not say it moved the counter at the forget"
+has "$LOG.sixth" '^forget 0$' "keyring tpm forget with the TPM did not exit 0"
+has "$LOG.sixth" '^keyring: no TPM copy here; the TPM.s counter moved on: no copy kept elsewhere unseals$' \
+    "a second forget with the TPM did not say the counter moved: $(grep -a '^keyring: ' "$LOG.sixth.text" | sed -n 4p)"
+has "$LOG.sixth" '^'"$PROMPT"'\[keyd\] no TPM copy to forget \(the TPM.s counter moved on' "keyd did not say it moved the counter with no copy"
+has "$LOG.sixth" '^again 0$' "a second forget with the TPM did not exit 0 (the counter moved)"
+lacks "$LOG.sixth" 'could not be moved on' "the TPM's counter was not moved at the forget"
+"$TFSTOOL" get "$DISK" var/keys/ring.tpm > /dev/null 2>&1 && fail "the TPM copy is still on the disk after the sixth boot"
+"$TFSTOOL" get "$DISK" pass > /dev/null 2>&1 && fail "the passphrase's file was not removed at the sixth boot"
+echo "  with the TPM: forgotten and the counter moved on; none here, the counter moved on all the same"
+
+for f in "$LOG.first.err" "$LOG.second.err" "$LOG.third.err" "$LOG.bios.err" "$LOG.fourth.err" "$LOG.sixth.err"; do
     grep -aq "$PASSPHRASE" "$f" && fail "the passphrase is in $f"
 done
 rm -rf "$WORK"
-echo "keyring-tpm-test: sealed to the TPM, unlocked at the start, refused with another firmware and sealed again; nothing sealed at a BIOS start (PCR 9 zero); none without a TPM"
+echo "keyring-tpm-test: sealed to the TPM, unlocked at the start, refused with another firmware and sealed again; nothing sealed at a BIOS start (PCR 9 zero); none without a TPM; forgotten with the TPM, its counter moved on"
