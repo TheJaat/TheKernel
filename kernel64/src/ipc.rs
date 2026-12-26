@@ -701,7 +701,8 @@ fn send_lending<'k>(
     }
     // Copy everything in first: user memory is read once, so the process
     // cannot change it while the kernel is looking.
-    let data = process::copy_from_user(data, length)?;
+    // Wiped when freed, on every path (channel::Bytes).
+    let data = process::copy_message_from_user(data, length)?;
 
     let process = me()?;
     let mut table = process.handles.lock();
@@ -2390,7 +2391,7 @@ pub fn kernel_send(end: &Object, data: &[u8], handles: Vec<Capability>) -> Resul
     // can be in no cycle; they are counted all the same (K66).
     let ends = ends_in(&handles);
     let nesting = (ends > 0).then(|| NESTING.lock());
-    end.shared.state.lock().send(end.end, Message { data: data.to_vec(), handles, charge: None, priority: None, client: None }).map_err(|(error, rejected)| {
+    end.shared.state.lock().send(end.end, Message { data: data.to_vec().into(), handles, charge: None, priority: None, client: None }).map_err(|(error, rejected)| {
         bury([rejected]);
         error
     })?;
@@ -3471,6 +3472,11 @@ mod hibernate {
 
     /// What `copy` returns when more became used than the slack allowed.
     const NO_ROOM: u64 = u64::MAX;
+    /// Tries at the generator's lock at a resume when a parked CPU did
+    /// not come back (keyd-lock-1's fifth review): `pause` and a try
+    /// each - tens of milliseconds on hardware, longer under emulation -
+    /// then the samples go to the pool instead.
+    const LATE_STIR_TRIES: u32 = 1_000_000;
 
     /// Runs `f` on the boot CPU (k245-smp-1), as S3's SUSPEND does: the
     /// image goes on as the CPU its snapshot was made on, so that must be
@@ -3601,6 +3607,12 @@ mod hibernate {
             // from here: its clock from where it stopped (the counter
             // under it is the new boot's), interrupts as they were.
             crate::clock::resume_at(clock_ns);
+            // The random numbers stirred again (keyd-lock-1's third
+            // review): the image's generator is the one that went on
+            // after the snapshot in the boot that made it. Under its lock
+            // (fourth review): here, before the parked CPUs go on, if it
+            // is free - else after, as the one that held it lets it go.
+            let early = crate::random::resumed(crate::random::Resume::Now);
             // Each CPU's NMI watchdog counter set again at its next tick:
             // the restoring boot stopped its own before the copy, or had
             // none, while this image's NMI_ARMED says what the saving boot
@@ -3622,7 +3634,23 @@ mod hibernate {
             // go when the closure above returned.
             let back = unsafe { arch::suspend::unpark_after_snapshot(&parked) };
             arch::restore_interrupts(were_enabled);
+            // Should be unreachable (`random::resumed`): no CPU is parked
+            // holding an IrqLock. Waiting for the lock only when every
+            // parked CPU came back; else a bounded number of tries, then
+            // the pool (fifth review).
+            let said = match early {
+                crate::random::Resumed::Busy if back as u64 + 1 >= cpus => crate::random::resumed(crate::random::Resume::Wait),
+                crate::random::Resumed::Busy => crate::random::resumed(crate::random::Resume::Tries(LATE_STIR_TRIES)),
+                done => done,
+            };
+            let late = matches!(early, crate::random::Resumed::Busy);
             kprintln!("[hibernate] resumed: the snapshot made at {} ms of uptime goes on", clock_ns / 1_000_000);
+            match said {
+                crate::random::Resumed::Stirred(from_cpu) if !late => kprintln!("[hibernate] resumed: random numbers stirred again ({from_cpu} from the CPU)"),
+                crate::random::Resumed::Stirred(from_cpu) => kprintln!("[hibernate] resumed: random numbers stirred again ({from_cpu} from the CPU), after the other CPUs went on: the generator was busy at the snapshot"),
+                crate::random::Resumed::Pool(from_cpu) => kprintln!("[hibernate] resumed: WARNING: the generator's lock stayed taken and a CPU did not come back: the new samples went to the pool, stirred in at the next request ({from_cpu} from the CPU)"),
+                crate::random::Resumed::Busy => {}
+            }
             if cpus > 1 {
                 kprintln!("[hibernate] resumed: {back} of {} other CPUs started again", cpus - 1);
             }

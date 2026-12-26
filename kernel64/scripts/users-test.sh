@@ -93,7 +93,7 @@ $(line 'setting set power.lid nothing') $(line 'setting set ssh.admins yes') \
 $(line 'echo x > /etc/mine') $(line 'echo mine > note') $(line 'cat /home/bob/note') \
 $(line 'echo t > /tmp/t') $(line 'cat /tmp/t') $(line 'useradd eve') \
 $(line 'with files cfile cat /home/ann/mine') $(line 'with files cfile cat ../ann/mine') $(line 'mv note /home/ann/note') $(line 'ls /home/bob') \
-$(line 'keyring make seal notes') $(line 'keyring list') $(line 'keyring lock') \
+$(line 'keyring make seal notes') $(line 'keyring list') $(line 'keyring lock') $(line 'keyring list') $(line 'keyring unlock < note') \
 $(keys 'exit') ret $ASK \
 $(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,another,terminal \
 $(line 'keyring list') $(keys 'exit') ret $ASK \
@@ -151,6 +151,12 @@ has "$LOG.second" '^\[login\] user 1001.s key ring made$' "the log-in did not gi
 echo "$BOBS" | grep -aEq '^keyring: made notes, a seal key$' || fail "$LOG.second: bob could not keep a key in his ring"
 has "$LOG.second" '^\[keyd\] made notes, a seal key, in user 1001.s ring$' "bob's key was not kept in his own ring"
 echo "$BOBS" | grep -aEq '^keyring: .*(refused|not a request on a session)' || fail "$LOG.second: bob's session could unlock a ring"
+# keyd-lock-1: a session may lock its own ring (as the screen lock does,
+# through the log-in) - its keys refused from then on, its session kept -
+# but never unlock it: only the log-in's Session, with the password.
+echo "$BOBS" | grep -aEq '^keyring: locked$' || fail "$LOG.second: bob's session could not lock its own ring (keyd-lock-1)"
+has "$LOG.second" '^\[keyd\] user 1001.s ring locked, their session kept: ' "keyd did not lock bob's ring on his session's channel"
+echo "$BOBS" | grep -aEq '^keyring: the keyring is locked$' || fail "$LOG.second: bob's locked ring did not refuse a list with 'locked'"
 has "$LOG.second" '^\[keyd\] user 1001.s ring locked: their last session let go of it' "bob's ring was not locked when he logged out"
 has "$LOG.second" '^\[login\] user 1001.s key ring unlocked$' "bob's key ring was not unlocked at his next log-in"
 [ "$(text "$LOG.second" | grep -aEc '^notes$')" -eq 2 ] || fail "$LOG.second: bob's kept key was not listed in both his sessions"

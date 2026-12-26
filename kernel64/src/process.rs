@@ -5218,6 +5218,27 @@ pub fn copy_from_user(pointer: u64, length: u64) -> Result<Vec<u8>, Error> {
     Ok(bytes)
 }
 
+/// As `copy_from_user`, for a message's bytes (keyd-lock-1's second
+/// review): copied into a `channel::Bytes` from the start, so that they
+/// are wiped when freed on every path - a copy that fails half way too.
+pub fn copy_message_from_user(pointer: u64, length: u64) -> Result<kernel64::channel::Bytes, Error> {
+    // As copy_from_user: the range first, then room asked with
+    // try_reserve (in Bytes::reserved).
+    let length = kernel64::memory::user_copy_length(pointer, length, abi::USER_END).ok_or(Error::BadAddress)?;
+    let mut bytes = kernel64::channel::Bytes::reserved(length).ok_or(Error::OutOfMemory)?;
+    with_user_pages(pointer, length as u64, false, |pieces| {
+        for &(physical, length) in pieces {
+            let source = phys_to_virt(PhysAddr::new(physical)).as_ptr::<u8>();
+            // SAFETY: the page is mapped (checked) and stays so while
+            // the locks are held; read through the direct map. Inside the
+            // room reserved: the pieces add up to `length`.
+            let pushed = bytes.push(unsafe { core::slice::from_raw_parts(source, length) });
+            debug_assert!(pushed);
+        }
+    })?;
+    Ok(bytes)
+}
+
 /// `length` bytes of the current process's memory at `pointer`, copied
 /// to `target` (memrw-1: MEMORY_WRITE's copy into an object's frame,
 /// with no buffer in between). A memmove: the program may have the very
