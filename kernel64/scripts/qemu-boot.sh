@@ -453,7 +453,6 @@ if [ $finished -eq 0 ]; then
                     # small-display-1): one QMP event, so a key can be
                     # held across a driver's restart - `sendkey`'s hold
                     # sends the up itself when its time is up.
-                    mark=$(stat -c %s "$LOG" 2>/dev/null || echo 0)
                     if [ "${key#hold:}" != "$key" ]; then name=${key#hold:}; down=true; else name=${key#letgo:}; down=false; fi
                     said=$(printf '{"execute":"qmp_capabilities"}\n{"execute":"input-send-event","arguments":{"events":[{"type":"key","data":{"down":%s,"key":{"type":"qcode","data":"%s"}}}]}}\n' "$down" "$name" \
                         | nc -U -N "$QMP" 2>/dev/null)

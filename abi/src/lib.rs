@@ -4424,7 +4424,11 @@ pub mod display {
     /// a driver that starts again lets go of its own keys only - a USB
     /// keyboard's restart no longer lets go of a key held on the PS/2
     /// one. The four-byte forms stay what they were (driver 0, unknown):
-    /// a KEYS_UP without a driver lets go of every driver's keys.
+    /// a KEYS_UP without a driver lets go of every driver's keys. The
+    /// display and the drivers ship together in one system image: a
+    /// display older than this drops every five-byte KEY (its match
+    /// takes four bytes only), so the drivers that send it need this
+    /// display (idl/display.idl's Key says the same).
     pub const KEY_FROM_SIZE: usize = 5;
     /// The drivers' numbers: kbd (PS/2), hid (virtio input), usbhid,
     /// btd (Bluetooth). One process each, however many keyboards it
