@@ -26,8 +26,73 @@ use alloc::vec::Vec;
 
 use abi::Error;
 
+/// A message's bytes (keyd-lock-1's review, point 7): zeroed when they
+/// are let go of - received, discarded at a close, refused - so that a
+/// password crossing the kernel (the screen lock's, on its way to the
+/// log-in and keyd) does not stay in freed heap, or in a hibernation
+/// snapshot of it. Written with volatile stores: a plain memset just
+/// before the free may be left out by the compiler.
+pub struct Bytes(Vec<u8>);
+
+impl Bytes {
+    pub fn len(&self) -> usize {
+        self.0.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.0.is_empty()
+    }
+}
+
+impl From<Vec<u8>> for Bytes {
+    fn from(bytes: Vec<u8>) -> Bytes {
+        Bytes(bytes)
+    }
+}
+
+impl core::ops::Deref for Bytes {
+    type Target = [u8];
+    fn deref(&self) -> &[u8] {
+        &self.0
+    }
+}
+
+/// For the host test: bytes found zero, and not zero, just before a
+/// message's bytes were freed.
+#[cfg(test)]
+static ZEROED: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+#[cfg(test)]
+static LEFT: core::sync::atomic::AtomicUsize = core::sync::atomic::AtomicUsize::new(0);
+
+impl Drop for Bytes {
+    fn drop(&mut self) {
+        // Eight bytes a store where they line up, then the rest: messages
+        // are mostly small, and the cost was measured on ipcbench64
+        // (keyd-lock-1's journal).
+        // SAFETY: any eight bytes are a valid u64, and a u64 any eight
+        // bytes; align_to_mut keeps the words aligned and inside the Vec.
+        let (head, words, tail) = unsafe { self.0.align_to_mut::<u64>() };
+        for byte in head.iter_mut().chain(tail.iter_mut()) {
+            // SAFETY: a valid byte of this Vec, which is ours.
+            unsafe { core::ptr::write_volatile(byte, 0) };
+        }
+        for word in words.iter_mut() {
+            // SAFETY: a valid, aligned u64 inside this Vec's bytes.
+            unsafe { core::ptr::write_volatile(word, 0) };
+        }
+        core::sync::atomic::compiler_fence(core::sync::atomic::Ordering::SeqCst);
+        #[cfg(test)]
+        {
+            use core::sync::atomic::Ordering;
+            let zero = self.0.iter().filter(|&&byte| byte == 0).count();
+            ZEROED.fetch_add(zero, Ordering::Relaxed);
+            LEFT.fetch_add(self.0.len() - zero, Ordering::Relaxed);
+        }
+    }
+}
+
 pub struct Message<H> {
-    pub data: Vec<u8>,
+    pub data: Bytes,
     pub handles: Vec<H>,
     /// Its bytes, counted against its sender until it is received or
     /// dropped (K103); None for the kernel's own.
@@ -116,11 +181,11 @@ mod tests {
     use super::*;
 
     fn msg(text: &str) -> Message<u32> {
-        Message { data: text.as_bytes().to_vec(), handles: Vec::new(), charge: None, priority: None, client: None }
+        Message { data: text.as_bytes().to_vec().into(), handles: Vec::new(), charge: None, priority: None, client: None }
     }
 
     fn text(m: Message<u32>) -> String {
-        String::from_utf8(m.data).unwrap()
+        String::from_utf8(m.data.to_vec()).unwrap()
     }
 
     #[test]
@@ -142,7 +207,7 @@ mod tests {
         let mut c = Channel::new(2);
         c.send(0, msg("a")).ok().unwrap();
         c.send(0, msg("b")).ok().unwrap();
-        let (error, back) = c.send(0, Message { data: vec![], handles: vec![7], charge: None, priority: None, client: None }).err().unwrap();
+        let (error, back) = c.send(0, Message { data: Vec::new().into(), handles: vec![7], charge: None, priority: None, client: None }).err().unwrap();
         assert_eq!(error, Error::QueueFull);
         assert_eq!(back.handles, vec![7], "the handle comes back to the sender");
         c.receive(1);
@@ -164,11 +229,28 @@ mod tests {
         assert_eq!(c.peek(0), Err(Error::PeerClosed));
     }
 
+    /// keyd-lock-1's review, point 7: a message's bytes are zero before
+    /// they are freed - received, or discarded at a close.
+    #[test]
+    fn a_message_s_bytes_are_wiped_before_they_are_freed() {
+        use core::sync::atomic::Ordering;
+        let before = ZEROED.load(Ordering::Relaxed);
+        let mut c = Channel::new(4);
+        c.send(0, msg("hunter2-secret")).ok().unwrap();
+        c.send(0, msg("unread-secret!")).ok().unwrap();
+        drop(c.receive(1).unwrap());
+        drop(c.close(1));
+        assert!(ZEROED.load(Ordering::Relaxed) - before >= 28, "both messages' 28 bytes zeroed when freed");
+        // No test here sends a message with a zero byte in it: whatever
+        // was left was some message's bytes, unwiped.
+        assert_eq!(LEFT.load(Ordering::Relaxed), 0, "bytes freed unwiped");
+    }
+
     #[test]
     fn what_waits_at_both_ends_can_be_looked_at() {
         let mut c = Channel::new(4);
-        c.send(0, Message { data: vec![], handles: vec![1, 2], charge: None, priority: None, client: None }).ok().unwrap();
-        c.send(1, Message { data: vec![], handles: vec![3], charge: None, priority: None, client: None }).ok().unwrap();
+        c.send(0, Message { data: Vec::new().into(), handles: vec![1, 2], charge: None, priority: None, client: None }).ok().unwrap();
+        c.send(1, Message { data: Vec::new().into(), handles: vec![3], charge: None, priority: None, client: None }).ok().unwrap();
         let mut carried: Vec<u32> = c.queued().flat_map(|m| m.handles.iter().copied()).collect();
         carried.sort();
         assert_eq!(carried, vec![1, 2, 3]);

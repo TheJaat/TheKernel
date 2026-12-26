@@ -283,7 +283,7 @@ grep -aEq '(not-his|sesame-bob)' "$LOG.user.text" && fail "a password typed at t
 # his password alone - the wrong one never reached keyd.
 user_logged "\[display\] the log-in told the screen is locked: it locks the session's key ring" "the display did not tell the log-in the screen locked"
 user_logged "^\[login\] user 1001's key ring locked: the screen is locked$" "the log-in did not lock bob's key ring with the screen"
-user_logged "^\[keyd\] user 1001's ring locked, their session kept: [0-9]+ channels to its keys closed, 1 waits answered locked$" "keyd did not lock bob's ring, or left his wait hanging"
+user_logged "^\[keyd\] user 1001's ring locked, their session kept: [0-9]+ channels to its keys closed, 1 waits answered locked; a hibernation key kept$" "keyd did not lock bob's ring, left his wait hanging, or kept no hibernation key (review point 5)"
 user_logged '^keyring: wait: the keyring is locked: the screen is locked$' "bob's waiting program was not told 'locked'"
 grep -aEq "\[keyd\] user 1001's session: a wrong password" "$LOG.user.text" && fail "a wrong password at the lock reached keyd ($LOG.user)"
 user_logged "^\[login\] user 1001's key ring unlocked again: the screen lock opened with their password$" "bob's password did not unlock his key ring again"

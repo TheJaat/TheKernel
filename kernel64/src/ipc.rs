@@ -679,7 +679,8 @@ fn send_lending<'k>(
     }
     // Copy everything in first: user memory is read once, so the process
     // cannot change it while the kernel is looking.
-    let data = process::copy_from_user(data, length)?;
+    // Wiped when freed, on every path (channel::Bytes).
+    let data = kernel64::channel::Bytes::from(process::copy_from_user(data, length)?);
 
     let process = me()?;
     let mut table = process.handles.lock();
@@ -2038,7 +2039,7 @@ pub fn kernel_send(end: &Object, data: &[u8], handles: Vec<Capability>) -> Resul
     // can be in no cycle; they are counted all the same (K66).
     let ends = ends_in(&handles);
     let nesting = (ends > 0).then(|| NESTING.lock());
-    end.shared.state.lock().send(end.end, Message { data: data.to_vec(), handles, charge: None, priority: None, client: None }).map_err(|(error, rejected)| {
+    end.shared.state.lock().send(end.end, Message { data: data.to_vec().into(), handles, charge: None, priority: None, client: None }).map_err(|(error, rejected)| {
         bury([rejected]);
         error
     })?;
