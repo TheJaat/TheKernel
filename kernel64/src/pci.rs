@@ -751,6 +751,40 @@ pub fn ehci_legacy_window(config: &mut impl ConfigSpace, address: Address, eecp:
         })
 }
 
+/// Where an EHCI controller's capability registers are, for the kernel
+/// to read HCCPARAMS (`ehci_legacy_window`'s EECP): BAR 0 as the boot
+/// scan sized and recorded it - a memory BAR of at least 0x10 bytes - and
+/// only while the live register still says the same. A BAR moved since
+/// (a driver, or a device that lies) could point anywhere, RAM included:
+/// never followed. Not while the function is asleep or does not decode
+/// memory. None: refused.
+pub fn ehci_registers(config: &mut impl ConfigSpace, address: Address, recorded: Option<Bar>) -> Option<u64> {
+    let Some(Bar::Memory { base, size, .. }) = recorded else { return None };
+    if base == 0 || size < 0x10 || config.read32(address, 0x08) >> 8 != EHCI_CLASS {
+        return None;
+    }
+    if command(config, address) & COMMAND_MEMORY == 0 {
+        return None;
+    }
+    if let Some(pm) = power_management(config, address) {
+        if power_state(config, address, &pm) != D0 {
+            return None;
+        }
+    }
+    let low = config.read32(address, BAR0);
+    if low & 1 != 0 {
+        return None;
+    }
+    let high = if (low >> 1) & 0x3 == 0x2 { u64::from(config.read32(address, BAR0 + 4)) } else { 0 };
+    (u64::from(low & !0xF) | high << 32 == base).then_some(base)
+}
+
+/// EECP from HCCPARAMS as read: None for all ones (a device that did not
+/// answer - asleep, or gone), which is never kept.
+pub fn eecp_of(hccparams: u32) -> Option<u8> {
+    (hccparams != u32::MAX).then_some((hccparams >> 8) as u8)
+}
+
 // ---- Device power states (K83, devpower-1) ------------------------------
 //
 // PCI Power Management 1.2: a function with the capability (id 1) has
@@ -1650,6 +1684,66 @@ mod tests {
         let c = at(0, 0x1A, 7);
         bus.0.insert(c, y);
         assert!(!ehci_legacy_window(&mut bus, c, 0x68, 0x68, 0x70), "power management's registers");
+    }
+
+    /// big-usb-fault-1's second review: HCCPARAMS is read only through
+    /// BAR 0 as recorded at boot, and only while the live BAR agrees.
+    #[test]
+    fn an_ehci_controllers_registers_are_its_recorded_bar_0_only() {
+        let mut bus = Bus::default();
+        let mut f = function(0x8086, 0x293A, 0x0C_03_20, false);
+        f.words[1] = u32::from(COMMAND_MEMORY);
+        f.words[BAR0 as usize / 4] = 0xFEBF_1000;
+        let a = at(0, 0x1D, 7);
+        bus.0.insert(a, f);
+        let recorded = Some(Bar::Memory { base: 0xFEBF_1000, size: 0x400, prefetchable: false });
+        assert_eq!(ehci_registers(&mut bus, a, recorded), Some(0xFEBF_1000));
+        // Moved since boot: to RAM, say.
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4] = 0x0010_0000;
+        assert_eq!(ehci_registers(&mut bus, a, recorded), None, "a BAR that is not the recorded one");
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4] = 0xFEBF_1000;
+        // An I/O BAR, recorded or live; too small; no record.
+        assert_eq!(ehci_registers(&mut bus, a, Some(Bar::Io { base: 0xC000, size: 0x20 })), None, "an I/O BAR");
+        assert_eq!(ehci_registers(&mut bus, a, Some(Bar::Memory { base: 0xFEBF_1000, size: 8, prefetchable: false })), None, "too small");
+        assert_eq!(ehci_registers(&mut bus, a, None), None);
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4] = 0xC001;
+        assert_eq!(ehci_registers(&mut bus, a, recorded), None, "an I/O BAR live");
+        // Each check alone: an I/O BAR live at the recorded memory base,
+        // and a recorded I/O BAR whose base the live register names.
+        let low = Some(Bar::Memory { base: 0xC000, size: 0x400, prefetchable: false });
+        assert_eq!(ehci_registers(&mut bus, a, low), None, "an I/O BAR live, at the recorded base");
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4] = 0xC000;
+        assert_eq!(ehci_registers(&mut bus, a, Some(Bar::Io { base: 0xC000, size: 0x20 })), None, "a recorded I/O BAR");
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4] = 0xFEBF_1000;
+        // Memory not decoded.
+        bus.0.get_mut(&a).unwrap().words[1] = 0;
+        assert_eq!(ehci_registers(&mut bus, a, recorded), None, "memory not decoded");
+        bus.0.get_mut(&a).unwrap().words[1] = u32::from(COMMAND_MEMORY) | 0x0010_0000;
+        // Asleep: power management at 0x50 in D3hot.
+        bus.0.get_mut(&a).unwrap().words[CAPABILITIES as usize / 4] = 0x50;
+        bus.0.get_mut(&a).unwrap().words[0x50 / 4] = 0xC9C2_0001;
+        bus.0.get_mut(&a).unwrap().words[0x54 / 4] = 3;
+        assert_eq!(ehci_registers(&mut bus, a, recorded), None, "in D3hot");
+        bus.0.get_mut(&a).unwrap().words[0x54 / 4] = 0;
+        assert_eq!(ehci_registers(&mut bus, a, recorded), Some(0xFEBF_1000), "in D0");
+        // A 64-bit BAR: both halves must agree.
+        let wide = Some(Bar::Memory { base: 0x1_FEBF_1000, size: 0x400, prefetchable: false });
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4] = 0xFEBF_1004;
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4 + 1] = 1;
+        assert_eq!(ehci_registers(&mut bus, a, wide), Some(0x1_FEBF_1000));
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4 + 1] = 0;
+        assert_eq!(ehci_registers(&mut bus, a, wide), None, "the high half moved");
+        // Not EHCI.
+        let mut x = function(0x8086, 0x1E31, 0x0C_03_30, false);
+        x.words[1] = u32::from(COMMAND_MEMORY);
+        x.words[BAR0 as usize / 4] = 0xFEBF_1000;
+        let b = at(0, 0x14, 0);
+        bus.0.insert(b, x);
+        assert_eq!(ehci_registers(&mut bus, b, recorded), None, "xHCI");
+        // All ones: not an answer.
+        assert_eq!(eecp_of(u32::MAX), None, "all ones");
+        assert_eq!(eecp_of(0x0000_6871), Some(0x68));
+        assert_eq!(eecp_of(0x0000_0001), Some(0));
     }
 
     /// prt-2: a window is given over a chipset's own registers, never

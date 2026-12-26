@@ -407,40 +407,59 @@ pub fn config_window_allowed(address: Address, start: u16, end: u16) -> bool {
         || ehci_eecp(address).is_some_and(|eecp| kernel64::pci::ehci_legacy_window(&mut Config, address, eecp, start, end))
 }
 
-/// EHCI controllers' EECP already read, by address: each read maps a page
-/// of the MMIO window, which is never given back.
-static EHCI_EECP: kernel64::sync::SpinLock<Vec<(Address, u8)>> = kernel64::sync::SpinLock::new(Vec::new());
+/// EHCI controllers whose HCCPARAMS the kernel has mapped: the function,
+/// its ids and recorded BAR 0 (a different device there, or a moved
+/// BAR, is a new entry), the mapping (kept: the MMIO window gives none
+/// back) and the EECP read, once it was an answer (not all ones).
+struct EhciRegisters {
+    address: Address,
+    ids: (u16, u16),
+    base: u64,
+    mapped: u64,
+    eecp: Option<u8>,
+}
 
-/// An EHCI controller's EECP (HCCPARAMS bits 15:8, in its BAR 0's
-/// capability registers), or None: not EHCI, its memory not decoded, or
-/// BAR 0 not memory. BAR 0 is read as it is - never sized, which turns
-/// decoding off for a moment.
+static EHCI_REGISTERS: kernel64::sync::SpinLock<Vec<EhciRegisters>> = kernel64::sync::SpinLock::new(Vec::new());
+
+/// An EHCI controller's EECP (HCCPARAMS bits 15:8), or None.
+///
+/// Read only through BAR 0 as the boot scan recorded it, while the live
+/// register agrees and the function is awake and decodes memory
+/// (`pci::ehci_registers`): a BAR moved since, by a driver or a device
+/// that lies, is never followed - it could name any page, RAM included.
+/// Mapped through `try_map_mmio`, which fails rather than panics, once
+/// per function and BAR; the lock is held from the lookup to the insert,
+/// so two callers never map it twice. All ones (no answer) is not kept.
 fn ehci_eecp(address: Address) -> Option<u8> {
-    if Config.read32(address, 0x08) >> 8 != kernel64::pci::EHCI_CLASS {
+    let mut config = Config;
+    if config.read32(address, 0x08) >> 8 != pci::EHCI_CLASS {
         return None;
     }
-    if let Some(&(_, eecp)) = EHCI_EECP.lock().iter().find(|(a, _)| *a == address) {
-        return Some(eecp);
-    }
-    if Config.read16(address, 0x04) & pci::COMMAND_MEMORY == 0 {
+    if ASLEEP.lock().iter().any(|(at, _)| *at == address) {
         return None;
     }
-    let low = Config.read32(address, 0x10);
-    if low & 1 != 0 {
-        return None;
+    let recorded = BARS.lock().iter().find(|(at, _)| *at == address).and_then(|(_, bars)| bars[0]);
+    let base = pci::ehci_registers(&mut config, address, recorded)?;
+    let ids = pci::ids(&mut config, address);
+    let mut known = EHCI_REGISTERS.lock();
+    known.retain(|e| e.address != address || (e.ids == ids && e.base == base));
+    let at = match known.iter().position(|e| e.address == address) {
+        Some(n) => n,
+        None => {
+            let mapped = mm::try_map_mmio(base, 0x10)?;
+            known.push(EhciRegisters { address, ids, base, mapped, eecp: None });
+            known.len() - 1
+        }
+    };
+    let entry = &mut known[at];
+    if entry.eecp.is_none() {
+        // SAFETY: HCCPARAMS, a read-only capability register at +8 of
+        // the controller's recorded BAR 0, mapped uncached above (at
+        // least 0x10 bytes); volatile, as any device register.
+        let parameters = unsafe { ((entry.mapped + 8) as *const u32).read_volatile() };
+        entry.eecp = pci::eecp_of(u32::from_le(parameters));
     }
-    let high = if (low >> 1) & 0x3 == 0x2 { u64::from(Config.read32(address, 0x14)) } else { 0 };
-    let base = u64::from(low & !0xF) | high << 32;
-    if base == 0 {
-        return None;
-    }
-    let registers = mm::map_mmio(base, 0x10);
-    // SAFETY: HCCPARAMS, a read-only capability register at +8 of the
-    // controller's registers, just mapped uncached; volatile.
-    let parameters = unsafe { ((registers + 8) as *const u32).read_volatile() };
-    let eecp = (u32::from_le(parameters) >> 8) as u8;
-    EHCI_EECP.lock().push((address, eecp));
-    Some(eecp)
+    entry.eecp
 }
 
 /// abi::device::PIN_AT_ROOT (K14): the function's pin `pin` (1-4)
