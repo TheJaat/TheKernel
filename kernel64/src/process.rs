@@ -1478,7 +1478,22 @@ fn code_page(frame: PhysAddr) {
 /// whose translated code follows writes by itself.
 static CODE_CACHE_STEPS: AtomicU64 = AtomicU64::new(0);
 
-/// CODE_CACHE_STEPS's count.
+/// CODE_CACHE_STEPS's count. Read by selftest's `jit` check on the
+/// ports only (the PC and AArch64 run jitcheck from a disk instead), so
+/// unused elsewhere (stack-night-1: x86_64's build warned; to be carried
+/// by ports-64-jit-1).
+#[cfg_attr(
+    not(any(
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "riscv32",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "mips64",
+        target_arch = "sparc64"
+    )),
+    allow(dead_code)
+)]
 pub fn code_cache_steps() -> u64 {
     CODE_CACHE_STEPS.load(Ordering::Relaxed)
 }
