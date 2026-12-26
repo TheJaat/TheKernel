@@ -494,15 +494,34 @@ impl Process {
             if !flags.contains(Flags::NO_EXECUTE) {
                 mm::with_page(frame, |copy| mmu::code_written(copy, PAGE_SIZE as usize));
             }
+            let shared_flags = tables.translate(page).map(|found| found.flags);
             tables.unmap(page);
             mmu::flush(page.as_u64());
             // The page's tables are there (it was mapped): this takes no
-            // frame and cannot fail.
-            let _ = tables.map(page, frame, PageSize::Size4K, flags | Flags::OWNED, frames);
-            Some(frame)
+            // frame. It can still be refused - a copy both writable and
+            // runnable (W^X: a sealed file's page of code inside a K87
+            // range) - and then the shared page goes back as it was and
+            // the copy is freed (ports-64-jit-1, from review: the refusal
+            // was ignored, the frame leaked, and the debugger wrote into a
+            // page nobody mapped).
+            Some(match tables.map(page, frame, PageSize::Size4K, flags | Flags::OWNED, frames) {
+                Ok(()) => Ok(frame),
+                Err(_) => {
+                    if let Some(shared_flags) = shared_flags {
+                        // As it was mapped: the same tables, no frame taken.
+                        let _ = tables.map(page, shared.align_down(PAGE_SIZE), PageSize::Size4K, shared_flags, frames);
+                    }
+                    frames.free(frame);
+                    Err(Error::AccessDenied)
+                }
+            })
         });
         match copied {
-            Some(frame) => Ok(frame),
+            Some(Ok(frame)) => Ok(frame),
+            Some(Err(error)) => {
+                self.uncharge_own(1);
+                Err(error)
+            }
             None => {
                 self.uncharge_own(1);
                 Err(Error::OutOfMemory)
