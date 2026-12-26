@@ -200,7 +200,12 @@ has "$LOG.3" 'powerwatch: battery: 66% \(battery 66\)$' "powerwatch was not told
 has "$LOG.3" '^savings \(the power service.s\):$' "energy did not ask power what each item saves"
 has "$LOG.3" '^  idle states: none taken by the kernel \(halt only\) - nothing to save by them$' "energy's savings did not say the idle states saved nothing"
 has "$LOG.3" '^  throttling: not done by the kernel \(it refused the T-states\); _TPC.s 75 % kept as the speed cap$' "energy's savings did not say why nothing is throttled"
-has "$LOG.3" '^  speed cap: 75 % of the fastest - its saving not worked out' "energy's savings did not say the speed cap"
+has "$LOG.3" '^  speed cap: 75 % of the fastest - its saving is in the speeds' "energy's savings did not say the speed cap"
+# K247 (small-power-1): `energy` reads the time at each speed and the
+# devices' D-states from the kernel itself - here no P-state table was
+# taken (QEMU's CPU has no EIST), said so; and a line for the devices.
+has "$LOG.3" '^speeds: none chosen by the kernel \(no P-state table taken' "energy did not say why there is no time at each speed"
+has "$LOG.3" '^devices(: no driver has changed|. power states \(D-states)' "energy did not say the devices' D-states"
 has "$LOG.3" '^  drawn: 10000 mW from the battery now \(the firmware.s _BST\) - all items together$' "energy's savings did not say what is drawn from the battery"
 
 echo "Booting with an EC declared and none there (log: $LOG.4)..."

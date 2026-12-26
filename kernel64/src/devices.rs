@@ -313,6 +313,16 @@ fn pci_address(device: &Device) -> Option<Address> {
 /// out, if the change reset it.
 static ASLEEP: kernel64::sync::SpinLock<Vec<(Address, [u32; 64])>> = kernel64::sync::SpinLock::new(Vec::new());
 
+/// Each function's time in each D-state (K247, small-power-1): noted at
+/// each change `power` makes, said by ENERGY_INFO's devices part.
+static D_TIMES: kernel64::sync::SpinLock<kernel64::dtime::Times> = kernel64::sync::SpinLock::new(kernel64::dtime::Times::new());
+
+/// ENERGY_INFO's devices part (K247): kernel64::dtime's words, now.
+pub fn d_state_words() -> Vec<u64> {
+    let now = crate::threads::now_ns();
+    D_TIMES.lock().words(now)
+}
+
 /// abi::device::POWER (K83, devpower-1): the function to D-state
 /// `state` (D0 or D3hot; D1/D2 where it has them). Its state before.
 /// Waits as long as the change needs (10 ms around D3hot), so the
@@ -342,6 +352,7 @@ fn power(address: Address, state: u8) -> Result<u8, Error> {
     if !pci::set_power_state(&mut config, address, &pm, state) {
         return Err(Error::InvalidArgument);
     }
+    D_TIMES.lock().changed(address.requester(), from, state, crate::threads::now_ns());
     let wait = pci::transition_wait_us(from, state);
     if wait > 0 {
         // Ticks of 10 ms: one more than the wait, so never less.

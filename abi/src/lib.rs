@@ -1442,6 +1442,41 @@ pub mod energy {
     pub const fn words_with_idle(cpus: usize) -> usize {
         WORDS + IDLE_HEADER + IDLE_PER_CPU * cpus
     }
+
+    /// The longest reply (K247, small-power-1): `IDLE_ASK | MORE | cpus`
+    /// gets, after the idle part, the speeds' part and the devices'
+    /// part. A kernel before it reads MORE as room for more CPUs than
+    /// it has (the room is capped at its CPUs) and stops after the idle
+    /// part: the reader tells by the words returned.
+    pub const MORE: u64 = 1 << 31;
+    /// The room for CPUs in the ask word, MORE left out.
+    pub const ROOM_MASK: u64 = 0x7FFF_FFFF;
+    /// The speeds' part: SPEEDS_HEADER words (SPEEDS_VERSION, the
+    /// entries of the P-state table in force - 0 for none taken: no
+    /// EIST, HWP, a virtual machine, AArch64 - the CPUs reported, then
+    /// for each of abi::perf::ENTRIES_MAX entries its MHz and the
+    /// firmware's milliwatts, 0 not known), then SPEEDS_PER_CPU words a
+    /// CPU: how many times its speed was changed, then the microseconds
+    /// it ran at each entry since the table was handed over (the
+    /// current one's time so far counted; while the kernel chose no
+    /// speed, nothing is counted).
+    pub const SPEEDS_VERSION: u64 = 1;
+    pub const SPEEDS_HEADER: usize = 3 + 2 * super::perf::ENTRIES_MAX;
+    pub const SPEEDS_PER_CPU: usize = 1 + super::perf::ENTRIES_MAX;
+    /// The devices' part: DEVICES_HEADER words (DEVICES_VERSION, the PCI
+    /// functions whose D-state a driver ever changed, those reported -
+    /// at most DEVICES_MAX), then DEVICE_WORDS a function: its address
+    /// (bus << 8 | device << 3 | function), the D-state it is in now
+    /// (0-3), how many times it left D0, and the microseconds in D1, D2
+    /// and D3hot (the current stay's time so far counted).
+    pub const DEVICES_VERSION: u64 = 1;
+    pub const DEVICES_HEADER: usize = 3;
+    pub const DEVICE_WORDS: usize = 6;
+    pub const DEVICES_MAX: usize = 32;
+    /// The words of the longest reply with room for `cpus` CPUs.
+    pub const fn words_with_more(cpus: usize) -> usize {
+        words_with_idle(cpus) + SPEEDS_HEADER + SPEEDS_PER_CPU * cpus + DEVICES_HEADER + DEVICE_WORDS * DEVICES_MAX
+    }
 }
 
 /// THERMAL_INFO's answer (K243): words, temperatures in °C, 0 for "no

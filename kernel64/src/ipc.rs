@@ -3260,8 +3260,17 @@ pub fn energy_info(system: Handle, out: u64, profile: u64) -> Result<u64, Error>
     let first = u64::from_ne_bytes(asked[..8].try_into().unwrap_or([0; 8]));
     let mut words = crate::energies::info().to_vec();
     if first & abi::energy::IDLE_ASK_MASK == abi::energy::IDLE_ASK {
-        let room = (first & 0xFFFF_FFFF) as usize;
-        words.extend(idle_stats(room.min(kernel64::smp::MAX_CPUS)));
+        let room = ((first & abi::energy::ROOM_MASK) as usize).min(kernel64::smp::MAX_CPUS);
+        words.extend(idle_stats(room));
+        // The speeds' and the devices' parts (K247, small-power-1),
+        // sized by the same room: the reader made space for them
+        // (abi::energy::words_with_more).
+        if first & abi::energy::MORE != 0 {
+            let now = crate::threads::now_ns();
+            let table = kernel64::perf::TABLE.try_read().map(|(entries, count, _)| (entries, count));
+            words.extend(kernel64::perf::speeds_words(table, crate::threads::cpus(), room, |cpu| kernel64::perf::RESIDENCY.read(cpu, now)));
+            words.extend(crate::devices::d_state_words());
+        }
     }
     process::copy_to_user(out, &words_to_bytes(&words))?;
     Ok(words.len() as u64)

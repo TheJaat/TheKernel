@@ -336,6 +336,33 @@ impl<const CPUS: usize> Default for Residency<CPUS> {
 /// Every CPU's time at each speed.
 pub static RESIDENCY: Residency<{ crate::smp::MAX_CPUS }> = Residency::new();
 
+/// ENERGY_INFO's speeds part (K247, small-power-1): abi::energy's
+/// SPEEDS_HEADER words for the table in force (`table`: entries and how
+/// many; None while power writes one - said as no table), then
+/// SPEEDS_PER_CPU words for each of the first `room` of `cpus` CPUs:
+/// `times(cpu)` gives its nanoseconds at each entry and its changes
+/// (`Residency::read`), said in microseconds.
+pub fn speeds_words(table: Option<([Entry; ENTRIES_MAX], usize)>, cpus: usize, room: usize, times: impl Fn(usize) -> ([u64; ENTRIES_MAX], u64)) -> alloc::vec::Vec<u64> {
+    use abi::energy::{SPEEDS_HEADER, SPEEDS_PER_CPU, SPEEDS_VERSION};
+    let reported = cpus.min(room);
+    let (entries, count) = table.unwrap_or(([Entry::default(); ENTRIES_MAX], 0));
+    let count = count.min(ENTRIES_MAX);
+    let mut words = alloc::vec::Vec::with_capacity(SPEEDS_HEADER + SPEEDS_PER_CPU * reported);
+    words.extend([SPEEDS_VERSION, count as u64, reported as u64]);
+    for (n, e) in entries.iter().enumerate() {
+        let e = if n < count { *e } else { Entry::default() };
+        words.extend([u64::from(e.mhz), u64::from(e.power_mw)]);
+    }
+    for cpu in 0..reported {
+        let (ns, changes) = times(cpu);
+        words.push(changes);
+        // No time is counted at an entry past the table: a new table
+        // clears the counts (`Residency::clear`).
+        words.extend(ns.iter().enumerate().map(|(n, &t)| if n < count { t / 1000 } else { 0 }));
+    }
+    words
+}
+
 /// One line for the kernel's log: `2401 MHz (turbo) .. 800 MHz, 8 states, limit 2000 MHz`.
 pub fn describe(entries: &[Entry], limit: usize, features: &Features) -> alloc::string::String {
     match (entries.first(), entries.last()) {
@@ -462,6 +489,33 @@ mod tests {
         p.sequence.fetch_add(1, Ordering::Relaxed);
         p.publish(&[], 0);
         assert_eq!(p.try_read().map(|(_, n, l)| (n, l)), Some((0, 0)));
+    }
+
+    #[test]
+    fn the_speeds_part_of_energy_info() {
+        use abi::energy::{SPEEDS_HEADER, SPEEDS_PER_CPU, SPEEDS_VERSION};
+        let mut entries = [Entry::default(); ENTRIES_MAX];
+        entries[0] = Entry { mhz: 2400, control: 24 << 8, latency_us: 10, power_mw: 15_000 };
+        entries[1] = Entry { mhz: 800, control: 8 << 8, latency_us: 10, power_mw: 4_000 };
+        // A stale entry past the count is never said.
+        entries[2] = Entry { mhz: 600, control: 6 << 8, latency_us: 10, power_mw: 1 };
+        let times = |cpu: usize| {
+            let mut ns = [0u64; ENTRIES_MAX];
+            ns[0] = 2_000_999 * (cpu as u64 + 1);
+            ns[1] = 7_000_000;
+            ns[2] = 5_000_000;
+            (ns, 3 + cpu as u64)
+        };
+        let w = speeds_words(Some((entries, 2)), 3, 2, times);
+        assert_eq!(w.len(), SPEEDS_HEADER + 2 * SPEEDS_PER_CPU);
+        assert_eq!(&w[..7], &[SPEEDS_VERSION, 2, 2, 2400, 15_000, 800, 4_000]);
+        assert!(w[7..SPEEDS_HEADER].iter().all(|&x| x == 0));
+        let cpu1 = &w[SPEEDS_HEADER + SPEEDS_PER_CPU..];
+        assert_eq!(&cpu1[..4], &[4, 4_001, 7_000, 0]);
+        // No table (or one being written): nothing at any entry.
+        let w = speeds_words(None, 1, 8, times);
+        assert_eq!(&w[..3], &[SPEEDS_VERSION, 0, 1]);
+        assert!(w[SPEEDS_HEADER + 1..].iter().all(|&x| x == 0));
     }
 
     #[test]
