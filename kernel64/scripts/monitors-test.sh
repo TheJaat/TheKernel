@@ -86,7 +86,19 @@ moves() { # COUNT DX DY
     n=0
     while [ "$n" -lt "$1" ]; do printf '!mouse_move,%s,%s ' "$2" "$3"; n=$((n + 1)); done
 }
-click() { echo "!mouse_button,1 !mouse_button,0"; }
+press() { echo "!mouse_button,1"; }
+release() { echo "!mouse_button,0"; }
+click() { echo "$(press) $(release)"; }
+# A click whose effect is waited for with `next:` is split: the display
+# gives the focus at the press (gui::desktop: a button on a window raises
+# it and focuses it), and `next:` counts only the log after the last
+# event sent. With click, that is the release, 0.2 s after the press, and
+# "focus: window N" is often logged in between - so the wait
+# never saw it (TheJat-WSL: four `next:focus` waits ran out). So: press, wait
+# for the line, then release - as gui-test's panel step (gui64-stall-1).
+focus_click() { # WINDOW
+    echo "$(press) next:focus:,window,$1 $(release)"
+}
 AMP="spc shift-7 ret"
 
 # The first output doubled: by its dpi, told over D-Bus; else by hand.
@@ -105,7 +117,7 @@ STEPS="$STEPS ctrl-alt-p see:2,monitor(s)"
 # dragged 1200 to the right.
 STEPS="$STEPS $(moves 4 -85 -50) !mouse_button,1 $(moves 12 100 0) !mouse_button,0 see:[sharp],drawn,at,240x80"
 # To the terminal (1100, 400); fileman started from it.
-STEPS="$STEPS $(moves 4 -100 60) $(click) next:focus:,window,1 $(keys 'fileman /k232') $AMP see:[fileman],icons"
+STEPS="$STEPS $(moves 4 -100 60) $(focus_click 1) $(keys 'fileman /k232') $AMP see:[fileman],icons"
 # To fileman's note.txt row (300, 288); clicked, then dragged onto sharp
 # (1500, 204).
 STEPS="$STEPS $(moves 8 -100 -14) $(click) !mouse_button,1 $(moves 12 100 -7) !mouse_button,0 see:[sharp],note.txt:,writing"
@@ -114,24 +126,39 @@ STEPS="$STEPS $(moves 8 -100 -14) $(click) !mouse_button,1 $(moves 12 100 -7) !m
 # pasted, the file given to no one. Then calc closed.
 STEPS="$STEPS ctrl-esc see:menu,opened $(keys 'calc') ret see:opened,on,output,1"
 STEPS="$STEPS $(moves 12 -100 7) !mouse_button,1 $(moves 12 100 0) !mouse_move,20,0 !mouse_button,0 see:takes,no,dropped,files"
-STEPS="$STEPS !mouse_move,80,-98 $(click) next:focus:,window,4 alt-f4 see:window,4,closed"
+STEPS="$STEPS !mouse_move,80,-98 $(focus_click 4) alt-f4 see:window,4,closed"
 # To the terminal (1100, 400): the second monitor doubled by hand.
-STEPS="$STEPS $(moves 5 -100 42) $(click) next:focus:,window,1 $(keys 'display scale 2 1') ret see:[sharp],drawn,at,480x160,(scale,2) next:animations,ended !screendump,$LOG.two.ppm,gpu0,1"
+STEPS="$STEPS $(moves 5 -100 42) $(focus_click 1) $(keys 'display scale 2 1') ret see:[sharp],drawn,at,480x160,(scale,2) next:animations,ended !screendump,$LOG.two.ppm,gpu0,1"
 # The host's monitors changed (hot-plug): vnc-resize.py, run by the
-# watcher below once the shell has run "echo hotplug".
-STEPS="$STEPS $(keys 'echo hotplug') ret ~ see~~:the,GPU's,outputs,changed see:1,monitor(s)"
+# watcher below once the shell has run "echo hotplug". The waits name
+# the new size: "the GPU's outputs changed" alone is said at the start
+# too, when D-Bus gives output 0 its mm, and "1 monitor(s)" at the
+# first layout - `see:` takes text anywhere in the log.
+STEPS="$STEPS $(keys 'echo hotplug') ret ~ see~~:outputs,changed:,0,1920x1080 see:1,monitor(s):,1920x1080"
 
 # The watcher: QEMU's VNC server on a socket of its own, asked for the
 # new size once the line has run.
 VNC="$LOG.vnc"
-rm -f "$VNC" "$LOG.resize"
+# The last boot's log goes first: the watcher starts before qemu-boot.sh
+# begins the new one, and found the old boot's "echo hotplug" at once -
+# vnc-resize.py ran before QEMU had made its socket (FileNotFoundError),
+# so every boot after the first in a tree failed (desktop-k232-2's Bugs).
+rm -f "$VNC" "$LOG.resize" "$LOG"
 (
     ticks=0
     until grep -aq '\[shell\] ran "echo hotplug"' "$LOG" 2>/dev/null || [ $ticks -ge 3000 ]; do
         sleep 0.1
         ticks=$((ticks + 1))
     done
-    python3 -I "$HERE/vnc-resize.py" "$VNC" 1920 1080 > "$LOG.resize" 2>&1
+    # -u: its line written at once. It then sleeps a second before it
+    # closes the connection, and the boot can end within it: the guest
+    # logs the new layout a moment after the request. dash runs the
+    # subshell's last command in the subshell's own process, so the
+    # `kill $watcher` below then kills vnc-resize.py itself, and a line
+    # still in its buffer was lost - an empty $LOG.resize and "the host's
+    # monitor was not resized through VNC" although it was (the fix's
+    # first boot, desktop-k232-2's Bugs).
+    python3 -I -u "$HERE/vnc-resize.py" "$VNC" 1920 1080 > "$LOG.resize" 2>&1
 ) &
 watcher=$!
 
