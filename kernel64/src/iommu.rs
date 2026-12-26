@@ -747,8 +747,18 @@ pub fn enable() -> bool {
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return false };
     let mut all = true;
-    for unit in &mut state.units {
-        all &= unit.enable();
+    for (n, unit) in state.units.iter_mut().enumerate() {
+        // A unit that would not translate, or is broken, never has
+        // anything mapped through it (k221-rest-2's fifth review: it
+        // went on lending its window's addresses, which a device not
+        // translated would reach as physical memory).
+        if !unit.enable() {
+            all = false;
+            if !state.broken[n] {
+                state.broken[n] = true;
+                kprintln!("[iommu] remapping unit {n} did not turn translation on: nothing is mapped through it");
+            }
+        }
     }
     drop(held);
     // Translating now (or, if a unit would not, never going to be):

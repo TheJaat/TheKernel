@@ -183,9 +183,10 @@ impl Intel {
             // nothing is lost, only slow - and table changes are rare.
             unsafe { core::arch::asm!("wbinvd", options(nostack)) };
         }
-        if reg::needs_write_buffer_flush(self.cap) {
-            self.command(reg::WRITE_BUFFER, 0);
-            until(|| read32(self.base, reg::STATUS) & reg::WRITE_BUFFER == 0);
+        // Not finished, broken (`flush_write_buffer`; k221-rest-2's fifth
+        // review: its answer was dropped here).
+        if !self.flush_write_buffer() {
+            return;
         }
         if let Some(remap) = REMAP.lock().get_mut(self.slot).filter(|r| r.queue.is_some()) {
             // Queued invalidation on: the registers may not be used.
@@ -343,6 +344,14 @@ impl Unit for Intel {
         write32(self.base, 0x44, (address >> 32) as u32); // FEUADDR
         write32(self.base, reg::FAULT_CONTROL, 0); // IM off: faults interrupt
         self.invalidate();
+        // Broken (now or before), translation stays off (k221-rest-2's
+        // fifth review): what it caches is not known to be forgotten.
+        // The shared code then maps nothing through it (`iommu::enable`).
+        if self.broken() {
+            kprintln!("[iommu] the unit at {:#x} is broken: translation not turned on", self.base);
+            self.on = false;
+            return false;
+        }
         self.on = self.command(reg::TRANSLATION, reg::TRANSLATION);
         self.on
     }
@@ -437,12 +446,16 @@ fn start(registers: u64, all: bool, (scope, below): (Vec<(u8, u8, u8)>, Vec<(u8,
     if !unit.command(reg::ROOT_POINTER, reg::ROOT_POINTER) {
         return Err("it did not take the root table");
     }
-    unit.invalidate();
+    // In `REMAP` before its first invalidation (k221-rest-2's fifth
+    // review: pushed after, a failure there had nowhere to be marked):
+    // a unit that does not finish it is broken, said, and never turns
+    // translation on (`enable`).
     {
         let mut held = REMAP.lock();
         held.truncate(slot);
         held.push(remap);
     }
+    unit.invalidate();
     REGISTERS[slot].store(base, Ordering::Relaxed);
     CAPS[slot].store(cap, Ordering::Relaxed);
     let line = alloc::format!(
