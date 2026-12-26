@@ -198,16 +198,19 @@ pub(crate) trait Unit: Send {
     /// mapped one to one: [start, end) runs.
     fn reserved(&self, address: Address) -> Vec<(u64, u64)>;
     /// After `address`'s tables changed, with translation on: forgets
-    /// what it cached of them, and waits for that to be done.
-    fn flush(&mut self, address: Address, domain: u16);
+    /// what it cached of them, and waits for that to be done. False if
+    /// the unit did not confirm it (k221-rest-2's second review: what it
+    /// may still translate is then never handed out again - `broke`).
+    /// True, asking nothing, while it does not translate.
+    fn flush(&mut self, address: Address, domain: u16) -> bool;
     /// After pages were added to `address`'s tables (none taken away),
     /// with translation on: whatever the unit needs to see them
     /// (k221-rest-2). A flush unless the unit says less will do: one that
     /// never caches an absent entry needs at most the new entries pushed
     /// to memory - and a flush is most of a mapping's cost (a trap to
     /// QEMU; a wait for a real unit).
-    fn added(&mut self, address: Address, domain: u16) {
-        self.flush(address, domain);
+    fn added(&mut self, address: Address, domain: u16) -> bool {
+        self.flush(address, domain)
     }
     /// Translation on.
     fn enable(&mut self) -> bool;
@@ -245,11 +248,25 @@ struct State {
     /// Pages every domain gets, one to one and writable (ARM's
     /// interrupt doorbells).
     everyone: Vec<u64>,
+    /// Units that did not confirm a flush (k221-rest-2's second review):
+    /// nothing more is mapped through them (`broke`).
+    broken: Vec<bool>,
     /// Functions no unit claims, said once each (`attach`).
     unclaimed: Vec<Address>,
 }
 
 static STATE: IrqLock<Option<State>> = IrqLock::new(None);
+
+/// Unit `unit` did not confirm a flush: what it may still translate is
+/// never handed out again (its addresses kept out of the window), and
+/// nothing more is mapped through it (`map`, `map_own` refuse). Said
+/// once.
+fn broke(broken: &mut [bool], unit: usize) {
+    if !broken[unit] {
+        broken[unit] = true;
+        kprintln!("[iommu] remapping unit {unit} did not confirm an invalidation: nothing more is mapped through it, and what it may still translate is never given out again");
+    }
+}
 
 /// What was found, for the boot log.
 pub enum Found {
@@ -319,7 +336,7 @@ impl iotables::Memory for Frames {
 
 impl State {
     fn new(units: Vec<Box<dyn Unit>>, everyone: Vec<u64>) -> State {
-        State { given: alloc::vec![0; units.len()], units, domains: Vec::new(), everyone, unclaimed: Vec::new() }
+        State { given: alloc::vec![0; units.len()], broken: alloc::vec![false; units.len()], units, domains: Vec::new(), everyone, unclaimed: Vec::new() }
     }
 
     fn domain(&mut self, address: Address) -> Option<&mut Domain> {
@@ -485,6 +502,9 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
         let claimed = state.units.iter().any(|unit| unit.claims(address) != Claim::No);
         return if claimed { Own::Blocked } else { Own::Untranslated };
     };
+    if state.broken[unit] {
+        return Own::Refused;
+    }
     let coherent = state.units[unit].coherent();
     let Some(domain) = state.domain(address) else { return Own::Untranslated };
     if domain.tables.any_mapped(&Frames { coherent }, physical, pages) {
@@ -493,6 +513,7 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
     let end = physical + pages * PAGE;
     let (id, tables) = (domain.id, domain.tables);
     let device = &mut state.units[unit];
+    let mut confirmed = true;
     // Out of the window, and out of `Held` (frames freed earlier, in use
     // again), only once mapped (`Space::own`, k221-rest-2).
     let map = || {
@@ -500,7 +521,7 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
         if tables.map(&mut frames, physical, physical, pages, true) {
             // Told each unit as it needs: its own state decides (as
             // `map`'s).
-            device.added(address, id);
+            confirmed = device.added(address, id);
             return true;
         }
         // Some of it mapped before the unit's table memory ran out: taken
@@ -508,11 +529,15 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
         // that a refusal leaves nothing behind for the memory's grant to
         // miss.
         tables.unmap(&mut frames, physical, pages);
-        device.flush(address, id);
+        confirmed = device.flush(address, id);
         false
     };
     let Some(domain) = state.domains.iter_mut().find(|d| d.address == address) else { return Own::Refused };
-    if domain.space.own(physical, end, map) {
+    let mapped = domain.space.own(physical, end, map);
+    if !confirmed {
+        broke(&mut state.broken, unit);
+    }
+    if mapped {
         Own::Mapped
     } else {
         Own::Refused
@@ -535,9 +560,15 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
 pub fn unmap_own(address: Address, physical: u64, pages: u64, until: impl FnOnce() -> Option<u64>) {
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return };
-    take_out_own(state, address, physical, pages);
+    let flushed = take_out_own(state, address, physical, pages);
     if let Some(domain) = state.domain(address) {
-        domain.space.own_freed(physical, physical + pages * PAGE, until());
+        if flushed {
+            domain.space.own_freed(physical, physical + pages * PAGE, until());
+        } else {
+            // Its unit may still translate them: out of the window for
+            // good (`broke`).
+            domain.space.held.lose();
+        }
     }
 }
 
@@ -574,12 +605,17 @@ pub fn held_and_free(address: Address) -> Option<(u64, u64)> {
 }
 
 /// Memory mapped one to one taken out of `address`'s tables, flushed:
-/// the device reaches it no more once this returns.
-fn take_out_own(state: &mut State, address: Address, physical: u64, pages: u64) {
-    let Some(domain) = state.domain(address) else { return };
+/// the device reaches it no more once this returns. False if its unit
+/// did not confirm the flush (then `broke`).
+fn take_out_own(state: &mut State, address: Address, physical: u64, pages: u64) -> bool {
+    let Some(domain) = state.domain(address) else { return true };
     let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
     tables.unmap(&mut Frames { coherent: state.units[unit].coherent() }, physical, pages);
-    state.units[unit].flush(address, id);
+    let flushed = state.units[unit].flush(address, id);
+    if !flushed {
+        broke(&mut state.broken, unit);
+    }
+    flushed
 }
 
 /// Memory of a program's for function `address` (K80): its `frames`,
@@ -589,6 +625,10 @@ fn take_out_own(state: &mut State, address: Address, physical: u64, pages: u64) 
 pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Option<u64> {
     let mut held = STATE.lock();
     let state = held.as_mut()?;
+    let unit = state.domain(address)?.unit;
+    if state.broken[unit] {
+        return None;
+    }
     let domain = state.domain(address)?;
     let pages = frames.len() as u64;
     let at = domain.space.window.take(pages, limit.min(domain.tables.reach()))?;
@@ -601,10 +641,14 @@ pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Op
     // `on` (the second review: it was false if one unit would not
     // translate while others did) - a unit not translating asks for
     // nothing.
+    // Not confirmed, the addresses stay out of the window (`broke`).
     let units = &mut state.units;
-    let flush = || units[unit].flush(address, id);
+    let mut flushed = true;
+    let flush = || flushed = units[unit].flush(address, id);
     if !tables.map_frames(&mut memory, at, frames.iter().map(|frame| frame.as_u64()), write, flush) {
-        if let Some(domain) = state.domain(address) {
+        if !flushed {
+            broke(&mut state.broken, unit);
+        } else if let Some(domain) = state.domain(address) {
             domain.space.window.give(at, pages);
         }
         return None;
@@ -612,7 +656,9 @@ pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Op
     // A unit that may cache "not there" (VT-d's caching mode) is told of
     // new pages too; one that does not needs only to see them (`added`,
     // k221-rest-2). Each unit's own state decides, as for the flush.
-    state.units[unit].added(address, id);
+    if !state.units[unit].added(address, id) {
+        broke(&mut state.broken, unit);
+    }
     Some(at)
 }
 
@@ -625,7 +671,11 @@ pub fn unmap(address: Address, at: u64, pages: u64) {
     let Some(domain) = state.domain(address) else { return };
     let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
     tables.unmap(&mut Frames { coherent: state.units[unit].coherent() }, at, pages);
-    state.units[unit].flush(address, id);
+    if !state.units[unit].flush(address, id) {
+        // Its unit may still translate them: out of the window for good.
+        broke(&mut state.broken, unit);
+        return;
+    }
     if let Some(domain) = state.domain(address) {
         domain.space.window.give(at, pages);
     }

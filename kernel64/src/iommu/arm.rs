@@ -193,8 +193,8 @@ impl Unit for Arm {
         Vec::new()
     }
 
-    fn flush(&mut self, _address: Address, domain: u16) {
-        self.send(&[command::asid(domain)]);
+    fn flush(&mut self, _address: Address, domain: u16) -> bool {
+        self.send(&[command::asid(domain)])
     }
 
     fn enable(&mut self) -> bool {

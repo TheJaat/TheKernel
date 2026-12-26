@@ -690,6 +690,13 @@ impl Held {
     pub fn held_bytes(&self) -> u64 {
         self.runs.iter().map(|&(s, e, _)| e - s).sum()
     }
+
+    /// Freed memory kept out of the window for good, unrecorded (its
+    /// unit did not confirm a flush): as a dropped record, memory freed
+    /// with no driver running is never given back from then on.
+    pub fn lose(&mut self) {
+        self.lost = true;
+    }
 }
 
 impl Default for Held {

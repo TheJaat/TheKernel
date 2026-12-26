@@ -194,8 +194,8 @@ impl Unit for Riscv {
         Vec::new()
     }
 
-    fn flush(&mut self, _address: Address, domain: u16) {
-        self.send(&[command::domain(domain)]);
+    fn flush(&mut self, _address: Address, domain: u16) -> bool {
+        self.send(&[command::domain(domain)])
     }
 
     fn enable(&mut self) -> bool {

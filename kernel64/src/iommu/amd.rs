@@ -215,11 +215,12 @@ impl Unit for Amd {
         self.reserved.iter().filter(|r| (r.0..=r.1).contains(&id)).map(|r| (r.2, r.3)).collect()
     }
 
-    fn flush(&mut self, _address: Address, domain: u16) {
-        if self.on {
-            self.send(command::pages(domain));
-            self.wait();
+    fn flush(&mut self, _address: Address, domain: u16) -> bool {
+        if !self.on {
+            return true;
         }
+        self.send(command::pages(domain));
+        self.wait()
     }
 
     fn enable(&mut self) -> bool {

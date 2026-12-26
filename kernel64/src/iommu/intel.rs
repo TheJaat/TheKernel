@@ -190,24 +190,33 @@ impl Intel {
     /// Forgets domain `domain`'s translations only: after a change to
     /// its page tables (k221-rest-2). The table writes in memory first,
     /// as `invalidate`'s.
-    fn invalidate_domain(&self, domain: u16) {
+    ///
+    /// False if the unit did not confirm it (k221-rest-2's second review:
+    /// a timeout was only said, or not even that).
+    fn invalidate_domain(&self, domain: u16) -> bool {
         if !reg::coherent(self.ecap) {
             // SAFETY: as in `invalidate`.
             unsafe { core::arch::asm!("wbinvd", options(nostack)) };
         }
-        if reg::needs_write_buffer_flush(self.cap) {
-            self.command(reg::WRITE_BUFFER, 0);
-            until(|| read32(self.base, reg::STATUS) & reg::WRITE_BUFFER == 0);
+        if !self.flush_write_buffer() {
+            return false;
         }
         if let Some(remap) = REMAP.lock().get_mut(self.slot).filter(|r| r.queue.is_some()) {
-            if !remap.submit(&[vtd::queue::iotlb_domain(domain)]) {
-                kprintln!("[iommu] the unit at {:#x} did not confirm an invalidation", self.base);
-            }
-            return;
+            return remap.submit(&[vtd::queue::iotlb_domain(domain)]);
         }
         let iotlb = reg::iotlb(self.ecap) + 8;
         write64(self.base, iotlb, reg::iotlb_invalidate_domain(domain));
-        until(|| read64(self.base, iotlb) & reg::IOTLB_BUSY == 0);
+        until(|| read64(self.base, iotlb) & reg::IOTLB_BUSY == 0)
+    }
+
+    /// Its write buffers flushed, if it says it needs that (RWBF): false
+    /// if it never finished.
+    fn flush_write_buffer(&self) -> bool {
+        if !reg::needs_write_buffer_flush(self.cap) {
+            return true;
+        }
+        self.command(reg::WRITE_BUFFER, 0);
+        until(|| read32(self.base, reg::STATUS) & reg::WRITE_BUFFER == 0)
     }
 }
 
@@ -260,10 +269,8 @@ impl Unit for Intel {
     /// tables changed, not any context entry. Before, every flush
     /// forgot every context entry and every domain's translations - each
     /// other device's next DMA walking its tables again.
-    fn flush(&mut self, _address: Address, domain: u16) {
-        if self.on {
-            self.invalidate_domain(domain);
-        }
+    fn flush(&mut self, _address: Address, domain: u16) -> bool {
+        !self.on || self.invalidate_domain(domain)
     }
 
     /// Pages added: told only with caching mode (absent entries
@@ -272,22 +279,18 @@ impl Unit for Intel {
     /// that does not see the caches (QEMU's: ECAP.C 0) the CPU's lines
     /// written back (wbinvd, ~1 us under KVM, against ~10 us for an
     /// invalidation's trap), and its write buffers flushed if it says so.
-    fn added(&mut self, _address: Address, domain: u16) {
+    fn added(&mut self, _address: Address, domain: u16) -> bool {
         if !self.on {
-            return;
+            return true;
         }
         if reg::caching_mode(self.cap) {
-            self.invalidate_domain(domain);
-            return;
+            return self.invalidate_domain(domain);
         }
         if !reg::coherent(self.ecap) {
             // SAFETY: as in `invalidate`.
             unsafe { core::arch::asm!("wbinvd", options(nostack)) };
         }
-        if reg::needs_write_buffer_flush(self.cap) {
-            self.command(reg::WRITE_BUFFER, 0);
-            until(|| read32(self.base, reg::STATUS) & reg::WRITE_BUFFER == 0);
-        }
+        self.flush_write_buffer()
     }
 
     fn enable(&mut self) -> bool {
