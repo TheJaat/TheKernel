@@ -73,6 +73,10 @@ struct Remap {
     /// Queued invalidation, once on: the queue's page, the next free
     /// descriptor, and the word a wait descriptor writes.
     queue: Option<(u64, u32, u64)>,
+    /// The last wait's number (k221-rest-2's third review): each wait
+    /// writes its own, so that a wait that timed out and completes late
+    /// cannot pass for a later one.
+    sequence: u32,
     /// The interrupt remapping table (physical), once made, and the
     /// entries given out, by index.
     table: u64,
@@ -383,7 +387,7 @@ fn start(registers: u64, all: bool, (scope, below): (Vec<(u8, u8, u8)>, Vec<(u8,
     // Its RMRRs: those for the functions it claims. (With several units
     // a function's RMRR is kept by each; only the claiming unit maps.)
     let reserved = dmar.reserved.clone();
-    let remap = Remap { base, ecap, all, scope: scope.clone(), below: below.clone(), io_apics, queue: None, table: 0, entries: Vec::new() };
+    let remap = Remap { base, ecap, all, scope: scope.clone(), below: below.clone(), io_apics, queue: None, sequence: 0, table: 0, entries: Vec::new() };
     let unit = Intel { base, cap, ecap, levels, root, all, scope, below, reserved, on: false, slot };
     // Off, if the firmware left it on, before the tables change.
     if read32(base, reg::STATUS) & reg::TRANSLATION != 0 {
@@ -478,9 +482,12 @@ impl Remap {
     /// waits for the unit to have done them. False if it did not.
     fn submit(&mut self, descriptors: &[[u64; 2]]) -> bool {
         let Some((queue, mut tail, status)) = self.queue else { return false };
+        // Never 0: the word as it starts.
+        self.sequence = self.sequence.wrapping_add(1).max(1);
+        let sequence = self.sequence;
         // SAFETY: the status word, a page of the unit's, written by the wait.
         unsafe { (phys_to_virt(PhysAddr::new(status)).as_mut_ptr::<u32>()).write_volatile(0) };
-        for descriptor in descriptors.iter().chain(core::iter::once(&vtd::queue::wait(status, 1))) {
+        for descriptor in descriptors.iter().chain(core::iter::once(&vtd::queue::wait(status, sequence))) {
             let slot = (vtd::queue::tail(tail) / 8) as usize;
             // SAFETY: a descriptor of the queue (its page, 256 of them).
             unsafe {
@@ -496,7 +503,7 @@ impl Remap {
         }
         write64(self.base, reg::QUEUE_TAIL, vtd::queue::tail(tail));
         // SAFETY: as above.
-        until(|| unsafe { (phys_to_virt(PhysAddr::new(status)).as_ptr::<u32>()).read_volatile() } == 1)
+        until(|| unsafe { (phys_to_virt(PhysAddr::new(status)).as_ptr::<u32>()).read_volatile() } == sequence)
     }
 
     fn command(&self, bit: u32, wanted: u32) -> bool {
