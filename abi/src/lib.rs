@@ -4682,6 +4682,15 @@ pub mod display {
     /// windows solid and translucent - the software baseline K229's GPU
     /// steps are compared with. BENCH alone is unchanged.
     pub const BENCH_COMPOSE: u8 = 1;
+    /// After BENCH (k229-blend-2): windows' memory no longer kept as
+    /// the GPU's textures (`display bench textures off`) - every such
+    /// window let go and composed on the CPU again - or every window's
+    /// kept so (`on`; by default only translucent windows are, until
+    /// the first of these). For the tests and the measurements that
+    /// compare the two pictures and costs; a display without a GPU that
+    /// composes takes them and changes nothing.
+    pub const BENCH_TEXTURES_OFF: u8 = 2;
+    pub const BENCH_TEXTURES_ON: u8 = 3;
     /// Followed by a count (u32 LE, at most KEYS_MAX): the desktop
     /// benchmark's key to screen - the display times each of the next
     /// that many keys from its arrival to the screen showing the
