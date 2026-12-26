@@ -118,7 +118,7 @@ rm -f "$LOG.wav" "$LOG.tones"
 # First the card left idle for 5 s (K83, devpower-1): its driver puts
 # it in D3hot - or says it has no power management - and the first beep
 # wakes it.
-typed="see~~:[audio],idle $(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'record deep.wav 300 22050 1 24') ret ~~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'volume 100') ret ~ $(keys 'play tone-mu.wav') ret ~~ $(keys 'play tone-float.wav') ret ~~ $(keys 'echo == end ==') ret ~ $(keys 'player tone.wav &') ret see~~:played,to,the,end ~ alt-f4 see~~:[player],closed ~ $(keys 'play tone.opus') ret see~~:play:,tone.opus: ~ $(keys 'play tone.ogg') ret see~~:play:,tone.ogg: ~ $(keys 'play tone.mp3') ret see~~:play:,tone.mp3: ~ $(keys 'soundlag') ret see~~:soundlag:,the,last ~"
+typed="see~~:[audio],idle $(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'beep 5') ret ~ $(keys 'play welcome') ret ~ $(keys 'beep 440 3000 & beep 1000 300') ret ~~ see~~:for,3000,ms $(keys 'record mic.wav 500') ret ~~ $(keys 'play mic.wav') ret ~~ $(keys 'record x.wav 0') ret ~ $(keys 'record deep.wav 300 22050 1 24') ret ~~ $(keys 'record -n -e quiet.wav 300') ret ~~ $(keys 'play tone.flac') ret ~~ $(keys 'volume 70') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume mute') ret ~ $(keys 'play tone.wav') ret ~~ $(keys 'volume') ret ~ $(keys 'volume unmute') ret ~ $(keys 'volume 100') ret ~ $(keys 'play tone-mu.wav') ret ~~ $(keys 'play tone-float.wav') ret ~~ $(keys 'echo == end ==') ret ~ $(keys 'player tone.wav &') ret see~~:played,to,the,end ~ alt-f4 see~~:[player],closed ~ $(keys 'play tone.opus') ret see~~:play:,tone.opus: ~ $(keys 'play tone.ogg') ret see~~:play:,tone.ogg: ~ $(keys 'play tone.mp3') ret see~~:play:,tone.mp3: ~ $(keys 'soundlag') ret see~~:soundlag:,the,last ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-audiodev wav,id=snd0,path=$LOG.wav -audiodev none,id=mic0 -device intel-hda -device hda-output,audiodev=snd0 -device hda-micro,audiodev=mic0"
@@ -211,6 +211,12 @@ logged '^record: the card records 16 bits at most - recording 16$' "record did n
 logged '^record: deep\.wav: 300 ms at 22050 Hz, 1 channel\(s\), 13230 bytes, 0 lost$' "record did not record 300 ms after falling back to 16 bits"
 # 500 ms at 22.05 kHz mono, 16 bits: 22050 bytes, none lost.
 logged '^record: mic\.wav: 500 ms at 22050 Hz, 1 channel\(s\), 22050 bytes, 0 lost$' "record did not record 500 ms"
+# K242 (k242-voice-1): `record -n -e` - the noise taken down after, and
+# the driver asked (RECORD's seventh byte, RECORD_ECHO) to take the echo
+# of what it plays out of what it records. QEMU's microphone here hears
+# nothing, so this checks the request and the lines, not the sound.
+logged 'record: quiet\.wav: 300 ms at 22050 Hz, 1 channel\(s\), noise taken down, echo taken out, 13230 bytes, 0 lost' "record -n -e did not record 300 ms with the echo taken out"
+logged '\[audio\] recording: 22050 Hz, 1 channel\(s\), 16-bit, echo cancelled' "the driver did not take the echo canceller on for record -e"
 logged '^\[audio\] recorded [0-9]+ bytes, 0 lost$' "the driver lost some of the recording"
 logged '^play: mic\.wav: 500 ms at 22050 Hz, 1 channel\(s\), played$' "play did not play the recording back"
 logged '^record: 1 to 60000 ms, one or two channels, 16 or 24 bits$' "record took 0 ms"
