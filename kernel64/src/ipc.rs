@@ -680,7 +680,7 @@ fn send_lending<'k>(
     // Copy everything in first: user memory is read once, so the process
     // cannot change it while the kernel is looking.
     // Wiped when freed, on every path (channel::Bytes).
-    let data = kernel64::channel::Bytes::from(process::copy_from_user(data, length)?);
+    let data = process::copy_message_from_user(data, length)?;
 
     let process = me()?;
     let mut table = process.handles.lock();

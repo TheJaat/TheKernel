@@ -35,6 +35,26 @@ use abi::Error;
 pub struct Bytes(Vec<u8>);
 
 impl Bytes {
+    /// Room for `length` bytes, none there yet: filled with `push`, so
+    /// that what a copy that fails half way got is wiped with it
+    /// (keyd-lock-1's second review). None: the heap has not the room.
+    pub fn reserved(length: usize) -> Option<Bytes> {
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(length).ok()?;
+        Some(Bytes(bytes))
+    }
+
+    /// `more` added - only inside the room reserved: growing would move
+    /// the bytes and leave the old copy unwiped. False, nothing added, if
+    /// it does not fit.
+    pub fn push(&mut self, more: &[u8]) -> bool {
+        if self.0.capacity() - self.0.len() < more.len() {
+            return false;
+        }
+        self.0.extend_from_slice(more);
+        true
+    }
+
     pub fn len(&self) -> usize {
         self.0.len()
     }
@@ -244,6 +264,30 @@ mod tests {
         // No test here sends a message with a zero byte in it: whatever
         // was left was some message's bytes, unwiped.
         assert_eq!(LEFT.load(Ordering::Relaxed), 0, "bytes freed unwiped");
+    }
+
+    /// keyd-lock-1's second review: bytes copied in pieces stay in the
+    /// room reserved for them - never moved (the old copy unwiped) - and
+    /// what a copy that stopped half way got is wiped when dropped.
+    #[test]
+    fn bytes_filled_in_pieces_never_move() {
+        let mut bytes = Bytes::reserved(8).unwrap();
+        let at = bytes.as_ptr();
+        assert!(bytes.push(b"pass"));
+        assert!(bytes.push(b"word"));
+        assert_eq!(&bytes[..], b"password");
+        assert_eq!(bytes.as_ptr(), at);
+        assert!(!bytes.push(b"!"), "past the room: refused, not moved");
+        assert_eq!(bytes.as_ptr(), at);
+        assert_eq!(&bytes[..], b"password");
+        // Dropped half full: wiped (counted by the test's Drop).
+        use core::sync::atomic::Ordering;
+        let before = ZEROED.load(Ordering::Relaxed);
+        let mut half = Bytes::reserved(16).unwrap();
+        assert!(half.push(b"secret"));
+        drop(half);
+        assert!(ZEROED.load(Ordering::Relaxed) - before >= 6);
+        assert_eq!(LEFT.load(Ordering::Relaxed), 0);
     }
 
     #[test]
