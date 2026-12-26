@@ -210,7 +210,7 @@ text "$LOG.pc" | grep -aq '^\[init\] usbstorage asked for a name it may not have
 # full, a stick's second name was dropped with one line, and only its
 # withdrawal said "and was not registered".
 for machine in pc hotstick; do
-    text "$LOG.$machine" | grep -aq '^\[registry\] no room, or a bad name' && fail "$LOG.$machine: the registry dropped a registration"
+    text "$LOG.$machine" | grep -aq '^\[registry\] a registration was dropped' && fail "$LOG.$machine: the registry dropped a registration"
 done
 text "$LOG.pc" | grep -aq "^\[usbstorage\] .*the system's disk" && fail "$LOG.pc: a stick was taken for the system's disk beside a virtio one"
 # A serial adapter (usbserial-1): QEMU's usb-serial, an FTDI FT232,
