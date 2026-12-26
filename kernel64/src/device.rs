@@ -43,8 +43,9 @@ pub enum Bus {
     #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
     Mmio { start: u64, size: u64, interrupt: Option<u32>, edge: bool, mapped: u64 },
     /// A place in memory a firmware table describes, its registers and
-    /// nothing else (tpmd-1: the TPM's TIS page, from ACPI's TPM2 -
-    /// kernel64::tpm2 checks it is the PC's TPM range): one BAR, no
+    /// nothing else (tpmd-1: the TPM's TIS page, or its CRB page with
+    /// the buffers in it (tpm-crb-1), from ACPI's TPM2 - kernel64::tpm2
+    /// checks it is the PC's TPM range): one BAR, no
     /// interrupt, no DMA, no bus mastering, no configuration space.
     Fixed { start: u64, size: u64 },
     /// A subchannel of s390x's channel subsystem (k172-3): no registers,

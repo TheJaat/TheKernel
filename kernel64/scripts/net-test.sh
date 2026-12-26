@@ -121,12 +121,30 @@ echo "Booting it again with the cable going nowhere (log: $LOG.alone)..."
 # back (nobody answers here: the address stays).
 LINK=
 [ "$ARCH" = aarch64 ] || LINK="!set_link,n0,off see:the,link,is,down !set_link,n0,on see~~:no,DHCP,server,answered:,still"
-boot "$LOG.alone" "$ours" "$theirs" "$LINK"
+# K83 (m7-power-1): an Intel card's driver stopped and started again
+# (`service restart e1000`): the old one quiets the card and puts it in
+# D3hot (the 82574L; QEMU's 82540EM has no power management and stays
+# in D0), the new one takes it back to D0 before it sets it up.
+SLEEP=
+[ "$ARCH" = x86_64 ] && [ "$DRIVER" = e1000 ] && SLEEP=" s e r v i c e spc r e s t a r t spc e 1 0 0 0 ret see:link,up"
+boot "$LOG.alone" "$ours" "$theirs" "$LINK$SLEEP"
 grep -aq '\[niccheck\] nobody answers on this network' "$LOG.alone" || { LOG="$LOG.alone"; fail "with nobody on the wire, niccheck did not say so"; }
 grep -aq 'niccheck.* exited with code 77' "$LOG.alone" || { LOG="$LOG.alone"; fail "with nobody on the wire, niccheck did not end with code 77"; }
 if [ -n "$LINK" ]; then
     grep -aq '\[net\] the link is down: nothing reaches the network until it is back' "$LOG.alone" || { LOG="$LOG.alone"; fail "the network service did not notice the cable pulled out (K32)"; }
     grep -aq '\[net\] the link is back: asking DHCP again' "$LOG.alone" || { LOG="$LOG.alone"; fail "the network service did not notice the cable put back (K32)"; }
     grep -aq '\[net\] no DHCP server answered: still ' "$LOG.alone" || { LOG="$LOG.alone"; fail "the address did not stay when no DHCP server answered (K32)"; }
+fi
+if [ -n "$SLEEP" ]; then
+    LOG="$LOG.alone"
+    if [ "$NIC" = e1000e ]; then
+        grep -aq '\[e1000\] stopping (SIGTERM): the card quiet, in D3hot$' "$LOG" || fail "the stopped driver did not put the 82574L in D3hot (K83)"
+        grep -aq '\[pci\] .*: D0 -> D3, for its driver$' "$LOG" || fail "the kernel did not say the card went to D3hot"
+        grep -aq '\[e1000\] the card was in D3hot - back in D0 (K83)$' "$LOG" || fail "the new driver did not take the card back to D0"
+        grep -aq '\[pci\] .*: D3 -> D0, for its driver$' "$LOG" || fail "the kernel did not say the card came back to D0"
+    else
+        grep -aq '\[e1000\] stopping (SIGTERM): the card quiet; it has no power state to go to (NotFound) - left in D0$' "$LOG" || fail "the stopped driver did not say the 82540EM stays in D0 (K83)"
+    fi
+    [ "$(grep -ac '\[e1000\] .* at .*: address ..:..:..:..:..:.., link up' "$LOG")" -eq 2 ] || fail "the card was not set up again, link up, after its driver's restart"
 fi
 exit 0

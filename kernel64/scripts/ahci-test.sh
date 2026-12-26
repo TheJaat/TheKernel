@@ -24,6 +24,10 @@
 #
 # ahci-ports-3 (K9): the PC's controller has a second, empty disk on port
 # 4, which the same ahci serves and init offers to the installer.
+# m7-power-1 (K246): that disk says it spins (rotation_rate=7200): when
+# it is next used after power's profile reached ahci (`install --list`),
+# it is given its standby timer - the balanced profile's 120 s - and the
+# system's disk never is.
 #
 # DISK is a test disk (make-test-disk: welcome, long, docs/readme and
 # the programs); OVMF, in the environment, the UEFI firmware.
@@ -89,7 +93,7 @@ q35="$q35 $(keys 'echo == end ==') ret ~"
 echo "Booting x86_64 twice with the disk on an AHCI controller: a PC with one added, and a q35's own (logs: $LOG.pc, $LOG.q35)..."
 SATA_PC="-device ahci,id=sata -drive if=none,id=cd,media=cdrom -device ide-cd,drive=cd,bus=sata.0"
 SATA_PC="$SATA_PC -drive file=$DISK.pc,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=sata.2"
-SATA_PC="$SATA_PC -drive file=$DISK.second,format=raw,if=none,id=d1 -device ide-hd,drive=d1,bus=sata.4"
+SATA_PC="$SATA_PC -drive file=$DISK.second,format=raw,if=none,id=d1 -device ide-hd,drive=d1,bus=sata.4,rotation_rate=7200"
 SATA_Q35="-machine q35 -bios $OVMF -drive file=$DISK.q35,format=raw,if=none,id=d0 -device ide-hd,drive=d0,bus=ide.3"
 KEYS="$pc" QEMU_ARGS="$SATA_PC" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.pc" 60 &
 PC_BOOT=$!
@@ -143,6 +147,11 @@ logged pc '^\[init\] "install\.disk" offered to ahci, for a further disk on its 
 logged pc '^\[ahci\] the controller.s disks: ports \[2, 4\]; 3 more channels from init$' "ahci did not find both disks, on ports 2 and 4"
 logged pc '^\[ahci\] AHCI 1\.0 controller at 00:0[0-9a-f]\.0, 6 ports; disk on port 4: QEMU HARDDISK, 98304 sectors \(48 MiB\)' "ahci did not start the second disk"
 has pc list '^install: disk 1: 48 MiB$' "install --list did not show the second SATA disk"
+# K246: the spinning second disk's standby timer, the balanced profile's
+# 120 s (timer 24: 5 s steps); never the system's disk, nor the q35's.
+logged pc '\[init\] the balanced profile.s disk choices sent to ahci$' "init did not pass the profile's disk choices to ahci"
+logged pc '\[ahci\] port 4: a 7200 RPM disk, not the system.s: standby after 120 s without a command \(ATA IDLE, timer 24\)$' "the spinning second disk was not given its standby timer"
+grep -aEq 'port 2: .*standby|port 3: .*standby' "$LOG.pc.text" "$LOG.q35.text" && fail "a system disk was given a standby timer"
 logged q35 '^\[ahci\] the controller.s disks: ports \[3\]; 3 more channels from init$' "the q35's ahci did not take the offer, or found another disk"
 logged q35 '^\[ahci\] AHCI 1\.0 controller at 00:1f\.2, 6 ports; disk on port 3: QEMU HARDDISK, '"$SECTORS"' sectors \('"$MIB"' MiB\), 8 at once \(NCQ\), MSI interrupts$' \
     "ahci did not find the disk on the q35's own controller, port 3, past the boot CD on port 2, or did not use NCQ"

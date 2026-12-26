@@ -33,6 +33,9 @@
 #   nogic      a device tree whose interrupt controller is unknown: the
 #              kernel must say it has no interrupts, and not wait for one
 #   notimer    a device tree that does not give the timer's interrupt
+#   thermal    a device tree with a board's thermal zone (m7-power-1,
+#              K243): its sensor, trips and cooling map said by the
+#              kernel; the plain boot says the tree has none
 #   disk       a virtio disk and a virtio source of random numbers: the
 #              kernel must find both among the thirty-two places the
 #              tree describes, and say what each is. Then the disk is
@@ -487,10 +490,12 @@ overflow() {
 # QEMU puts random bytes in /chosen when it starts a kernel itself
 # (rng-seed, kaslr-seed): the kernel's generator takes them (boot-rng-1,
 # K25). And 512 MiB at 1 GiB holds no whole GiB: no 1 GiB page (K91),
-# the kernel's image in 2 MiB pages where whole ones fit.
+# the kernel's image in 2 MiB pages where whole ones fit. No thermal
+# zones in QEMU's tree (m7-power-1).
 ALSO="\[random\] [0-9]+ random bytes from the firmware
 \[memory\] big pages for the kernel \(K91\): 0 of 1024 MiB in the direct map \(the CPU has them\), [1-9][0-9]* of 2048 KiB in its image
-\[selftest\] heap: [1-9][0-9]* big pages of 2048 KiB mapped since boot; 4 MiB of it in pages up to 2048 KiB" job plain boot plain 1 512 1 2 hvc
+\[selftest\] heap: [1-9][0-9]* big pages of 2048 KiB mapped since boot; 4 MiB of it in pages up to 2048 KiB
+\[thermal\] the device tree has no thermal zones" job plain boot plain 1 512 1 2 hvc
 MACHINE=,virtualization=on job el2 boot el2 2 512 1 2 smc
 MACHINE=,virtualization=on,gic-version=3 job el2v3 boot el2v3 2 512 1 3 smc
 # 6 GiB: the end of memory is above 4 GiB, a number that needs both of
@@ -552,6 +557,10 @@ QEMU_ARGS="-dtb $OUT/nogic.dtb" job nogic boot nogic 1 512 1 none hvc
 # The timer's interrupts are not given: the usual number is used.
 "$HERE/scripts/dtb-without.py" "$OUT/virt.dtb" "$OUT/notimer.dtb" timer interrupts
 TIMER="not described" QEMU_ARGS="-dtb $OUT/notimer.dtb" job notimer boot notimer 1 512 1 2 hvc
+# A board's thermal zone (m7-power-1, K243 on ARM): QEMU's tree with a
+# sensor, a fan and /thermal-zones/cpu-thermal added (dtb-thermal.py).
+"$HERE/scripts/dtb-thermal.py" "$OUT/virt.dtb" "$OUT/thermal.dtb"
+QEMU_ARGS="-dtb $OUT/thermal.dtb" ALSO="\[thermal\] device tree zone cpu-thermal: sensor thermal-sensor \(taaj,fake-thermal, channel 0\), read every 1000 ms \(250 ms cooling\); trips 80\.0 °C passive, 90\.0 °C critical; cpu-alert cools with fan - no driver reads its sensor yet" job thermal boot thermal 1 512 1 2 hvc
 # The loader keeps memory for itself: the top 16 MiB, and the first
 # 64 KiB - which is exactly where the kernel would otherwise put its
 # frame bitmap. The kernel must say so, have that much less, find its

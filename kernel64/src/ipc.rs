@@ -3331,7 +3331,7 @@ pub fn idle_states(system: Handle, cpu: u64, table: u64, count: u64) -> Result<u
 /// used: `limit`'s ratio becomes HWP's maximum on every CPU.
 pub fn perf_states(system: Handle, domain: u64, table: u64, count: u64, limit: u64) -> Result<u64, Error> {
     require_system_power(system)?;
-    if domain != abi::perf::ALL_CPUS || count > abi::perf::ENTRIES_MAX as u64 {
+    if !matches!(domain, abi::perf::ALL_CPUS | abi::perf::SHARED) || count > abi::perf::ENTRIES_MAX as u64 {
         return Err(Error::InvalidArgument);
     }
     #[cfg(target_arch = "x86_64")]
@@ -3356,14 +3356,18 @@ pub fn perf_states(system: Handle, domain: u64, table: u64, count: u64, limit: u
             kprintln!("[perf] the CPU chooses its own speed (HWP): the table not used, its fastest allowed ({} MHz) made HWP's maximum", entries.get(limit).map_or(0, |e| e.mhz));
             return Ok(abi::perf::HWP | u64::from(ratio));
         }
+        // SHARED (m7-power-1): set before the table, so no CPU chooses
+        // from the new table on its own.
+        let shared = domain == abi::perf::SHARED;
+        perf::GOVERNOR.set_shared(shared);
         perf::TABLE.publish(entries, limit);
         perf::RESIDENCY.clear(crate::threads::now_ns());
-        kprintln!("[perf] every CPU: {}", perf::describe(entries, limit, &features));
+        kprintln!("[perf] every CPU: {}{}", perf::describe(entries, limit, &features), if shared { " - one speed for all (the firmware coordinates by software)" } else { "" });
         Ok(n as u64)
     }
     #[cfg(not(target_arch = "x86_64"))]
     {
-        let _ = (table, count, limit);
+        let _ = (table, count, limit, domain);
         Err(Error::UnknownCall)
     }
 }

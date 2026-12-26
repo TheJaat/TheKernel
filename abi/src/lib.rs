@@ -1045,7 +1045,10 @@ pub mod call {
     /// `count` (at most abi::perf::ENTRIES_MAX) entries of
     /// abi::perf::ENTRY_BYTES, fastest first; `limit` (the firmware's
     /// `_PPC`) is the fastest entry allowed, an index into it; `domain`
-    /// is abi::perf::ALL_CPUS (per-domain tables are a later step).
+    /// is abi::perf::ALL_CPUS (each CPU its own speed), or
+    /// abi::perf::SHARED (m7-power-1: every CPU at the fastest any CPU
+    /// wants - the firmware's `_PSD` coordinates by software); per-domain
+    /// tables are a later step.
     /// The kernel checks every entry against the CPU (Intel's EIST, no
     /// hypervisor, each ratio inside MSR_PLATFORM_INFO's range) and
     /// takes the whole table or none: InvalidArgument for a table it
@@ -1322,6 +1325,11 @@ pub mod idle {
 /// power service's to refuse, and there is no field for it.
 pub mod perf {
     pub const ALL_CPUS: u64 = u64::MAX;
+    /// PERF_STATES' `domain` for one speed shared by every CPU (K157's
+    /// `_PSD`, m7-power-1): each CPU's governor still chooses, and every
+    /// CPU runs at the fastest choice - what a software-coordinated
+    /// domain (SW_ALL, SW_ANY) needs, for any grouping of the CPUs.
+    pub const SHARED: u64 = u64::MAX - 1;
     pub const ENTRIES_MAX: usize = 16;
     pub const ENTRY_BYTES: usize = 16;
     /// The longest transition latency taken: 10 ms.
@@ -1442,10 +1450,16 @@ pub mod energy {
 /// warns; then one reading a CPU.
 pub mod thermal {
     pub const HEADER_WORDS: usize = 4;
-    /// No sensor the kernel can read: an emulator, KVM, AMD, AArch64.
+    /// No sensor the kernel can read: an emulator, KVM, an AMD CPU
+    /// before family 10h, AArch64.
     pub const SENSOR_NONE: u64 = 0;
     /// Intel's digital thermal sensors (IA32_THERM_STATUS).
     pub const SENSOR_INTEL: u64 = 1;
+    /// AMD's (m7-power-1, K243): the package's temperature only (Tctl
+    /// less the brand's offset, the header's third word), no per-core
+    /// readings; the second word is AMD's limit for the family (95 °C
+    /// on Zen), not a TjMax register's.
+    pub const SENSOR_AMD: u64 = 2;
     pub const CPUS_MAX: usize = 256;
 }
 
@@ -4577,6 +4591,20 @@ pub mod display {
     /// 32: every number below is taken on every branch (checked
     /// 2026-12-25).
     pub const SCALE: u8 = 32;
+    /// One byte follows, 0, 1 or 2 (K231, m8-small-1): text in grey, or
+    /// for an LCD with RGB or BGR stripes (`gui::subpixel`) - the
+    /// display's own and every window's program told
+    /// (`gui::protocol::Event::Subpixel`); kept by settingsd as
+    /// `desktop.text`. From the settings window, or the shell (`display
+    /// text grey|rgb|bgr`).
+    pub const SUBPIXEL: u8 = 33; // 32 is SCALE (MaK-WSL's desktop-k232-1, stacked earlier)
+
+    /// One byte follows, 0 to 4 (K127, m8-small-1): mouse keys' speed,
+    /// slowest to fastest (`input::mousekeys::SPEEDS`; 2, the default, is
+    /// X's acceleration) - how soon the pointer is at full speed and how
+    /// fast that is. Kept by settingsd in `desktop.access`. From the
+    /// settings window or the shell (`display mousekeys speed N`).
+    pub const MOUSE_KEYS_SPEED: u8 = 34;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
@@ -5733,6 +5761,22 @@ pub mod power {
     /// descriptor register, GPIO pin and the controller's SCL counts; a
     /// count of 0 where there are none (or no ACPI).
     pub const I2C_HID: u8 = 14;
+    /// To power, number 15 (sysinfo-thermal-1, K243): "what do the
+    /// ACPI thermal zones say?" - THERMAL alone, with one handle, the
+    /// channel the answer goes on (power closes it after). Sent on
+    /// "power.watch", passed on by init as I2C_HID is. power reads each
+    /// zone's `_TMP`, `_CRT`, `_HOT` and `_PSV` when asked (no poll for
+    /// it); the answer is `devices::acpi_thermal::encode_zones`'s bytes
+    /// (protocols::power::ThermalZones), a count of 0 where there are
+    /// none (or no ACPI). For `sysinfo`.
+    pub const THERMAL: u8 = 15;
+    /// To power, number 16 (m7-power-1, K247): "what does each power
+    /// item save?" - SAVINGS alone, with one handle, the channel the
+    /// answer goes on (power closes it after). Sent on "power.watch",
+    /// passed on by init as THERMAL is. The answer: lines of text
+    /// (protocols::power::SavingsLines, `devices::savings`'s), worked
+    /// out when asked. For `energy`.
+    pub const SAVINGS: u8 = 16;
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -

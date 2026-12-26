@@ -42,13 +42,16 @@
 #                  (x86_64) or a TLS descriptor (AArch64), in two threads;
 #                  and libtls.so's constructor and destructor run in the
 #                  image's order (shlib-4)
-#   dlopentest, liblate.so, liblatedep.so, liblatetls.so
+#   dlopentest, liblate.so, liblatedep.so, liblatetls.so, liblatetlsuse.so
 #                  a library loaded later (shlib-8): dlopen of liblate.so,
 #                  which dlopentest was not linked with - imaged links it
 #                  and liblatedep.so against the running process's images,
 #                  the kernel maps it; a library nobody has is refused;
 #                  liblatetls.so's thread-locals go in the reserve every
-#                  thread's area keeps (shlib-9), checked in three threads
+#                  thread's area keeps (shlib-9), checked in three threads;
+#                  liblatetlsuse.so uses the program's and liblatetls.so's
+#                  thread-locals - images loaded before it - in three
+#                  threads (k261-macros-1)
 #
 # and MAPLATE, in the environment (a Rust program): PROCESS_MAP_IMAGE
 # refuses every image imaged did not mark - its own start image, a
@@ -113,7 +116,7 @@ LIBC_VERSION=${LIBC_VERSION#libc-}
 C_DIR=$(cd "$C_DIR" && pwd) || { echo "imaged-test: no C build directory" >&2; exit 1; }
 [ -f "$LIBC_PKG" ] || fail "no $LIBC_PKG (make libc-package64 or libc-package-aarch64)"
 [ -f "$BUILD_PUB" ] || fail "no $BUILD_PUB"
-for file in libc.so dynamic/chello dynamic/clib clib dynamic/dlopentest dynamic/dynnice dynamic/liblate.so dynamic/liblatedep.so dynamic/liblatetls.so; do
+for file in libc.so dynamic/chello dynamic/clib clib dynamic/dlopentest dynamic/dynnice dynamic/liblate.so dynamic/liblatedep.so dynamic/liblatetls.so dynamic/liblatetlsuse.so; do
     [ -f "$C_DIR/$file" ] || fail "no $C_DIR/$file (make libc-shared64 or libc-shared-aarch64)"
 done
 case $ARCH in
@@ -190,7 +193,8 @@ PY
             --needs libc --dir lib --file lib/libdyn.so=libdyn.so \
             --file "lib/libtls.so=$C_DIR/dynamic/libtls.so" \
             --file "lib/liblate.so=$C_DIR/dynamic/liblate.so" --file "lib/liblatedep.so=$C_DIR/dynamic/liblatedep.so" \
-            --file "lib/liblatetls.so=$C_DIR/dynamic/liblatetls.so" &&
+            --file "lib/liblatetls.so=$C_DIR/dynamic/liblatetls.so" \
+            --file "lib/liblatetlsuse.so=$C_DIR/dynamic/liblatetlsuse.so" &&
         printf 'libc %s\ndynlib 1.0.0\n' "$LIBC_VERSION" > active
 ) > "$WORK/make.log" 2>&1 || fail "cannot build dynlink/'s program and library (see $WORK/make.log)"
 
@@ -324,6 +328,10 @@ has dlopen '\[imaged\] linked liblate.so for a running process, against its 1 im
 # shlib-9: liblatetls.so's thread-locals in the reserve, in three threads.
 has dlopen '\[imaged\] linked liblatetls.so for a running process' "imaged did not link liblatetls.so (thread-locals, in the reserve)"
 has dlopen '^dlopentest: liblatetls.so.s thread-locals right in 3 threads' "liblatetls.so's thread-locals were wrong: $(part dlopen | grep -a 'FAILED' | head -3)"
+# k261-macros-1: liblatetlsuse.so uses the program's and liblatetls.so's
+# thread-locals (images loaded before it), in three threads.
+has dlopen '\[imaged\] linked liblatetlsuse.so for a running process' "imaged did not link liblatetlsuse.so (thread-locals of earlier images): $(part dlopen | grep -a 'liblatetlsuse' | head -2)"
+has dlopen '^dlopentest: liblatetlsuse.so reaches the program.s and liblatetls.so.s thread-locals in 3 threads' "liblatetlsuse.so's thread-locals of earlier images were wrong: $(part dlopen | grep -a 'FAILED' | head -3)"
 has dlopen '^dlopentest: loaded later right' "dlopentest failed: $(part dlopen | grep -a '^dlopentest: FAILED' | head -3)"
 has dlopen 'liblate: its destructor ran' "liblate.so's destructor did not run at exit"
 [ "$(part dlopen | grep -ac 'linked liblate.so for a running process')" -eq 1 ] || fail "liblate.so was linked more than once"

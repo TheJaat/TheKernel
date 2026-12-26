@@ -2,7 +2,8 @@
 # keyring-tpm-test.sh (k182-3, K182): the system keyring's master key
 # kept a second time, sealed to the TPM's PCRs 0, 7 and 9. One machine,
 # one disk, one software TPM (swtpm, its state kept between boots) - QEMU's
-# tpm-tis, as tpm-test.sh:
+# tpm-tis, as tpm-test.sh (TPM_DEVICE=tpm-crb: its CRB interface,
+# tpm-crb-1):
 #
 #   first   the ring made (`keyring unlock < pass`), a kept key made, the
 #           master key sealed to the TPM (`keyring tpm seal`); locked,
@@ -66,7 +67,7 @@ boot() {
             ticks=$((ticks + 1))
         done
         [ -S "$WORK/swtpm.sock" ] || fail "swtpm did not start"
-        DISK=$DISK KEYS="$2" QEMU_ARGS="$firmware -chardev socket,id=chrtpm,path=$WORK/swtpm.sock -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0" \
+        DISK=$DISK KEYS="$2" QEMU_ARGS="$firmware -chardev socket,id=chrtpm,path=$WORK/swtpm.sock -tpmdev emulator,id=tpm0,chardev=chrtpm -device ${TPM_DEVICE:-tpm-tis},tpmdev=tpm0" \
             "$HERE/qemu-boot.sh" "$IMAGE" "$1" 240 > /dev/null 2> "$1.err"
         kill -TERM "$swtpm" 2>/dev/null
         wait "$swtpm" 2>/dev/null
