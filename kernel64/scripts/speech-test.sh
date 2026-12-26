@@ -93,7 +93,9 @@ import re, sys
 text, said = open(sys.argv[1]).read(), sum(int(n) for n in sys.argv[2].split("+"))
 played, per_ms = 0, None
 for line in open(sys.argv[3], errors="replace"):
-    if m := re.match(r"\[audio\] playing: (\d+) Hz, (\d+) channel\(s\)(?:, (\d+)-bit)?$", line):
+    # The line goes on after the bits ("16-bit; the card reads up to ...",
+    # audio-r4-1): matched up to the ";" or the line's end.
+    if m := re.match(r"\[audio\] playing: (\d+) Hz, (\d+) channel\(s\)(?:, (\d+)-bit)?(?:;|$)", line):
         per_ms = int(m[1]) * int(m[2]) * (int(m[3] or 16) // 8) / 1000
     elif m := re.match(r"\[audio\] played (\d+) bytes", line):
         played += int(m[1]) / per_ms  # no "playing" before it: an error, so a failure

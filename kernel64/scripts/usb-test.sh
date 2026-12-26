@@ -29,7 +29,13 @@
 #           usbnet and served as "nic.usb". The firmware drives the stick
 #           and the tablet before the kernel starts, and the driver must
 #           take them over.
-#   polled  NEC's controller with MSI and MSI-X off: the driver polls.
+#   polled  NEC's controller with MSI and MSI-X off, under nine nested
+#           pci-bridges: the driver polls. Since power serves the AML's
+#           PCI_Config regions (k13-pci-1) the PC's _PRT evaluates, so a
+#           controller on bus 0 gets its pin (wired, usb-pin-1) and is not
+#           polled. Nine bridges are past what the kernel follows to a
+#           root bus (pci::BRIDGES_MAX, 8): no route, and no machine of
+#           QEMU's lacks one otherwise - so the polled path is still run.
 #           No disk at all: usb serves the disk's requests, with nothing
 #           in the drive, and fs keeps its files in memory.
 #   hot     a controller with nothing on it; a keyboard is plugged in
@@ -116,7 +122,13 @@ HOTPLUG="!device_add,usb-kbd+id=hotkbd see:keys,from,0627:0001 $(keys 'echo the 
 boot pc "$TYPED $HELD $(keys 'display accel 0') ret ~ $MOUSE" \
     "-device qemu-xhci,id=xhci,p2=8,p3=8 $KBD -device usb-mouse,bus=xhci.0 -drive if=none,id=stick,format=raw,file=$DISK.stick -device usb-storage,bus=xhci.0,drive=stick -drive if=none,id=stick2,format=raw,file=$DISK.stick2 -device usb-storage,bus=xhci.0,drive=stick2 -device usb-ccid,bus=xhci.0 -device usb-hub,bus=xhci.0 -chardev file,id=usbser,path=$LOG.usbserial -device usb-serial,bus=xhci.0,chardev=usbser" &
 boot q35 "$TYPED" "-machine q35 -bios $OVMF -device nec-usb-xhci,id=xhci $KBD -device usb-hub,bus=xhci.0,port=2 -drive if=none,id=stick,format=raw,file=$DISK.q35stick -device usb-storage,bus=xhci.0,port=2.1,drive=stick -device usb-tablet,bus=xhci.0,port=2.2 -netdev user,id=usbnet0 -device usb-net,bus=xhci.0,port=2.3,netdev=usbnet0,mac=52:54:00:12:34:58" &
-boot polled "$TYPED" "-device nec-usb-xhci,id=xhci,msi=off,msix=off $KBD" no-disk &
+# The polled machine's controller under nine pci-bridges (see above):
+# each in slot 1 of the bus above, the first in slot 9 of bus 0.
+DEEP="-device pci-bridge,id=pb1,bus=pci.0,addr=0x9,chassis_nr=1,shpc=off,msi=off"
+for n in 2 3 4 5 6 7 8 9; do
+    DEEP="$DEEP -device pci-bridge,id=pb$n,bus=pb$((n - 1)),addr=0x1,chassis_nr=$n,shpc=off,msi=off"
+done
+boot polled "$TYPED" "$DEEP -device nec-usb-xhci,id=xhci,bus=pb9,addr=0x1,msi=off,msix=off $KBD" no-disk &
 boot hot "$HOTPLUG" "-device qemu-xhci,id=xhci" &
 # K2: plugged in behind a hub, once the hub is driven - QEMU's port 1.3,
 # the hub's third - typed on, and pulled out. The hub's status-change
@@ -160,6 +172,7 @@ for machine in pc q35 polled; do
 done
 has "$LOG.pc" '^\[usb\] xHCI .*, MSI-X interrupts$' "the controller's MSI-X was not used"
 has "$LOG.q35" '^\[usb\] xHCI .*, MSI interrupts$' "the controller's MSI was not used"
+has "$LOG.polled" '^\[init\] usb: [0-9a-f]{2}:01\.0 has no MSI, and .*: started without INTA#$' "init did not start usb without a pin past nine bridges"
 has "$LOG.polled" '^\[usb\] xHCI .*, polled$' "the controller without interrupts was not polled"
 has "$LOG.polled" '\[fs\] no disk \(nothing in the drive\): files in memory only' "fs was not told that no stick is in"
 
