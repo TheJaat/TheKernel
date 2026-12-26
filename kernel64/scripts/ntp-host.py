@@ -5,8 +5,13 @@ the machine asks 10.0.2.2:PORT, QEMU passes it to 127.0.0.1:PORT here.
 
 A UDP port of this host is chosen and written to PORT_FILE. Each
 question is answered as a stratum-1 server whose clock says
-2030-01-02 03:04:05 UTC when this started, and goes on from there - a
+2030-01-02 03:04:05 UTC at the first question, and goes on from there - a
 time the machine could not have had by chance. Until SIGTERM.
+
+The clock starts at the first question, not when this starts: the test
+starts this before qemu-boot.sh waits for a CPU slot, and in test64 that
+wait was 21.5 minutes (stack-night-1), which put the answer outside any
+window the test could check.
 """
 import signal
 import socket
@@ -30,7 +35,7 @@ def main():
     server.settimeout(0.5)
     stop = []
     signal.signal(signal.SIGTERM, lambda *_: stop.append(True))
-    began = time.monotonic()
+    began = None
     with open(sys.argv[1], "w") as f:
         f.write(f"{server.getsockname()[1]}\n")
     while not stop:
@@ -40,6 +45,8 @@ def main():
             continue
         if len(question) < 48 or question[0] & 7 != 3:
             continue
+        if began is None:
+            began = time.monotonic()
         now = START + (time.monotonic() - began)
         # Version as asked, mode 4 (a server); stratum 1; the question's
         # transmit time as the answer's origin.
