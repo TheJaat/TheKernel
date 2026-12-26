@@ -139,14 +139,37 @@ struct DmaGrant {
 /// How many times a device's bus mastering was switched on and off
 /// (k221-rest-2): its drivers, counted, for `iommu::Held` - how long its
 /// freed DMA memory's addresses stay out of its window.
+///
+/// Both under one lock (k221-rest-2 review: two atomics, read one after
+/// the other, could give a pair that never was).
 pub struct Sessions {
-    on: AtomicU64,
-    off: AtomicU64,
+    counts: SpinLock<(u64, u64)>,
 }
 
 impl Sessions {
+    fn new() -> Sessions {
+        Sessions { counts: SpinLock::new((0, 0)) }
+    }
+
+    /// (on, off): the drivers started and ended.
     fn now(&self) -> (u64, u64) {
-        (self.on.load(Ordering::Acquire), self.off.load(Ordering::Acquire))
+        *self.counts.lock()
+    }
+
+    fn started(&self) {
+        self.counts.lock().0 += 1;
+    }
+
+    /// A start pretended (`held_selftest`), taken back.
+    fn unstarted(&self) {
+        self.counts.lock().0 -= 1;
+    }
+
+    /// A driver ended: the driver-end count now.
+    fn ended(&self) -> u64 {
+        let mut counts = self.counts.lock();
+        counts.1 += 1;
+        counts.1
     }
 
     /// For memory made when the counts were `made`, freed now: None if
@@ -195,7 +218,7 @@ impl Drop for BusMaster {
             switch_bus_master(&self.device, false);
             // A driver ended (k221-rest-2): freed DMA memory held for
             // this long goes back to the window.
-            let ends = self.device.sessions.off.fetch_add(1, Ordering::AcqRel) + 1;
+            let ends = self.device.sessions.ended();
             if let Bus::Pci(address) = self.device.bus {
                 crate::iommu::release_held(address, ends);
             }
@@ -222,7 +245,7 @@ fn bus_master(device: &Arc<Device>) -> Result<Arc<BusMaster>, Error> {
     }
     let made = Arc::new(BusMaster { device: Arc::clone(device) });
     *held = Arc::downgrade(&made);
-    device.sessions.on.fetch_add(1, Ordering::AcqRel);
+    device.sessions.started();
     switch_bus_master(device, true);
     Ok(made)
 }
@@ -264,7 +287,7 @@ impl Device {
             master: SpinLock::new(Weak::new()),
             driver: SpinLock::new(None),
             route: AtomicU64::new(0),
-            sessions: Arc::new(Sessions { on: AtomicU64::new(0), off: AtomicU64::new(0) }),
+            sessions: Arc::new(Sessions::new()),
         }
     }
 
@@ -456,7 +479,7 @@ impl Device {
         }
         // A driver running (bus mastering on) when it is made and freed.
         let (_, ends) = self.sessions.now();
-        self.sessions.on.fetch_add(1, Ordering::AcqRel);
+        self.sessions.started();
         let memory = self.dma(1);
         let result = (|| {
             let (memory, _) = memory.map_err(|_| "a page could not be had")?;
@@ -475,7 +498,7 @@ impl Device {
             }
             Ok(())
         })();
-        self.sessions.on.fetch_sub(1, Ordering::AcqRel);
+        self.sessions.unstarted();
         result
     }
 
