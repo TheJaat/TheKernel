@@ -4002,7 +4002,7 @@ mod hibernate {
         // the loader moved the two boots' kernels differently (K135).
         let entry = header.resume.entry;
         let built = build(&header, pages, &numbers, &taken, &mut safe, entry, entry_code.len() as u64);
-        let Some((list, trampoline, root)) = built else {
+        let Some((pairs, list, trampoline, root)) = built else {
             give_back(&safe, &passed);
             return Err(Error::OutOfMemory);
         };
@@ -4033,6 +4033,20 @@ mod hibernate {
         // them is the next step).
         for address in endpoints {
             crate::devices::bus_master(address, false);
+        }
+        // Only now, with no other CPU running and no device writing, the
+        // image's pages that lie in frames it goes to are copied aside
+        // (hibernate-sim-1): the trampoline reads the others where they
+        // are, at the jump, and both are read with nothing able to write
+        // the image in between. (The park and the devices' stop are not
+        // moved before `build`: once stopped, the other CPUs are in
+        // INIT's wait and cannot be given back, so a `build` that ran out
+        // of frames there could not refuse the restore and go on.)
+        for pair in &pairs {
+            let Some(aside) = pair.aside else { continue };
+            // SAFETY: two distinct frames (`from` is no image page's
+            // destination, `aside` is one), through the direct map.
+            unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(PhysAddr::new(aside)).as_ptr::<u8>(), phys_to_virt(PhysAddr::new(pair.from)).as_mut_ptr::<u8>(), PAGE_SIZE as usize) };
         }
         kprintln!("[hibernate] {aside} of the image's pages were in frames it goes to, and were copied aside; the other {} are read where they are", count - aside);
         kprintln!("[hibernate] restoring {count} pages: this boot ends here");
@@ -4065,45 +4079,25 @@ mod hibernate {
         }
     }
 
-    /// The pages that lie in frames the image goes to (`taken`) copied
-    /// into safe frames - the others stay where they are, the list's
-    /// sources as they are - the list of where each goes, the
-    /// trampoline's code and its tables: (the list's first page, the
-    /// trampoline's, the tables' root). None if out of frames, or the
-    /// mappings collide.
-    #[allow(clippy::too_many_arguments)]
-    fn build(header: &layout::Header, pages: &[PhysAddr], numbers: &[u64], taken: &[u64], safe: &mut Safe, entry: u64, entry_bytes: u64) -> Option<(PhysAddr, PhysAddr, PhysAddr)> {
-        let mut pairs = Vec::with_capacity(numbers.len());
-        for (k, &n) in numbers.iter().enumerate() {
-            let from = pages[header.index as usize + k];
-            if !layout::is_destination(taken, from.as_u64() / PAGE_SIZE) {
-                // No page goes to this frame: read by the trampoline
-                // where it is, untouched until then.
-                pairs.push((n * PAGE_SIZE, from.as_u64()));
-                continue;
-            }
-            let to = safe.take()?;
-            // SAFETY: two distinct frames (`to` is no image page's
-            // destination, `from` is one), through the direct map.
-            unsafe { core::ptr::copy_nonoverlapping(phys_to_virt(from).as_ptr::<u8>(), phys_to_virt(to).as_mut_ptr::<u8>(), PAGE_SIZE as usize) };
-            pairs.push((n * PAGE_SIZE, to.as_u64()));
-        }
-        let per = layout::pairs_per_list_page(PAGE_SIZE) as usize;
+    /// Safe frames for the pages that lie in frames the image goes to
+    /// (`taken`) - copied there by `restore` once nothing else runs; the
+    /// others stay where they are, the list's sources as they are - the
+    /// list of where each goes, the trampoline's code and its tables:
+    /// (the pairs, the list's first page, the trampoline's, the tables'
+    /// root). None if out of frames, or the mappings collide.
+    #[allow(clippy::too_many_arguments, clippy::type_complexity)]
+    fn build(header: &layout::Header, pages: &[PhysAddr], numbers: &[u64], taken: &[u64], safe: &mut Safe, entry: u64, entry_bytes: u64) -> Option<(Vec<layout::Pair>, PhysAddr, PhysAddr, PhysAddr)> {
+        // Which pages are copied aside and where each is read from
+        // (`layout::restore_pairs`, host-tested on random layouts:
+        // hibernate-sim-1).
+        let pairs = layout::restore_pairs(numbers, |k| pages[header.index as usize + k].as_u64(), taken, PAGE_SIZE, || safe.take().map(|f| f.as_u64()))?;
         let list: Vec<PhysAddr> = (0..layout::list_pages(numbers.len() as u64, PAGE_SIZE)).map(|_| safe.zeroed()).collect::<Option<_>>()?;
         for (p, &page) in list.iter().enumerate() {
-            let chunk = pairs.get(p * per..pairs.len().min((p + 1) * per)).unwrap_or(&[]);
             let next = list.get(p + 1).map_or(0, |n| n.as_u64());
-            let w = phys_to_virt(page).as_mut_ptr::<u64>();
-            // SAFETY: a list page of the restore's own, 2 + 2 * per
-            // words at most (per = PAGE / 16 - 1).
-            unsafe {
-                w.write(chunk.len() as u64);
-                w.add(1).write(next);
-                for (i, &(to, from)) in chunk.iter().enumerate() {
-                    w.add(2 + 2 * i).write(to);
-                    w.add(3 + 2 * i).write(from);
-                }
-            }
+            let words = layout::list_page_words(&pairs, p, next, PAGE_SIZE);
+            // SAFETY: a list page of the restore's own; 2 + 2 * per words
+            // at most (per = PAGE / 16 - 1), within the page.
+            unsafe { core::ptr::copy_nonoverlapping(words.as_ptr(), phys_to_virt(page).as_mut_ptr::<u64>(), words.len()) };
         }
         let code = arch::hibernate::trampoline();
         let trampoline = safe.zeroed()?;
@@ -4130,7 +4124,7 @@ mod hibernate {
             map(root, page, physical + (page - first), false, safe)?;
             page += PAGE_SIZE;
         }
-        Some((list[0], trampoline, root))
+        Some((pairs, list[0], trampoline, root))
     }
 }
 
