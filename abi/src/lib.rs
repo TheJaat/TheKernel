@@ -536,11 +536,13 @@ pub mod call {
     /// memory_supply(handle, offset, buffer, word, length): the fourth
     /// word's top byte (`pager::SUPPLY_OP_SHIFT`) names an op of a
     /// `pager::FILE` object's pager (j79-shared-1): `pager::SUPPLY_WRITE`
-    /// (bytes written in place, the page left clean) or
+    /// (bytes written in place, the page left clean),
     /// `pager::SUPPLY_TAKE_DIRTY` (the next written page's bytes, the
-    /// page clean again and write-protected everywhere). 0 there: an
-    /// answer or a give-back, as before. A FILE object's pager calls,
-    /// every one of them, need `rights::PAGER` on the handle.
+    /// page clean again and write-protected everywhere) or
+    /// `pager::SUPPLY_EVICT` (a clean page dropped by its pager). 0 there:
+    /// an answer or a give-back, as before; an answer is 0 if the page
+    /// was placed, `pager::NOT_PLACED` if not. A FILE object's pager
+    /// calls, every one of them, need `rights::PAGER` on the handle.
     pub const MEMORY_SUPPLY: u64 = 66;
     /// memory_compose(pieces, count) - a new memory object made of pages
     /// of others (spawn-5): `count` pieces at `pieces`, each three u64s -
@@ -1297,6 +1299,23 @@ pub mod pager {
     /// those it read, compared under the same mask, knows whether one is
     /// still on its way.
     pub const SUPPLY_TAKE_DIRTY: u64 = 2;
+    /// MEMORY_SUPPLY's op (j79-shared-1, the second review): the clean
+    /// page at `offset` of a FILE object dropped by its pager itself -
+    /// the file service making room among its pages rather than ending
+    /// anyone's touch. Taken out of every mapping, its frame freed; no
+    /// STORE or DROP is sent (the pager counts it). Answers `EVICTED`, or
+    /// `NOT_EVICTED` for a page that is dirty (written back first), not
+    /// there, or on its way out or in.
+    pub const SUPPLY_EVICT: u64 = 3;
+    /// SUPPLY_EVICT's answers: the page dropped;
+    pub const EVICTED: u64 = 0;
+    /// the page left as it was.
+    pub const NOT_EVICTED: u64 = 1;
+    /// MEMORY_SUPPLY's answer to a page (op 0, no give-back) that was not
+    /// placed - there already, or on its way in or out (j79-shared-1):
+    /// 0 is placed. A kernel before it answers 0 to both, so a pager that
+    /// counts placed pages counts as before.
+    pub const NOT_PLACED: u64 = 1;
     /// MEMORY_SUPPLY's word for op `op`.
     pub fn supply_word(op: u64) -> u64 {
         op << SUPPLY_OP_SHIFT

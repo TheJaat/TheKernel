@@ -172,7 +172,9 @@ impl Paged {
 
     /// The pager's answer: page `n` from `bytes`. Nothing if it is
     /// there already (or being evicted). OutOfMemory without a frame.
-    pub fn supply(&self, n: u64, bytes: &[u8], account: Option<&Arc<Account>>) -> Result<(), abi::Error> {
+    /// Whether the page was placed: a pager that counts the pages it has
+    /// there (the file service's room, j79-shared-1) counts only those.
+    pub fn supply(&self, n: u64, bytes: &[u8], account: Option<&Arc<Account>>) -> Result<bool, abi::Error> {
         if n >= self.pages() || bytes.len() != PAGE_SIZE as usize {
             return Err(abi::Error::InvalidArgument);
         }
@@ -181,7 +183,7 @@ impl Paged {
         // is stale: one asked for before a discard made it Fresh (K291),
         // whose old bytes must not come back.
         if self.page(n).frame().is_some() || (self.zero && self.page(n) == Page::Fresh) {
-            return Ok(());
+            return Ok(false);
         }
         if account.is_some_and(|account| !account.charge(1)) {
             // Its toucher told, not left waiting for an answer that will
@@ -248,7 +250,7 @@ impl Paged {
             }
         }
         self.changed.wake_all();
-        Ok(())
+        Ok(taken)
     }
 
     /// The pager gives page `n` back unasked (K288: swapd, which cannot
@@ -610,19 +612,37 @@ impl Paged {
         (found, self.sent.load(Ordering::Relaxed))
     }
 
-    /// Page `n` marked dirty again (j79-shared-1): a take whose bytes
-    /// never reached the pager (its buffer failed) - the page's bytes
-    /// are still not the file's.
-    pub fn mark_dirty(&self, n: u64) {
-        self.pages.lock().mark_dirty(n);
-    }
-
     /// Ends a take (`begin_clean`'s Taken): page `n` Present again, its
     /// touchers woken. Only once every mapping has lost its entry for
-    /// it and its bytes were copied.
-    pub fn end_clean(&self, n: u64) {
-        self.pages.lock().end_clean(n);
+    /// it and its bytes reached the pager; if they did not (`delivered`
+    /// false: its buffer failed), the page is marked dirty again in the
+    /// same step - its bytes are still not the file's, and no eviction
+    /// may drop it as clean meanwhile (the second review).
+    pub fn end_clean(&self, n: u64, delivered: bool) {
+        {
+            let mut pages = self.pages.lock();
+            if delivered {
+                pages.end_clean(n);
+            } else {
+                pages.end_clean_dirty(n);
+            }
+        }
         self.changed.wake_all();
+    }
+
+    /// SUPPLY_EVICT's first step (j79-shared-1): page `n` Evicting if it
+    /// is there and clean (`Pages::begin_drop`); its frame.
+    pub fn begin_drop(&self, n: u64) -> Option<PhysAddr> {
+        self.pages.lock().begin_drop(n)
+    }
+
+    /// SUPPLY_EVICT's last step: page `n` Missing, its touchers woken.
+    /// No STORE or DROP was sent, so no count moves: the pager knows.
+    /// True if the frame is the caller's to free.
+    pub fn end_drop(&self, n: u64) -> bool {
+        let ended = self.pages.lock().end_drop(n);
+        self.changed.wake_all();
+        ended
     }
 
     /// Whether the pager's channel would take a STORE now (swap-stall-1):

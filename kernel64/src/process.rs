@@ -1520,15 +1520,17 @@ fn take_out_paged(process: &Arc<Process>, object: &Arc<MemoryObject>, start: u64
 /// cleared and the page Evicting, under the pages' lock
 /// (`Paged::begin_clean`), so touchers wait; then taken out of every
 /// mapping of it, each process's CPUs told before `unmap_paged` returns,
-/// so no CPU can write it any more; only then its bytes copied into
-/// `out` (a page) and the page Present again. A write before the copy is
+/// so no CPU can write it any more; only then its bytes handed to
+/// `deliver` (the copy to the pager's buffer) and the page Present again -
+/// dirty again in the same step if `deliver` failed, so no eviction ever
+/// sees it clean with its bytes nowhere else. A write before the copy is
 /// in the copy; a write after it faults (no entry is left), finds the
 /// page clean and marks it. The mappings are looked at after the page
 /// became Evicting: one made since did not map it (it was Evicting), and
 /// one made before was noted before it mapped anything (`mapped_at`).
 /// Answers abi::pager's (what, page, sent): TAKEN, NONE or MOVING, the
 /// page's number, and the object's count of STOREs and DROPs sent.
-pub fn take_dirty(object: &Arc<MemoryObject>, from: u64, out: &mut [u8]) -> (u64, u64, u32) {
+pub fn take_dirty(object: &Arc<MemoryObject>, from: u64, deliver: impl FnOnce(&[u8]) -> bool) -> (u64, u64, u32) {
     let Some(paged) = object.pager() else { return (abi::pager::NONE, 0, 0) };
     let (found, sent) = paged.begin_clean(from);
     match found {
@@ -1542,14 +1544,39 @@ pub fn take_dirty(object: &Arc<MemoryObject>, from: u64, out: &mut [u8]) -> (u64
             // `end_clean`, and no entry for it is left in any mapping, so
             // nothing writes it while it is read. `object` holds it.
             let bytes = unsafe { core::slice::from_raw_parts(phys_to_virt(frame).as_ptr::<u8>(), PAGE_SIZE as usize) };
-            let length = out.len().min(bytes.len());
-            out[..length].copy_from_slice(&bytes[..length]);
-            paged.end_clean(n);
-            (abi::pager::TAKEN, n, sent)
+            // Still Evicting while the pager's buffer is written: no lock
+            // is held, and only this page's touchers wait.
+            let delivered = deliver(bytes);
+            paged.end_clean(n, delivered);
+            (if delivered { abi::pager::TAKEN } else { abi::pager::NONE }, n, sent)
         }
         Some((n, crate::memory_object::Clean::Moving)) => (abi::pager::MOVING, n, sent),
         _ => (abi::pager::NONE, 0, sent),
     }
+}
+
+/// MEMORY_SUPPLY's SUPPLY_EVICT (j79-shared-1, the second review): page
+/// `n` of the FILE object `object` dropped by its pager - the file
+/// service making room - if it is there and clean (`Paged::begin_drop`):
+/// taken out of every mapping (each process's CPUs told), then Missing,
+/// its frame freed and its maker's count of it given back. No STORE or
+/// DROP is sent: the pager asked, and counts it itself. Whether it was
+/// dropped; a dirty page, one not there or moving is left as it is.
+pub fn drop_clean(object: &Arc<MemoryObject>, n: u64) -> bool {
+    let Some(paged) = object.pager() else { return false };
+    let Some(frame) = paged.begin_drop(n) else { return false };
+    let (mappings, _) = paged.mappings();
+    for (holder, start) in &mappings {
+        unmap_paged(holder, object, *start, n, frame);
+    }
+    if !paged.end_drop(n) {
+        return false;
+    }
+    mm::with_frames(|frames| frames.free(frame));
+    if let Some(account) = object.account() {
+        account.uncharge(1);
+    }
+    true
 }
 
 /// A fill's step 2 and 3 (K92, k92-objects-1; `kernel64::memory::paged`

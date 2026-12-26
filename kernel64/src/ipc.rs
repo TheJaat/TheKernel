@@ -1263,12 +1263,41 @@ fn receive_serving(
         if serving {
             crate::threads::serve_at(sender, client);
         }
-        process::copy_to_user(buffer, &message.data)?;
-        process::copy_to_user(handles, &numbers[..count * 8])?;
+        // Taken: copied now, whatever it takes. A page of a file's shared
+        // object (j79-shared-1) its pager took back since the look above
+        // is brought in again and the copy tried again - the message is
+        // not lost for a copy that only had to wait (the second review).
+        // Only an address that is no writable memory at all fails.
+        copy_to_user_waiting(buffer, &message.data)?;
+        copy_to_user_waiting(handles, &numbers[..count * 8])?;
         crate::tracing::point(abi::trace::kind::RECEIVE, length as u64);
         return Ok(length as u64 | (count as u64) << 32);
     }
 }
+
+/// `process::copy_to_user`, again after each wait for the pages
+/// (`check_writable_waiting`) while that wait succeeds: for a copy whose
+/// source can no longer be put back. Each round needs another to have
+/// taken a page back meanwhile; an address that is not writable memory
+/// fails the wait, and so the copy. Bounded all the same (COPY_ROUNDS),
+/// so that no kernel loop rests on a pager's good behaviour.
+fn copy_to_user_waiting(pointer: u64, bytes: &[u8]) -> Result<(), Error> {
+    let mut rounds = 0;
+    loop {
+        match process::copy_to_user(pointer, bytes) {
+            Ok(()) => return Ok(()),
+            Err(error) if rounds >= COPY_ROUNDS => return Err(error),
+            Err(error) => {
+                rounds += 1;
+                process::check_writable_waiting(pointer, bytes.len() as u64).map_err(|_| error)?;
+            }
+        }
+    }
+}
+
+/// `copy_to_user_waiting`'s most rounds: each is already up to
+/// `user_pages`' own tries, each a pager's take in between.
+const COPY_ROUNDS: u32 = 64;
 
 pub fn close(handle: Handle) -> Result<u64, Error> {
     let process = me()?;
@@ -2149,6 +2178,7 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64, le
         0 => {}
         abi::pager::SUPPLY_WRITE if paged.file => return supply_write(paged, offset, page, length),
         abi::pager::SUPPLY_TAKE_DIRTY if paged.file => return supply_take_dirty(&object, offset, page),
+        abi::pager::SUPPLY_EVICT if paged.file => return supply_evict(&object, offset),
         _ => return Err(Error::InvalidArgument),
     }
     let size = kernel64::memory::addr::PAGE_SIZE;
@@ -2176,8 +2206,13 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64, le
             crate::memory_object::GiveBack::Stale => Ok(1),
         };
     }
-    paged.supply(offset / size, &bytes, object.account())?;
-    Ok(0)
+    // Whether it was placed (j79-shared-1): 0 as before, or
+    // `pager::NOT_PLACED` - there already, or on its way in or out - so a
+    // pager counting its pages there counts only placed ones.
+    match paged.supply(offset / size, &bytes, object.account())? {
+        true => Ok(0),
+        false => Ok(abi::pager::NOT_PLACED),
+    }
 }
 
 /// MEMORY_SUPPLY's SUPPLY_WRITE (j79-shared-1): the pager of a FILE
@@ -2209,13 +2244,29 @@ fn supply_take_dirty(object: &Arc<MemoryObject>, offset: u64, buffer: u64) -> Re
         return Err(Error::InvalidArgument);
     }
     process::check_writable_waiting(buffer, size)?;
-    let mut bytes = alloc::vec![0u8; size as usize];
-    let (what, n, sent) = process::take_dirty(object, offset / size, &mut bytes);
-    if what == abi::pager::TAKEN && process::copy_to_user(buffer, &bytes).is_err() {
-        paged.mark_dirty(n);
+    let mut failed = false;
+    let (what, n, sent) = process::take_dirty(object, offset / size, |bytes| {
+        failed = process::copy_to_user(buffer, bytes).is_err();
+        !failed
+    });
+    if failed {
         return Err(Error::BadAddress);
     }
     Ok(abi::pager::take_encode(what, n, sent))
+}
+
+/// MEMORY_SUPPLY's SUPPLY_EVICT (j79-shared-1, the second review): the
+/// pager of a FILE object drops the clean page at `offset` itself
+/// (`process::drop_clean`) - the file service making room for other
+/// pages rather than ending anyone's touch. Answers `pager::EVICTED`, or
+/// `pager::NOT_EVICTED` for a page dirty, not there or moving.
+fn supply_evict(object: &Arc<MemoryObject>, offset: u64) -> Result<u64, Error> {
+    let size = kernel64::memory::addr::PAGE_SIZE;
+    let paged = object.pager().ok_or(Error::InvalidArgument)?;
+    if !offset.is_multiple_of(size) || offset / size >= paged.pages() {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(if process::drop_clean(object, offset / size) { abi::pager::EVICTED } else { abi::pager::NOT_EVICTED })
 }
 
 pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {

@@ -313,12 +313,54 @@ impl Pages {
         }
     }
 
-    /// Page `n` marked dirty again, if it is there (a take whose bytes
-    /// the pager never got): its next take has it. Its entries were
-    /// taken out, so its next write faults as for any page.
-    pub fn mark_dirty(&mut self, n: u64) {
-        if matches!(self.list.get(n as usize), Some(Page::Present(_))) {
-            self.set_dirty(n, true);
+    /// Ends a clean whose bytes never reached the pager (its buffer
+    /// failed): page `n` Present again and dirty, in one step under the
+    /// lock - so no eviction can see it clean in between and drop bytes
+    /// that are nowhere else. False if it was not Evicting.
+    pub fn end_clean_dirty(&mut self, n: u64) -> bool {
+        match self.list.get(n as usize).copied() {
+            Some(Page::Evicting(frame)) => {
+                self.list[n as usize] = Page::Present(frame);
+                self.set_dirty(n, true);
+                true
+            }
+            _ => false,
+        }
+    }
+
+    /// The pager drops page `n` of a tracked object itself
+    /// (SUPPLY_EVICT, j79-shared-1: its room for pages full): only a
+    /// clean page that is there - its bytes are the file's - set
+    /// Evicting at once, under this lock, so no touch maps it and no
+    /// take or eviction starts on it; the caller takes it out of every
+    /// mapping and ends with `end_drop`. A dirty page is not dropped:
+    /// its bytes are not the file's yet (the pager writes it back first).
+    /// A clean page has no writable entry anywhere (one is made only with
+    /// the mark set), so nothing can write it once it is Evicting.
+    pub fn begin_drop(&mut self, n: u64) -> Option<PhysAddr> {
+        if !self.tracked || self.is_dirty(n) {
+            return None;
+        }
+        match self.list.get(n as usize).copied() {
+            Some(Page::Present(frame)) => {
+                self.list[n as usize] = Page::Evicting(frame);
+                Some(frame)
+            }
+            _ => None,
+        }
+    }
+
+    /// Ends `begin_drop`: page `n` Missing - its next touch asks the
+    /// pager. True if it was still Evicting (its frame the caller's to
+    /// free).
+    pub fn end_drop(&mut self, n: u64) -> bool {
+        match self.list.get(n as usize).copied() {
+            Some(Page::Evicting(_)) => {
+                self.list[n as usize] = Page::Missing;
+                self.set_dirty(n, false);
+                true
+            }
+            _ => false,
         }
     }
 
@@ -697,6 +739,48 @@ mod dirty_tests {
         assert_eq!(pages.touch(3, false, Entry::Empty), Touch::MapClean(PhysAddr::new(0x4000)));
         assert_eq!(pages.touch(3, true, Entry::Other), Touch::Upgrade(PhysAddr::new(0x4000)));
         assert!(pages.is_dirty(3));
+    }
+
+    #[test]
+    fn the_pager_drops_only_a_clean_page_that_is_there() {
+        // SUPPLY_EVICT (j79-shared-1, the second review): the file service
+        // makes room by dropping clean pages itself.
+        let mut pages = Pages::new_tracked(4, false, true).unwrap();
+        let frame = PhysAddr::new(0x4000);
+        pages[0] = Page::Present(frame);
+        pages[1] = Page::Present(PhysAddr::new(0x5000));
+        assert_eq!(pages.touch(1, true, Entry::Empty), Touch::Map(PhysAddr::new(0x5000)));
+        assert_eq!(pages.begin_drop(1), None, "dirty: its bytes are not the file's yet");
+        assert_eq!(pages.begin_drop(2), None, "not there");
+        assert_eq!(pages.begin_drop(0), Some(frame));
+        assert_eq!(pages.begin_drop(0), None, "once");
+        assert_eq!(pages.begin_clean(0), Clean::NotDirty);
+        assert_eq!(pages.touch(0, true, Entry::Empty), Touch::Later, "a touch waits for the drop");
+        assert!(!pages.is_dirty(0));
+        assert!(pages.end_drop(0));
+        assert_eq!(pages[0], Page::Missing, "asked for again at its next touch");
+        assert!(!pages.end_drop(0));
+        // Never for an untracked object: its pages' writes are not known.
+        let mut plain = Pages::new(1, false).unwrap();
+        plain[0] = Page::Present(frame);
+        assert_eq!(plain.begin_drop(0), None);
+    }
+
+    #[test]
+    fn a_take_whose_copy_failed_is_dirty_again_before_anyone_sees_it() {
+        // The second review: the mark put back in the same step that ends
+        // the take, so no eviction sees the page clean in between.
+        let mut pages = Pages::new_tracked(1, false, true).unwrap();
+        let frame = PhysAddr::new(0x4000);
+        pages[0] = Page::Present(frame);
+        assert_eq!(pages.touch(0, true, Entry::Empty), Touch::Map(frame));
+        assert_eq!(pages.begin_clean(0), Clean::Taken(frame));
+        assert_eq!(pages.begin_drop(0), None, "taken: not droppable");
+        assert!(pages.end_clean_dirty(0));
+        assert!(pages.is_dirty(0));
+        assert_eq!(pages[0], Page::Present(frame));
+        assert_eq!(pages.begin_drop(0), None, "dirty again: never dropped as clean");
+        assert!(!pages.end_clean_dirty(0), "only while taken");
     }
 }
 
