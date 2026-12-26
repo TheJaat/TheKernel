@@ -62,7 +62,7 @@ MEMORY="512M" DISK=$DISK \
 QEMU_ARGS="-acpitable file=$LOG.aml" \
 KEYS="see~~:waiting,on,its,line see~~:[i2chid] ~ $(keys 'powerwatch platform') ret ~" "$HERE/qemu-boot.sh" "$ISO" "$LOG" 180 > /dev/null 2> "$LOG.err"
 
-has "$LOG" '^\[selftest\] platform: 22 refusals, each for its reason' "the kernel's self-test of the refusals did not pass"
+has "$LOG" '^\[selftest\] platform: 23 refusals, each for its reason' "the kernel's self-test of the refusals did not pass"
 hasnt "$LOG" '\[selftest\] platform: FAILED' "the kernel's self-test of the refusals failed"
 has "$LOG" '^\[platform\] the platform handle handed to init, for power.s asks$' "the kernel did not hand init the platform handle"
 # Granted: whole pages, the line with its trigger.
