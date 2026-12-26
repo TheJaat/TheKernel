@@ -5447,10 +5447,13 @@ pub mod block {
     /// INFO's answer, after the status byte: sectors, read-only, depth;
     /// and since the protocol's version 3 (J117), whether the disk takes
     /// DISCARD (1 or 0), its granularity in sectors (at least 1), and
-    /// the most sectors one DISCARD names (u32 LE each). A client that
-    /// reads only the first fields still works; one that wants the
-    /// discard fields checks the answer's length.
-    pub const INFO_SIZE: usize = 8 + 1 + 1 + 1 + 4 + 4;
+    /// the most sectors one DISCARD names (u32 LE each); and since
+    /// version 4 (j115-commit-2), whether it takes WRITE_MANY_FUA (1 or
+    /// 0). A client that reads only the first fields still works; one
+    /// that wants the later fields checks the answer's length.
+    pub const INFO_SIZE: usize = INFO_SIZE_V3 + 1;
+    /// The answer's length in version 3: no WRITE_MANY_FUA field.
+    pub const INFO_SIZE_V3: usize = 8 + 1 + 1 + 1 + 4 + 4;
     /// The answer's length before version 3: no discard fields.
     pub const INFO_SIZE_V2: usize = 8 + 1 + 1;
     /// Payload: the sector. One sector, carried in the messages: the
@@ -5525,6 +5528,16 @@ pub mod block {
     /// worn-out SSD. On either channel, as STALL.
     pub const FAIL: u8 = 12;
     pub const FAIL_WRITES: u64 = 1 << 63;
+    /// As WRITE_MANY - the same payload and memory object - but answered
+    /// only once its sectors are on the medium, not in the disk's cache
+    /// (j115-commit-2): the disk's Force Unit Access (NVMe's FUA bit;
+    /// what a FLUSH after the write would give, for this write alone,
+    /// without the second request). It says nothing about any other
+    /// write: one answered before it and not flushed may still be lost.
+    /// Only where INFO says the disk takes it - UNSUPPORTED elsewhere.
+    /// Only on the channel that may write. In flight with others as a
+    /// WRITE_MANY is; the crash and fail tests count it as a write.
+    pub const WRITE_MANY_FUA: u8 = 13;
     pub const DISCARD_REQUEST_SIZE: usize = 1 + 8 + 4;
 
     /// A DISCARD request.
@@ -5576,7 +5589,7 @@ pub mod block {
     /// Whether a FAIL in force is for this request.
     pub fn fails(op: Option<u8>, only_writes: bool) -> bool {
         match op {
-            Some(WRITE | WRITE_MANY | FLUSH | DISCARD) => true,
+            Some(WRITE | WRITE_MANY | WRITE_MANY_FUA | FLUSH | DISCARD) => true,
             Some(READ | READ_MANY) => !only_writes,
             _ => false,
         }

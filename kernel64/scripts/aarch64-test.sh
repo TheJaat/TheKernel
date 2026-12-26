@@ -299,7 +299,7 @@ boot() {
             ;;
         written | untouched)
             if [ "$DISK_TEST" = written ]; then
-                did="257 written at 1400 and the last one"; mode=""; checks=390
+                did="257 written at 1400 and the last one"; mode=""; checks=393  # j115-commit-2: three more, WRITE_MANY_FUA (INFO says it; refused UNSUPPORTED by blk, READ_ONLY on the channel that reads)
             else
                 did="read-only - every write refused"; mode=", read-only"; checks=365
             fi
