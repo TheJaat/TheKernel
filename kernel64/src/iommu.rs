@@ -115,11 +115,14 @@ mod remap {
 
     /// After `prepare_remapping`, if it is not to go on: AMD-Vi's device
     /// table back to passing interrupts as they are (it aborted every
-    /// ID's until given a table). VT-d's needs nothing: its switch was
-    /// never thrown.
+    /// ID's until given a table). VT-d's switch was never thrown, but
+    /// its entries are cleared and its tables forgotten, so that none is
+    /// given after (k221-rest-2's seventh review).
     pub fn abandon_remapping() {
         if amd::in_use() {
             amd::abandon_remapping();
+        } else {
+            intel::abandon_remapping();
         }
     }
 
@@ -235,6 +238,54 @@ pub(crate) trait Unit: Send {
     /// mapped for everyone); false if it could not.
     #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))] // (asked only on RISC-V)
     fn allow_message(&mut self, _address: Address, _domain: u16, _at: u64) -> bool {
+        true
+    }
+}
+
+/// A unit the firmware names that could not be started (k221-rest-2's
+/// seventh review), or one past the most used: kept among the units for
+/// what it claims, so that its functions are treated as a unit's that
+/// does not translate - no domain, no DMA memory, no bus mastering
+/// (`may_master`) - and not as functions no unit claims, whose DMA is
+/// allowed (a unit that failed to start no more lenient than one that
+/// failed to turn translation on).
+pub(crate) struct Dead {
+    pub format: Format,
+    pub claims: Box<dyn Fn(Address) -> Claim + Send>,
+}
+
+impl Unit for Dead {
+    fn format(&self) -> Format {
+        self.format
+    }
+    fn levels(&self) -> u32 {
+        4
+    }
+    fn coherent(&self) -> bool {
+        true
+    }
+    fn claims(&self, address: Address) -> Claim {
+        (self.claims)(address)
+    }
+    fn domains(&self) -> u32 {
+        0
+    }
+    fn attach(&mut self, _address: Address, _domain: u16, _top: u64) -> bool {
+        false
+    }
+    fn reserved(&self, _address: Address) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
+    fn flush(&mut self, _address: Address, _domain: u16) -> bool {
+        false
+    }
+    fn enable(&mut self) -> bool {
+        false
+    }
+    fn translating(&self) -> bool {
+        false
+    }
+    fn broken(&self) -> bool {
         true
     }
 }
@@ -455,6 +506,15 @@ pub fn attach(address: Address) -> bool {
         }
         return true;
     };
+    // A unit not working (broken, or one that never started: `Dead`)
+    // is given nothing, and no tables are made for it.
+    if state.units[unit].broken() {
+        if !state.broken[unit] {
+            state.broken[unit] = true;
+            kprintln!("[iommu] remapping unit {unit} is not working: nothing is mapped through it");
+        }
+        return false;
+    }
     // Domain 0 is kept out: VT-d reserves it when it caches entries
     // that are not present (CM), and an ASID of 0 is the CPUs' own.
     let id = state.given[unit] + 1;
@@ -781,11 +841,24 @@ pub fn enable() -> bool {
     }
     state.enabled = true;
     // The functions whose bus mastering will be refused, said once
-    // here (`may_master`): their unit does not translate.
+    // here (`may_master`): their unit does not translate. Their bus
+    // mastering off now, if anything switched it on (k221-rest-2's
+    // seventh review) - but a function the kernel keeps keeps its own
+    // (the card for debugging: its DMA then not confined, and said).
     for domain in &state.domains {
-        if !may_master_in(state, domain.address) {
-            kprintln!("[iommu] {}: its unit does not translate - its bus mastering will be refused", domain.address);
+        if may_master_in(state, domain.address) {
+            continue;
         }
+        if crate::devices::kept(domain.address) {
+            kprintln!("[iommu] {}: kept by the kernel, behind a unit that does not translate - its DMA is not confined", domain.address);
+            continue;
+        }
+        let was_on = crate::devices::clear_bus_master(domain.address);
+        kprintln!(
+            "[iommu] {}: its unit does not translate - its bus mastering will be refused{}",
+            domain.address,
+            if was_on { ", and was switched off" } else { "" }
+        );
     }
     drop(held);
     // Translating now (or, if a unit would not, never going to be):

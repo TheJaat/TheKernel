@@ -394,6 +394,13 @@ pub(super) fn find(rsdp: u64) -> Option<Result<super::Units, &'static str>> {
     });
     let mut units: Vec<Box<dyn Unit>> = Vec::new();
     let mut lines = Vec::new();
+    // Units that could not be started, after the others (their slots
+    // in `REMAP` are the started ones'): their functions are refused,
+    // not let through (`iommu::Dead`, k221-rest-2's seventh review).
+    let mut dead: Vec<Box<dyn Unit>> = Vec::new();
+    let dead_unit = |all: bool, scope: Vec<(u8, u8, u8)>, below: Vec<(u8, u8)>| -> Box<dyn Unit> {
+        Box::new(super::Dead { format: Format::Vtd, claims: Box::new(move |address| claim(all, &scope, &below, address)) })
+    };
     for unit in &dmar.units {
         kprintln!(
             "[iommu] DMAR: a remapping unit at {:#x}, segment {}, for {}",
@@ -415,20 +422,25 @@ pub(super) fn find(rsdp: u64) -> Option<Result<super::Units, &'static str>> {
             continue;
         }
         if units.len() == MOST {
-            kprintln!("[iommu] more than {MOST} units: the one at {:#x} and those after are not used", unit.registers);
-            break;
+            kprintln!("[iommu] more than {MOST} units: the one at {:#x} is not used - its functions may not master the bus", unit.registers);
+            dead.push(dead_unit(all, unit.scope.clone(), unit.below.clone()));
+            continue;
         }
         match start(unit.registers, all, (unit.scope.clone(), unit.below.clone()), &dmar, units.len(), unit.io_apics.clone()) {
             Ok((intel, line)) => {
                 units.push(Box::new(intel));
                 lines.push(line);
             }
-            Err(why) => kprintln!("[iommu] the unit at {:#x} is not used - {why}: its functions reach all of memory", unit.registers),
+            Err(why) => {
+                kprintln!("[iommu] the unit at {:#x} is not used - {why}: its functions may not master the bus", unit.registers);
+                dead.push(dead_unit(all, unit.scope.clone(), unit.below.clone()));
+            }
         }
     }
-    if units.is_empty() {
+    if units.is_empty() && dead.is_empty() {
         return Some(Err("no remapping unit it can use"));
     }
+    units.extend(dead);
     Some(Ok((units, lines)))
 }
 
@@ -693,6 +705,30 @@ pub fn prepare_remapping(io_apics: &[u8], sources: Vec<(u16, Source)>) -> Result
         }
     }
     Ok(())
+}
+
+/// Remapping given up after `prepare_remapping` (k221-rest-2's seventh
+/// review, as AMD-Vi's): every entry given cleared, and the tables
+/// forgotten, so that `interrupt_entry` gives no more - interrupts stay
+/// in the old format, which a unit with IRE off passes as they are. The
+/// queue stays on, for the DMA tables' invalidations.
+pub fn abandon_remapping() {
+    let mut remaps = REMAP.lock();
+    for remap in remaps.iter_mut() {
+        if remap.table == 0 {
+            continue;
+        }
+        for index in 0..remap.entries.len() {
+            // SAFETY: entry `index` of the table's page, the low half
+            // (the present bit) first.
+            unsafe {
+                words(remap.table).add(2 * index).write_volatile(0);
+                words(remap.table).add(2 * index + 1).write_volatile(0);
+            }
+        }
+        remap.entries.clear();
+        remap.table = 0;
+    }
 }
 
 /// An entry for interrupts from `source` to `vector` on the CPU whose

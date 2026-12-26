@@ -557,7 +557,12 @@ pub fn remap_interrupts() -> Result<usize, &'static str> {
             }
         }
     }
-    crate::iommu::prepare_remapping(&ids, sources)?;
+    // Failed part way (a unit's table given, its first invalidation not
+    // done), what was prepared is given up too.
+    if let Err(why) = crate::iommu::prepare_remapping(&ids, sources) {
+        crate::iommu::abandon_remapping();
+        return Err(why);
+    }
     let mut planned = Vec::new();
     for io in io_apics.iter() {
         let Some(source) = crate::iommu::io_apic_source(io.id) else {
@@ -586,10 +591,12 @@ pub fn remap_interrupts() -> Result<usize, &'static str> {
         io.mask_input(routed.input);
     }
     if !crate::iommu::start_remapping() {
-        // Still the old format: back as they were.
+        // Still the old format: back as they were, and the entries
+        // given up (k221-rest-2's seventh review, as AMD-Vi's).
         for (io, routed, _) in &planned {
             io.set_masked(io.gsi_base + routed.input, routed.masked);
         }
+        crate::iommu::abandon_remapping();
         return Err("it did not switch remapping on");
     }
     for (io, routed, index) in &planned {

@@ -116,6 +116,10 @@ struct Amd {
     /// translation goes on.
     attached: Vec<u16>,
     on: bool,
+    /// `enable`'s commands confirmed done: until then the unit may still
+    /// act on what it read before (k221-rest-2's seventh review: devices
+    /// it was never told of may DMA untranslated) - not `translating`.
+    confirmed: bool,
 }
 
 impl Amd {
@@ -303,11 +307,12 @@ impl Unit for Amd {
         // devices reach only their tables. Not confirmed, the ring is
         // broken - every later command refused - and the shared code
         // marks the unit broken from this false (`iommu::enable`).
-        self.wait()
+        self.confirmed = self.wait();
+        self.confirmed
     }
 
     fn translating(&self) -> bool {
-        self.on
+        self.on && self.confirmed
     }
 
     fn broken(&self) -> bool {
@@ -325,26 +330,41 @@ pub(super) fn find(rsdp: u64) -> Option<Result<super::Units, &'static str>> {
     };
     let mut units: Vec<Box<dyn Unit>> = Vec::new();
     let mut lines = Vec::new();
+    // Units that could not be started, after the others (their slots
+    // are the started ones'): their devices are refused, not let
+    // through (`iommu::Dead`, k221-rest-2's seventh review).
+    let mut dead: Vec<Box<dyn Unit>> = Vec::new();
+    let dead_unit = |ranges: Vec<(u16, u16)>| -> Box<dyn Unit> {
+        Box::new(super::Dead {
+            format: Format::Amd,
+            claims: Box::new(move |address| if ranges.iter().any(|&(first, last)| (first..=last).contains(&id(address))) { Claim::All } else { Claim::No }),
+        })
+    };
     for unit in &ivrs.units {
         if unit.segment != 0 {
             kprintln!("[iommu] the AMD-Vi unit at {:#x} is not for segment 0: its devices reach all of memory", unit.registers);
             continue;
         }
         if units.len() == MOST {
-            kprintln!("[iommu] more than {MOST} AMD-Vi units: the one at {:#x} and those after are not used", unit.registers);
-            break;
+            kprintln!("[iommu] more than {MOST} AMD-Vi units: the one at {:#x} is not used - its devices may not master the bus", unit.registers);
+            dead.push(dead_unit(unit.ranges.clone()));
+            continue;
         }
         match start(unit, &ivrs, units.len()) {
             Ok((amd, line)) => {
                 units.push(Box::new(amd));
                 lines.push(line);
             }
-            Err(why) => kprintln!("[iommu] the AMD-Vi unit at {:#x} is not used - {why}: its devices reach all of memory", unit.registers),
+            Err(why) => {
+                kprintln!("[iommu] the AMD-Vi unit at {:#x} is not used - {why}: its devices may not master the bus", unit.registers);
+                dead.push(dead_unit(unit.ranges.clone()));
+            }
         }
     }
-    if units.is_empty() {
+    if units.is_empty() && dead.is_empty() {
         return Some(Err("no AMD-Vi unit it can use"));
     }
+    units.extend(dead);
     Some(Ok((units, lines)))
 }
 
@@ -386,6 +406,7 @@ fn start(unit: &amdvi::Unit, ivrs: &Ivrs, slot: usize) -> Result<(Amd, String), 
         reserved: ivrs.reserved.clone(),
         attached: Vec::new(),
         on: false,
+        confirmed: false,
     };
     let line = alloc::format!("AMD-Vi at {:#x}: 4-level tables, 65536 domains, device {}", unit.registers, Address::from_requester(unit.id));
     Ok((amd, line))
