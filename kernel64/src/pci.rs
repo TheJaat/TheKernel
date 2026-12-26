@@ -785,6 +785,62 @@ pub fn eecp_of(hccparams: u32) -> Option<u8> {
     (hccparams != u32::MAX).then_some((hccparams >> 8) as u8)
 }
 
+/// The kernel's mappings of EHCI controllers' capability registers, and
+/// the EECP read through each. One mapping per function and recorded
+/// BAR 0 - both fixed by the boot scan, so there are never more than the
+/// EHCI functions it recorded, whatever a device says later: an id that
+/// changes (a device that flips its device id, or one swapped) only
+/// clears the EECP kept, which is read again through the same mapping.
+/// The MMIO window gives nothing back, so a mapping made per id would
+/// let a device and a loop of window requests use it all up.
+#[derive(Default)]
+pub struct EhciMappings {
+    entries: Vec<EhciMapping>,
+}
+
+struct EhciMapping {
+    address: Address,
+    base: u64,
+    mapped: u64,
+    ids: (u16, u16),
+    eecp: Option<u8>,
+}
+
+impl EhciMappings {
+    pub const fn new() -> EhciMappings {
+        EhciMappings { entries: Vec::new() }
+    }
+
+    /// The EECP of the function at `address`, its recorded BAR 0 at
+    /// `base` (checked by `ehci_registers`) and its ids now. `map` maps
+    /// the registers (None: could not), only the first time; `read`
+    /// reads HCCPARAMS through the mapping. All ones is not kept.
+    pub fn eecp(&mut self, address: Address, base: u64, ids: (u16, u16), map: impl FnOnce(u64) -> Option<u64>, read: impl FnOnce(u64) -> u32) -> Option<u8> {
+        let n = match self.entries.iter().position(|e| e.address == address && e.base == base) {
+            Some(n) => n,
+            None => {
+                let mapped = map(base)?;
+                self.entries.push(EhciMapping { address, base, mapped, ids, eecp: None });
+                self.entries.len() - 1
+            }
+        };
+        let entry = &mut self.entries[n];
+        if entry.ids != ids {
+            entry.ids = ids;
+            entry.eecp = None;
+        }
+        if entry.eecp.is_none() {
+            entry.eecp = eecp_of(read(entry.mapped));
+        }
+        entry.eecp
+    }
+
+    /// How many mappings: bounded by the EHCI functions recorded at boot.
+    pub fn mappings(&self) -> usize {
+        self.entries.len()
+    }
+}
+
 // ---- Device power states (K83, devpower-1) ------------------------------
 //
 // PCI Power Management 1.2: a function with the capability (id 1) has
@@ -1744,6 +1800,42 @@ mod tests {
         assert_eq!(eecp_of(u32::MAX), None, "all ones");
         assert_eq!(eecp_of(0x0000_6871), Some(0x68));
         assert_eq!(eecp_of(0x0000_0001), Some(0));
+    }
+
+    /// big-usb-fault-1's fourth review: a device that flips its ids does
+    /// not make the kernel map again - one mapping per function and
+    /// recorded BAR, the EECP read again through it.
+    #[test]
+    fn ehci_mappings_are_one_per_function_whatever_its_ids_say() {
+        let mut m = EhciMappings::new();
+        let a = at(0, 0x1D, 7);
+        let mut maps = 0;
+        let mut reads = 0;
+        for n in 0..1000u16 {
+            let ids = (0x8086, 0x293A ^ (n & 1));
+            let got = m.eecp(a, 0xFEBF_1000, ids, |base| { maps += 1; Some(base | 0xFFFF_0000_0000_0000) }, |mapped| {
+                assert_eq!(mapped, 0xFFFF_0000_FEBF_1000, "read through the one mapping");
+                reads += 1;
+                0x0000_6871
+            });
+            assert_eq!(got, Some(0x68));
+        }
+        assert_eq!((maps, m.mappings()), (1, 1), "ids flipping 1000 times: one mapping");
+        assert_eq!(reads, 1000, "each id change reads again");
+        // The same ids: read once, then kept.
+        let before = reads;
+        for _ in 0..10 {
+            m.eecp(a, 0xFEBF_1000, (0x8086, 0x293B), |_| panic!("mapped again"), |_| { reads += 1; 0x0000_6871 });
+        }
+        assert_eq!(reads, before, "kept while the ids stay");
+        // All ones: not kept, read again next time; a failed map: None,
+        // nothing kept.
+        let b = at(0, 0x1A, 7);
+        assert_eq!(m.eecp(b, 0xFEBF_2000, (0x8086, 0x2938), |base| Some(base), |_| u32::MAX), None);
+        assert_eq!(m.eecp(b, 0xFEBF_2000, (0x8086, 0x2938), |_| panic!("mapped again"), |_| 0x0000_6871), Some(0x68));
+        let c = at(0, 0x1B, 7);
+        assert_eq!(m.eecp(c, 0xFEBF_3000, (0x8086, 0x2938), |_| None, |_| panic!("no mapping to read")), None);
+        assert_eq!(m.mappings(), 2);
     }
 
     /// prt-2: a window is given over a chipset's own registers, never
