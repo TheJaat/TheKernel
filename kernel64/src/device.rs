@@ -478,12 +478,16 @@ impl Device {
         // mapped part way (k221-rest-2's third review): not given, its
         // budget back - and its frames never freed.
         let kept = crate::memory_object::KEPT_FRAMES.load(Ordering::Acquire);
+        crate::memory_object::QUIET_KEEPS.fetch_add(1, Ordering::AcqRel);
         let mut stuck = None;
         let given = self.dma_with(1, |_, physical, _| {
             stuck = Some(physical);
             crate::iommu::Own::Stuck
-        });
-        if given.is_ok() {
+        })
+        .is_ok();
+        // Its drop done (or never coming): no keep after this is quiet.
+        crate::memory_object::QUIET_KEEPS.store(0, Ordering::Release);
+        if given {
             return Err("memory was given though its mapping was refused");
         }
         let stuck = kernel64::memory::addr::PhysAddr::new(stuck.ok_or("a page could not be had")?);
@@ -504,11 +508,14 @@ impl Device {
         // (k221-rest-2's fourth review): not mapped, and its frames
         // never freed when the client lets it go.
         let client = Arc::new(MemoryObject::new(1).ok_or("a page could not be had")?);
+        crate::memory_object::QUIET_KEEPS.fetch_add(1, Ordering::AcqRel);
         let lent = client.frames()[0];
-        if dma_map_with(self, Arc::clone(&client), 0, true, |_, _, _, _| Err(crate::iommu::Unmapped::Stuck)).is_ok() {
+        let mapped = dma_map_with(self, Arc::clone(&client), 0, true, |_, _, _, _| Err(crate::iommu::Unmapped::Stuck)).is_ok();
+        drop(client);
+        crate::memory_object::QUIET_KEEPS.store(0, Ordering::Release);
+        if mapped {
             return Err("a client's memory was mapped though its mapping was refused");
         }
-        drop(client);
         if crate::mm::with_frames(|frames| frames.is_free(lent)) {
             return Err("a client's memory its unit may still reach was freed");
         }

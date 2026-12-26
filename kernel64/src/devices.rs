@@ -200,7 +200,8 @@ pub fn offer(to_init: &Object) {
         }
     }
     if checked > 0 {
-        kprintln!("[selftest] DMA memory of {checked} function(s) mapped in each one's IOMMU domain, taken out when freed, none given when refused");
+        let kept = crate::memory_object::KEPT_FRAMES.load(core::sync::atomic::Ordering::Acquire);
+        kprintln!("[selftest] DMA memory of {checked} function(s) mapped in each one's IOMMU domain, taken out when freed, none given when refused, kept when not confirmed ({kept} page(s) kept now)");
     }
     kprintln!("[pci] {handed} of {} functions handed to init, each with a handle to ask for its BARs, interrupt and DMA memory", devices.len());
 }

@@ -985,7 +985,9 @@ impl Drop for MemoryObject {
         if self.kept.load(Ordering::Acquire) {
             let pages = self.frames.len() as u64;
             let all = KEPT_FRAMES.fetch_add(pages, Ordering::AcqRel) + pages;
-            kprintln!("[memory] {pages} pages never freed: a device may still reach them through a broken IOMMU unit ({all} so kept in all)");
+            if QUIET_KEEPS.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_err() {
+                kprintln!("[memory] {pages} page(s) never freed: a device may still reach them, its IOMMU unit not having confirmed forgetting them ({all} kept in all)");
+            }
             return;
         }
         mm::with_frames(|frames| {
@@ -1000,3 +1002,8 @@ impl Drop for MemoryObject {
 /// IOMMU unit that did not confirm forgetting their mapping (`keep_frames`,
 /// k221-rest-2's fourth review): lost until the machine restarts.
 pub static KEPT_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Kept objects whose drop is not logged: the IOMMU selftest's own,
+/// kept on purpose and freed by hand (`device::dma_selftest`), which
+/// would otherwise say "never freed" on every boot.
+pub static QUIET_KEEPS: AtomicU64 = AtomicU64::new(0);
