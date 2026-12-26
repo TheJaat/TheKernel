@@ -138,6 +138,42 @@ pub const MEMORY_BAD: u32 = 5;
 /// Allocated by the loader for the kernel: the boot info, the memory map,
 /// the entry page tables, the kernel image. Reclaimable later.
 pub const MEMORY_LOADER: u32 = 6;
+/// Kinds of their own since platform-dev-1 (the loader says so with
+/// MAP_KINDS): an NVDIMM's memory (E820 7, 12; EfiPersistentMemory), a
+/// confidential VM's memory not yet accepted, memory set aside for a
+/// purpose (EFI_MEMORY_SP, E820 0xEFFFFFFF), the firmware's own
+/// (EfiReservedMemoryType). Never RAM for the kernel, never a device's.
+pub const MEMORY_PERSISTENT: u32 = 7;
+pub const MEMORY_UNACCEPTED: u32 = 8;
+pub const MEMORY_SOFT_RESERVED: u32 = 9;
+pub const MEMORY_FIRMWARE: u32 = 10;
+
+/// `memory_map_flags`: kinds 7-10 are given (else folded into reserved);
+/// the map was cut short; the runtime regions were.
+pub const MAP_KINDS: u32 = 1;
+pub const MAP_CUT: u32 = 2;
+pub const MAP_RUNTIME_CUT: u32 = 4;
+
+/// Why a PC's memory map cannot say where a platform device may be
+/// (platform-dev-1), from `memory_map_flags`: a loader older than the
+/// kinds of their own folds persistent, unaccepted and the firmware's
+/// memory into "reserved", which a device may be given; a map or a list
+/// of runtime regions cut short leaves out what would be a hole and
+/// given. None: the map is whole and says every kind.
+pub fn map_doubt(flags: Option<u32>) -> Option<&'static str> {
+    let Some(flags) = flags else {
+        return Some("the loader is older than platform-dev-1");
+    };
+    if flags & MAP_KINDS == 0 {
+        Some("the memory map has no kinds of its own")
+    } else if flags & MAP_CUT != 0 {
+        Some("the loader's memory map was cut short")
+    } else if flags & MAP_RUNTIME_CUT != 0 {
+        Some("the firmware's runtime regions were cut short")
+    } else {
+        None
+    }
+}
 
 /// The kinds of `runtime_regions` (K224): the firmware's runtime code,
 /// its data, and the devices it reaches (a variable store's flash).
@@ -174,6 +210,10 @@ impl MemoryRegion {
             MEMORY_ACPI_NVS => "ACPI NVS",
             MEMORY_BAD => "bad",
             MEMORY_LOADER => "loader",
+            MEMORY_PERSISTENT => "persistent",
+            MEMORY_UNACCEPTED => "unaccepted",
+            MEMORY_SOFT_RESERVED => "soft-reserved",
+            MEMORY_FIRMWARE => "firmware's",
             _ => "unknown",
         }
     }
@@ -403,6 +443,12 @@ impl BootInfo {
         (address != 0 && length != 0).then_some((address, (length as usize).min(crate::bootseed::SEED_MAX)))
     }
 
+    /// What the memory map is (platform-dev-1): MAP_KINDS, MAP_CUT,
+    /// MAP_RUNTIME_CUT. None from a loader older than that.
+    pub fn memory_map_flags(&self) -> Option<u32> {
+        self.after(240 - 136)
+    }
+
     pub fn command_line(&self) -> Option<&'static str> {
         // SAFETY: as above.
         unsafe { c_string(self.command_line) }.filter(|line| !line.is_empty())
@@ -520,6 +566,36 @@ mod tests {
             words[1] = u64::from(VERSION) | size << 32;
             let boot = unsafe { &*(words.as_ptr().cast::<BootInfo>()) };
             assert_eq!(boot.rng_seed(), None, "Size {size}");
+        }
+    }
+
+    #[test]
+    fn a_pcs_map_is_trusted_only_whole_and_with_its_kinds() {
+        // A loader of platform-dev-1: 248 bytes, the flags at 240.
+        let mut words = alloc::boxed::Box::new([0u64; 31]);
+        words[0] = MAGIC;
+        words[1] = u64::from(VERSION) | 248u64 << 32;
+        words[30] = u64::from(MAP_KINDS) | 0xDEAD_0000_0000; // and the padding's
+        // SAFETY: 248 bytes, aligned, as a loader writes them.
+        let boot = unsafe { &*(words.as_ptr().cast::<BootInfo>()) };
+        assert_eq!(boot.memory_map_flags(), Some(MAP_KINDS));
+        assert_eq!(map_doubt(boot.memory_map_flags()), None);
+        // A loader of before (240 bytes, or older), or one stopping in the
+        // flags: not read, and the map not trusted.
+        for size in [240u64, 136, 243] {
+            words[1] = u64::from(VERSION) | size << 32;
+            let boot = unsafe { &*(words.as_ptr().cast::<BootInfo>()) };
+            assert_eq!(boot.memory_map_flags(), None, "Size {size}");
+            assert!(map_doubt(boot.memory_map_flags()).is_some());
+        }
+        // Without the kinds, or cut, or its runtime regions cut: not trusted.
+        for flags in [0, MAP_KINDS | MAP_CUT, MAP_KINDS | MAP_RUNTIME_CUT, MAP_CUT] {
+            assert!(map_doubt(Some(flags)).is_some(), "{flags:#x}");
+        }
+        assert_eq!(map_doubt(Some(MAP_KINDS | 8)), None, "a flag of later is not a doubt");
+        // The new kinds are never usable.
+        for kind in [MEMORY_PERSISTENT, MEMORY_UNACCEPTED, MEMORY_SOFT_RESERVED, MEMORY_FIRMWARE] {
+            assert!(!MemoryRegion::new(0, 4096, kind).is_usable());
         }
     }
 
