@@ -50,6 +50,9 @@ rm -f "$DISK" "$LOG.1.ppm" "$LOG.1b.ppm" "$LOG.2.ppm" "$LOG.2b.ppm"
 "$TFSTOOL" mkfs "$DISK" 4096 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
 "$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
 "$TFSTOOL" put "$DISK" bin/cwindow "$CWINDOW" > /dev/null || fail "cannot put cwindow on the disk"
+# Its /bin signed, as a real disk's is (K106, k133-k106-1): the shell then
+# checks each program against /bin/signed rather than nothing.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 STEPS="see:[shell],ready $(keys 'cwindow') ret see:[cwindow],waiting,for,g \
 !screendump,$LOG.1.ppm !screendump,$LOG.1b.ppm \

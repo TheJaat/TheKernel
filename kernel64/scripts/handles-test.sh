@@ -69,6 +69,9 @@ rm -f "$DISK"
 CAT=${CAT:?the path of the cat program, built for ARCH}
 "$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
 "$TFSTOOL" put "$DISK" bin/cat "$CAT" > /dev/null || fail "cannot put cat on the disk"
+# Its /bin signed, as a real disk's is (K106, k133-k106-1): the shell then
+# checks each program against /bin/signed rather than nothing.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 steps="$(keys 'echo == checks ==') ret ~ $(keys 'with programs handles') ret ~~"
 steps="$steps $(keys 'with programs namespace') ret ~~"

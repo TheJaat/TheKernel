@@ -46,6 +46,9 @@ for program in ls mv rm cat; do
     "$TFSTOOL" put "$DISK" "bin/$program" "$BIN/$program" > /dev/null || fail "cannot put $program"
 done
 "$TFSTOOL" put "$DISK" bin/clong "$CLONG" > /dev/null || fail "cannot put clong"
+# Its /bin signed, as a real disk's is (K106, k133-k106-1): the shell then
+# checks each program against /bin/signed rather than nothing.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign $DISK"
 
 M=$(letters M 200)
 KEYS="$(line 'with files clong') $(line 'rm K*') $(line "mv L* $M") $(line 'cat P*') $(line 'ls') $(line 'echo == end ==')"
