@@ -745,7 +745,14 @@ impl Format {
         match self {
             Format::X86_64 | Format::X86_64La57 => X86_GIANT.load(core::sync::atomic::Ordering::Relaxed),
             Format::AArch64 => PAGE_SIZE == 4096,
-            Format::Sv39 | Format::Sv48 | Format::Sv57 => true,
+            Format::Sv48 | Format::Sv57 => true,
+            // Sv39's 1 GiB pages are its root's own entries, which `map`
+            // refuses (K91: `target >= top`; the test
+            // `maps_1g_pages_where_the_format_has_them` names Sv39).
+            // Said true, `mm::map_giant` asked for them and panicked on
+            // k169-sv39-2's 130 GiB boot (stack-night-1's riscv64-test
+            // bigmem): the direct map takes 2 MiB pages there instead.
+            Format::Sv39 => false,
             Format::LoongArch => false,
             // The ports' formats (stack-night-1): none so far - Sv32 has
             // two levels, PAE's and LPAE's third is their root, and the
@@ -3211,6 +3218,10 @@ mod tests {
         assert_eq!(entry_of(Format::Sv48) & (rv::READ | rv::VALID), rv::READ | rv::VALID);
         assert_eq!((entry_of(Format::Sv48) >> rv::PPN_SHIFT) << 12, 0x1_4000_0000);
         set_x86_giant_pages(false);
+        // What `map` refuses, `giant_pages` must not offer: mm::map_giant
+        // asks it first (stack-night-1: Sv39 said yes, and the 130 GiB
+        // boot panicked).
+        assert!(!Format::Sv39.giant_pages(), "Sv39's 1 GiB pages are its root's entries");
         for format in [Format::X86_64, Format::X86_64La57, Format::LoongArch, Format::Sv39] {
             let (mut memory, mut tables) = setup_in(16, format);
             let refused = tables.map(VirtAddr::new(0x4000_0000), physical, PageSize::Size1G, RW, &mut memory);
