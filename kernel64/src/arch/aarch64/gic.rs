@@ -77,10 +77,32 @@ fn route(id: u32) {
         let mpidr = if cpu == 0 { None } else { super::smp::mpidr_of(cpu) };
         let route = gic::route(mpidr.unwrap_or(BOOT_MPIDR.load(Ordering::Relaxed)));
         let at = distributor::ROUTE + 8 * id as usize;
-        // SAFETY: as above; the interrupt's own route register.
+        // An enabled interrupt is disabled around the change, and the
+        // distributor waited for (GICD_CTLR.RWP) before the route is
+        // written: the GICv3 architecture leaves the routing of an
+        // interrupt changed while it is enabled unpredictable - Linux's
+        // gic_set_affinity does the same. Disabling keeps its pending
+        // state; enabled again, a pending one is forwarded to the new
+        // CPU (k256-offline-1: a line moved off a CPU going offline
+        // loses nothing). Version 2 needs none of it: a TARGETS byte
+        // changed moves a pending interrupt to the new CPU by itself.
+        let (set, mask) = gic::bit(distributor::SET_ENABLE, id);
+        let (clear, _) = gic::bit(distributor::CLEAR_ENABLE, id);
+        // SAFETY: as above; the interrupt's own enable bits and route
+        // register; CONTROL's RWP bit only read.
         unsafe {
+            let enabled = read(dist, set) & mask != 0;
+            if enabled {
+                write(dist, clear, mask);
+                while read(dist, distributor::CONTROL) & distributor::WRITE_PENDING != 0 {
+                    core::hint::spin_loop();
+                }
+            }
             write(dist, at, route as u32);
             write(dist, at + 4, (route >> 32) as u32);
+            if enabled {
+                write(dist, set, mask);
+            }
         }
     }
 }
@@ -298,6 +320,13 @@ pub unsafe fn init(controller: InterruptController) -> Info {
     Info { version, lines }
 }
 
+/// The distributor's control register (GICD_CTLR), as read: whether the
+/// GIC has one security state (k223-arm-1's pseudo-NMIs ask). After `init`.
+pub fn distributor_control() -> u32 {
+    // SAFETY: the distributor, mapped by `init`; reading it changes nothing.
+    unsafe { read(DISTRIBUTOR.load(Ordering::Relaxed), distributor::CONTROL) }
+}
+
 /// Version 3's share of `init`. Returns this CPU's redistributor.
 ///
 /// # Safety
@@ -375,6 +404,10 @@ unsafe fn wake_v3(mine: *mut u8) {
         let private = mine.add(redistributor::PRIVATE);
         write(private, distributor::CLEAR_ENABLE, u32::MAX);
         write(private, distributor::GROUP, u32::MAX);
+        // A dump's request sent as this CPU was being switched off
+        // (K256) is still pending here: forgotten, not answered when the
+        // dump's interrupt is enabled again (k223-arm-2).
+        write(private, distributor::CLEAR_PENDING, gic::CLEARED_AT_START);
 
         // The CPU's side, in its own registers. First ask for those
         // registers at all (SRE); then let every priority through, and
@@ -425,6 +458,9 @@ pub unsafe fn init_here(cpu: usize) {
             PER_CPU[cpu].store(mine, Ordering::Relaxed);
             wake_v3(mine);
         }
+        // Pseudo-NMIs (k223-arm-1), decided on the boot CPU: this CPU's
+        // binary point and mask, as there. `wake_v3` opened the mask.
+        super::pnmi::setup_here();
         its_cpu_up(cpu);
         cpu_back(cpu);
     }
@@ -477,7 +513,11 @@ pub fn enable(id: u32) {
     // SAFETY: registers mapped by `init`; the offsets are the
     // interrupt's own priority byte, group bit and enable bit.
     unsafe {
-        base.add(gic::byte(distributor::PRIORITY, id)).write_volatile(gic::PRIORITY);
+        // The stop, the dump and the watchdog's timer above the rest when
+        // pseudo-NMIs are on (k223-arm-1); every other, and all of them
+        // without, at `gic::PRIORITY`. A private interrupt's priority is
+        // in this CPU's own redistributor, set as each CPU enables it.
+        base.add(gic::byte(distributor::PRIORITY, id)).write_volatile(kernel64::pnmi::priority_for(id, super::pnmi::nmis()));
         if version == 2 && gic::kind(id) == Kind::Shared {
             // To its home CPU if online, else the boot CPU (K79) -
             // whoever is asking.

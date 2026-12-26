@@ -63,13 +63,62 @@ pub const NVIDIA: u16 = 0x10DE;
 /// - QEMU's standard VGA and bochs-display: BAR 0 (QEMU's docs; BAR 2
 ///   is the DISPI registers). Its driver: `bochs`.
 ///
+/// - Intel's built-in graphics of generations 9 to 12 (k217-kms-1):
+///   BAR 2, the aperture (GMADR) - the graphics memory the GTT maps,
+///   as the CPU sees it; BAR 0 is the registers and the GTT itself
+///   (Intel's PRM, Vol 2c, "GTTMMADR" and "GMADR"). Its driver: `igfx`.
+///
 /// A modesetting driver for another card (K217) adds its card here
-/// (Intel's aperture is BAR 2, a Radeon's VRAM BAR 0 - not its BAR 2).
-pub const fn video_memory_bar(vendor: u16, device: u16) -> Option<usize> {
+/// (a Radeon's VRAM is BAR 0 - not its BAR 2).
+pub fn video_memory_bar(vendor: u16, device: u16) -> Option<usize> {
     match (vendor, device) {
         (0x1234, 0x1111) => Some(0),
+        (INTEL, _) => {
+            let card = identify(vendor, device);
+            // `gmch`: the generations whose memory is read the old way
+            // (not Meteor Lake's), as the driver's own list is.
+            (card.integrated && card.gmch && matches!(card.generation, Some(9..=12))).then_some(2)
+        }
         _ => None,
     }
+}
+
+/// The IGD OpRegion's pages (abi::device::OPREGION, k217-kms-1): the
+/// whole pages of `page` bytes holding `size` bytes from the physical
+/// address `asls` the firmware wrote in the graphics device's ASLS
+/// register - None for 0 or all ones (no OpRegion), or a range past
+/// the end of the address space.
+pub fn opregion_pages(asls: u32, size: u64, page: u64) -> Option<core::ops::Range<u64>> {
+    if asls == 0 || asls == u32::MAX || size == 0 {
+        return None;
+    }
+    let start = u64::from(asls) & !(page - 1);
+    let end = u64::from(asls).checked_add(size)?.checked_next_multiple_of(page)?;
+    Some(start..end)
+}
+
+/// Whether `range` is memory the firmware keeps (k217-kms-1): every byte
+/// of it inside regions that are not usable RAM, and none of it in a
+/// usable one. `regions` is the firmware's map, (start, end, usable);
+/// where regions overlap, a usable one anywhere in the range refuses it.
+/// An OpRegion is ACPI NVS or reserved memory on every PC; this is what
+/// keeps an ASLS that points into RAM from giving its driver the
+/// kernel's or another program's pages.
+pub fn firmware_owns(range: core::ops::Range<u64>, regions: impl Iterator<Item = (u64, u64, bool)> + Clone) -> bool {
+    if range.is_empty() || regions.clone().any(|(start, end, usable)| usable && start < range.end && range.start < end) {
+        return false;
+    }
+    // Covered by the others, from its start: each step the furthest end
+    // of a region that holds the point reached so far.
+    let mut reached = range.start;
+    while reached < range.end {
+        let next = regions.clone().filter(|&(start, end, usable)| !usable && start <= reached && reached < end).map(|(_, end, _)| end).max();
+        match next {
+            Some(end) => reached = end,
+            None => return false,
+        }
+    }
+    true
 }
 
 /// The card for PCI ids `vendor`:`device`, if it is a display controller
@@ -170,9 +219,46 @@ mod tests {
         // Display controllers whose prefetchable BARs hold registers -
         // a virtio GPU's, a Radeon's doorbells - and every card no
         // driver asks for yet: uncached.
-        for (vendor, device) in [(0x1AF4, 0x1050), (AMD, 0x73BF), (INTEL, 0x9A49), (NVIDIA, 0x2684), (0x1B36, 0x0100), (0x15AD, 0x0405)] {
+        for (vendor, device) in [(0x1AF4, 0x1050), (AMD, 0x73BF), (NVIDIA, 0x2684), (0x1B36, 0x0100), (0x15AD, 0x0405)] {
             assert_eq!(video_memory_bar(vendor, device), None, "{vendor:04x}:{device:04x}");
         }
+    }
+
+    #[test]
+    fn intels_aperture_is_its_video_memory_from_generation_9_to_12() {
+        // Coffee Lake's UHD 630, Tiger Lake's Xe: BAR 2, the aperture.
+        assert_eq!(video_memory_bar(INTEL, 0x3E9B), Some(2));
+        assert_eq!(video_memory_bar(INTEL, 0x9A49), Some(2));
+        // Haswell (no driver), an Arc card (not built in), Meteor Lake
+        // (generation 12 by its range, but read another way) and Lunar
+        // Lake (generation 20): only 9-12 integrated.
+        assert_eq!(video_memory_bar(INTEL, 0x0416), None);
+        assert_eq!(video_memory_bar(INTEL, 0x5690), None);
+        assert_eq!(video_memory_bar(INTEL, 0x7D55), None);
+        assert_eq!(video_memory_bar(INTEL, 0x6420), None);
+    }
+
+    #[test]
+    fn the_opregion_is_given_only_where_the_firmware_keeps_it() {
+        const PAGE: u64 = 4096;
+        // Page-aligned, and not: the pages that hold its 8 KiB.
+        assert_eq!(opregion_pages(0x7F8E_0000, 0x2000, PAGE), Some(0x7F8E_0000..0x7F8E_2000));
+        assert_eq!(opregion_pages(0x7F8E_0018, 0x2000, PAGE), Some(0x7F8E_0000..0x7F8E_3000));
+        assert_eq!(opregion_pages(0, 0x2000, PAGE), None);
+        assert_eq!(opregion_pages(u32::MAX, 0x2000, PAGE), None);
+        let map = [(0, 0x9F000, true), (0x10_0000, 0x7F00_0000, true), (0x7F00_0000, 0x7F80_0000, false), (0x7F80_0000, 0x8000_0000, false)];
+        // In ACPI NVS, across two reserved regions that touch.
+        assert!(firmware_owns(0x7F10_0000..0x7F10_2000, map.iter().copied()));
+        assert!(firmware_owns(0x7F7F_F000..0x7F80_1000, map.iter().copied()));
+        // In RAM, partly in RAM, past every region (a hole: another
+        // device's registers, perhaps), and empty: refused.
+        assert!(!firmware_owns(0x10_0000..0x10_2000, map.iter().copied()));
+        assert!(!firmware_owns(0x7EFF_F000..0x7F00_1000, map.iter().copied()));
+        assert!(!firmware_owns(0x8000_0000..0x8000_2000, map.iter().copied()));
+        assert!(!firmware_owns(0x7F10_0000..0x7F10_0000, map.iter().copied()));
+        // A reserved region a usable one overlaps: the usable one wins.
+        let overlapping = [(0x7F00_0000, 0x7F80_0000, false), (0x7F10_1000, 0x7F10_2000, true)];
+        assert!(!firmware_owns(0x7F10_0000..0x7F10_2000, overlapping.iter().copied()));
     }
 
     #[test]

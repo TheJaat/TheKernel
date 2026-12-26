@@ -33,6 +33,9 @@
 #   nogic      a device tree whose interrupt controller is unknown: the
 #              kernel must say it has no interrupts, and not wait for one
 #   notimer    a device tree that does not give the timer's interrupt
+#   thermal    a device tree with a board's thermal zone (m7-power-1,
+#              K243): its sensor, trips and cooling map said by the
+#              kernel; the plain boot says the tree has none
 #   disk       a virtio disk and a virtio source of random numbers: the
 #              kernel must find both among the thirty-two places the
 #              tree describes, and say what each is. Then the disk is
@@ -144,19 +147,22 @@ timer_selftests() {
 }
 
 # ---- build ------------------------------------------------------------
-(cd "$HERE" && cargo build --release --quiet --target $TARGET)
+# KERNEL64_FEATURES (the Makefile's, e.g. separate-tables, K94) go into
+# every kernel built here.
+FEATURES=${KERNEL64_FEATURES:-}
+(cd "$HERE" && cargo build --release --quiet --target $TARGET ${FEATURES:+--features "$FEATURES"})
 python3 "$HERE/scripts/fill-symbols.py" "$HERE/target/$TARGET/release/kernel64" > /dev/null
 # Put in place in one step: another test may be booting the image that
 # is there now (the same one, unless the sources changed in between).
 "$OBJCOPY" -O binary "$HERE/target/$TARGET/release/kernel64" "$OUT/Image.$$" && mv -f "$OUT/Image.$$" "$OUT/Image"
 # The kernel with bigger pages (K205): 16 and 64 KiB, the same sources.
 for pages in 16k 64k; do
-    (cd "$HERE" && cargo build --release --quiet --target $TARGET --features pages-$pages --target-dir target/aarch64-pages-$pages)
+    (cd "$HERE" && cargo build --release --quiet --target $TARGET --features "pages-$pages $FEATURES" --target-dir target/aarch64-pages-$pages)
     python3 "$HERE/scripts/fill-symbols.py" "$HERE/target/aarch64-pages-$pages/$TARGET/release/kernel64" > /dev/null
     "$OBJCOPY" -O binary "$HERE/target/aarch64-pages-$pages/$TARGET/release/kernel64" "$OUT/Image-pages-$pages"
 done
 for fault in null page rodata nx stack thread-stack; do
-    (cd "$HERE" && cargo build --release --quiet --target $TARGET --features fault-$fault --target-dir target/aarch64-fault-$fault)
+    (cd "$HERE" && cargo build --release --quiet --target $TARGET --features "fault-$fault $FEATURES" --target-dir target/aarch64-fault-$fault)
     python3 "$HERE/scripts/fill-symbols.py" "$HERE/target/aarch64-fault-$fault/$TARGET/release/kernel64" > /dev/null
     "$OBJCOPY" -O binary "$HERE/target/aarch64-fault-$fault/$TARGET/release/kernel64" "$OUT/Image-fault-$fault"
 done
@@ -275,7 +281,20 @@ boot() {
         # masking interrupts, writing to memory it was given to read.
         need "$log" "\[hello\] hello from user mode! I am process 1, running at exception level 0"
         need "$log" "\[hello\] the kernel refused all 5 bad pointers"
-        need "$log" "\[process\]   user read at 0xffffffff80100000: protection violation \(at level 3\)"
+        # With separate tables (K94, KERNEL64_FEATURES=separate-tables)
+        # the kernel is not in a program's tables at all: peek's read finds
+        # no entry, where the kernel's own tables refuse it.
+        case " ${KERNEL64_FEATURES:-} " in
+        *[\ ,]separate-tables[\ ,]*)
+            need "$log" "\[process\]   user read at 0xffffffff80100000: not mapped \(the level [0-3] table has no entry\)"
+            need "$log" "\[memory\] separate tables for programs \(K94\): forced on \(\`separate-tables\`\); a program's TTBR1 maps the trampoline only"
+            need "$log" "\[selftest\] separate tables: the trampoline's tree maps [0-9]+ pages, all the trampoline's"
+            ;;
+        *)
+            need "$log" "\[process\]   user read at 0xffffffff80100000: protection violation \(at level 3\)"
+            need "$log" "\[memory\] separate tables for programs \(K94\): not needed"
+            ;;
+        esac
         need "$log" "\[process\] [0-9]+ \"peek\" killed: data abort in a program"
         need "$log" "\[process\] [0-9]+ \"cli\" killed: trapped system register access"
         # memro's page is where its memory region begins, which is a
@@ -299,7 +318,7 @@ boot() {
             ;;
         written | untouched)
             if [ "$DISK_TEST" = written ]; then
-                did="257 written at 1400 and the last one"; mode=""; checks=390
+                did="257 written at 1400 and the last one"; mode=""; checks=393  # j115-commit-2: three more, WRITE_MANY_FUA (INFO says it; refused UNSUPPORTED by blk, READ_ONLY on the channel that reads)
             else
                 did="read-only - every write refused"; mode=", read-only"; checks=365
             fi
@@ -358,17 +377,27 @@ boot() {
     # with bigger pages (K205); the frames are counted in it.
     page=$((${PAGE_KIB:-4} * 1024))
     top=$((0x40000000 + free * 1048576 - 65536 - page))
-    # Free: what the tree gives, less the kernel's image (the programs
-    # it starts are in it) and the bitmap - under 16 MiB. (Under 4 until
-    # TheTaaJ's K115 added the terminal, `term`, to the programs: the
-    # image passed 4 MiB, and the reserved-high boot found 6123 MiB free
-    # where 6124 to 6127 were allowed. Under 8 until K25 made every
-    # program a static PIE, its relocations in its file: the image grew
-    # by 128 KiB, and that boot found 6119 MiB where 6120 to 6127 were.
-    # K36's IPv6 took it 64 KiB lower again, inside the 16.)
-    need "$log" "\[memory\] [0-9]+ frames free of $(((mib + 1024) * 1048576 / page)) \(($(seq -s '|' $((free - 16)) $((free - 1)))) MiB\), bitmap [0-9]+ KiB at 0x4"
+    # Free: what the tree gives, less what the kernel keeps out of the
+    # allocator - its image as loaded (the programs it starts are in
+    # it), the device tree, the frames' bitmap, the crash record's 64
+    # KiB - and up to 2 MiB more: the first page tables, a reservation
+    # below the image (`reserved`'s 64 KiB), each piece rounded to pages
+    # of up to 64 KiB. The first three are read, not guessed: the
+    # image's size from its header (the bytes it needs in memory), the
+    # tree's and the bitmap's from what the kernel said of them.
+    # (A fixed 16 MiB until stack-mak-1, after 4 and 8: each was passed
+    # as the image grew - K115's terminal, K25's PIE programs, and the
+    # stack of 2026-12-25, whose image of 13.7 MiB with a QEMU-made tree
+    # of 2 MiB left `reserved` 479 MiB free where 480 to 495 were
+    # allowed. The boots with a 1 MiB tree had 1 MiB to spare.)
+    image_bytes=$(od -A n -t u8 -j 16 -N 8 "$OUT/${IMAGE:-Image}" | tr -d ' \n')
+    tree_bytes=$(grep -aoE '^\[tree\] device tree at 0x[0-9a-f]+: [0-9]+ bytes' "$log" | head -1 | sed -E 's/.*: ([0-9]+) bytes/\1/')
+    bitmap_kib=$(grep -aoE '^\[memory\] [0-9]+ frames free of [0-9]+ \([0-9]+ MiB\), bitmap [0-9]+ KiB' "$log" | head -1 | sed -E 's/.*bitmap ([0-9]+) KiB/\1/')
+    kept_bytes=$((image_bytes + ${tree_bytes:-0} + ${bitmap_kib:-0} * 1024 + 65536 + 2 * 1048576))
+    least=$(((free * 1048576 - kept_bytes) / 1048576))
+    need "$log" "\[memory\] [0-9]+ frames free of $(((mib + 1024) * 1048576 / page)) \(($(seq -s '|' $least $((free - 1)))) MiB\), bitmap [0-9]+ KiB at 0x4"
     need "$log" "\[memory\] own page tables at 0x[0-9a-f]+: direct map 0xffff800000000000, NX on"
-    need "$log" "\[memory\] heap at 0xffffc00000000000, 1024 KiB to start"
+    need "$log" "\[memory\] heap at 0xffffc00000000000, [0-9]+ KiB to start"
     need "$log" "\[tree\] read again through the direct map: the same [0-9]+ nodes, in memory kept out of the allocator"
     need "$log" "\[selftest\] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free"
     need "$log" "\[selftest\] top of memory: the highest free frame, at 0x[0-9a-f]+000, written and read back"
@@ -378,7 +407,7 @@ boot() {
     fi
     need "$log" "\[selftest\] paging: map, alias through the direct map, unmap"
     need "$log" "\[selftest\] protections: code RX, rodata R, data RW\+NX, null and stack guard unmapped"
-    need "$log" "\[selftest\] heap: Box, Vec, String; grew from 1024 KiB to [0-9]+ KiB"
+    need "$log" "\[selftest\] heap: Box, Vec, String; grew from [0-9]+ KiB to [0-9]+ KiB"
     need "$log" "\[selftest\] memory: all passed"
     need "$log" "\[paging\] the kernel's own tables, read by the kernel and by the CPU: 8 lookups, all the same"
     need "$log" "\[paging\] the CPU refuses a write to code and to constants, and allows one to variables and the heap"
@@ -388,7 +417,9 @@ boot() {
     # many found occupied as this machine was given devices.
     devices=${DEVICES:-0}
     need "$log" "\[virtio\] 32 places at 0xa000000 - 0xa004000: $devices with a device, $((32 - devices)) empty"
-    [ "$(grep -acE '^\[virtio\] 0x[0-9a-f]+: ' "$log")" -eq "$devices" ] || fail "not exactly $devices virtio devices reported"
+    # Discovery lines only: k168-5's lines about a device's DMA (allowed for
+    # its driver, stopped at its reset) start the same way (MaK 607).
+    [ "$(grep -aE '^\[virtio\] 0x[0-9a-f]+: ' "$log" | grep -avcE ': (its DMA allowed|reset, its DMA stopped)')" -eq "$devices" ] || fail "not exactly $devices virtio devices reported"
     # The end of the kernel's own part: init started, with the serial
     # port for a terminal - or, with no interrupts, nothing can run.
     if [ "$gic" = none ]; then
@@ -456,14 +487,23 @@ overflow() {
 }
 
 # ---- the ordinary boots ----------------------------------------------
-job plain boot plain 1 512 1 2 hvc
+# QEMU puts random bytes in /chosen when it starts a kernel itself
+# (rng-seed, kaslr-seed): the kernel's generator takes them (boot-rng-1,
+# K25). And 512 MiB at 1 GiB holds no whole GiB: no 1 GiB page (K91),
+# the kernel's image in 2 MiB pages where whole ones fit. No thermal
+# zones in QEMU's tree (m7-power-1).
+ALSO="\[random\] [0-9]+ random bytes from the firmware
+\[memory\] big pages for the kernel \(K91\): 0 of 1024 MiB in the direct map \(the CPU has them\), [1-9][0-9]* of 2048 KiB in its image
+\[selftest\] heap: [1-9][0-9]* big pages of 2048 KiB mapped since boot; 4 MiB of it in pages up to 2048 KiB
+\[thermal\] the device tree has no thermal zones" job plain boot plain 1 512 1 2 hvc
 MACHINE=,virtualization=on job el2 boot el2 2 512 1 2 smc
 MACHINE=,virtualization=on,gic-version=3 job el2v3 boot el2v3 2 512 1 3 smc
 # 6 GiB: the end of memory is above 4 GiB, a number that needs both of
 # the two cells the tree gives it. And five of the six are out of the
 # kernel's reach while it builds its page tables: this is the boot that
 # has memory handed over in the second go.
-CPU=cortex-a53 MEMORY=6G job a53 boot a53 1 6144 1 2 hvc
+# 6 GiB from 1 GiB: six whole GiBs, each one page in the direct map (K91).
+CPU=cortex-a53 MEMORY=6G ALSO="\[memory\] big pages for the kernel \(K91\): 6 of 1024 MiB in the direct map" job a53 boot a53 1 6144 1 2 hvc
 CPU=max MEMORY=128M MACHINE=,gic-version=3 job max boot max 1 128 1 3 hvc
 # Bigger pages (K205): the whole boot as above, with 16 KiB pages (four
 # levels; QEMU's "max" CPU, as a cortex-a72 has no 16 KiB granule) and
@@ -475,7 +515,8 @@ CPU=max MEMORY=128M MACHINE=,gic-version=3 job max boot max 1 128 1 3 hvc
 # PAGE_KIB counts the frames in the kernel's own pages.
 PAGE_KIB=16 CPU=max IMAGE=Image-pages-16k QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 4 levels \(AArch64\), pages of 16 KiB" job pages-16k boot pages-16k 1 512 4 2 hvc
 PAGE_KIB=16 CPU=max IMAGE=Image-pages-16k MACHINE=,virtualization=on,gic-version=3 QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 4 levels \(AArch64\), pages of 16 KiB" job pages-16k-el2v3 boot pages-16k-el2v3 2 512 4 3 smc
-PAGE_KIB=64 MEMORY=2G IMAGE=Image-pages-64k QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 3 levels \(AArch64\), pages of 64 KiB" job pages-64k boot pages-64k 1 2048 4 2 hvc
+PAGE_KIB=64 MEMORY=2G IMAGE=Image-pages-64k QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 3 levels \(AArch64\), pages of 64 KiB
+\[memory\] big pages for the kernel \(K91\): 0 of .* \(none on this CPU, or with these pages\)" job pages-64k boot pages-64k 1 2048 4 2 hvc
 PAGE_KIB=64 MEMORY=2G CPU=max IMAGE=Image-pages-64k MACHINE=,virtualization=on,gic-version=3 QEMU_ARGS="-smp 4" ALSO="\[memory\] page tables of 3 levels \(AArch64\), pages of 64 KiB" job pages-64k-el2v3 boot pages-64k-el2v3 2 2048 4 3 smc
 # And the plain 4 KiB kernel says so.
 # More CPUs than one. Four, on each version of the interrupt controller
@@ -516,6 +557,10 @@ QEMU_ARGS="-dtb $OUT/nogic.dtb" job nogic boot nogic 1 512 1 none hvc
 # The timer's interrupts are not given: the usual number is used.
 "$HERE/scripts/dtb-without.py" "$OUT/virt.dtb" "$OUT/notimer.dtb" timer interrupts
 TIMER="not described" QEMU_ARGS="-dtb $OUT/notimer.dtb" job notimer boot notimer 1 512 1 2 hvc
+# A board's thermal zone (m7-power-1, K243 on ARM): QEMU's tree with a
+# sensor, a fan and /thermal-zones/cpu-thermal added (dtb-thermal.py).
+"$HERE/scripts/dtb-thermal.py" "$OUT/virt.dtb" "$OUT/thermal.dtb"
+QEMU_ARGS="-dtb $OUT/thermal.dtb" ALSO="\[thermal\] device tree zone cpu-thermal: sensor thermal-sensor \(taaj,fake-thermal, channel 0\), read every 1000 ms \(250 ms cooling\); trips 80\.0 °C passive, 90\.0 °C critical; cpu-alert cools with fan - no driver reads its sensor yet" job thermal boot thermal 1 512 1 2 hvc
 # The loader keeps memory for itself: the top 16 MiB, and the first
 # 64 KiB - which is exactly where the kernel would otherwise put its
 # frame bitmap. The kernel must say so, have that much less, find its

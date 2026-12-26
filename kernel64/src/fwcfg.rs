@@ -50,6 +50,33 @@ pub fn find(directory: &[u8], name: &str) -> Option<(u16, u32)> {
     })
 }
 
+/// The file in which QEMU gives the firmware its ACPI tables (K255:
+/// AArch64's `virt` builds a MADT with GICC entries there, even when
+/// the kernel is booted by its device tree).
+pub const ACPI_TABLES: &str = "etc/acpi/tables";
+
+/// The table signed `signature` in QEMU's "etc/acpi/tables": the
+/// tables one after another, each by its header's length. The links
+/// between them (XSDT, the FADT's DSDT) and their checksums are filled
+/// in by the firmware's loader, so neither is looked at here - only
+/// the signature and a length that fits. A header that does not fit (or
+/// the zeros some builds pad the end with) ends the walk.
+pub fn acpi_table<'a>(blob: &'a [u8], signature: &[u8; 4]) -> Option<&'a [u8]> {
+    const HEADER: usize = 36;
+    let mut at = 0;
+    while blob.len().saturating_sub(at) >= HEADER {
+        let length = u32::from_le_bytes(blob[at + 4..at + 8].try_into().ok()?) as usize;
+        if length < HEADER || length > blob.len() - at {
+            return None;
+        }
+        if &blob[at..at + 4] == signature {
+            return Some(&blob[at..at + length]);
+        }
+        at += length;
+    }
+    None
+}
+
 /// DMA control bits: an error happened; select the file first; write.
 pub const DMA_ERROR: u32 = 0x01;
 pub const DMA_SELECT: u32 = 0x08;
@@ -131,6 +158,35 @@ mod tests {
         assert_eq!(find(&directory[..40], &long), None);
         assert_eq!(find(&[0, 0], "etc/ramfb"), None);
         assert_eq!(find(&9u32.to_be_bytes(), "etc/ramfb"), None);
+    }
+
+    #[test]
+    fn an_acpi_table_is_found_in_qemu_s_blob_by_its_header() {
+        let table = |signature: &[u8; 4], body: usize| {
+            let mut t = alloc::vec![0u8; 36 + body];
+            t[..4].copy_from_slice(signature);
+            let length = t.len() as u32;
+            t[4..8].copy_from_slice(&length.to_le_bytes());
+            t
+        };
+        let mut blob = table(b"DSDT", 100);
+        blob.extend(table(b"FACP", 240));
+        blob.extend(table(b"APIC", 200));
+        blob.extend(table(b"GTDT", 60));
+        blob.extend([0u8; 64]); // padding
+        let madt = acpi_table(&blob, b"APIC").unwrap();
+        assert_eq!(madt.len(), 236);
+        assert_eq!(&madt[..4], b"APIC");
+        assert_eq!(acpi_table(&blob, b"GTDT").unwrap().len(), 96);
+        assert_eq!(acpi_table(&blob, b"SRAT"), None, "not there: the padding ends the walk");
+        // A length past the end, or below a header's, ends it too.
+        let mut bad = table(b"DSDT", 10);
+        bad[4..8].copy_from_slice(&4000u32.to_le_bytes());
+        bad.extend(table(b"APIC", 10));
+        assert_eq!(acpi_table(&bad, b"APIC"), None);
+        bad[4..8].copy_from_slice(&10u32.to_le_bytes());
+        assert_eq!(acpi_table(&bad, b"APIC"), None);
+        assert_eq!(acpi_table(&[], b"APIC"), None);
     }
 
     #[test]

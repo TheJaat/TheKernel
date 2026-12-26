@@ -65,6 +65,11 @@ static BARS: kernel64::sync::SpinLock<Vec<(Address, [Option<Bar>; 6])>> = kernel
 /// `machine_info`'s list of them and their drivers (K227).
 static OFFERED: kernel64::sync::SpinLock<Vec<(PciDeviceInfo, Arc<Device>)>> = kernel64::sync::SpinLock::new(Vec::new());
 
+/// The PCI-to-PCI bridges the boot scan found (`offer`): where
+/// PIN_AT_ROOT and PCI_PATH look for the bridge above a bus, rather
+/// than every slot of every bus again (boot-12).
+static BRIDGES: kernel64::sync::SpinLock<Vec<Address>> = kernel64::sync::SpinLock::new(Vec::new());
+
 /// What may be handed out and when its bus mastering may go on, where
 /// the kernel keeps an IOMMU that is a PCI function (`keep_iommu`,
 /// rv-iommu-2; kernel64::pci::Gate has the rules and their tests).
@@ -77,7 +82,7 @@ static GATE: kernel64::sync::SpinLock<pci::Gate> = kernel64::sync::SpinLock::new
 /// queues. Until the IOMMU is decided (iommu.rs), no other function's
 /// bus mastering goes on. Returns where its registers (BAR 0) are, if
 /// that BAR is a memory one of at least `size` bytes.
-#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))] // (an IOMMU kept is RISC-V's only, so far)
+#[cfg_attr(not(any(target_arch = "riscv64", target_arch = "riscv32")), allow(dead_code))] // (an IOMMU kept is RISC-V's only, so far)
 pub fn keep_iommu(device: &pci::Device, size: u64) -> Option<u64> {
     GATE.lock().keep_iommu(device.address);
     let mut config = Config;
@@ -94,21 +99,25 @@ pub fn keep_iommu(device: &pci::Device, size: u64) -> Option<u64> {
 
 /// The kernel keeps `device` for itself (K225: the network card for
 /// debugging): never handed to init, never a driver's bus master. Its
-/// decoding and bus mastering on, for the kernel's own use; where its
-/// registers are (BAR 0) and how big, if that BAR is memory.
-#[cfg(target_arch = "x86_64")]
-pub fn keep(device: &pci::Device) -> Option<(u64, u64)> {
+/// decoding - memory, and ports if it has any - and bus mastering on, for the kernel's
+/// own use, its pin interrupt off (it is polled); its BARs, each as the
+/// CPU reaches it: on AArch64 a BAR no firmware placed is placed here,
+/// as for a driver (`size_bars`). Every BAR, not only BAR 0
+/// (k225-netdebug-1): an RTL8139's registers are in BAR 1, a modern
+/// virtio card's wherever its capabilities say, a legacy one's are
+/// ports.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn keep(device: &pci::Device) -> [Option<Bar>; 6] {
     GATE.lock().keep(device.address);
     let mut config = Config;
     let bars = size_bars(&mut config, device);
     BARS.lock().push((device.address, bars));
-    let registers = match bars[0] {
-        Some(Bar::Memory { base, size, .. }) => (base, size),
-        _ => return None,
-    };
+    // Ports decoded only where a port BAR has a place (size_bars gives
+    // None for one it could not place): never at an address nobody gave.
+    let ports = if bars.iter().any(|bar| matches!(bar, Some(Bar::Io { .. }))) { pci::COMMAND_IO } else { 0 };
     let command = pci::command(&mut config, device.address);
-    pci::set_command(&mut config, device.address, command | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE);
-    Some(registers)
+    pci::set_command(&mut config, device.address, command | ports | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE);
+    bars
 }
 
 /// The IOMMU is set up and translating, or will not be used: drivers'
@@ -137,6 +146,7 @@ pub fn may_master(address: Address) -> Result<(), Error> {
 pub fn offer(to_init: &Object) {
     let mut config = Config;
     let devices = bus::scan(&mut config);
+    *BRIDGES.lock() = pci::bridges(&devices);
     let mut handed = 0;
     for d in &devices {
         kprintln!(
@@ -171,6 +181,14 @@ pub fn offer(to_init: &Object) {
             kprintln!("[iommu] {}: no domain left - it will reach nothing", d.address);
         }
         let device = Arc::new(Device::new(Bus::Pci(d.address), bus::coherent()));
+        // A bus with no firmware tables to say where a pin arrives
+        // (Malta's, sun4u's; k173-6): the kernel knows the board's
+        // wiring, and routes the pin itself, as the power service does
+        // from ACPI.
+        #[cfg(any(target_arch = "mips64", target_arch = "sparc64"))]
+        if let Some((gsi, level, active_low)) = bus::route(&mut config, d.address) {
+            let _ = device.set_route(abi::device::route(gsi, level, active_low));
+        }
         // A display controller's screens' budget comes back when their
         // memory is freed (K232): checked here, before its driver asks.
         if d.class == 3 {
@@ -237,7 +255,7 @@ fn say_display(config: &mut Config, d: &pci::Device, bars: &[Option<Bar>; 6]) {
         let _ = write!(stolen, "; stolen memory {} at {base:#x}, GTT {}", Size(bytes), Size(gtt));
     }
     kprintln!(
-        "[gpu] {} {:04x}:{:04x}: {}{generation}{memory}{stolen} - the firmware's framebuffer is used, no driver changes modes yet",
+        "[gpu] {} {:04x}:{:04x}: {}{generation}{memory}{stolen} - the firmware's framebuffer is used until a driver sets a mode",
         d.address, d.vendor, d.device, card.family
     );
 }
@@ -389,7 +407,8 @@ pub fn config_window_allowed(address: Address, start: u16, end: u16) -> bool {
 pub fn pin_at_root(device: &Device, pin: u64) -> Result<u64, Error> {
     let address = pci_address(device).ok_or(Error::InvalidArgument)?;
     let pin = u8::try_from(pin).map_err(|_| Error::InvalidArgument)?;
-    let (bus, slot, pin, bridges) = kernel64::pci::pin_at_root(&mut Config, address, pin).ok_or(Error::InvalidArgument)?;
+    let known = BRIDGES.lock().clone();
+    let (bus, slot, pin, bridges) = kernel64::pci::pin_at_root(&mut Config, &known, address, pin).ok_or(Error::InvalidArgument)?;
     Ok(abi::device::at_root(bus, slot, pin, bridges))
 }
 
@@ -397,7 +416,8 @@ pub fn pin_at_root(device: &Device, pin: u64) -> Result<u64, Error> {
 /// function, from the root down, for power's `RoutePath`.
 pub fn pci_path(device: &Device) -> Result<u64, Error> {
     let address = pci_address(device).ok_or(Error::InvalidArgument)?;
-    let (bus, bridges) = kernel64::pci::path_to_root(&mut Config, address).ok_or(Error::InvalidArgument)?;
+    let known = BRIDGES.lock().clone();
+    let (bus, bridges) = kernel64::pci::path_to_root(&mut Config, &known, address).ok_or(Error::InvalidArgument)?;
     let bytes: Vec<u8> = bridges.iter().map(|b| b.device << 3 | b.function).collect();
     abi::device::path(bus, &bytes).ok_or(Error::InvalidArgument)
 }
@@ -464,6 +484,37 @@ pub fn bar(device: &Device, n: u64) -> Result<(Object, BarInfo), Error> {
     decode(device, &mut config, address);
     Ok(handed)
 }
+
+/// abi::device::OPREGION (k217-kms-1): Intel's built-in graphics' IGD
+/// OpRegion, the firmware's memory its driver reads the VBT from - the
+/// pages ASLS (configuration 0xFC) points at, if the firmware's map
+/// keeps them (`mm::firmware_owns`). Mapped cached: memory, not
+/// registers (the firmware and the driver take turns through its
+/// mailboxes, never at once).
+pub fn opregion(device: &Device) -> Result<Object, Error> {
+    let address = pci_address(device).ok_or(Error::NotFound)?;
+    let mut config = Config;
+    let (vendor, _) = pci::ids(&mut config, address);
+    // Class 3 (display controller): the byte at 0x0B.
+    let class = config.read8(address, 0x0B);
+    if vendor != kernel64::display::INTEL || class != 0x03 {
+        return Err(Error::NotFound);
+    }
+    let asls = config.read32(address, ASLS);
+    let pages = kernel64::display::opregion_pages(asls, op::OPREGION_SIZE, kernel64::memory::addr::PAGE_SIZE).ok_or(Error::NotFound)?;
+    if !mm::firmware_owns(pages.clone()) {
+        kprintln!("[gpu] {address}: the OpRegion at {asls:#x} is not memory the firmware keeps - not given");
+        return Err(Error::AccessDenied);
+    }
+    kprintln!("[gpu] {address}: its OpRegion ({asls:#x}, {} KiB) given to its driver", op::OPREGION_SIZE >> 10);
+    let memory = MemoryObject::device(pages.start, pages.end - pages.start, Flags::NONE);
+    Ok(Object::Memory(Arc::new(memory)))
+}
+
+/// Intel's ASLS register (configuration 0xFC): the OpRegion's physical
+/// address, written by the firmware (Intel's "IGD OpRegion / Software
+/// SCI" specification).
+const ASLS: u8 = 0xFC;
 
 /// Decoding of its registers on, no pin interrupts - the first time a
 /// BAR or an interrupt is asked for. Not DMA: that is `bus_master`'s,
@@ -543,17 +594,14 @@ fn msix_to_new_line(config: &mut Config, address: Address, index: u16) -> Option
     if u64::from(msix.table_offset) + entry + pci::MSIX_ENTRY_SIZE > size {
         return None;
     }
-    let (line, message_address, message_data) = crate::arch::interrupt_controller().message(usize::from(index), address.requester())?;
-
-    // The table: in the BAR's memory, device registers, uncached.
-    let table = mm::map_mmio(base + u64::from(msix.table_offset) + entry, pci::MSIX_ENTRY_SIZE) as *mut u32;
-    // SAFETY: entry `index` of the table, just mapped; volatile, as for
-    // any device register. The vector control word last: it unmasks.
+    // Made and written under PLACING (k256-offline-1): a CPU going
+    // offline meanwhile either is known to the message, or finds it
+    // written and moves it. (The making and writing are in
+    // msix_entry_to_new_line, stack-night-1.)
+    let placing = PLACING.lock();
+    let (line, message_address) = msix_entry_to_new_line(address, index, msix.entries, base + u64::from(msix.table_offset) + entry)?;
+    drop(placing);
     // (Turning MSI-X on again for a second entry changes nothing.)
-    let entry = MsixEntry { table: table as u64, address: message_address, data: message_data };
-    // SAFETY: as just said.
-    unsafe { entry.write() };
-    MSIX_WRITTEN.lock().push(entry);
     pci::enable_msix(config, address, &msix);
     if index > 0 {
         // The more entries (K79) said once each, with where their
@@ -561,6 +609,38 @@ fn msix_to_new_line(config: &mut Config, address: Address, index: u16) -> Option
         kprintln!("[pci] {address}: MSI-X entry {index}, a line of its own, message to {message_address:#x}");
     }
     Some(line)
+}
+
+/// Entry `index` of a function's MSI-X table, at physical `at`: a new
+/// line from the interrupt controller, its message written into the
+/// entry (and kept, for `restore_msix`), the entry unmasked. The line,
+/// and where its message goes.
+#[cfg(not(target_arch = "powerpc64"))]
+fn msix_entry_to_new_line(address: Address, index: u16, _entries: u16, at: u64) -> Option<(&'static interrupts::InterruptLine, u64)> {
+    let (line, message_address, message_data) = crate::arch::interrupt_controller().message(usize::from(index), address.requester())?;
+    // The table: in the BAR's memory, device registers, uncached.
+    let table = mm::map_mmio(at, pci::MSIX_ENTRY_SIZE) as *mut u32;
+    let entry = MsixEntry { table: table as u64, address: message_address, data: message_data };
+    // SAFETY: entry `index` of the table, just mapped; volatile, as for
+    // any device register. The vector control word last: it unmasks.
+    unsafe { entry.write() };
+    MSIX_WRITTEN.lock().push(entry);
+    Some((line, message_address))
+}
+
+/// PAPR's (k171-3): the partition may not write a message itself - the
+/// hypervisor gives the function its messages (RTAS's `ibm,change-msi`,
+/// arch/powerpc64/pci.rs, which also routes each one's XICS source to a
+/// new line) and writes them into the table. The kernel only unmasks
+/// the entry. (No `restore_msix` either: pseries has no sleep.)
+#[cfg(target_arch = "powerpc64")]
+fn msix_entry_to_new_line(address: Address, index: u16, entries: u16, at: u64) -> Option<(&'static interrupts::InterruptLine, u64)> {
+    let (line, source) = bus::msix_line(address, index, entries)?;
+    let table = mm::map_mmio(at, pci::MSIX_ENTRY_SIZE) as *mut u32;
+    // SAFETY: entry `index` of the table, just mapped; its vector control
+    // word, volatile: unmasked.
+    unsafe { table.add(3).write_volatile(0) };
+    Some((line, u64::from(source)))
 }
 
 /// One MSI-X table entry the kernel wrote: where (its mapping, kept
@@ -590,9 +670,105 @@ impl MsixEntry {
     }
 }
 
+impl MsixEntry {
+    /// Points it at `address` instead (k256-offline-1: another CPU):
+    /// masked first - a message the device would send meanwhile is held
+    /// pending (its PBA bit) and sent when it is unmasked, to the new
+    /// address (PCI 3.0, 6.8.2.9) - the address written, read back, so
+    /// that the writes reached the device and every message it sent to
+    /// the old address before them has been delivered (a read's answer
+    /// does not pass the device's earlier writes), then unmasked.
+    ///
+    /// # Safety
+    /// As for `write`.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    unsafe fn retarget(&mut self, address: u64) {
+        let table = self.table as *mut u32;
+        // SAFETY: the caller's promise; volatile, as for any device register.
+        unsafe {
+            table.add(3).write_volatile(1);
+            table.write_volatile(address as u32);
+            table.add(1).write_volatile((address >> 32) as u32);
+            let _ = table.read_volatile();
+            table.add(3).write_volatile(0);
+        }
+        self.address = address;
+    }
+}
+
 /// Every MSI-X entry written (each once: a line, once given, is the
 /// device's for good).
 static MSIX_WRITTEN: kernel64::sync::SpinLock<Vec<MsixEntry>> = kernel64::sync::SpinLock::new(Vec::new());
+
+/// Every MSI message written: the function, its capability, and the
+/// address it was given (k256-offline-1, for moving it).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+struct MsiWritten {
+    function: Address,
+    msi: pci::Msi,
+    address: u64,
+    data: u32,
+}
+
+static MSI_WRITTEN: kernel64::sync::SpinLock<Vec<MsiWritten>> = kernel64::sync::SpinLock::new(Vec::new());
+
+/// Held while a device message is made and written into its device, and
+/// while messages are moved off a CPU going offline or home again
+/// (k256-offline-1, the PC's `controller::leaving`): either the message
+/// is made knowing where to go, or it is written before the move and
+/// moved with the rest. Lock order: this, then the IOMMU's, then
+/// `MSIX_WRITTEN` and `MSI_WRITTEN`.
+pub static PLACING: kernel64::sync::SpinLock<()> = kernel64::sync::SpinLock::new(());
+
+/// Moves the messages the kernel wrote into devices (MSI-X entries and
+/// MSI capabilities, the compatibility format: interrupt remapping off)
+/// where `plan` says (`kernel64::irqmove::plan`, given each one's vector
+/// and destination): each MSI-X entry masked meanwhile and read back
+/// (`MsixEntry::retarget`); an MSI message, where it can be masked, the
+/// same; where it cannot, its address's low word - the only word that
+/// changes, the destination in it - written in one configuration write,
+/// so the device sends either the old message or the new one, never a
+/// mix, and read back. The caller holds `PLACING`. How many moved.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub fn retarget_messages(plan: &mut dyn FnMut(&[kernel64::irqmove::Found]) -> Vec<(usize, u8)>) -> usize {
+    use kernel64::irqmove::{self, Found};
+    let mut moved = 0;
+    {
+        let mut written = MSIX_WRITTEN.lock();
+        // Index into `found` -> index into `written`.
+        let (found, at): (Vec<Found>, Vec<usize>) =
+            written.iter().enumerate().filter_map(|(n, e)| Some((Found { vector: e.data as u8, apic: irqmove::msi_destination(e.address)? }, n))).unzip();
+        for (index, apic) in plan(&found) {
+            let entry = &mut written[at[index]];
+            if let Some(address) = irqmove::msi_with_destination(entry.address, apic) {
+                // SAFETY: made by `msix_to_new_line`, its mapping kept.
+                unsafe { entry.retarget(address) };
+                moved += 1;
+            }
+        }
+    }
+    let mut written = MSI_WRITTEN.lock();
+    let (found, at): (Vec<Found>, Vec<usize>) =
+        written.iter().enumerate().filter_map(|(n, m)| Some((Found { vector: m.data as u8, apic: irqmove::msi_destination(m.address)? }, n))).unzip();
+    let mut config = Config;
+    for (index, apic) in plan(&found) {
+        let message = &mut written[at[index]];
+        let Some(address) = irqmove::msi_with_destination(message.address, apic) else { continue };
+        let at = message.msi.capability;
+        let mask_at = if message.msi.wide { at + 16 } else { at + 12 };
+        if message.msi.maskable {
+            config.write32(message.function, mask_at, 1);
+        }
+        config.write32(message.function, at + 4, address as u32);
+        let _ = config.read32(message.function, at + 4);
+        if message.msi.maskable {
+            config.write32(message.function, mask_at, 0);
+        }
+        message.address = address;
+        moved += 1;
+    }
+    moved
+}
 
 /// Writes every MSI-X entry the kernel set up again, after a sleep
 /// (S3) reset the devices. An MSI-X table is in a BAR's memory, not in
@@ -617,7 +793,9 @@ pub fn restore_msix() -> usize {
 /// on. None if it has no MSI, or no line is left.
 fn msi_to_new_line(config: &mut Config, address: Address) -> Option<&'static interrupts::InterruptLine> {
     let msi = pci::msi(config, address)?;
+    let _placing = PLACING.lock();
     let (line, message_address, message_data) = crate::arch::interrupt_controller().message(0, address.requester())?;
     pci::enable_msi(config, address, &msi, message_address, message_data);
+    MSI_WRITTEN.lock().push(MsiWritten { function: address, msi, address: message_address, data: message_data });
     Some(line)
 }

@@ -248,32 +248,58 @@ pub unsafe fn low_half_off() {
     }
 }
 
+/// An empty top table: what TTBR0 holds while the ASID changes, so that
+/// the CPU, walking the low half in that moment under either ASID,
+/// finds nothing to remember (Linux's `reserved_pg_dir`). With the ASID
+/// in TTBR1 (TCR_EL1.A1, below), a switch of process is two writes -
+/// TTBR0's tree, TTBR1's ASID - and between them the old ASID must not
+/// see the new tree, nor the new ASID the old. Zero (.bss), never
+/// written; aligned to the biggest page (K205).
+#[repr(C, align(65536))]
+struct Empty([u8; PAGE_SIZE as usize]);
+static mut EMPTY: Empty = Empty([0; PAGE_SIZE as usize]);
+
+pub fn empty_root() -> u64 {
+    kernel_physical(&raw const EMPTY as u64)
+}
+
+/// The bits of TTBR1 (and of a `tlbi aside1` operand) that hold the
+/// ASID: 48-63, of which an 8-bit ASID uses 48-55.
+const ASID_BITS: u64 = 0xFFFF << 48;
+
 /// Switches the low half of the address space to nothing: the kernel's
 /// own root (it has no low half, TTBR1 holds the kernel's). The low half
-/// is switched off (EPD0), TTBR0 gets ASID 0 - no process's (K71) - and
-/// what is remembered under ASID 0 is forgotten: the entries of a
-/// process that had no ASID of its own. The other ASIDs' entries stay,
-/// for when their processes run again.
+/// is switched off (EPD0), TTBR0 gets the empty table, the ASID (TTBR1's,
+/// TCR_EL1.A1 is 1) becomes 0 - no process's (K71) - and what is
+/// remembered under ASID 0 is forgotten: the entries of a process that
+/// had no ASID of its own. The other ASIDs' entries stay, for when their
+/// processes run again.
 ///
 /// # Safety
 /// The caller must not be using a low address.
 pub unsafe fn activate(root: u64) {
     debug_assert_eq!(root, mm::kernel_root());
     // SAFETY: the caller's promise. This code, its stack and its data
-    // are in the kernel's half, which none of this touches.
+    // are in the kernel's half, whose tree this keeps; only its ASID
+    // changes, and the kernel's tree is walked under every ASID alike.
     unsafe {
         asm!(
             "mrs {t}, tcr_el1",
             "orr {t}, {t}, #(1 << 7)",  // EPD0: look nothing up through TTBR0
             "msr tcr_el1, {t}",
             "isb",
-            "msr ttbr0_el1, {root}",    // ASID 0 (bits 48-63 clear)
+            "msr ttbr0_el1, {empty}",
+            "isb",
+            "mrs {t}, ttbr1_el1",
+            "bic {t}, {t}, #{asid_bits}", // ASID 0
+            "msr ttbr1_el1, {t}",
             "isb",
             "tlbi aside1, xzr",         // forget ASID 0's entries
             "dsb nsh",
             "isb",
             t = out(reg) _,
-            root = in(reg) root & 0x0000_FFFF_FFFF_FFFF,
+            empty = in(reg) empty_root(),
+            asid_bits = const ASID_BITS,
             options(nostack),
         );
     }
@@ -288,53 +314,84 @@ pub fn tags_on() -> bool {
 /// `tag` (its ASID, K71). `forget`: drop what this CPU remembers under
 /// the tag first.
 ///
-/// The tables and the ASID are one register (TTBR0), so they change in
-/// one write: there is no moment at which the CPU could walk one
-/// process's tables under another's tag. Coming from the kernel's root,
-/// the low half is switched on last.
+/// The ASID is TTBR1's (TCR_EL1.A1 is 1, for K94's sake - split.rs - on
+/// every kernel, K94 on or off), the tree TTBR0's: two registers. So
+/// TTBR0 holds the empty table while the ASID changes, each write
+/// finished (`isb`) before the next. Under the old ASID the CPU can
+/// then walk only the old tree or nothing, under the new ASID only
+/// nothing or the new tree: no entry of one process is ever made under
+/// another's tag. Coming from the kernel's root, the low half is
+/// switched on last.
+///
+/// With separate tables (K94, split.rs) the process's entries are kept
+/// under two ASIDs, the tag and the tag with bit 7 set (its user side):
+/// both are forgotten.
 ///
 /// # Safety
 /// The tree must be a process's, made by `new_user`. The caller must not
 /// be using a low address.
 pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64) {
     let asid = u64::from(tag) << 48;
+    let user = user_asid(asid);
     // SAFETY: as `activate`.
     unsafe {
         asm!(
-            "msr ttbr0_el1, {value}",
+            "msr ttbr0_el1, {empty}",
+            "isb",
+            "mrs {t}, ttbr1_el1",
+            "bic {t}, {t}, #{asid_bits}",
+            "orr {t}, {t}, {asid}",
+            "msr ttbr1_el1, {t}",       // the kernel's tree still, the new ASID
             "isb",
             "cbz {forget}, 2f",
             "tlbi aside1, {asid}",
+            "tlbi aside1, {user}",      // the same, without K94
             "dsb nsh",
             "isb",
             "2:",
+            "msr ttbr0_el1, {root}",
+            "isb",
             "mrs {t}, tcr_el1",
             "bic {t}, {t}, #(1 << 7)",  // the low half on
             "msr tcr_el1, {t}",
             "isb",
             t = out(reg) _,
-            value = in(reg) (root & 0x0000_FFFF_FFFF_FFFF) | asid,
+            empty = in(reg) empty_root(),
+            root = in(reg) root & 0x0000_FFFF_FFFF_FFFF,
             asid = in(reg) asid,
+            user = in(reg) user,
+            asid_bits = const ASID_BITS,
             forget = in(reg) u64::from(forget),
             options(nostack),
         );
     }
 }
 
-/// A process's table for user mode (K94): none on AArch64 yet - its CPUs
-/// that QEMU has do not leak (spec.rs).
+/// A process's table for user mode (K94): none on AArch64 - the user
+/// side's TTBR1 is one tree for every process, the trampoline's
+/// (split.rs); a process's own tree stays in TTBR0 throughout.
 pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
     Ok(0)
 }
 
 /// A tag given back (K71): every CPU forgets what it remembers under it,
 /// before another process can be given it.
+/// With separate tables (K94) its user side's ASID too (split.rs).
 pub fn forget_tag(tag: u16) {
+    let asid = u64::from(tag) << 48;
+    let user = user_asid(asid);
     // SAFETY: only discards remembered translations; `dsb ish` waits
     // until every CPU has.
     unsafe {
-        asm!("tlbi aside1is, {}", "dsb ish", "isb", in(reg) u64::from(tag) << 48, options(nostack, preserves_flags));
+        asm!("tlbi aside1is, {}", "tlbi aside1is, {}", "dsb ish", "isb", in(reg) asid, in(reg) user, options(nostack, preserves_flags));
     }
+}
+
+/// A tag's user-side ASID (`tlbi` operand form) with separate tables
+/// (K94, split.rs); without, the tag's own, so the same instructions
+/// serve both.
+fn user_asid(asid: u64) -> u64 {
+    asid | if super::split::decided() { super::split::USER_ASID } else { 0 }
 }
 
 /// Called after instructions were written to memory - a program's
@@ -354,14 +411,11 @@ pub fn code_written(start: *const u8, length: usize) {
     // SAFETY: reading the register that describes the caches.
     unsafe { asm!("mrs {}, ctr_el0", out(reg) kind, options(nomem, nostack, preserves_flags)) };
     // Bits 16-19: the data cache's line, as log2 of its size in words.
-    let line = 4usize << ((kind >> 16) & 0xF);
-    let end = start as usize + length;
-    let mut address = start as usize & !(line - 1);
-    while address < end {
+    let line = 4u64 << ((kind >> 16) & 0xF);
+    for address in kernel64::cachelines::lines(start as u64, length as u64, line) {
         // SAFETY: only moves cached bytes to memory; the address is
         // inside what the caller wrote, so it is mapped.
         unsafe { asm!("dc cvau, {}", in(reg) address, options(nostack, preserves_flags)) };
-        address += line;
     }
     // SAFETY: only discards cached instructions.
     unsafe { asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack, preserves_flags)) };

@@ -18,7 +18,63 @@ const MAX_SLEEP: u64 = 10 * 60 * interrupts::HZ;
 /// `tools/nospec-check.py` fails the build's check if a call reaches it.
 pub const CALLS_LIMIT: u64 = 128;
 
+/// Plain dispatch, for a CPU whose code does not return the argument
+/// registers (none built here: x86_64, AArch64, RISC-V and LoongArch
+/// write them back, and the 32-bit CPUs their argument block -
+/// `dispatch_block`; s390x and the others being ported will call it
+/// until they do, and get UnknownCall for K251's register messages
+/// meanwhile).
+#[allow(dead_code)]
 pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
+    let mut args = args;
+    dispatch_inner(number, &mut args, false)
+}
+
+/// `dispatch`, for a CPU whose code returns `args[1..6]` to the
+/// registers they came from after a call `returns_args` names (K251,
+/// register messages: abi::regs's table). The calls that answer there
+/// are refused (UnknownCall) by plain `dispatch`, so a CPU whose code
+/// does not yet return them never loses an answer.
+pub fn dispatch_returning_args(number: u64, args: &mut [u64; 6]) -> u64 {
+    dispatch_inner(number, args, true)
+}
+
+/// A 32-bit CPU's system call (i686, ARMv7, RV32: k175-1's convention):
+/// `args` read from the argument block at `block` in the program's
+/// memory, the answer returned for its register pair - and, after a
+/// call `returns_args` names (K251's register messages), `args[1..6]`
+/// written back into the block's words 1 to 5 (abi::regs::block_out),
+/// the 32-bit CPUs' "registers" (ports-32-jit-1). The block is checked
+/// writable first: one the kernel cannot write back to is BadAddress
+/// with nothing sent or taken, so no answer is ever lost to it. (A
+/// thread that unmaps the block during the call loses its own answer.)
+#[cfg(target_pointer_width = "32")]
+pub fn dispatch_block(number: u64, block: u64, args: &mut [u64; 6]) -> u64 {
+    let out = abi::regs::BLOCK_OUT.start as u64 * 8;
+    if returns_args(number) {
+        if let Err(error) = crate::process::check_writable_waiting(block.wrapping_add(out), 40) {
+            return abi::encode(Err(error));
+        }
+    }
+    let answer = dispatch_returning_args(number, args);
+    if returns_args(number) {
+        // Waiting for its pages (ports-64-jit-1, from review): the block
+        // was writable before the call, but a page of it may have been
+        // taken away meanwhile (swapped, discarded) - a plain copy would
+        // fail and lose a message already taken. No lock is held here.
+        // Only a block the thread unmapped during its own call fails.
+        let _ = crate::process::copy_to_user_waiting(block.wrapping_add(out), &abi::regs::block_out(args));
+    }
+    answer
+}
+
+/// Whether call `number` answers in `args[1..6]` too (K251): the CPU's
+/// code writes them back to the argument registers only after these.
+pub fn returns_args(number: u64) -> bool {
+    matches!(number, call::CHANNEL_CALL_REGS | call::CHANNEL_REPLY_RECEIVE_REGS)
+}
+
+fn dispatch_inner(number: u64, args: &mut [u64; 6], returning_args: bool) -> u64 {
     // The entry stub runs with interrupts off. A system call may take a
     // while (or sleep), so let the timer in - the thread is on its own
     // kernel stack and can be preempted like any other.
@@ -62,7 +118,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::SLEEP => Err(Error::InvalidArgument),
             call::PROCESS_ID => Ok(process::current().map_or(0, |p| p.pid)),
             call::TICKS => Ok(interrupts::ticks()),
-            call::CHANNEL_CREATE => ipc::create(args[0]),
+            call::CHANNEL_CREATE => ipc::create(args[0], args[1]),
             call::CHANNEL_SEND => ipc::send(args[0], args[1], args[2], args[3], args[4]),
             call::CHANNEL_RECEIVE => ipc::receive(args[0], args[1], args[2], args[3], args[4]),
             call::HANDLE_CLOSE => ipc::close(args[0]),
@@ -80,6 +136,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::DMA_SYNC => ipc::dma_sync(args[0], args[1], args[2], args[3]),
             call::MEMORY_PAGED => ipc::memory_paged(args[0], args[1], args[2], args[3]),
             call::MEMORY_SUPPLY => ipc::memory_supply(args[0], args[1], args[2], args[3]),
+            call::MEMORY_ATTACH => ipc::memory_attach(args[0], args[1], args[2]),
             call::OBJECT_WAIT => ipc::object_wait(args[0], args[1]),
             call::SYSTEM_INFO => ipc::system_info(args[0], args[1]),
             call::MACHINE_INFO => ipc::machine_info(args[0], args[1], args[2]),
@@ -90,6 +147,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::PROCESS_KILL => ipc::kill(args[0]),
             call::PROCESS_DEBUG => crate::debug::call(args[0], args[1], args[2], args[3], args[4]),
             call::MEMORY_SIZE => ipc::memory_size(args[0]),
+            call::MEMORY_SAME_ACCOUNT => ipc::memory_same_account(args[0], args[1]),
             call::OBJECT_WAIT_UNTIL => ipc::object_wait_until(args[0], args[1], Some(args[2])),
             call::POWER => crate::power::system_power(args[0], args[1]),
             call::THREAD_CREATE => process::create_thread(args[0], args[1], args[2], args[3]),
@@ -109,10 +167,14 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::MEMORY_RESERVE => process::reserve_memory(args[0], args[1]),
             call::MEMORY_LIMIT => process::memory_limit(args[0]),
             call::MEMORY_USED => process::memory_used(),
+            // Another process's CPU time names it by a handle (J122):
+            // the handle table is ipc's.
+            call::CLOCK if args[0] == abi::clock::PROCESS_CPU_OF => ipc::process_cpu(args[1]),
             call::CLOCK => crate::clock::read(args[0]),
             call::CLOCK_SET => ipc::clock_set(args[0], args[1], args[2]),
             call::SIGNAL_SETUP => process::signal_setup(args[0], args[1], args[2], args[3]),
             call::SIGNAL_SEND => ipc::signal(args[0], args[1]),
+            call::JOB_TERMINAL => ipc::job_terminal(args[0], args[1], args[2]),
             call::SIGNAL_QUEUE => ipc::signal_queue(args[0], args[1]),
             call::SIGNAL_HOLD => process::signal_hold(args[0]),
             call::SIGNAL_TAKE => process::signal_take(args[0], args[1], args[2], args[3], args[4]),
@@ -139,6 +201,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::THREAD_INTERRUPT => ipc::thread_interrupt(args[0]),
             call::SCHED_CONTEXT_CREATE => ipc::sched_context_create(args[0], args[1], args[2]),
             call::SCHED_GROUP_CREATE => ipc::sched_group_create(args[0]),
+            call::SCHED_GROUP_WEIGHT => ipc::sched_group_weight(args[0], args[1]),
             call::SCHED_AFFINITY => ipc::sched_affinity_call(args[0], args[1], args[2], args[3], args[4]),
             call::SCHED_CONTEXT_BIND => ipc::sched_context_bind(args[0], args[1]),
             call::THERMAL_INFO => ipc::thermal_info(args[0], args[1], args[2]),
@@ -152,7 +215,7 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::KERNEL_DUMP => ipc::kernel_dump(args[0]),
             call::PROCESS_NOTIFY => ipc::notify(args[0], args[1], args[2]),
             call::SIGNAL_NOCLDSTOP => process::signal_nocldstop(args[0]),
-            call::MEMORY_PROTECT => process::protect_memory(args[0], args[1], args[2]),
+            call::MEMORY_PROTECT => process::protect_memory(args[0], args[1], args[2], args[3]),
             call::MEMORY_DISCARD => process::discard_memory(args[0], args[1]),
             call::SCHED_SET => ipc::sched_set(args[0], args[1], args[2], args[3]),
             call::SCHED_GET => ipc::sched_get(args[0], args[1], args[2]),
@@ -170,6 +233,8 @@ pub fn dispatch(number: u64, args: [u64; 6]) -> u64 {
             call::CHANNEL_CALL_REPLY => ipc::call_reply(args[0], args[1], args[2]),
             call::CHANNEL_REPLY_RECEIVE => ipc::reply_receive(args[0], args[1], args[2]),
             call::PORT_REPLY_RECEIVE => ipc::port_reply_receive(args[0], args[1], args[2]),
+            call::CHANNEL_CALL_REGS if returning_args => ipc::call_regs(args),
+            call::CHANNEL_REPLY_RECEIVE_REGS if returning_args => ipc::reply_receive_regs(args),
             call::CONSOLE_HANDOVER => console_handover(args[0], args[1], args[2]),
             call::MEMORY_SEAL => ipc::memory_seal(args[0]),
             call::MEMORY_COMPOSE => ipc::memory_compose(args[0], args[1]),
@@ -267,6 +332,8 @@ fn allocates(number: u64) -> bool {
             | call::CHANNEL_CALL_REPLY
             | call::CHANNEL_REPLY_RECEIVE
             | call::PORT_REPLY_RECEIVE
+            | call::CHANNEL_CALL_REGS
+            | call::CHANNEL_REPLY_RECEIVE_REGS
             | call::PORT_CREATE
             | call::PORT_BIND
             | call::HANDLE_DUPLICATE
@@ -277,6 +344,10 @@ fn allocates(number: u64) -> bool {
             | call::PROCESS_IMAGE
             | call::THREAD_CREATE
             | call::MEMORY_CREATE
+            // A paged object's lists and a composed object's frames are
+            // the kernel's heap too (k85-half-1): left out before.
+            | call::MEMORY_PAGED
+            | call::MEMORY_COMPOSE
             | call::MEMORY_MAP
             | call::MEMORY_RESERVE
             | call::DEVICE

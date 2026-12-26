@@ -12,7 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, BIG_PAGE_ORDER, BIG_PAGE_SIZE};
+use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, BIG_PAGE_ORDER, BIG_PAGE_SIZE, PAGE_SIZE};
 use kernel64::paging::{Flags, PageSize};
 
 use crate::arch::{self, mmu};
@@ -22,13 +22,19 @@ use crate::{interrupts, mm, threads};
 // LoongArch (K170) runs no thread with FP registers yet - the kernel is
 // soft-float and the FPU stays off until programs (context.rs there) -
 // so there is nothing for this check to keep.
-#[cfg(not(target_arch = "loongarch64"))]
+// (MIPS64 and SPARC64 likewise, K173; PowerPC64, K171.) i686 keeps them
+// since k175-5b-2 (FXSAVE in the switch). s390x (K172) since k172-6:
+// f0-f15, or v0-v31 where the machine has the vector facility.
+#[cfg(not(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64")))]
 mod fpu;
 mod system;
 mod user;
-pub use system::{console_cost, pressure, serial, smp, wakeups};
+pub use system::{console_cost, numa, pressure, serial, smp, wakeups};
+// Written for any CPU; only RV32's boot runs it so far (k175-rv32-2).
+#[cfg_attr(not(target_arch = "riscv32"), allow(unused_imports))]
+pub use system::shootdown;
 pub use user::{debugger, files, ipc, kill, user};
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm", target_arch = "s390x"))]
 pub use user::disk;
 
 /// `selftest=quick` on the kernel's command line (K259): a boot for use,
@@ -100,7 +106,7 @@ fn composed() {
 }
 
 fn frames() {
-    mm::with_memory(|_, frames| {
+    let tried = mm::with_memory(|_, frames| {
         let before = frames.free_frames();
         let a = frames.allocate().expect("no free frame");
         let b = frames.allocate().expect("no free frame");
@@ -112,12 +118,20 @@ fn frames() {
         // A block for a 2 MiB page (K90): on its own boundary, and given
         // back whole.
         let blocks = frames.free_blocks();
-        // (32 or 512 MiB with AArch64's bigger pages: K205.)
+        // (32 or 512 MiB with AArch64's bigger pages: K205.) With 64
+        // KiB pages a machine of 512 MiB has less free memory than one
+        // big page - the kernel is in the only 512 MiB block there is -
+        // so none can be had, and that is no fault: not tried, said so
+        // (k161-pagesize-2: such a boot panicked here). With more free
+        // memory than a big page, one must still be found.
         let order = BIG_PAGE_ORDER as usize;
-        let big = frames.allocate_block(order).expect("no free block for a big page");
-        assert_eq!(big.as_u64() % BIG_PAGE_SIZE, 0, "a big page's block off its boundary");
-        frames.free_block(big, order);
-        assert_eq!(frames.free_blocks(), blocks, "a block given back did not join its buddies again");
+        let tried = (frames.free_frames() as u64).saturating_mul(PAGE_SIZE) >= BIG_PAGE_SIZE;
+        if tried {
+            let big = frames.allocate_block(order).expect("no free block for a big page");
+            assert_eq!(big.as_u64() % BIG_PAGE_SIZE, 0, "a big page's block off its boundary");
+            frames.free_block(big, order);
+            assert_eq!(frames.free_blocks(), blocks, "a block given back did not join its buddies again");
+        }
 
         // The kernel's own memory must never be handed out: first
         // page, last page, and the page under the boot stack (not
@@ -127,8 +141,16 @@ fn frames() {
             let physical = PhysAddr::new(mmu::kernel_physical(address));
             assert!(!frames.is_free(physical), "the kernel's page at {address:#x} is free memory");
         }
+        tried
     });
-    kprintln!("[selftest] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free");
+    if tried {
+        kprintln!("[selftest] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free");
+    } else {
+        kprintln!(
+            "[selftest] frames: allocate, free; the kernel's own are not free; less free memory than one big page ({} MiB): no block for one tried",
+            BIG_PAGE_SIZE >> 20
+        );
+    }
 }
 
 /// The frame allocator hands out the lowest blocks first, so nothing
@@ -137,24 +159,203 @@ fn frames() {
 /// highest free frame and use it.
 fn top_of_memory() {
     let frame = mm::with_frames(|frames| frames.allocate_highest()).expect("no free frame");
-    let pointer = phys_to_virt(frame).as_mut_ptr::<u64>();
-    // SAFETY: the frame was allocated a moment ago, so nothing else
-    // uses it; that the direct map reaches it is what is being checked
-    // (if not, this is a page fault with the address in it).
-    unsafe {
-        for word in 0..512 {
-            pointer.add(word).write_volatile(0x7461_616A_0000_0000 | word as u64);
+    // On 32 bits with high memory (k175-8) through a temporary mapping:
+    // written in one, read back in another (the slot's old translation
+    // forgotten in between, or the read would be of nothing new).
+    let fill = |pointer: *mut u8, salt: u64| {
+        let pointer = pointer.cast::<u64>();
+        // SAFETY: the frame was allocated a moment ago, so nothing else
+        // uses it; that the mapping reaches it is what is being checked
+        // (if not, this is a page fault with the address in it).
+        unsafe {
+            for word in 0..512 {
+                pointer.add(word).write_volatile(salt | word as u64);
+            }
         }
-        for word in 0..512 {
-            assert_eq!(pointer.add(word).read_volatile(), 0x7461_616A_0000_0000 | word as u64, "word {word} of the top frame");
+    };
+    let check = |pointer: *mut u8, salt: u64| {
+        let pointer = pointer.cast::<u64>();
+        // SAFETY: as in `fill`.
+        unsafe {
+            for word in 0..512 {
+                assert_eq!(pointer.add(word).read_volatile(), salt | word as u64, "word {word} of the top frame");
+            }
         }
+    };
+    mm::with_page(frame, |pointer| fill(pointer, 0x7461_616A_0000_0000));
+    mm::with_page(frame, |pointer| check(pointer, 0x7461_616A_0000_0000));
+    let high = !kernel64::memory::windows::NATIVE.reaches(frame.as_u64());
+    if high {
+        high_memory(frame, &fill, &check);
+        low_memory_pressure();
     }
     mm::with_frames(|frames| frames.free(frame));
-    kprintln!("[selftest] top of memory: the highest free frame, at {:#x}, written and read back", frame.as_u64());
+    let how = if high { ", through temporary mappings (high memory)" } else { "" };
+    kprintln!("[selftest] top of memory: the highest free frame, at {:#x}, written and read back{how}", frame.as_u64());
 }
 
-/// An address nothing else uses.
-const TEST_PAGE: u64 = 0xFFFF_D000_0000_0000;
+/// High memory (k175-8): 64 frames of it, each written through a
+/// temporary mapping with a pattern of its own and read back in turn -
+/// the same slot each time, so a translation the slot kept from the
+/// frame before would show as the wrong pattern - then copied pairwise
+/// through two slots at once and zeroed, and `top` (the highest frame)
+/// still holding its own. Programs' pages are the frames a CPU's cache
+/// hands out (`program_frame`): high memory first.
+fn high_memory(top: PhysAddr, fill: &dyn Fn(*mut u8, u64), check: &dyn Fn(*mut u8, u64)) {
+    const N: usize = 64;
+    let mut taken = [PhysAddr::new(0); N];
+    for (n, slot) in taken.iter_mut().enumerate() {
+        let frame = mm::with_frames(|frames| frames.allocate_high_block(0)).expect("no frame of high memory");
+        assert!(!kernel64::memory::windows::NATIVE.reaches(frame.as_u64()));
+        mm::with_page(frame, |pointer| fill(pointer, (n as u64 + 1) << 32));
+        *slot = frame;
+    }
+    for (n, &frame) in taken.iter().enumerate() {
+        mm::with_page(frame, |pointer| check(pointer, (n as u64 + 1) << 32));
+    }
+    for pair in taken.chunks(2) {
+        mm::copy_page(pair[0], pair[1]);
+    }
+    for (n, &frame) in taken.iter().enumerate() {
+        mm::with_page(frame, |pointer| check(pointer, ((n & !1) as u64 + 1) << 32));
+    }
+    mm::zero_page(taken[5]);
+    // SAFETY: a whole page of a frame this test holds.
+    let zeros = mm::with_page(taken[5], |pointer| unsafe { core::slice::from_raw_parts(pointer, 4096).iter().all(|&b| b == 0) });
+    assert!(zeros, "a zeroed high frame is not zero");
+    mm::with_page(taken[4], |pointer| check(pointer, 5 << 32));
+    mm::with_page(top, |pointer| check(pointer, 0x7461_616A_0000_0000));
+    mm::with_frames(|frames| taken.iter().for_each(|&f| frames.free(f)));
+    let program = mm::program_frame().expect("no frame for a program");
+    let program_high = !kernel64::memory::windows::NATIVE.reaches(program.as_u64());
+    mm::with_frames(|frames| frames.free(program));
+    assert!(program_high, "a program's page from low memory while high memory is free");
+    kprintln!(
+        "[selftest] high memory: {N} frames above the direct map written, read back, copied in pairs and zeroed through temporary mappings ({} so far); programs' pages come from it",
+        mm::temporary_uses()
+    );
+}
+
+/// Low memory filled while high memory is free (k175-9): the frames the
+/// kernel's own objects take - memory objects, page tables, the heap,
+/// all low memory - taken until low memory is under the pressure level,
+/// with all of high memory free. The signal must turn on as the frame
+/// that crosses it is taken (`pressure::note`, low memory's count), and
+/// the tick's look (`pressure::check`) must agree; given back, it must
+/// turn off. Before k175-9 the signal counted all free memory and
+/// stayed off here. The frames are held in a list through themselves
+/// (low memory, through the direct map), so the heap takes nothing.
+fn low_memory_pressure() {
+    use kernel64::memory::reclaim_level::{short, swap_level};
+    assert!(!crate::pressure::ready(), "memory was short before the low-memory check");
+    let (high_free, level) = mm::with_frames(|frames| (frames.free_frames() - frames.free_low_frames(), swap_level(frames.reserve())));
+    let mut head = 0u64;
+    let mut taken = 0usize;
+    let (low, total, reserve) = loop {
+        let (low, total, reserve) = mm::with_frames(|frames| (frames.free_low_frames(), frames.free_frames(), frames.reserve()));
+        if crate::pressure::ready() {
+            break (low, total, reserve);
+        }
+        assert!(low >= level, "low memory at {low} frames, under the level {level}, and no pressure");
+        let frame = mm::with_frames(|frames| frames.allocate()).expect("low memory ran out before the level");
+        assert!(kernel64::memory::windows::NATIVE.reaches(frame.as_u64()), "the kernel was given high memory");
+        // SAFETY: a low frame just taken, through the direct map; the
+        // list's link in its first word.
+        unsafe { phys_to_virt(frame).as_mut_ptr::<u64>().write(head) };
+        head = frame.as_u64();
+        taken += 1;
+    };
+    assert!(low < level, "pressure with low memory above the level");
+    assert!(!short(total, reserve), "all free memory was short too: high memory was not free");
+    assert!(crate::pressure::check(), "the tick's look found no pressure with low memory under the level");
+    assert!(crate::pressure::ready());
+    let mut given = 0usize;
+    mm::with_frames(|frames| {
+        while head != 0 {
+            let frame = PhysAddr::new(head);
+            // SAFETY: as above: the link written there.
+            head = unsafe { phys_to_virt(frame).as_ptr::<u64>().read() };
+            frames.free(frame);
+            given += 1;
+        }
+    });
+    assert_eq!(given, taken);
+    assert!(!crate::pressure::check(), "the tick's look found pressure after low memory came back");
+    assert!(!crate::pressure::ready(), "the pressure stayed after low memory came back");
+    let mib = |frames: usize| frames as u64 * kernel64::memory::addr::PAGE_SIZE / (1 << 20);
+    kprintln!(
+        "[selftest] low memory: {taken} frames of it taken by the kernel, {low} left (the level {level}) with {} MiB of high memory free: the pressure signal turned on; given back, off",
+        mib(high_free)
+    );
+}
+
+/// High memory with programs in it (K175, k175-8; i686's, k175-9's
+/// ARMv7's and k175-rv32-2's RV32's boot with `hmem`): copies of `hmemcheck` started together, 640 MiB each, as many
+/// as the free memory holds with 384 MiB to spare (at least one, at most
+/// 16; `wanted` caps it) - more than the direct map's 1.25 GiB on a
+/// machine with 3 GiB.
+/// Each fills its memory page by page, waits, and checks every page
+/// twice; every one must exit 0, and nothing may be leaked after. How
+/// much was in use at once is the measure: free memory looked at every
+/// 50 ms while they run.
+#[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "riscv32"))]
+pub fn high_memory_programs(wanted: Option<usize>) {
+    use crate::{interrupts, process, programs, threads};
+    use alloc::vec::Vec;
+    // In bytes as u64: 8 GiB of free memory is more than a 32-bit usize.
+    const MIB: u64 = 1 << 20;
+    const EACH: u64 = 640 * MIB;
+    let page = kernel64::memory::addr::PAGE_SIZE;
+    threads::yield_now();
+    let unused = mm::unused_frames();
+    let free = mm::free_frames_anywhere();
+    let count = ((free as u64 * page).saturating_sub(384 * MIB) / (EACH + 16 * MIB)).clamp(1, 16) as usize;
+    let count = count.min(wanted.unwrap_or(16).max(1));
+    let started: Vec<_> = (0..count)
+        .map(|_| process::spawn("hmemcheck", programs::HMEMCHECK, Vec::new()).unwrap_or_else(|e| panic!("loading hmemcheck: {e:?}")))
+        .collect();
+    let mut lowest = free;
+    while started.iter().any(|(process, _)| process.exit_code().is_none()) {
+        lowest = lowest.min(mm::free_frames_anywhere());
+        threads::sleep(interrupts::HZ / 20);
+    }
+    let codes: Vec<_> = started
+        .into_iter()
+        .map(|(process, thread)| {
+            threads::join(thread);
+            process.exit_code()
+        })
+        .collect();
+    assert!(codes.iter().all(|&c| c == Some(0)), "hmemcheck did not end as expected: {codes:?}");
+    threads::yield_now();
+    assert_eq!(mm::unused_frames(), unused, "hmemcheck's processes leaked frames");
+    let peak = (free - lowest) as u64 * page / MIB;
+    // The direct map's low memory: from the RAM's base (ARMv7's 1 GiB, RV32's 2 GiB).
+    let windows = kernel64::memory::windows::NATIVE;
+    let low = windows.low_memory.map_or(0, |limit| limit - windows.ram_base) / MIB;
+    kprintln!(
+        "[selftest] high memory: {count} hmemcheck processes of {} MiB at once, every page written and checked twice: all exited 0; {peak} MiB in use at the most (the direct map holds {low} MiB); {} temporary mappings so far; nothing leaked",
+        EACH / MIB,
+        mm::temporary_uses()
+    );
+}
+
+/// An address nothing else uses: between the heap and the stacks; on
+/// RISC-V in its smaller half's heap room (k169-sv39-1).
+/// (MIPS64, K173: the same low 48 bits, in xkseg - mm.rs's layout;
+/// PowerPC64, K171, the same in radix's quadrant 3.)
+#[cfg(target_pointer_width = "64")]
+const TEST_PAGE: u64 = if cfg!(target_arch = "riscv64") {
+    kernel64::riscv64::half::SELFTEST_PAGE
+} else if cfg!(any(target_arch = "mips64", target_arch = "powerpc64")) {
+    0xC000_D000_0000_0000
+} else {
+    0xFFFF_D000_0000_0000
+};
+/// On 32 bits (K175, k175-5b-1): the first page past every CPU's slots
+/// in the temporary window (memory::windows::TEST_PAGES_32, k175-9).
+#[cfg(target_pointer_width = "32")]
+const TEST_PAGE: u64 = kernel64::memory::windows::TEST_PAGES_32;
 
 fn paging() {
     mm::with_memory(|tables, frames| {
@@ -239,10 +440,27 @@ fn protections() {
         let data = flags(&raw const WRITABLE as u64).expect("data is unmapped");
         assert!(data.contains(Flags::WRITABLE | nx), "data is {data:?}");
 
+        #[cfg(not(any(target_arch = "s390x", target_arch = "powerpc64")))]
         assert_eq!(flags(0), None, "the null page must be unmapped");
+        // PowerPC64 (K171): address 0 is in quadrant 0, a program's tree;
+        // the kernel's tree is quadrant 3's, whose first page is the
+        // direct map's. So the CPU's walk is asked, from the right tree.
+        #[cfg(target_arch = "powerpc64")]
+        assert_eq!(crate::arch::mmu::cpu_translate(0, false), None, "the null page must be unmapped");
+        // s390x (K172): page 0 is the lowcore, the kernel's alone; the
+        // first page past it is the one that must be unmapped.
+        #[cfg(target_arch = "s390x")]
+        {
+            let lowcore = flags(0).expect("the lowcore is unmapped");
+            assert!(!lowcore.contains(Flags::USER), "the lowcore is {lowcore:?}");
+            assert_eq!(flags(kernel64::s390x::LOWCORE_SIZE), None, "the page past the lowcore must be unmapped");
+        }
         assert_eq!(flags(mm::kernel_layout().stack_guard), None, "the stack guard must be unmapped");
     });
+    #[cfg(not(target_arch = "s390x"))]
     kprintln!("[selftest] protections: code RX, rodata R, data RW+NX, null and stack guard unmapped");
+    #[cfg(target_arch = "s390x")]
+    kprintln!("[selftest] protections: code RX, rodata R, data RW+NX, the lowcore the kernel's, past it and the stack guard unmapped");
 }
 
 fn heap() {
@@ -263,6 +481,19 @@ fn heap() {
         let (_, total) = mm::heap_usage();
         assert!(total > total_before, "the heap did not grow");
         kprintln!("[selftest] heap: Box, Vec, String; grew from {} KiB to {} KiB", total_before / 1024, total / 1024);
+        // Grown in 2 MiB pages (K91), where a big page is 2 MiB and there
+        // are frames to spare (128 MiB of memory is plenty at this point
+        // of the boot): 4 MiB anywhere holds a whole 2 MiB window.
+        let (bigs, _) = mm::heap_big_pages();
+        let page_sizes = mm::with_memory(|tables, _| {
+            let sizes = (0..numbers.len() * 8).step_by(PAGE_SIZE as usize).map(|n| numbers.as_ptr() as u64 + n as u64);
+            sizes.filter_map(|at| tables.translate(VirtAddr::new(at))).map(|t| t.page_size).max()
+        });
+        if BIG_PAGE_SIZE == 2 << 20 && mm::memory_frames() * PAGE_SIZE >= 128 << 20 {
+            assert!(bigs > 0, "the heap has no big page");
+            assert_eq!(page_sizes, Some(BIG_PAGE_SIZE), "4 MiB of heap, and none of it in a big page");
+        }
+        kprintln!("[selftest] heap: {bigs} big pages of {} KiB mapped since boot; 4 MiB of it in pages up to {} KiB", BIG_PAGE_SIZE / 1024, page_sizes.unwrap_or(0) / 1024);
     }
     let (used_after, total_after) = mm::heap_usage();
     assert_eq!(used_after, used_before, "dropping everything did not free everything");
@@ -571,6 +802,6 @@ pub fn threads() {
     kprintln!("[selftest] threads: sleep(5) took {slept} ticks; 200 threads spawned and reaped, nothing leaked");
 
     // 5. The FP and vector registers, each thread's own (hardfloat-1).
-    #[cfg(not(target_arch = "loongarch64"))]
+    #[cfg(not(any(target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "powerpc64")))]
     fpu::fpu();
 }

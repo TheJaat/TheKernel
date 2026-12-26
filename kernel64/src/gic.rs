@@ -44,6 +44,8 @@ pub mod distributor {
     pub const SET_ENABLE: usize = 0x100;
     /// One bit per interrupt: writing 1 disables it.
     pub const CLEAR_ENABLE: usize = 0x180;
+    /// One bit per interrupt: writing 1 takes back its pending state.
+    pub const CLEAR_PENDING: usize = 0x280;
     /// One byte per interrupt: its priority. Lower is more urgent.
     pub const PRIORITY: usize = 0x400;
     /// Version 2 only - one byte per interrupt: a bit for each CPU
@@ -200,13 +202,27 @@ pub fn is_redistributor_of(type_register: u64, mpidr: u64) -> bool {
 
 /// Interrupts 0 to 15 are "software generated": no device raises
 /// them, a CPU does, by writing a register, to interrupt another CPU.
-/// The kernel uses two.
+/// The kernel uses three (the third only with pseudo-NMIs).
 ///
 /// "Look at the queue": a thread was made ready that the CPU could
 /// run, and it sits halted (sched.rs calls this a poke).
 pub const SOFTWARE_RESCHEDULE: u32 = 0;
 /// "Stop": the kernel is halting, on every CPU.
 pub const SOFTWARE_STOP: u32 = 1;
+/// "Dump": write down where you are (K222's state dump, the watchdog's
+/// report). Sent only with pseudo-NMIs on (`pnmi`, K223): it then
+/// reaches a CPU stuck with its interrupts off, as x86's NMI does.
+pub const SOFTWARE_DUMP: u32 = 2;
+
+/// The software interrupts a CPU forgets as it starts, version 3 (its
+/// redistributor's CLEAR_PENDING, `wake_v3`; k223-arm-2): the dump's.
+/// One sent to a CPU that was being switched off (K256) stays pending in
+/// its redistributor, and would be taken as soon as it is enabled again
+/// on its return - an answer to a dump long over, or to another one
+/// that did not ask it. Not the stop: a CPU coming back while the
+/// kernel stops must stop. Not the poke: one more look at the queue is
+/// harmless, and a CPU that starts looks anyway.
+pub const CLEARED_AT_START: u32 = 1 << SOFTWARE_DUMP;
 
 /// Version 2: what to write to the distributor's SOFTWARE register to
 /// send software interrupt `id` to the CPUs in `targets` - a bit for
@@ -782,6 +798,15 @@ mod tests {
         assert!(is_redistributor_of(0x0403_0201 << 32, mpidr));
         // The low half of TYPE is not part of the name.
         assert!(is_redistributor_of(0x0403_0201 << 32 | 0xFFFF_FFFF, mpidr));
+    }
+
+    #[test]
+    fn a_starting_cpu_forgets_only_a_dump_request() {
+        assert_eq!(CLEARED_AT_START & 1 << SOFTWARE_DUMP, 1 << SOFTWARE_DUMP);
+        assert_eq!(CLEARED_AT_START & 1 << SOFTWARE_STOP, 0, "a stop must still reach a CPU that comes back");
+        assert_eq!(CLEARED_AT_START & !(1 << SOFTWARE_DUMP), 0, "only the dump's");
+        // Version 3's redistributor frame for SGIs and PPIs: ICPENDR0.
+        assert_eq!(distributor::CLEAR_PENDING, 0x280);
     }
 
     #[test]

@@ -21,28 +21,35 @@ use core::arch::{asm, global_asm};
 
 use kernel64::riscv64::fp::{self, fs, Kept};
 
-/// The frame: thirteen registers, and a word to keep it 16-aligned.
-const FRAME: u64 = 14 * 8;
+use super::traps::{lx, sx, Reg};
+
+/// A register's bytes: 8, or RV32's 4 (K175).
+const RB: u64 = core::mem::size_of::<Reg>() as u64;
+
+/// The frame: thirteen registers, and room to keep it 16-aligned (one
+/// word on RV64; three on RV32).
+const FRAME: u64 = (13 * RB).next_multiple_of(16);
 
 global_asm!(
-    r#"
+    concat!(
+        r#"
     .section .text
     .global switch_context
-switch_context:                     // (save: *mut u64 = a0, load: u64 = a1)
+switch_context:                     // (save: *mut u64 = a0, load: usize = a1)
     addi    sp, sp, -{frame}
-    sd      ra, 0(sp)
-    sd      s0, 8(sp)
-    sd      s1, 16(sp)
+    "#, sx!(), r#"      ra, 0(sp)
+    "#, sx!(), r#"      s0, 1 * {rb}(sp)
+    "#, sx!(), r#"      s1, 2 * {rb}(sp)
     .irp    n, 2,3,4,5,6,7,8,9,10,11
-    sd      s\n, (\n + 1) * 8(sp)
+    "#, sx!(), r#"      s\n, (\n + 1) * {rb}(sp)
     .endr
-    sd      sp, 0(a0)
+    "#, sx!(), r#"      sp, 0(a0)
     mv      sp, a1
-    ld      ra, 0(sp)
-    ld      s0, 8(sp)
-    ld      s1, 16(sp)
+    "#, lx!(), r#"      ra, 0(sp)
+    "#, lx!(), r#"      s0, 1 * {rb}(sp)
+    "#, lx!(), r#"      s1, 2 * {rb}(sp)
     .irp    n, 2,3,4,5,6,7,8,9,10,11
-    ld      s\n, (\n + 1) * 8(sp)
+    "#, lx!(), r#"      s\n, (\n + 1) * {rb}(sp)
     .endr
     addi    sp, sp, {frame}
     ret
@@ -56,33 +63,34 @@ thread_trampoline:
 
     // switch_round_trip(other_stack_top) -> registers changed: a second
     // context made on the other stack, the twelve s registers given
-    // known values, a switch there and back.
+    // known values, a switch there and back. Two slots after the
+    // thirteen registers: this one's saved sp (13 * rb), and the
+    // other's (14 * rb).
     .global switch_round_trip
 switch_round_trip:
     addi    sp, sp, -128
-    sd      ra, 0(sp)
-    sd      s0, 8(sp)
-    sd      s1, 16(sp)
+    "#, sx!(), r#"      ra, 0(sp)
+    "#, sx!(), r#"      s0, 1 * {rb}(sp)
+    "#, sx!(), r#"      s1, 2 * {rb}(sp)
     .irp    n, 2,3,4,5,6,7,8,9,10,11
-    sd      s\n, (\n + 1) * 8(sp)
+    "#, sx!(), r#"      s\n, (\n + 1) * {rb}(sp)
     .endr
     // The other context's frame, at the top of its stack: its ra is 3f,
-    // its s1 where to find the two slots (this one's saved sp, at
-    // 104(sp), and the other's, at 112(sp)).
+    // its s1 where to find the two slots.
     addi    t0, a0, -{frame}
-    sd      t0, 112(sp)
+    "#, sx!(), r#"      t0, 14 * {rb}(sp)
     lla     t1, 3f
-    sd      t1, 0(t0)
-    addi    t1, sp, 104
-    sd      t1, 16(t0)
+    "#, sx!(), r#"      t1, 0(t0)
+    addi    t1, sp, 13 * {rb}
+    "#, sx!(), r#"      t1, 2 * {rb}(t0)
     .irp    n, 0,2,3,4,5,6,7,8,9,10,11
-    sd      zero, (\n + 1) * 8(t0)
+    "#, sx!(), r#"      zero, (\n + 1) * {rb}(t0)
     .endr
     .irp    n, 0,1,2,3,4,5,6,7,8,9,10,11
     li      s\n, 0xA00 + \n
     .endr
-    addi    a0, sp, 104
-    ld      a1, 112(sp)
+    addi    a0, sp, 13 * {rb}
+    "#, lx!(), r#"      a1, 14 * {rb}(sp)
     call    switch_context          // back when the other switches here
     li      a0, 0
     .irp    n, 0,1,2,3,4,5,6,7,8,9,10,11
@@ -91,11 +99,11 @@ switch_round_trip:
     addi    a0, a0, 1
 4:
     .endr
-    ld      ra, 0(sp)
-    ld      s0, 8(sp)
-    ld      s1, 16(sp)
+    "#, lx!(), r#"      ra, 0(sp)
+    "#, lx!(), r#"      s0, 1 * {rb}(sp)
+    "#, lx!(), r#"      s1, 2 * {rb}(sp)
     .irp    n, 2,3,4,5,6,7,8,9,10,11
-    ld      s\n, (\n + 1) * 8(sp)
+    "#, lx!(), r#"      s\n, (\n + 1) * {rb}(sp)
     .endr
     addi    sp, sp, 128
     ret
@@ -104,18 +112,22 @@ switch_round_trip:
     .irp    n, 0,1,2,3,4,5,6,7,8,9,10,11
     li      s\n, 0xB00 + \n
     .endr
-    addi    a0, t1, 8               // its own slot
-    ld      a1, 0(t1)               // the first context's saved sp
+    addi    a0, t1, {rb}            // its own slot
+    "#, lx!(), r#"      a1, 0(t1)               // the first context's saved sp
     call    switch_context
     ebreak                          // nothing ever switches back here
-"#,
+"#
+    ),
     entry = sym crate::threads::thread_entry,
     frame = const FRAME,
+    rb = const RB,
 );
 
 extern "C" {
-    fn switch_context(save: *mut u64, load: u64);
-    fn switch_round_trip(other_stack_top: u64) -> u64;
+    // `save` a u64 in the thread's record: RV32 writes its low half
+    // (the high one stays 0, from the record's start).
+    fn switch_context(save: *mut u64, load: Reg);
+    fn switch_round_trip(other_stack_top: Reg) -> Reg;
     static thread_trampoline: u8;
 }
 
@@ -124,7 +136,7 @@ extern "C" {
 /// mapped, writable stack that nothing else uses.
 pub unsafe fn round_trip(other_stack_top: u64) -> u64 {
     // SAFETY: the caller's promises.
-    unsafe { switch_round_trip(other_stack_top) }
+    unsafe { switch_round_trip(other_stack_top as Reg) as u64 }
 }
 
 /// # Safety
@@ -135,17 +147,17 @@ pub unsafe fn round_trip(other_stack_top: u64) -> u64 {
 /// at all (traps keep it), so there is nothing to skip.
 pub unsafe fn switch(save: *mut u64, load: u64, _skip: u64) {
     // SAFETY: the caller's promises.
-    unsafe { switch_context(save, load) };
+    unsafe { switch_context(save, load as Reg) };
 }
 
 /// # Safety
 /// `top` must be the 16-byte aligned end of a mapped, writable stack.
 pub unsafe fn initial_stack(top: u64) -> u64 {
-    let frame = (top - FRAME) as *mut u64;
+    let frame = (top - FRAME) as *mut Reg;
     // SAFETY: the top FRAME bytes of the stack the caller vouches for.
     unsafe {
-        core::ptr::write_bytes(frame, 0, FRAME as usize / 8);
-        frame.write(&raw const thread_trampoline as u64); // ra
+        core::ptr::write_bytes(frame, 0, (FRAME / RB) as usize);
+        frame.write(&raw const thread_trampoline as Reg); // ra
     }
     top - FRAME
 }
@@ -185,7 +197,32 @@ impl Default for FpArea {
     }
 }
 
-global_asm!(
+impl FpArea {
+    /// A thread's (threads.rs): the same for every thread here - what it
+    /// keeps follows sstatus.FS, not the kind of thread.
+    pub fn new(_uses: bool) -> FpArea {
+        FpArea::default()
+    }
+}
+
+/// fcsr's word in the area, and zeroing an FP register: RV64's `sd`,
+/// `ld` and `fmv.d.x`; RV32 (K175) has no `fmv.d.x` (a GPR is half a
+/// double), so `fcvt.d.w` of zero - the same +0.0 - and fcsr's low
+/// word.
+#[cfg(target_arch = "riscv64")]
+macro_rules! fp_words {
+    (store) => { "sd" };
+    (load) => { "ld" };
+    (zero) => { r"fmv.d.x f\n, zero" };
+}
+#[cfg(target_arch = "riscv32")]
+macro_rules! fp_words {
+    (store) => { "sw" };
+    (load) => { "lw" };
+    (zero) => { r"fcvt.d.w f\n, zero" };
+}
+
+global_asm!(concat!(
     r#"
     .section .text
     // The only FP instructions in the kernel: allowed here alone. Each
@@ -198,7 +235,7 @@ fp_save:                            // (area: *mut [u64; 33] = a0)
     fsd     f\n, \n * 8(a0)
     .endr
     frcsr   t0
-    sd      t0, 256(a0)
+    "#, fp_words!(store), r#"      t0, 256(a0)
     ret
 
     .global fp_restore
@@ -206,20 +243,20 @@ fp_restore:                         // (area: *const [u64; 33] = a0)
     .irp    n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
     fld     f\n, \n * 8(a0)
     .endr
-    ld      t0, 256(a0)
+    "#, fp_words!(load), r#"      t0, 256(a0)
     fscsr   t0
     ret
 
     .global fp_zero
 fp_zero:
     .irp    n, 0,1,2,3,4,5,6,7,8,9,10,11,12,13,14,15,16,17,18,19,20,21,22,23,24,25,26,27,28,29,30,31
-    fmv.d.x f\n, zero
+    "#, fp_words!(zero), r#"
     .endr
     fscsr   zero
     ret
     .option pop
 "#
-);
+));
 
 extern "C" {
     fn fp_save(area: *mut [u64; 33]);
@@ -229,10 +266,10 @@ extern "C" {
 
 /// This hart's FS now.
 fn current_fs() -> u64 {
-    let sstatus: u64;
+    let sstatus: usize;
     // SAFETY: reading a register changes nothing.
     unsafe { asm!("csrr {}, sstatus", out(reg) sstatus, options(nomem, nostack, preserves_flags)) };
-    fs::of(sstatus)
+    fs::of(sstatus as u64)
 }
 
 /// Sets this hart's FS. Off makes every FP instruction trap; the kernel
@@ -244,8 +281,8 @@ pub fn set_fs(value: u64) {
         asm!(
             "csrc sstatus, {mask}",
             "csrs sstatus, {value}",
-            mask = in(reg) fs::MASK,
-            value = in(reg) (value << fs::SHIFT) & fs::MASK,
+            mask = in(reg) fs::MASK as usize,
+            value = in(reg) ((value << fs::SHIFT) & fs::MASK) as usize,
             options(nomem, nostack),
         )
     };

@@ -42,6 +42,9 @@ rm -f "$DISK" "$BIG"
 "$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin"
 "$TFSTOOL" put "$DISK" bin/times "$TIMES" > /dev/null || fail "cannot put times in /bin"
 "$TFSTOOL" put "$DISK" bin/ls "$LS" > /dev/null || fail "cannot put ls in /bin"
+# Its /bin signed, as a real disk's is (K106, k133-k106-1): the shell then
+# checks each program against /bin/signed rather than nothing.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 # Block n of "big": n as four bytes, low first, then n's low byte.
 python3 -I - "$BIG" <<'EOF' || fail "cannot make the 300 MiB file"
 import struct, sys

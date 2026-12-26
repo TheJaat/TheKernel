@@ -33,8 +33,16 @@
 //! *before* writing, and `written` on *after*. A reader that copied a
 //! record and then finds `first` past the record's start knows it may
 //! have copied it half overwritten, and drops it.
+//!
+//! **On RV32 (K175, k175-rv32-1)** a u64 cannot be written or read in
+//! one go, and the kernel's 64-bit atomics (locks, abi::atomic64) are
+//! not the reader's. So there the four counters are each two 32-bit
+//! words, low first, written under a sequence word at offset 32 (u32):
+//! odd while the writer changes a counter, even after. The reader reads
+//! the sequence, the two words, the sequence again, and tries once more
+//! if it changed or was odd (`split`). The writer never waits.
 
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
 /// "TAAJLOG1", little-endian.
 pub const MAGIC: u64 = u64::from_le_bytes(*b"TAAJLOG1");
@@ -71,6 +79,61 @@ pub mod kind {
 const SIZE_AT: usize = 8;
 const WRITTEN_AT: usize = 16;
 const FIRST_AT: usize = 24;
+/// RV32's sequence word (`split`).
+const SEQUENCE_AT: usize = 32;
+
+/// Whether the counters are kept as two halves under a sequence word:
+/// on a CPU without 64-bit loads and stores (RV32).
+const SPLIT: bool = cfg!(target_arch = "riscv32");
+
+/// A u64 kept as two 32-bit words under a sequence word, one writer
+/// (K175): RV32's counters. Compiled on every CPU, so the host tests
+/// check it.
+pub mod split {
+    use core::sync::atomic::{fence, AtomicU32, Ordering};
+
+    /// Writes `value` at `word` (its low half, then its high one).
+    ///
+    /// # Safety
+    /// `word` is valid and 4-byte aligned for 8 bytes; one writer at a
+    /// time for every word under `sequence`.
+    pub unsafe fn store(sequence: &AtomicU32, word: *mut u32, value: u64) {
+        let s = sequence.load(Ordering::Relaxed);
+        sequence.store(s.wrapping_add(1), Ordering::Relaxed);
+        fence(Ordering::Release);
+        // SAFETY: the caller's promise.
+        let (low, high) = unsafe { (AtomicU32::from_ptr(word), AtomicU32::from_ptr(word.add(1))) };
+        low.store(value as u32, Ordering::Relaxed);
+        high.store((value >> 32) as u32, Ordering::Relaxed);
+        sequence.store(s.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Reads the value at `word`: two halves of one `store`, never of
+    /// two.
+    ///
+    /// # Safety
+    /// As for `store`, but for reads.
+    pub unsafe fn load(sequence: &AtomicU32, word: *mut u32) -> u64 {
+        // SAFETY: the caller's promise.
+        let (low, high) = unsafe { (AtomicU32::from_ptr(word), AtomicU32::from_ptr(word.add(1))) };
+        loop {
+            let before = sequence.load(Ordering::Acquire);
+            let value = u64::from(low.load(Ordering::Relaxed)) | u64::from(high.load(Ordering::Relaxed)) << 32;
+            fence(Ordering::Acquire);
+            if settled(before, sequence.load(Ordering::Relaxed)) {
+                return value;
+            }
+            core::hint::spin_loop();
+        }
+    }
+
+    /// Whether halves read between the sequence words `before` and
+    /// `after` are one store's: no store was going on (even) and none
+    /// began or ended meanwhile (the same).
+    pub const fn settled(before: u32, after: u32) -> bool {
+        before & 1 == 0 && before == after
+    }
+}
 
 /// The memory: its header and its ring. Shared between address spaces,
 /// so every access is through a raw pointer - the counters atomically.
@@ -100,10 +163,13 @@ impl Ring {
     pub unsafe fn create(base: *mut u8, bytes: usize) -> Option<Ring> {
         let size = bytes.checked_sub(HEADER).filter(|&size| size >= 4 * RECORD_MAX)? as u64;
         let ring = Ring { base, size };
-        ring.counter(SIZE_AT).store(size, Ordering::Relaxed);
-        ring.counter(WRITTEN_AT).store(0, Ordering::Relaxed);
-        ring.counter(FIRST_AT).store(0, Ordering::Relaxed);
-        ring.counter(0).store(MAGIC, Ordering::Release);
+        if SPLIT {
+            ring.sequence().store(0, Ordering::Relaxed);
+        }
+        ring.set(SIZE_AT, size, Ordering::Relaxed);
+        ring.set(WRITTEN_AT, 0, Ordering::Relaxed);
+        ring.set(FIRST_AT, 0, Ordering::Relaxed);
+        ring.set(0, MAGIC, Ordering::Release);
         Some(ring)
     }
 
@@ -115,10 +181,10 @@ impl Ring {
     /// As for `create`.
     pub unsafe fn open(base: *mut u8, bytes: usize) -> Option<Ring> {
         let probe = Ring { base, size: 0 };
-        if bytes < HEADER || probe.counter(0).load(Ordering::Acquire) != MAGIC {
+        if bytes < HEADER || probe.get(0, Ordering::Acquire) != MAGIC {
             return None;
         }
-        let size = probe.counter(SIZE_AT).load(Ordering::Relaxed);
+        let size = probe.get(SIZE_AT, Ordering::Relaxed);
         (size >= 4 * RECORD_MAX as u64 && size <= (bytes - HEADER) as u64).then_some(Ring { base, size })
     }
 
@@ -128,14 +194,41 @@ impl Ring {
         unsafe { AtomicU64::from_ptr(self.base.add(at).cast::<u64>()) }
     }
 
+    /// RV32's sequence word.
+    fn sequence(&self) -> &AtomicU32 {
+        // SAFETY: inside the header, aligned; as `counter`.
+        unsafe { AtomicU32::from_ptr(self.base.add(SEQUENCE_AT).cast::<u32>()) }
+    }
+
+    /// The counter at `at`: one atomic load, or on RV32 two halves read
+    /// under the sequence word.
+    fn get(&self, at: usize, order: Ordering) -> u64 {
+        if SPLIT {
+            // SAFETY: inside the header, as `counter`.
+            unsafe { split::load(self.sequence(), self.base.add(at).cast::<u32>()) }
+        } else {
+            self.counter(at).load(order)
+        }
+    }
+
+    /// The counter at `at` set: the writer's.
+    fn set(&self, at: usize, value: u64, order: Ordering) {
+        if SPLIT {
+            // SAFETY: inside the header; one writer (the caller's part).
+            unsafe { split::store(self.sequence(), self.base.add(at).cast::<u32>(), value) }
+        } else {
+            self.counter(at).store(value, order)
+        }
+    }
+
     /// Bytes ever written: where the next record goes.
     pub fn written(&self) -> u64 {
-        self.counter(WRITTEN_AT).load(Ordering::Acquire)
+        self.get(WRITTEN_AT, Ordering::Acquire)
     }
 
     /// Where the oldest whole record still in the ring starts.
     pub fn first(&self) -> u64 {
-        self.counter(FIRST_AT).load(Ordering::Acquire)
+        self.get(FIRST_AT, Ordering::Acquire)
     }
 
     fn put_bytes(&self, place: u64, bytes: &[u8]) {
@@ -177,13 +270,13 @@ impl Ring {
 
     fn put_one(&self, kind: u8, pid: u32, time: u64, name: &[u8], text: &[u8]) {
         let length = (RECORD_HEADER + name.len() + text.len()) as u64;
-        let written = self.counter(WRITTEN_AT).load(Ordering::Relaxed);
+        let written = self.get(WRITTEN_AT, Ordering::Relaxed);
         // Past what this record will write over, first.
-        let mut first = self.counter(FIRST_AT).load(Ordering::Relaxed);
+        let mut first = self.get(FIRST_AT, Ordering::Relaxed);
         while written + length - first > self.size {
             first += self.length_at(first);
         }
-        self.counter(FIRST_AT).store(first, Ordering::Release);
+        self.set(FIRST_AT, first, Ordering::Release);
         let mut header = [0u8; RECORD_HEADER];
         header[0..2].copy_from_slice(&(length as u16).to_le_bytes());
         header[2] = kind;
@@ -193,7 +286,7 @@ impl Ring {
         self.put_bytes(written, &header);
         self.put_bytes(written + RECORD_HEADER as u64, name);
         self.put_bytes(written + (RECORD_HEADER + name.len()) as u64, text);
-        self.counter(WRITTEN_AT).store(written + length, Ordering::Release);
+        self.set(WRITTEN_AT, written + length, Ordering::Release);
     }
 }
 
@@ -404,15 +497,110 @@ mod tests {
         let mut reader = Reader::new(ring);
         // As if the writer had come round meanwhile: `first` moved past
         // the record the reader is on - lost, not a record.
-        ring.counter(FIRST_AT).store(10, Ordering::Release);
+        ring.set(FIRST_AT, 10, Ordering::Release);
         assert!(matches!(reader.next(), Next::Lost(10)));
         // A damaged length (a record that cannot be) is lost too.
         let mut m = memory(4 * RECORD_MAX);
         let ring = unsafe { Ring::create(m.as_mut_ptr().cast(), m.len() * 8) }.unwrap();
         ring.put_bytes(0, &[3, 0]);
-        ring.counter(WRITTEN_AT).store(20, Ordering::Release);
+        ring.set(WRITTEN_AT, 20, Ordering::Release);
         let mut reader = Reader::new(ring);
         assert!(matches!(reader.next(), Next::Lost(20)));
         assert!(matches!(reader.next(), Next::Empty));
     }
+
+    // ---- RV32's halves (K175, k175-rv32-1) ---------------------------
+
+    #[test]
+    fn split_counters_read_back_whole() {
+        let words = [AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)];
+        let (sequence, word) = (&words[0], words[1].as_ptr());
+        // SAFETY: two words of `words`, this thread the only writer.
+        unsafe {
+            split::store(sequence, word, 0x1234_5678_9ABC_DEF0);
+            assert_eq!(split::load(sequence, word), 0x1234_5678_9ABC_DEF0);
+            assert_eq!((words[1].load(Ordering::Relaxed), words[2].load(Ordering::Relaxed)), (0x9ABC_DEF0, 0x1234_5678), "low half first");
+        }
+        assert_eq!(sequence.load(Ordering::Relaxed), 2, "even again, one store later");
+    }
+
+    #[test]
+    fn a_split_read_counts_only_between_stores() {
+        assert!(split::settled(0, 0));
+        assert!(split::settled(6, 6));
+        assert!(!split::settled(1, 1), "a store going on");
+        assert!(!split::settled(2, 4), "a whole store in between");
+        assert!(!split::settled(2, 3), "a store begun meanwhile");
+        assert!(!split::settled(3, 4), "one ended meanwhile");
+        assert!(split::settled(u32::MAX - 1, u32::MAX - 1), "near the wrap");
+        // A writer stopped half way (its sequence odd, one half written):
+        // the reader waits, then reads the whole store.
+        extern crate std;
+        use std::sync::Arc;
+        let words: Arc<[AtomicU32; 3]> = Arc::new([AtomicU32::new(1), AtomicU32::new(0xAAAA), AtomicU32::new(0)]);
+        let reader = {
+            let words = words.clone();
+            // SAFETY: the Arc's words.
+            std::thread::spawn(move || unsafe { split::load(&words[0], words[1].as_ptr()) })
+        };
+        std::thread::sleep(std::time::Duration::from_millis(50));
+        assert!(!reader.is_finished(), "read while a store was half done");
+        words[2].store(0xBBBB, Ordering::Relaxed);
+        words[0].store(2, Ordering::Release);
+        assert_eq!(reader.join().unwrap(), 0xBBBB_0000_AAAA);
+    }
+
+    #[test]
+    fn a_split_reader_never_sees_halves_of_two_stores() {
+        extern crate std;
+        use std::sync::Arc;
+        let words: Arc<[AtomicU32; 3]> = Arc::new([AtomicU32::new(0), AtomicU32::new(0), AtomicU32::new(0)]);
+        let writer = {
+            let words = words.clone();
+            std::thread::spawn(move || {
+                // Counting across the halves' boundary: each store
+                // changes both words.
+                for n in 0..400_000u64 {
+                    let value = 0xFFFF_0000 + n * 0x1_0001;
+                    // SAFETY: the one writer, into the Arc's words.
+                    unsafe { split::store(&words[0], words[1].as_ptr(), value) };
+                }
+            })
+        };
+        let mut last = 0;
+        let mut seen = 0;
+        while !writer.is_finished() || seen == 0 {
+            // SAFETY: the Arc's words.
+            let value = unsafe { split::load(&words[0], words[1].as_ptr()) };
+            if value != 0 {
+                assert_eq!((value - 0xFFFF_0000) % 0x1_0001, 0, "halves of two stores: {value:#x}");
+                assert!(value >= last, "went back: {last:#x} then {value:#x}");
+                last = value;
+                seen += 1;
+            }
+        }
+        writer.join().unwrap();
+    }
+
+    #[test]
+    fn a_ring_reads_the_same_split() {
+        // The ring's own counters in the halves' layout, as RV32 has
+        // them: what `get` and `set` do there, by hand.
+        let mut memory = alloc_memory(HEADER + 4 * RECORD_MAX);
+        // SAFETY: the buffer, 8-aligned, for the test's length.
+        let ring = unsafe { Ring::create(memory.as_mut_ptr().cast(), memory.len() * 8) }.unwrap();
+        // SAFETY: the header's words.
+        unsafe {
+            split::store(ring.sequence(), ring.base.add(WRITTEN_AT).cast(), 0x5_0000_0010);
+            assert_eq!(split::load(ring.sequence(), ring.base.add(WRITTEN_AT).cast()), 0x5_0000_0010);
+            // Little-endian halves: the same bytes a u64 store leaves.
+            assert_eq!(ring.counter(WRITTEN_AT).load(Ordering::Relaxed), 0x5_0000_0010);
+        }
+    }
+
+    fn alloc_memory(bytes: usize) -> std::vec::Vec<u64> {
+        extern crate std;
+        std::vec![0u64; bytes.div_ceil(8)]
+    }
 }
+

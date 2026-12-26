@@ -8,10 +8,14 @@
 //! mode, IPC, files, kill, a disk driver). Then init, which starts the
 //! serial port's driver and the shell - or, with `noinit` on the command
 //! line (the checks' boots), the machine is switched off.
+//!
+//! RV32 (K175, k175-rv32-1) starts here too, from entry32.rs (the three
+//! u64s in a0:a1, a2:a3 and a4:a5): only what it says of itself differs.
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_RESERVED, MEMORY_USABLE};
 use kernel64::devicetree::{Machine, Tree};
-use kernel64::memory::addr::PhysAddr;
+use kernel64::memory::addr::{phys_to_virt, PhysAddr};
+#[cfg(target_arch = "riscv64")]
 use kernel64::riscv64::{KERNEL_WINDOW, TEXT_OFFSET};
 
 use crate::{arch, interrupts, logtap, mm, selftest, threads};
@@ -20,6 +24,10 @@ use crate::{arch, interrupts, logtap, mm, selftest, threads};
 extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     arch::mmu::set_load_address(loaded_at);
     arch::smp::set_boot_hart(hart);
+    // The mode entry.rs's probe chose (k169-sv39-1), before any tree is
+    // made: every satp and every new tree from here on in it.
+    #[cfg(target_arch = "riscv64")]
+    let mode = arch::mmu::take_boot_mode();
 
     // The tree first, and silently: it says where the console is.
     let tree = arch::device_tree(device_tree).map(Tree::new);
@@ -31,7 +39,10 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
 
     kprintln!();
     kprintln!("Hello from TheTaaJ!");
+    #[cfg(target_arch = "riscv64")]
     kprintln!("64-bit kernel on RISC-V, kernel_main at {:p}", kernel_main as *const ());
+    #[cfg(target_arch = "riscv32")]
+    kprintln!("32-bit kernel on RISC-V, kernel_main at {:p}", kernel_main as *const ());
 
     arch::init_cpu();
     kprintln!("[cpu] trap entry loaded");
@@ -48,7 +59,30 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
         cpu.architecture,
         cpu.implementation
     );
-    kprintln!("[cpu] Sv48 on, the kernel loaded at {loaded_at:#x} and running at {:#x}", KERNEL_WINDOW + TEXT_OFFSET);
+    // RV64's mode, from the probe (k169-sv39-1); RV32 is always Sv32.
+    #[cfg(target_arch = "riscv64")]
+    {
+        // The tree's mmu-type beside what the probe found: said, not obeyed
+        // (the probe is what the hart does; a tree can be wrong).
+        // (No heap yet: no format!, a word chosen from three.)
+        let (tree_says, said) = match machine.riscv.mmu {
+            Some(said) if said == mode => ("the tree agrees", None),
+            Some(said) => ("the probe decides; the tree says", Some(said)),
+            None => ("the tree names no mmu-type", None),
+        };
+        kprintln!(
+            "[cpu] {mode:?} on ({} levels; {tree_says}{}), the kernel loaded at {loaded_at:#x} and running at {:#x}",
+            mode.levels(),
+            match said {
+                Some(kernel64::riscv64::Mode::Sv39) => " Sv39",
+                Some(kernel64::riscv64::Mode::Sv48) => " Sv48",
+                None => "",
+            },
+            KERNEL_WINDOW + TEXT_OFFSET
+        );
+    }
+    #[cfg(target_arch = "riscv32")]
+    kprintln!("[cpu] Sv32 on (the 2/2 split), the kernel loaded and running at {loaded_at:#x}");
 
     kprintln!();
     match &tree {
@@ -62,25 +96,79 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     // Page-table entries may say what memory is a device's only with
     // Svpbmt; without it those bits must stay clear.
     kernel64::paging::set_riscv_memory_kinds(machine.riscv.svpbmt);
+    // Cache blocks written back for devices that do not see the caches
+    // (K206), only with Zicbom.
+    kernel64::riscv64::cbom::set_block(machine.riscv.cbom_block);
 
     // Memory, as on AArch64: the tree's ranges, reserved ones after.
     kprintln!();
     let mut regions = [MemoryRegion::new(0, 0, MEMORY_RESERVED); Machine::MEMORY_MAX + Machine::RESERVED_MAX];
     let mut count = 0;
-    let usable = machine.memory().iter().map(|range| MemoryRegion::new(range.start, range.size, MEMORY_USABLE));
+    // Only memory the direct map holds (k169-sv39-1: RISC-V's half has
+    // 128 GiB of it, kernel64::riscv64::half): the rest is left out, and
+    // said.
+    const DIRECT: u64 = kernel64::riscv64::half::DIRECT_MAP_SIZE;
+    for range in machine.memory().iter().filter(|range| range.start.saturating_add(range.size) > DIRECT) {
+        kprintln!("[memory] {:#x}..{:#x}: past the {} GiB the direct map holds - not used", range.start.max(DIRECT), range.start + range.size, DIRECT >> 30);
+    }
+    let usable = machine
+        .memory()
+        .iter()
+        .filter(|range| range.start < DIRECT)
+        .map(|range| MemoryRegion::new(range.start, range.size.min(DIRECT - range.start), MEMORY_USABLE));
     let reserved = machine.reserved().iter().map(|range| MemoryRegion::new(range.start, range.size, MEMORY_RESERVED));
     for region in usable.chain(reserved) {
         regions[count] = region;
         count += 1;
     }
-    let tree_range = match &tree {
+    let mut tree_range = match &tree {
         Some(Ok(tree)) => device_tree..device_tree + u64::from(tree.header.total_size),
         _ => 0..0,
     };
     let nodes = machine.nodes;
     // The firmware's random bytes in /chosen (boot-rng-1): taken, and
     // zeroed in the tree, now - `tree` and `machine` are read no more.
+    // From the tree where the firmware left it, so that a copy made
+    // below has the zeroes too and the original keeps no seed.
     let mut seed = crate::take_tree_seed(device_tree);
+    // The tree is read again through the direct map, below, and for good
+    // (`machine` borrows its strings) - and the direct map ends at
+    // 128 GiB. QEMU's `virt` puts the tree at the top of memory: with
+    // 130 GiB at 0x20_FFE0_0000, where k169-sv39-1 stopped every boot
+    // with "past the 128 GiB the direct map holds" (k169-sv39-2). So a
+    // tree past it is copied down now, while entry.rs's low mapping
+    // still reaches both its GiB and the image's.
+    let device_tree = {
+        let regions = &regions[..count];
+        let usable = regions.iter().filter(|r| r.is_usable()).map(|r| r.base..r.base + r.length);
+        let layout = mm::kernel_layout();
+        let kernel = arch::mmu::kernel_physical(layout.text.start)..arch::mmu::kernel_physical(layout.data.end);
+        // What mm::init keeps the frame bitmap off: the reserved ranges
+        // and the image (the bitmap then keeps off the copy, `taken`).
+        let occupied = || regions.iter().filter(|r| !r.is_usable()).map(|r| r.base..r.base + r.length).chain(core::iter::once(kernel.clone()));
+        match kernel64::riscv64::half::tree_home(tree_range.clone(), usable, occupied, arch::mmu::early_reach()) {
+            Ok(None) => device_tree,
+            Ok(Some(home)) => {
+                let size = tree_range.end - tree_range.start;
+                // SAFETY: both ranges are mapped to themselves by the boot
+                // tables (the tree's GiB and the image's, entry.rs) and
+                // do not overlap (one is past 128 GiB, the other below);
+                // the new one is usable memory nothing uses (tree_home
+                // checked), and nothing reads the old one from here on.
+                unsafe {
+                    core::ptr::copy_nonoverlapping(
+                        phys_to_virt(PhysAddr::new(device_tree)).as_mut_ptr::<u8>().cast_const(),
+                        phys_to_virt(PhysAddr::new(home)).as_mut_ptr::<u8>(),
+                        size as usize,
+                    );
+                }
+                kprintln!("[tree] moved from {device_tree:#x} to {home:#x}: below the {} GiB the direct map holds", DIRECT >> 30);
+                tree_range = home..home + size;
+                home
+            }
+            Err(()) => panic!("the device tree at {device_tree:#x} is past the {} GiB the direct map holds, and there is no room below for it", DIRECT >> 30),
+        }
+    };
     mm::init(&mm::BootMemory { regions: &regions[..count], taken: [tree_range, 0..0, 0..0, 0..0], also_mapped: [0..0, 0..0] });
 
     // The low mapping is gone: read the tree again, through the direct map.
@@ -173,6 +261,15 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
             threads::init();
             selftest::threads();
             arch::smp::release();
+            // RV32 (k175-rv32-2): the checks of several harts at once -
+            // threads on all of them, wake-ups across, idle harts
+            // without ticks, the last taken offline and back - as on the
+            // PC and i686.
+            #[cfg(target_arch = "riscv32")]
+            {
+                selftest::smp();
+                selftest::shootdown();
+            }
             selftest::wakeups();
             selftest::pressure();
 
@@ -186,6 +283,13 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
             selftest::ipc();
             selftest::files();
             selftest::kill();
+            // High memory with programs in it (k175-rv32-2, k175-8's
+            // check): riscv32-test's memory boots, with 2 and 3 GiB.
+            // `hmem`: as many as fit; `hmem=N`: N at most.
+            #[cfg(target_arch = "riscv32")]
+            if let Some(word) = machine.command_line.get().and_then(|line| line.split_ascii_whitespace().find(|word| *word == "hmem" || word.starts_with("hmem="))) {
+                selftest::high_memory_programs(word.strip_prefix("hmem=").and_then(|n| n.parse().ok()));
+            }
             kprintln!();
             selftest::disk(handed.iter().find(|(info, _)| info.device == virtio::mmio::DEVICE_BLOCK && info.version == 1));
             true
@@ -254,7 +358,10 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     }
     kprintln!();
     if noinit {
+        #[cfg(target_arch = "riscv64")]
         kprintln!("[kernel] RISC-V: the checks done; no init (the command line says noinit)");
+        #[cfg(target_arch = "riscv32")]
+        kprintln!("[kernel] RISC-V 32: the checks done; no init (the command line says noinit)");
     } else {
         kprintln!("[kernel] RISC-V: no programs can run on this machine");
     }
@@ -326,9 +433,11 @@ fn report_machine(address: u64, tree: &Tree, machine: &Machine) {
         Some(hz) => kprintln!("[tree] timer       {hz} Hz{}", if machine.riscv.sstc { ", Sstc" } else { "" }),
         None => kprintln!("[tree] timer       rate not given"),
     }
-    kprintln!(
-        "[tree] extensions  Svpbmt {}; test device {}",
-        if machine.riscv.svpbmt { "yes" } else { "no" },
-        if machine.riscv.test_device.is_some() { "yes" } else { "no" }
-    );
+    // Before the heap: no format! here.
+    let svpbmt = if machine.riscv.svpbmt { "yes" } else { "no" };
+    let test_device = if machine.riscv.test_device.is_some() { "yes" } else { "no" };
+    match machine.riscv.cbom_block {
+        0 => kprintln!("[tree] extensions  Svpbmt {svpbmt}; Zicbom no; test device {test_device}"),
+        block => kprintln!("[tree] extensions  Svpbmt {svpbmt}; Zicbom, {block}-byte blocks; test device {test_device}"),
+    }
 }

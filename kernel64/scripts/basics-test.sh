@@ -54,6 +54,13 @@ steps="$(keys 'echo == date ==') ret ~ $(keys 'basics date') ret ~"
 steps="$steps $(keys 'echo == checks ==') ret ~ $(keys 'with programs basics') ret ~~"
 steps="$steps $(keys 'echo == catch ==') ret ~ $(keys 'basics catch') ret see:interrupt) ctrl-c ~"
 steps="$steps $(keys 'echo == speed ==') ret ~ $(keys 'with files basics speed') ret ~~"
+# The keyboard's shell's umask (J122): a file it makes for `>`, and a
+# program it starts, have it; a subshell's is its own. Its `times`: the
+# programs it saw end, on the second line.
+steps="$steps $(keys 'echo == mask ==') ret ~ $(keys 'umask 027') ret ~ $(keys 'echo x > m1') ret ~"
+steps="$steps $(keys 'with files basics mask m2') ret ~~ $(keys 'with files basics mode m1') ret ~"
+steps="$steps $(keys '(umask 077); umask') ret ~ $(keys 'umask 022') ret ~ $(keys 'with files basics mask m3') ret ~~"
+steps="$steps $(keys 'echo == times ==') ret ~ $(keys 'basics spin') ret ~~ $(keys 'times') ret ~"
 steps="$steps $(keys 'echo == end ==') ret ~ $(keys 'echo done') ret ~"
 
 # The host's time before the boot and after it: TheTaaJ's date, read
@@ -65,9 +72,9 @@ HOST_DATE=$(date -u +%s)
 echo "Booting $ARCH to check the date, the clock, signals and flushes (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
     KEYS="$steps" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
-        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 60
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 90
 else
-    DISK="$DISK" KEYS="$steps" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
+    DISK="$DISK" KEYS="$steps" "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 90
 fi
 HOST_END=$(date -u +%s)
 
@@ -103,6 +110,15 @@ has catch '^basics: caught SIGINT while waiting for a line' "Ctrl+C did not reac
 has catch '"basics" exited with code 0' "basics catch did not exit as its handler chose"
 grep -aq '^\[blk\] virtio disk .*, a write cache (flushed on commit)' "$WORK/log" || fail "the disk's write cache was not taken: no flushes"
 has speed '^basics: 4 MiB in 64 writes took [0-9]+ ms' "basics speed did not write its 4 MiB"
+has mask '^basics: umask 0027; m2 made 0640$' "a program the keyboard's shell started under umask 027 did not have it (J122)"
+has mask '^basics: m1 is 0640$' "the keyboard's shell made m1 for > without its umask 027 (J122)"
+has mask '^0027$' "a subshell's umask 077 changed the keyboard's shell's (J122)"
+has mask '^basics: umask 0022; m3 made 0644$' "after umask 022 a program started with another mask (J122)"
+# times' second line: the children's - at least basics spin's 200 ms.
+CHILDREN=$(part times | grep -aE '^[0-9]+m[0-9]+\.[0-9]{3}s 0m0\.000s$' | sed -n 2p)
+[ -n "$CHILDREN" ] || fail "the keyboard's shell's times said no second line"
+CHILDREN_MS=$(echo "$CHILDREN" | sed -E 's/^([0-9]+)m([0-9]+)\.([0-9]{3})s.*/\1 \2 \3/' | awk '{ print ($1 * 60 + $2) * 1000 + $3 }')
+[ "$CHILDREN_MS" -ge 200 ] || fail "times' children's line ($CHILDREN) is under basics spin's 200 ms (J122)"
 grep -aq 'not reached' "$WORK/log" && fail "$(grep -a 'not reached' "$WORK/log" | head -1)"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 grep -aiE 'panicked at|kernel panic|page fault in kernel|CPU EXCEPTION' "$WORK/log" && fail "the kernel failed"
@@ -110,4 +126,5 @@ grep -aiE 'panicked at|kernel panic|page fault in kernel|CPU EXCEPTION' "$WORK/l
 grep -aE '^\[clock\] ' "$WORK/log" | head -1
 part date | grep -a 'UTC'
 part speed | grep -a '^basics: 4 MiB'
+echo "times, the children's: $CHILDREN"
 echo "the core basics ($ARCH): the date read at boot is the host's ($APART s apart); $CHECKS checks of the clock, signals and fsync passed; Ctrl+C reached a waiting program's handler; 4 MiB written with flushes"

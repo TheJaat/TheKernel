@@ -34,7 +34,7 @@ use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
-use kernel64::memory::addr::PhysAddr;
+use kernel64::memory::addr::{PhysAddr, PAGE_SIZE};
 use kernel64::sync::SpinLock;
 
 use crate::memory_object::MemoryObject;
@@ -55,8 +55,19 @@ static SAID: AtomicU64 = AtomicU64::new(0);
 static STORED_SAID: AtomicBool = AtomicBool::new(false);
 
 /// Pages taken at most in one go: a system call's return is not held up
-/// for long.
-const BATCH: usize = 64;
+/// for long. 256 KiB, in the kernel's pages (64 of 4 KiB, 16 of 16 KiB,
+/// 4 of 64 KiB): it was 64 pages whatever their size, and with 64 KiB
+/// pages one go sent 4 MiB of STOREs - each its own kernel message -
+/// into a pager's queue at once (k161-pagesize-2). The aim above the
+/// swap level, ABOVE, is `memory::reclaim_level`'s now (swap-stall-1),
+/// scaled to the page size there.
+const BATCH: usize = pages_of(256 << 10);
+
+/// `bytes` in the kernel's pages, at least one.
+const fn pages_of(bytes: u64) -> usize {
+    let pages = (bytes / PAGE_SIZE) as usize;
+    if pages > 0 { pages } else { 1 }
+}
 
 /// A paged object is made (MEMORY_PAGED).
 pub fn paged_made(object: &Arc<MemoryObject>) {
@@ -149,6 +160,7 @@ fn reclaim(want: usize) {
     let objects: Vec<Arc<MemoryObject>> = PAGED.lock().iter().filter_map(Weak::upgrade).collect();
     let mut given = 0;
     let mut full = false;
+    let now = crate::interrupts::ticks();
     for swap in [false, true] {
         for object in &objects {
             if given >= want {
@@ -159,6 +171,19 @@ fn reclaim(want: usize) {
             // pager gave it. A swap object's pages are written: they go
             // to the pager first.
             if paged.swap != swap || (!swap && !object.writable_mapped_now_none()) {
+                continue;
+            }
+            // Its pager gave a page back within the second: it keeps
+            // nothing now, and a page sent would come straight back
+            // (K288, swap-limits-1).
+            if swap && paged.held(now) {
+                continue;
+            }
+            // Its pager gone (k88-restart-1): a page dropped now could not
+            // be filled again until a new one is attached, if ever - a
+            // program whose pages were all read before its file service
+            // died would be ended by memory short. Kept.
+            if !paged.has_pager() {
                 continue;
             }
             let (taken, stopped) = take_pages(object, want - given);

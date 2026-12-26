@@ -10,9 +10,12 @@
 # tfstool, with TFSTOOL_USER and TFSTOOL_PASSWORD_FILE set to open it
 # as ann.
 #
+#   host    carl's home made here first, a file in it - sealed with the
+#           disk's key, as a home made before per-user keys.
 #   first   ann's password unlocks the disk; useradd ann (an
 #           administrator: her home given her key too, k184-rest-3),
-#           useradd bob (his home given his key); poweroff.
+#           useradd bob (his home given his key), useradd carl (his home
+#           there already: not given it); poweroff.
 #   second  bob logs in: his ring made, his key given with his session's
 #           hold; a file written in his home and read; exit - his key
 #           taken back by his session's number. ann logs in: his file is
@@ -23,9 +26,12 @@
 #           file service to count out when holdcheck exits, as when a
 #           log-in is killed; poweroff.
 #   third   bob logs in again: his ring unlocked, the same key, his file
-#           read; poweroff.
+#           read; exit. carl logs in (k184-wipe-1): his key given, his
+#           home sealed with it file by file by the file service, his old
+#           file read; poweroff.
 #   host    the disk's own key (ann's slot) opens neither bob's file
-#           nor ann's own: each is sealed with its user's key.
+#           nor ann's own, nor carl's old one now: each is sealed with
+#           its user's key.
 
 set -u
 ISO=$1
@@ -49,6 +55,15 @@ keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 line() { echo "$(keys "$1") ret ~"; }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
+# carl's home, from before per-user keys: made here, its file sealed with
+# the disk's key (k184-wipe-1).
+CARLWORDS=carls-old-letter-from-before-23
+python3 -I -c 'import sys; open(sys.argv[1], "w").write((sys.argv[2] + "\n") * 40)' "$LOG.carl" "$CARLWORDS"
+"$TFSTOOL" mkdir "$DISK" home > /dev/null 2>&1
+"$TFSTOOL" mkdir "$DISK" home/carl > "$LOG.carl.made" 2>&1 || fail "carl's home could not be made on the host (log: $LOG.carl.made)"
+"$TFSTOOL" put "$DISK" home/carl/old "$LOG.carl" >> "$LOG.carl.made" 2>&1 || fail "carl's file could not be put on the host (log: $LOG.carl.made)"
+"$TFSTOOL" get "$DISK" home/carl/old 2>> "$LOG.carl.made" | grep -aqF "$CARLWORDS" || fail "carl's file is not read back with the disk's key before the boot"
+rm -f "$LOG.carl"
 "$TFSTOOL" dump "$DISK" > "$LOG.dump" 2>&1 || fail "tfstool dump failed on the disk (log: $LOG.dump)"
 
 echo "Booting three times on one disk with per-user keys (logs: $LOG.first, .second, .third)..."
@@ -56,6 +71,7 @@ echo "Booting three times on one disk with per-user keys (logs: $LOG.first, .sec
 boot() { DISK=$DISK KEYS="$3" SMP=2 "$HERE/qemu-boot.sh" "$ISO" "$1" "$2" > /dev/null 2> "$1.err"; }
 ANN=sesame-ann-7
 BOB=sesame-bob-4
+CARL=sesame-carl-9
 WORDS=bobs-diary-page-one-42
 ANNWORDS=anns-own-note-17
 pw() { echo "next~~:$1 $(keys "$2") ret"; }
@@ -66,11 +82,14 @@ ASK='next~~:[login],ready'
 boot "$LOG.first" 240 "$(unlock ann $ANN) next~~:ready,-,type,a,command \
 $(keys 'useradd ann') ret $(pw [login],asking,for,a,new,password $ANN) $(pw [login],asking,for,it,again $ANN) ~~ \
 $(keys 'useradd bob') ret $(pw [login],asking,for,a,new,password $BOB) $(pw [login],asking,for,it,again $BOB) ~~ \
+$(keys 'useradd carl') ret $(pw [login],asking,for,a,new,password $CARL) $(pw [login],asking,for,it,again $CARL) ~~ \
 $(keys 'poweroff') ret"
 has "$LOG.first" '^useradd: ann is user 1000, an administrator, home /home/ann$' "ann was not made the first user"
 has "$LOG.first" '^useradd: bob is user 1001, home /home/bob$' "bob was not made a user"
 has "$LOG.first" "^\[login\] user 1001's home is sealed with their own key$" "bob's home was not given his key"
 has "$LOG.first" "^\[login\] user 1000's home is sealed with their own key$" "ann's home, an administrator's, was not given her key"
+has "$LOG.first" '^useradd: carl is user 1002, home /home/carl$' "carl was not made a user"
+hasnt "$LOG.first" "^\[login\] user 1002's home is sealed" "carl's home, not empty, was said to be given his key"
 hasnt "$LOG.first" 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "something failed"
 
 boot "$LOG.second" 300 "$(unlock bob $BOB) next~~:ready,in,another,terminal \
@@ -112,10 +131,21 @@ echo "$ANNS" | grep -aEq "^$WORDS\$" && fail "$LOG.second: ann read bob's file w
 hasnt "$LOG.second" "files' key: " "a step of bob's files' key failed"
 hasnt "$LOG.second" 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "something failed"
 
-boot "$LOG.third" 240 "$(unlock bob $BOB) next~~:ready,in,another,terminal \
-$(line 'cat /home/bob/diary') $(keys 'poweroff') ret"
+boot "$LOG.third" 300 "$(unlock bob $BOB) next~~:ready,in,another,terminal \
+$(line 'cat /home/bob/diary') $(keys 'exit') ret $ASK \
+$(keys 'carl') ret $(pw [login],asking,for,the,password $CARL) next~~:ready,in,another,terminal \
+see~~:home,sealed,with,their,own,key: $(line 'cat /home/carl/old') $(keys 'poweroff') ret"
 has "$LOG.third" "^\[login\] user 1001's key ring unlocked$" "bob's key ring was not unlocked at his second log-in"
 has "$LOG.third" "^$WORDS\$" "bob's file was not read at his second log-in: his key was not the same"
+# carl's home from before (k184-wipe-1): his log-in gave his key, then
+# asked the file service to seal his home with it; it did, between
+# requests, and he reads his file as before.
+has "$LOG.third" "^\[login\] user 1002's files' key given to the file service$" "carl's files' key was not given"
+has "$LOG.third" "^\[login\] user 1002's home: its files are being sealed with their own key$" "carl's home was not asked to be sealed with his key"
+has "$LOG.third" "^\[[a-z.]+\] user 1002's home sealed with their own key: 1 files written again$" "the file service did not seal carl's home with his key"
+CARLS=$(text "$LOG.third" | sed -n '/user 1002 logged in/,$p')
+echo "$CARLS" | grep -aEq "^$CARLWORDS\$" || fail "$LOG.third: carl could not read his old file after it was sealed with his key"
+hasnt "$LOG.third" "home: not sealed with their key|sealing it with their key stopped" "carl's home's re-seal failed"
 hasnt "$LOG.third" "files' key: " "a step of bob's files' key failed"
 hasnt "$LOG.third" 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "something failed"
 
@@ -136,8 +166,16 @@ if "$TFSTOOL" get "$DISK" home/ann/note >> "$LOG.host" 2>&1; then
 fi
 grep -aqF "$ANNWORDS" "$LOG.host" && fail "ann's words came out with the disk's own key (log: $LOG.host)"
 grep -aqF "$ANNWORDS" "$DISK" && fail "ann's words are on the disk as she wrote them"
+# carl's old file (k184-wipe-1): read here with the disk's key before the
+# boot, refused now - sealed with his.
+"$TFSTOOL" ls "$DISK" home/carl >> "$LOG.host" 2>&1 || fail "tfstool could not list carl's home (log: $LOG.host)"
+grep -aq 'old' "$LOG.host" || fail "carl's file is not on the disk (log: $LOG.host)"
+if "$TFSTOOL" get "$DISK" home/carl/old >> "$LOG.host" 2>&1; then
+    fail "the disk's own key opened carl's old file: his home was not sealed with his key (log: $LOG.host)"
+fi
+grep -aqF "$CARLWORDS" "$LOG.host" && fail "carl's words came out with the disk's own key (log: $LOG.host)"
 
 for log in "$LOG.first" "$LOG.second" "$LOG.third"; do
     hasnt "$log" 'sesame' "a password is in the log"
 done
-echo "user-keys: a user's home sealed with their own key - an administrator's too - given for their session and taken back after; locked to an administrator meanwhile; the same key at the next log-in; not opened by the disk's key"
+echo "user-keys: a user's home sealed with their own key - an administrator's too, and one made before per-user keys at its user's log-in - given for their session and taken back after; locked to an administrator meanwhile; the same key at the next log-in; not opened by the disk's key"

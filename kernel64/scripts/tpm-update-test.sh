@@ -112,7 +112,10 @@
 # DISK is a test disk (make-test-disk, put-boot: /boot has the kernel).
 # In the environment: OVMF (the firmware's code, built with TPM 2.0
 # support), OVMF_VARS (its variables, copied), LOADER (BOOTX64.EFI),
-# KERNEL (kernel.elf), MKFS_FAT, TFSTOOL, TPM_LEGACY (tools/tpm-legacy).
+# KERNEL (kernel.elf), MKFS_FAT, TFSTOOL, TPM_LEGACY (tools/tpm-legacy);
+# TPM_DEVICE, QEMU's TPM device: tpm-tis (the default: the FIFO
+# interface) or tpm-crb (the CRB interface, tpm-crb-1) - the same checks
+# with either.
 
 set -u
 DISK=$1
@@ -125,6 +128,7 @@ KERNEL=${KERNEL:?the kernel}
 MKFS_FAT=${MKFS_FAT:-mkfs.fat}
 TFSTOOL=${TFSTOOL:?tfstool}
 TPM_LEGACY=${TPM_LEGACY:?tpm-legacy}
+TPM_DEVICE=${TPM_DEVICE:-tpm-tis}
 PASSPHRASE=tpm-update-passphrase
 WORK="$LOG.work"
 DRIVE=$WORK/drive
@@ -194,7 +198,7 @@ boot() {
     [ -S "$WORK/swtpm.sock" ] || fail "swtpm did not start"
     machine="-machine q35 -drive if=pflash,format=raw,unit=0,readonly=on,file=$OVMF -drive if=pflash,format=raw,unit=1,file=$VARS"
     machine="$machine -drive file=$DRIVE,format=raw,if=none,id=d0 -device nvme,serial=taajtpm,drive=d0"
-    machine="$machine -chardev socket,id=chrtpm,path=$WORK/swtpm.sock -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0"
+    machine="$machine -chardev socket,id=chrtpm,path=$WORK/swtpm.sock -tpmdev emulator,id=tpm0,chardev=chrtpm -device $TPM_DEVICE,tpmdev=tpm0"
     KEYS="$2" QEMU_ARGS="$machine" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" none "$1" 240 > /dev/null 2> "$1.err"
     kill -TERM "$swtpm" 2>/dev/null
     wait "$swtpm" 2>/dev/null
@@ -266,7 +270,7 @@ fsput() { # fsput NAME FILE: a file of the drive's TaajFS replaced
     rm -f "$WORK/fs"
 }
 
-echo "tpm-update-test: first boot - sealed, then an update's kernel put in place (log: $LOG.seal)..."
+echo "tpm-update-test ($TPM_DEVICE): first boot - sealed, then an update's kernel put in place (log: $LOG.seal)..."
 boot "$LOG.seal" "see:[shell],ready see~~:[kernels],kernel,A \
 $(keys 'keyring unlock < pass') ret see~~:keyring:,unlocked $(keys 'keyring make seal disk') ret see~~:keyring:,made \
 $(keys 'keyring tpm seal') ret see~~:keyring: ~ $(keys 'echo == try ==') ret ~ \

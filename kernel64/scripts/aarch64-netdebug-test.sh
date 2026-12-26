@@ -1,0 +1,121 @@
+#!/bin/sh
+# aarch64-netdebug-test.sh - the kernel's log over the network on AArch64
+# (TheTaaJ K225, netdebug-aarch64-1): as netdebug-test.sh's first boot on
+# a PC. With `netdebug=10.0.2.15,10.0.2.2:PORT` on the command line
+# (QEMU's -append, the tree's /chosen/bootargs), the kernel keeps the
+# e1000 on QEMU virt's PCI Express bus for itself and sends its log to
+# the host as UDP; QEMU's user network makes 10.0.2.2 this host, whose
+# UDP port PORT is tools/netdebug.py.
+#
+#   usage: aarch64-netdebug-test.sh IMAGE DISK LOG
+#
+# Three boots:
+#   1. QEMU's own tree (its bridge "dma-coherent"): the e1000 is kept by
+#      the kernel and not handed to init; init's network service gets the
+#      virtio-mmio card and its address; the host receives the boot's
+#      kernel lines, each as the serial port has it - those said before
+#      the card was up too, from the kernel's first, marked "[late] "
+#      (k225-netdebug-1, netdebug-early.py)
+#   2. the tree without the bridge's "dma-coherent" (dtb-without.py, as
+#      net-test.sh's NONCOHERENT): the card's rings are cached memory, so
+#      the kernel must not take it - it says why, the card goes to init
+#      as any other, and the boot goes on (the host receives nothing)
+#   3. a virtio network card on the PCI bus instead of the e1000
+#      (k225-netdebug-1): the kernel keeps it, through its modern
+#      interface, and the host receives the boot's lines as in 1
+# The gdb stub is not tried: AArch64 has none yet.
+set -u
+IMAGE=$1
+DISK=$2
+LOG=$3
+HERE=$(cd "$(dirname "$0")" && pwd)
+TOOLS=$(cd "$HERE/../../../tools" && pwd)
+
+fail() { echo "FAIL: $1 (logs: $LOG.*)"; exit 1; }
+[ -f "$DISK" ] || fail "no test disk at $DISK"
+# A free UDP port on this machine, for the host's end.
+PORT=$(python3 -I -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+LINE="netdebug=10.0.2.15,10.0.2.2:$PORT"
+
+# boot NAME [QEMU options]: one boot, the host listening, until init's
+# network service has its address; then the host's end gets two seconds
+# more. The disk and init's card are virtio-mmio devices, as in
+# net-test.sh; the kernel's card (DEBUG_CARD, an e1000 if not given) is
+# on the PCI bus. No spaces in LINE, so it goes through QEMU_ARGS whole.
+boot() {
+    name=$1
+    shift
+    log=$LOG.$name
+    rm -f "$log" "$log.host" "$log.ready"
+    python3 -I "$TOOLS/netdebug.py" --port "$PORT" --log "$log.host" --ready "$log.ready" --seconds 600 > /dev/null 2> "$log.host.err" &
+    host=$!
+    waited=0
+    until [ -e "$log.ready" ] || [ $waited -gt 50 ]; do sleep 0.1; waited=$((waited + 1)); done
+    [ -e "$log.ready" ] || fail "$name: the host's end did not start"
+    UNTIL='^\[net\] this machine is' \
+        QEMU_ARGS="-append $LINE -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev user,id=debug -device ${DEBUG_CARD:-e1000},netdev=debug -netdev user,id=n0 -device virtio-net-device,netdev=n0 $*" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$log" 60 > "$log.out" 2>&1
+    sleep 2
+    kill $host 2> /dev/null || true
+    wait $host 2> /dev/null || true
+    tr -d '\r' < "$log" > "$log.text" 2> /dev/null || : > "$log.text"
+    tr -d '\r' < "$log.host" > "$log.host.text" 2> /dev/null || : > "$log.host.text"
+}
+serial() { grep -aqE "$2" "$LOG.$1.text" || fail "$1: $3"; }
+host() { grep -aqE "$2" "$LOG.$1.host.text" || fail "$1: $3 (the host received $(wc -c < "$LOG.$1.host.text") bytes)"; }
+stopped() { grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|panicked at' "$LOG.$1.text" && fail "$1: the kernel stopped"; }
+
+# 1. QEMU's tree: the card kept, the log to the host.
+echo "Booting AArch64 with an e1000 kept for debugging, its log to UDP port $PORT (log: $LOG.boot)..."
+boot boot
+stopped boot
+serial boot "command line +.*$LINE" "the kernel did not have the option on its command line"
+grep -aE '^\[pci\] .* 8086:100e ' "$LOG.boot.text" > /dev/null || fail "boot: no e1000 on the PCI bus"
+serial boot '\[netdebug\] [0-9a-f:.]+ 82540EM kept by the kernel, [0-9a-f:]{17} at 10\.0\.2\.15: the log goes to 10\.0\.2\.2:'"$PORT"' too' "the kernel did not take the card"
+serial boot '\[pci\] [0-9a-f:.]+: kept by the kernel' "the card was not kept from init"
+# The network service goes on, on the other card - and no user-space
+# driver was given the kernel's.
+serial boot '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the virtio card"
+grep -aE '^\[e1000\] ' "$LOG.boot.text" && fail "boot: a user-space driver was given the kernel's card"
+host boot '^\[netdebug\] .* kept by the kernel' "the card's own line did not reach the host"
+# Every kernel line after the card's, in the serial log, is also the
+# host's (netdebug-test.sh's comparison, its exceptions the same: the
+# console self-test's polled line is the serial port's alone).
+after=$(awk '/\[netdebug\] .* kept by the kernel/ { on = 1 } on && /^\[[a-z]+\] / && !/^\[(pci|netdebug)\]/ && !/written polled as a panic writes/ { print }' "$LOG.boot.text" | sort -u)
+missing=$(printf '%s\n' "$after" | grep -avxFf "$LOG.boot.host.text" || true)
+total=$(printf '%s\n' "$after" | grep -ac . || true)
+[ -z "$missing" ] || fail "boot: $(printf '%s\n' "$missing" | grep -ac .) of $total kernel lines did not reach the host, the first: $(printf '%s\n' "$missing" | head -1)"
+[ "$total" -ge 20 ] || fail "boot: only $total kernel lines to compare"
+# And those before it (k225-netdebug-1).
+early=$(python3 -I "$HERE/netdebug-early.py" "$LOG.boot.text" "$LOG.boot.host.text") || fail "boot: $early"
+echo "aarch64-netdebug-test: the boot's start: $early"
+
+# 2. A bridge that does not see the caches: the card left alone.
+qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -display none -machine dumpdtb="$LOG.virt.dtb" 2> /dev/null \
+    || fail "QEMU did not write out its device tree"
+# Both the bridge's dma-coherent and the root's, which QEMU writes too and
+# a device inherits since dt-coherent-1 (as net-test.sh's NONCOHERENT):
+# without the root's, the bus was still coherent (k225-netdebug-1's bug 4).
+python3 -I "$HERE/dtb-without.py" "$LOG.virt.dtb" "$LOG.noncoherent.dtb" pcie@10000000 dma-coherent / dma-coherent \
+    || fail "the tree without the bridge's dma-coherent could not be made"
+echo "Booting it again, its PCI bridge not dma-coherent: the card must be left alone (log: $LOG.noncoherent)..."
+boot noncoherent -dtb "$LOG.noncoherent.dtb"
+stopped noncoherent
+serial noncoherent '\[netdebug\] [0-9a-f:.]+ 82540EM: the PCI bus does not see the caches \(no dma-coherent\) - not used' "the kernel did not refuse the card on a bus that does not see the caches"
+grep -aE '\[netdebug\] .* kept by the kernel' "$LOG.noncoherent.text" && fail "noncoherent: the kernel kept the card all the same"
+grep -aE '\[pci\] [0-9a-f:.]+: kept by the kernel' "$LOG.noncoherent.text" && fail "noncoherent: a PCI function was kept from init"
+serial noncoherent '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address"
+[ ! -s "$LOG.noncoherent.host.text" ] || fail "noncoherent: the host received $(wc -c < "$LOG.noncoherent.host.text") bytes from a card the kernel did not take"
+
+# 3. A virtio card on the PCI bus kept instead.
+echo "Booting it again with a virtio network card on the PCI bus for the kernel (log: $LOG.virtio)..."
+DEBUG_CARD=virtio-net-pci boot virtio
+stopped virtio
+grep -aE '^\[pci\] .* 1af4:10(00|41) ' "$LOG.virtio.text" > /dev/null || fail "virtio: no virtio network card on the PCI bus"
+serial virtio '\[netdebug\] [0-9a-f:.]+ virtio-net \(modern\) kept by the kernel, [0-9a-f:]{17} at 10\.0\.2\.15: the log goes to 10\.0\.2\.2:'"$PORT"' too' "the kernel did not take the virtio card"
+serial virtio '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the virtio-mmio card"
+host virtio '^\[netdebug\] .* kept by the kernel' "the card's own line did not reach the host"
+host virtio '^\[net\] this machine is' "the network service's line did not reach the host"
+early_virtio=$(python3 -I "$HERE/netdebug-early.py" "$LOG.virtio.text" "$LOG.virtio.host.text") || fail "virtio: $early_virtio"
+
+echo "aarch64-netdebug-test: the e1000 kept by the kernel on AArch64's PCI bus, the boot's first lines ($early) and $total kernel lines after received by the host as UDP; not taken on a bridge without dma-coherent; a virtio card kept as well ($early_virtio)"

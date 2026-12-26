@@ -536,6 +536,10 @@ pub struct Machine<'a> {
     /// were found and not kept.
     pub memory: [Range; Machine::MEMORY_MAX],
     pub memory_count: usize,
+    /// Each kept memory range's `numa-node-id` (K256), by its place in
+    /// `memory`: None where the node does not say (Linux's binding,
+    /// `numa.txt`).
+    pub memory_nodes: [Option<u32>; Machine::MEMORY_MAX],
     /// Memory that is there but is not the kernel's to use: the
     /// blob's own reserved list, and what the `/reserved-memory` node
     /// gives an address to. Counted past the array like `memory`.
@@ -550,6 +554,10 @@ pub struct Machine<'a> {
     /// where the CPU's node does not say (Linux's binding,
     /// `cpu/cpu-capacity.txt`; read by `topology::efficiency_by_capacity`).
     pub capacities: CpuCapacities,
+    /// Each kept CPU's `numa-node-id` (K256), by its place in `cpus`;
+    /// None where its node does not say. (The capacities' array type:
+    /// an Option<u32> for each CPU.)
+    pub cpu_nodes: CpuCapacities,
     pub serial: Option<Serial>,
     pub interrupt_controller: Option<InterruptController>,
     /// The interrupt numbers of the CPU's four timers, in the tree's
@@ -578,6 +586,10 @@ pub struct Machine<'a> {
     /// ARM's IOMMU, an SMMUv3 ("arm,smmu-v3", K221), if there is one:
     /// QEMU's `virt` with `iommu=smmuv3` puts one before its PCI bus.
     pub smmu: Option<Range>,
+    /// ARM's SBSA generic watchdog ("arm,sbsa-gwdt", K223): its control
+    /// frame, then its refresh frame - the binding's order, as Linux's
+    /// `sbsa_gwdt` reads them. QEMU's `sbsa-ref` has one; `virt` has not.
+    pub sbsa_watchdog: Option<(Range, Range)>,
     pub nodes: usize,
     pub deepest: usize,
     /// What only a RISC-V machine's tree says (K169): its timer's rate,
@@ -656,7 +668,8 @@ pub struct DeviceSlot {
     /// How the interrupt is signalled: by a change of the line (an
     /// "edge") or by the line being held (a "level").
     pub edge: bool,
-    /// Whether its DMA sees the CPUs' caches ("dma-coherent", K164).
+    /// Whether its DMA sees the CPUs' caches ("dma-coherent", K164;
+    /// unsaid, the architecture's default - `Machine::read`).
     pub coherent: bool,
 }
 
@@ -726,7 +739,8 @@ pub struct PciHost {
     pub windows: [PciWindow; PciHost::WINDOWS_MAX],
     pub window_count: usize,
     /// Whether its devices' memory accesses see the CPUs' caches
-    /// ("dma-coherent"): if not, a driver must clean and invalidate
+    /// ("dma-coherent"; unsaid, the architecture's default -
+    /// `Machine::read`): if not, a driver must clean and invalidate
     /// them around DMA (K164).
     pub coherent: bool,
     /// `msi-map`: which ID the ITS is told a device's messages come
@@ -824,10 +838,20 @@ pub struct Riscv {
     /// memory a page is (a device's, not cached). Without it those bits
     /// must be zero, and the platform decides by address.
     pub svpbmt: bool,
+    /// The first CPU has Zicbom - cache-block cleaning and flushing
+    /// (`cbo.clean`, `cbo.flush`), how a driver's memory is made to
+    /// agree with a device that does not see the caches (K206) - and
+    /// the tree gives its block size (`riscv,cbom-block-size`, a power
+    /// of two): that size in bytes; 0 without either.
+    pub cbom_block: u32,
     /// The first CPU has Ssaia: the supervisor's CSRs for the AIA
     /// (`siselect`, `sireg`, `stopei`), without which an IMSIC cannot be
     /// driven (rv-aia-1).
     pub ssaia: bool,
+    /// The first CPU's `mmu-type`, as the deepest paging mode the kernel
+    /// would use (`riscv,sv57` counts as Sv48): for the boot's log and as
+    /// a cross-check of entry.rs's probe, which decides (k169-sv39-1).
+    pub mmu: Option<crate::riscv64::Mode>,
     /// SiFive's test device ("sifive,test0"), QEMU `virt`'s way to switch
     /// the machine off or reset it when the firmware's is not used.
     pub test_device: Option<Range>,
@@ -936,6 +960,15 @@ impl<'a> Machine<'a> {
         let mut imsic_count = 0;
         let mut aplic_nodes: [Option<Node<'a>>; 4] = [None, None, None, None];
         let mut aplic_count = 0;
+        // A device whose tree says nothing of its DMA and the caches
+        // (no "dma-coherent" or "dma-noncoherent" on it or a bus above
+        // it): on RISC-V it sees the caches - the devicetree
+        // specification's "dma-noncoherent" exists for that architecture's
+        // boards that do not, and Linux takes RISC-V's devices as coherent
+        // unless told (ARCH_DMA_DEFAULT_COHERENT); QEMU's `virt` says it
+        // on its PCI bridge only, not on the virtio devices. Elsewhere
+        // (AArch64) not coherent, the safe default (k206-1).
+        let default_coherent = tree.nodes().any(|node| node.text("device_type") == Some("cpu") && node.is_compatible("riscv"));
 
         for node in tree.nodes() {
             machine.nodes += 1;
@@ -948,6 +981,7 @@ impl<'a> Machine<'a> {
                     for range in node.reg().filter(|range| range.size > 0) {
                         if let Some(slot) = machine.memory.get_mut(machine.memory_count) {
                             *slot = range;
+                            machine.memory_nodes[machine.memory_count] = node.number("numa-node-id");
                         }
                         machine.memory_count += 1;
                     }
@@ -957,6 +991,7 @@ impl<'a> Machine<'a> {
                         if let Some(slot) = machine.cpus.0.get_mut(machine.cpu_count) {
                             *slot = id.start;
                             machine.capacities.0[machine.cpu_count] = node.number("capacity-dmips-mhz");
+                            machine.cpu_nodes.0[machine.cpu_count] = node.number("numa-node-id");
                         }
                         machine.cpu_count += 1;
                     }
@@ -978,7 +1013,9 @@ impl<'a> Machine<'a> {
                 }
             }
 
-            if node.is_compatible("arm,armv8-timer") {
+            // ARMv7-A's generic timer (k175-armv7-1) is the same four
+            // interrupts under its own name.
+            if node.is_compatible("arm,armv8-timer") || node.is_compatible("arm,armv7-timer") {
                 let mut numbers = node.numbers("interrupts");
                 for slot in &mut machine.timer_interrupts {
                     let (Some(kind), Some(number), Some(flags)) = (numbers.next(), numbers.next(), numbers.next()) else {
@@ -996,16 +1033,16 @@ impl<'a> Machine<'a> {
                     };
                     if let Some(slot) = machine.virtio.get_mut(machine.virtio_count) {
                         // As the tree says it, the node or a bus above it
-                        // (dt-coherent-1); not said: not coherent, the
-                        // safe default (synced, never stale).
-                        *slot = DeviceSlot { registers, interrupt, edge, coherent: tree.dma_coherent(&node).unwrap_or(false) };
+                        // (dt-coherent-1); not said: the architecture's
+                        // default (`default_coherent`).
+                        *slot = DeviceSlot { registers, interrupt, edge, coherent: tree.dma_coherent(&node).unwrap_or(default_coherent) };
                     }
                     machine.virtio_count += 1;
                 }
             }
 
             if node.is_compatible("pci-host-ecam-generic") && machine.pci.is_none() {
-                machine.pci = Machine::pci_host(tree, &node);
+                machine.pci = Machine::pci_host(tree, &node, default_coherent);
             }
 
             if node.is_compatible("arm,gic-v2m-frame") && machine.msi_frame.is_none() {
@@ -1026,6 +1063,13 @@ impl<'a> Machine<'a> {
 
             if node.is_compatible("arm,gic-v3-its") && machine.its.is_none() {
                 machine.its = node.reg().next().filter(|range| range.size > 0);
+            }
+
+            if node.is_compatible("arm,sbsa-gwdt") && node.direct && machine.sbsa_watchdog.is_none() {
+                let mut frames = node.reg().filter(|range| range.size > 0);
+                if let (Some(control), Some(refresh)) = (frames.next(), frames.next()) {
+                    machine.sbsa_watchdog = Some((control, refresh));
+                }
             }
 
             if node.is_compatible("arm,pl031") && node.direct && machine.rtc.is_none() {
@@ -1050,7 +1094,13 @@ impl<'a> Machine<'a> {
                 };
                 machine.riscv.sstc = has("sstc");
                 machine.riscv.svpbmt = has("svpbmt");
+                // The block size is the CPU node's (or `cpus`', which
+                // some trees use for all of them): a CPU said to have
+                // Zicbom without a usable size cannot use it.
+                let block = node.number("riscv,cbom-block-size").or_else(|| tree.find("/cpus").and_then(|cpus| cpus.number("riscv,cbom-block-size")));
+                machine.riscv.cbom_block = if has("zicbom") { crate::riscv64::cbom::block_size(block).unwrap_or(0) } else { 0 };
                 machine.riscv.ssaia = has("ssaia");
+                machine.riscv.mmu = node.text("mmu-type").and_then(|name| crate::riscv64::Mode::from_mmu_type(name.as_bytes()));
             }
             if node.name == "cpus" || node.name.starts_with("cpus@") {
                 if let Some(hz) = node.number("timebase-frequency") {
@@ -1183,8 +1233,9 @@ impl<'a> Machine<'a> {
 
     /// A host bridge's ECAM, buses and windows. Its `ranges` are three
     /// cells of bus address (the first says which space), the parent's
-    /// cells of CPU address, and its own of size.
-    fn pci_host(tree: &Tree<'a>, node: &Node<'a>) -> Option<PciHost> {
+    /// cells of CPU address, and its own of size. `default_coherent`:
+    /// what a bridge is whose tree says nothing of the caches.
+    fn pci_host(tree: &Tree<'a>, node: &Node<'a>, default_coherent: bool) -> Option<PciHost> {
         let ecam = node.reg().next().filter(|range| range.size >= 1 << 20)?;
         let mut buses = node.numbers("bus-range");
         let (first_bus, last_bus) = match (buses.next(), buses.next()) {
@@ -1197,7 +1248,7 @@ impl<'a> Machine<'a> {
         let parent_cells = tree.root().and_then(|root| root.number("#address-cells")).unwrap_or(2) as usize;
         let size_cells = node.number("#size-cells").unwrap_or(2) as usize;
         // The bridge's own word, or a bus above it (dt-coherent-1).
-        let mut host = PciHost { ecam, first_bus, last_bus, coherent: tree.dma_coherent(node).unwrap_or(false), ..PciHost::default() };
+        let mut host = PciHost { ecam, first_bus, last_bus, coherent: tree.dma_coherent(node).unwrap_or(default_coherent), ..PciHost::default() };
         let wide = |part: &[u32]| part.iter().fold(0u64, |value, &cell| value << 32 | u64::from(cell));
         let mut cells = node.numbers("ranges");
         let mut buffer = [0u32; 12];
@@ -1301,6 +1352,17 @@ impl<'a> Machine<'a> {
     /// Each kept CPU's `capacity-dmips-mhz`, in the order of `cpus()`.
     pub fn capacities(&self) -> &[Option<u32>] {
         &self.capacities.0[..self.cpu_count.min(Machine::CPUS_MAX)]
+    }
+
+    /// Each kept CPU's `numa-node-id` (K256), in the order of `cpus()`.
+    pub fn cpu_nodes(&self) -> &[Option<u32>] {
+        &self.cpu_nodes.0[..self.cpu_count.min(Machine::CPUS_MAX)]
+    }
+
+    /// Each kept memory range's `numa-node-id` (K256), in the order of
+    /// `memory()`.
+    pub fn memory_nodes(&self) -> &[Option<u32>] {
+        &self.memory_nodes[..self.memory_count.min(Machine::MEMORY_MAX)]
     }
 }
 
@@ -1809,6 +1871,46 @@ pub(crate) mod tests {
         assert_eq!(machine.cpus(), (0..20).collect::<Vec<u64>>(), "all twenty, not the first sixteen");
     }
 
+    #[test]
+    fn numa_nodes_and_the_distance_map_are_read() {
+        // As QEMU's `-numa` writes them (K256): memory nodes and CPUs
+        // with `numa-node-id`, and a distance map; one CPU and one
+        // memory node without.
+        let mut builder = Builder::new().begin("").cells("#address-cells", &[2]).cells("#size-cells", &[2]);
+        for node in (0..3u32).rev() {
+            builder = builder
+                .begin(&format!("memory@{:x}", 0x4000_0000 + node * 0x1000_0000))
+                .cells("numa-node-id", &[node])
+                .cells("reg", &[0, 0x4000_0000 + node * 0x1000_0000, 0, 0x1000_0000])
+                .text("device_type", &["memory"])
+                .end();
+        }
+        builder = builder.begin("memory@80000000").cells("reg", &[0, 0x8000_0000, 0, 0x1000]).text("device_type", &["memory"]).end();
+        builder = builder.begin("cpus").cells("#address-cells", &[1]).cells("#size-cells", &[0]);
+        for id in 0..4u32 {
+            builder = builder.begin(&format!("cpu@{id:x}")).text("device_type", &["cpu"]).cells("reg", &[id]);
+            if id < 3 {
+                builder = builder.cells("numa-node-id", &[2 - id]);
+            }
+            builder = builder.end();
+        }
+        builder = builder.end();
+        builder = builder.begin("distance-map").text("compatible", &["numa-distance-map-v1"]).cells("distance-matrix", &[0, 1, 20, 0, 2, 30, 1, 2, 20]).end();
+        let blob = builder.end().blob();
+        let tree = Tree::new(&blob).unwrap();
+        let machine = Machine::read(&tree);
+        assert_eq!(machine.memory().iter().map(|r| r.start).collect::<Vec<_>>(), [0x6000_0000, 0x5000_0000, 0x4000_0000, 0x8000_0000]);
+        assert_eq!(machine.memory_nodes(), [Some(2), Some(1), Some(0), None]);
+        assert_eq!(machine.cpu_nodes(), [Some(2), Some(1), Some(0), None]);
+        let map = tree.compatible("numa-distance-map-v1").unwrap();
+        let cells: Vec<u32> = map.numbers("distance-matrix").collect();
+        assert_eq!(cells.len(), 9);
+        let triples: Vec<(u32, u32, u32)> = cells.chunks(3).map(|c| (c[0], c[1], c[2])).collect();
+        let slit = crate::topology::Slit::from_tree(&triples).unwrap();
+        assert_eq!(slit.nearest_first(0, &[0, 1, 2]), alloc::vec![1, 2]);
+        assert_eq!(slit.distance(2, 0), Some(30));
+    }
+
     /// A tree of CPUs with these MPIDRs and `capacity-dmips-mhz` values
     /// (None: the property left out), read as the kernel reads it.
     fn cpus_with_capacities(cpus: &[(u32, Option<u32>)]) -> (Vec<u64>, Vec<Option<u32>>) {
@@ -1844,6 +1946,17 @@ pub(crate) mod tests {
         );
         // A started CPU the tree does not name: a performance core.
         assert_eq!(efficiency_by_capacity(&listed, &capacities, &[0x100, 0x7]), Some(alloc::vec![false, false]));
+    }
+
+    /// K255's third tier: a phone's 1 + 3 + 4 (prime 1024, mid 870,
+    /// little 380) gives every started CPU its tier.
+    #[test]
+    fn a_tree_of_three_capacities_gives_three_tiers() {
+        use crate::topology::{tiers_of_started, Tier::*};
+        let tree = [(0, Some(380)), (1, Some(380)), (2, Some(380)), (3, Some(380)), (0x100, Some(870)), (0x101, Some(870)), (0x102, Some(870)), (0x200, Some(1024))];
+        let (listed, capacities) = cpus_with_capacities(&tree);
+        let started = [0x8000_0000, 0x200, 0x100, 0x1, 0x101, 0x2, 0x102, 0x3];
+        assert_eq!(tiers_of_started(&listed, &capacities, &started), Some(alloc::vec![Little, Prime, Mid, Little, Mid, Little, Mid, Little]));
     }
 
     #[test]
@@ -2190,6 +2303,39 @@ pub(crate) mod tests {
         assert_eq!(Machine::read(&Tree::new(VIRT_SMMU).unwrap()).riscv.iommu, None);
     }
 
+    /// ARM's SBSA generic watchdog (K223, k223-arm-1): as sbsa-ref places
+    /// it (control frame 0x5001_1000, refresh frame 0x5001_0000), the
+    /// control frame first as the binding has it. One with a single frame
+    /// is not one, and a disabled one is not used.
+    #[test]
+    fn the_sbsa_watchdogs_two_frames_are_found_in_the_bindings_order() {
+        let tree = |status: &str, frames: &[u32]| {
+            Builder::new()
+                .begin("")
+                .cells("#address-cells", &[1])
+                .cells("#size-cells", &[1])
+                .begin("watchdog@50011000")
+                .text("compatible", &["arm,sbsa-gwdt"])
+                .text("status", &[status])
+                .cells("reg", frames)
+                .end()
+                .end()
+                .blob()
+        };
+        let blob = tree("okay", &[0x5001_1000, 0x1000, 0x5001_0000, 0x1000]);
+        let machine = Machine::read(&Tree::new(&blob).unwrap());
+        assert_eq!(
+            machine.sbsa_watchdog,
+            Some((Range { start: 0x5001_1000, size: 0x1000 }, Range { start: 0x5001_0000, size: 0x1000 }))
+        );
+        let blob = tree("okay", &[0x5001_1000, 0x1000]);
+        assert_eq!(Machine::read(&Tree::new(&blob).unwrap()).sbsa_watchdog, None, "one frame");
+        let blob = tree("disabled", &[0x5001_1000, 0x1000, 0x5001_0000, 0x1000]);
+        assert_eq!(Machine::read(&Tree::new(&blob).unwrap()).sbsa_watchdog, None, "disabled");
+        // QEMU's virt has none.
+        assert_eq!(Machine::read(&Tree::new(VIRT).unwrap()).sbsa_watchdog, None);
+    }
+
     #[test]
     fn qemus_smmu_and_its_iommu_map_are_found() {
         let machine = Machine::read(&Tree::new(VIRT_SMMU).unwrap());
@@ -2200,6 +2346,21 @@ pub(crate) mod tests {
         let plain = Machine::read(&Tree::new(VIRT_BIG).unwrap());
         assert_eq!(plain.smmu, None);
         assert_eq!(plain.pci.unwrap().iommu_map(), []);
+    }
+
+    /// QEMU's `virt` with a Cortex-A15 (k175-armv7-1: dumpdtb, then dtc
+    /// to drop the 1 MiB of padding): the generic timer under ARMv7's
+    /// name, the GICv2, PSCI by hvc.
+    const VIRT_ARMV7: &[u8] = include_bytes!("testdata/qemu-virt-armv7.dtb");
+
+    #[test]
+    fn qemus_armv7_machine_is_read() {
+        let machine = Machine::read(&Tree::new(VIRT_ARMV7).unwrap());
+        assert_eq!(machine.memory(), [Range { start: 0x4000_0000, size: 0x1000_0000 }]);
+        assert_eq!(machine.timer_interrupts, [Some(29), Some(30), Some(27), Some(26)], "arm,armv7-timer");
+        assert_eq!(machine.interrupt_controller.map(|gic| gic.version), Some(2));
+        assert_eq!(machine.firmware_call, Some(FirmwareCall::Hvc));
+        assert_eq!(machine.serial.map(|serial| serial.registers.start), Some(0x900_0000));
     }
 
     #[test]
@@ -2381,6 +2542,7 @@ pub(crate) mod tests {
             .text("device_type", &["cpu"])
             .text("compatible", &["riscv"])
             .text("riscv,isa-extensions", &["i", "m", "a", "sstc", "zicsr"])
+            .text("mmu-type", &["riscv,sv39"])
             .cells("reg", &[0])
             .begin("interrupt-controller")
             .text("compatible", &["riscv,cpu-intc"])
@@ -2424,6 +2586,7 @@ pub(crate) mod tests {
         assert_eq!(machine.cpus(), [0, 1]);
         assert_eq!(machine.riscv.timebase_hz, Some(10_000_000));
         assert!(machine.riscv.sstc && !machine.riscv.svpbmt);
+        assert_eq!(machine.riscv.mmu, Some(crate::riscv64::Mode::Sv39), "cpu@0's mmu-type (k169-sv39-1)");
         let plic = machine.riscv.plic.unwrap();
         assert_eq!((plic.registers.start, plic.sources), (0xc00_0000, 95));
         // CPU 0's intc is phandle 3: its supervisor context is the
@@ -2440,6 +2603,70 @@ pub(crate) mod tests {
                 ns16550: true,
             })
         );
+    }
+
+    /// k206-1: a RISC-V tree as QEMU's `virt` writes it - "dma-coherent"
+    /// on the PCI bridge, nothing on the virtio devices or the root.
+    /// RISC-V's devices are coherent unless the tree says
+    /// "dma-noncoherent"; and the CPU's Zicbom with its block size.
+    fn risc_v_tree(cpu: impl Fn(Builder) -> Builder, cpus: impl Fn(Builder) -> Builder, bridge: &str, virtio: Option<&str>) -> Vec<u8> {
+        let builder = Builder::new().begin("").cells("#address-cells", &[2]).cells("#size-cells", &[2]).begin("cpus");
+        let builder = cpus(builder.cells("#address-cells", &[1]).cells("#size-cells", &[0]).cells("timebase-frequency", &[10_000_000]));
+        let builder = builder.begin("cpu@0").text("device_type", &["cpu"]).text("compatible", &["riscv"]).cells("reg", &[0]);
+        let mut builder = cpu(builder).end().end().begin("soc").cells("#address-cells", &[2]).cells("#size-cells", &[2]).text("ranges", &[]);
+        builder = builder.begin("virtio_mmio@10001000").text("compatible", &["virtio,mmio"]).cells("reg", &[0, 0x1000_1000, 0, 0x1000]);
+        if let Some(property) = virtio {
+            builder = builder.bytes(property, &[]);
+        }
+        builder = builder.end().end().begin("pci@30000000").text("compatible", &["pci-host-ecam-generic"]);
+        builder = builder.cells("#address-cells", &[3]).cells("#size-cells", &[2]).cells("reg", &[0, 0x3000_0000, 0, 0x1000_0000]);
+        if !bridge.is_empty() {
+            builder = builder.bytes(bridge, &[]);
+        }
+        builder.end().end().blob()
+    }
+
+    #[test]
+    fn risc_v_devices_see_the_caches_unless_the_tree_says_not() {
+        let none = |builder: Builder| builder;
+        let machine_of = |bridge: &str, virtio: Option<&str>| {
+            let blob = risc_v_tree(none, none, bridge, virtio);
+            let machine = Machine::read(&Tree::new(&blob).unwrap());
+            (machine.virtio()[0].coherent, machine.pci.unwrap().coherent)
+        };
+        assert_eq!(machine_of("dma-coherent", None), (true, true), "QEMU's virt: the virtio device says nothing");
+        assert_eq!(machine_of("", None), (true, true), "nothing said anywhere: RISC-V's default");
+        assert_eq!(machine_of("dma-noncoherent", Some("dma-noncoherent")), (false, false), "the board says not (riscv64-pci-test's NONCOHERENT tree)");
+        assert_eq!(machine_of("dma-coherent", Some("dma-noncoherent")), (false, true));
+        // The same tree without a RISC-V CPU: AArch64's default, not coherent.
+        let blob = Builder::new()
+            .begin("")
+            .cells("#address-cells", &[2])
+            .cells("#size-cells", &[2])
+            .begin("virtio_mmio@10001000")
+            .text("compatible", &["virtio,mmio"])
+            .cells("reg", &[0, 0x1000_1000, 0, 0x1000])
+            .end()
+            .end()
+            .blob();
+        assert!(!Machine::read(&Tree::new(&blob).unwrap()).virtio()[0].coherent);
+    }
+
+    #[test]
+    fn zicbom_is_used_only_with_a_block_size_the_tree_gives() {
+        let none = |builder: Builder| builder;
+        let block = |cpu: &dyn Fn(Builder) -> Builder, cpus: &dyn Fn(Builder) -> Builder| {
+            let blob = risc_v_tree(cpu, cpus, "dma-coherent", None);
+            Machine::read(&Tree::new(&blob).unwrap()).riscv.cbom_block
+        };
+        let extensions = |builder: Builder| builder.text("riscv,isa-extensions", &["i", "m", "a", "zicbom", "zicsr"]);
+        assert_eq!(block(&|b| extensions(b).cells("riscv,cbom-block-size", &[64]), &none), 64, "QEMU's virt");
+        assert_eq!(block(&extensions, &|b| b.cells("riscv,cbom-block-size", &[128])), 128, "the size on `cpus`, for all");
+        assert_eq!(block(&extensions, &none), 0, "Zicbom without a size");
+        assert_eq!(block(&|b| extensions(b).cells("riscv,cbom-block-size", &[48]), &none), 0, "a size that is not a power of two");
+        assert_eq!(block(&|b| b.cells("riscv,cbom-block-size", &[64]), &none), 0, "a size without Zicbom");
+        assert_eq!(block(&|b| b.text("riscv,isa", &["rv64imac_zicbom_zicsr"]).cells("riscv,cbom-block-size", &[64]), &none), 64, "the older riscv,isa string");
+        assert_eq!(block(&|b| b.text("riscv,isa", &["rv64imac_zicboz"]).cells("riscv,cbom-block-size", &[64]), &none), 0, "Zicboz is not Zicbom");
     }
 
     /// The same machine with `aia=aplic-imsic` (rv-aia-1): no PLIC; an

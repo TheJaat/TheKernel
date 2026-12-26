@@ -382,21 +382,48 @@ impl Item {
     }
 }
 
-/// The bridge whose secondary bus is `bus`: a PCI-to-PCI bridge
-/// (header type 1) on some other bus; None for a root bus. Every bus is
-/// looked at - firmware numbers bridges depth first, but nothing says
-/// it must - and only functions that answer.
-pub fn bridge_above(config: &mut impl ConfigSpace, bus: u8) -> Option<Address> {
-    for b in (0..=255u8).filter(|&b| b != bus) {
-        for device in 0..32u8 {
-            for address in functions(config, b, device) {
-                if config.read8(address, HEADER_TYPE) & 0x7F == 1 && (config.read32(address, BRIDGE_BUSES) >> 8) as u8 == bus {
-                    return Some(address);
-                }
+/// The PCI-to-PCI bridges (header type 1) among `devices` - a `scan`'s:
+/// the candidates `bridge_above` looks at.
+pub fn bridges(devices: &[Device]) -> Vec<Address> {
+    devices.iter().filter(|d| d.header_type & 0x7F == 1).map(|d| d.address).collect()
+}
+
+/// The bridge whose secondary bus is `bus`: one of `bridges` (the boot
+/// scan's, `bridges`) on some other bus; None for a root bus. Every
+/// bridge is looked at - firmware numbers bridges depth first, but
+/// nothing says it must - its bus numbers read now. Only the bridges
+/// already found, not every slot of every bus again: that was 8160
+/// reads, two port accesses each, and under KVM some 100 ms a call -
+/// init asked twice for each held driver, and waited 0.2 s at every
+/// boot (boot-12).
+pub fn bridge_above(config: &mut impl ConfigSpace, bridges: &[Address], bus: u8) -> Option<Address> {
+    bridges.iter().copied().find(|&address| {
+        address.bus != bus && config.read8(address, HEADER_TYPE) & 0x7F == 1 && (config.read32(address, BRIDGE_BUSES) >> 8) as u8 == bus
+    })
+}
+
+/// The last bus behind root bus `root`'s bridges, as firmware numbered
+/// them (k171-3: pseries's SLOF numbers the bridges behind its host
+/// bridge, and a scan of the root bus alone missed what is behind them):
+/// the highest subordinate bus of a bridge on `root` whose numbers make
+/// sense - its primary bus `root`, its secondary past `root`, its
+/// subordinate not before its secondary - up to `limit`. `root` if
+/// there is none, or none is numbered yet.
+pub fn last_bus_behind(config: &mut impl ConfigSpace, root: u8, limit: u8) -> u8 {
+    let mut last = root;
+    for device in 0..32u8 {
+        for address in functions(config, root, device) {
+            if config.read8(address, HEADER_TYPE) & 0x7F != 1 {
+                continue;
+            }
+            let buses = config.read32(address, BRIDGE_BUSES);
+            let (primary, secondary, subordinate) = (buses as u8, (buses >> 8) as u8, (buses >> 16) as u8);
+            if primary == root && secondary > root && subordinate >= secondary {
+                last = last.max(subordinate.min(limit));
             }
         }
     }
-    None
+    last
 }
 
 /// Bridges a pin is followed up through, at most: a chain longer than
@@ -415,13 +442,13 @@ pub const BRIDGES_MAX: u8 = 8;
 /// A bridge's own `_PRT`, if it has one, is power's to apply (K14's
 /// bridges: `path_to_root` gives it the bridges, aml::routing::route_path
 /// decides); this is the whole swizzle, for power's `Route`.
-pub fn pin_at_root(config: &mut impl ConfigSpace, address: Address, pin: u8) -> Option<(u8, u8, u8, u8)> {
+pub fn pin_at_root(config: &mut impl ConfigSpace, bridges: &[Address], address: Address, pin: u8) -> Option<(u8, u8, u8, u8)> {
     if !(1..=4).contains(&pin) {
         return None;
     }
     let (mut bus, mut slot, mut pin) = (address.bus, address.device, pin);
     for hops in 0..=BRIDGES_MAX {
-        let Some(bridge) = bridge_above(config, bus) else {
+        let Some(bridge) = bridge_above(config, bridges, bus) else {
             return Some((bus, slot, pin, hops));
         };
         pin = swizzle(slot, pin);
@@ -435,18 +462,18 @@ pub fn pin_at_root(config: &mut impl ConfigSpace, address: Address, pin: u8) -> 
 /// each bridge's address, the first on the root bus. Empty for a
 /// function on a root bus; None for a chain longer than `BRIDGES_MAX`
 /// (bridges that loop).
-pub fn path_to_root(config: &mut impl ConfigSpace, address: Address) -> Option<(u8, Vec<Address>)> {
-    let mut bridges = Vec::new();
+pub fn path_to_root(config: &mut impl ConfigSpace, bridges: &[Address], address: Address) -> Option<(u8, Vec<Address>)> {
+    let mut path = Vec::new();
     let mut bus = address.bus;
-    while let Some(bridge) = bridge_above(config, bus) {
-        if bridges.len() == usize::from(BRIDGES_MAX) {
+    while let Some(bridge) = bridge_above(config, bridges, bus) {
+        if path.len() == usize::from(BRIDGES_MAX) {
             return None;
         }
-        bridges.push(bridge);
+        path.push(bridge);
         bus = bridge.bus;
     }
-    bridges.reverse();
-    Some((bus, bridges))
+    path.reverse();
+    Some((bus, path))
 }
 
 /// One bridge's swizzle: the pin (1-4) a function in `slot` behind it
@@ -1162,41 +1189,43 @@ mod tests {
         bus.0.insert(at(0, 4, 0), device(0x1000, 0));
         let mut window = Window::new(0x1000_0000, 0x1000_0000, 0x1000_0000);
         assign_bridges(&mut bus, 0, 255, &mut window, None);
-        assert_eq!(bridge_above(&mut bus, 1), Some(at(0, 2, 0)));
-        assert_eq!(bridge_above(&mut bus, 2), Some(at(1, 3, 0)));
-        assert_eq!(bridge_above(&mut bus, 0), None, "bus 0 is a root");
+        let found = bridges(&scan(&mut bus));
+        assert_eq!(found, [at(0, 2, 0), at(1, 3, 0)], "the scan's bridges");
+        assert_eq!(bridge_above(&mut bus, &found, 1), Some(at(0, 2, 0)));
+        assert_eq!(bridge_above(&mut bus, &found, 2), Some(at(1, 3, 0)));
+        assert_eq!(bridge_above(&mut bus, &found, 0), None, "bus 0 is a root");
 
         // On the root bus: unchanged, no bridge crossed.
-        assert_eq!(pin_at_root(&mut bus, at(0, 4, 0), 2), Some((0, 4, 2, 0)));
+        assert_eq!(pin_at_root(&mut bus, &found, at(0, 4, 0), 2), Some((0, 4, 2, 0)));
         // One deep: slot 1's INTA# leaves A as INTB#, at A's slot 2.
-        assert_eq!(pin_at_root(&mut bus, at(1, 1, 0), 1), Some((0, 2, 2, 1)));
+        assert_eq!(pin_at_root(&mut bus, &found, at(1, 1, 0), 1), Some((0, 2, 2, 1)));
         // Two deep: slot 5's INTC# - through B (slot 5: +1) as INTD#,
         // then through A (B is in slot 3: +3) as INTC#.
-        assert_eq!(pin_at_root(&mut bus, at(2, 5, 0), 3), Some((0, 2, 3, 2)));
+        assert_eq!(pin_at_root(&mut bus, &found, at(2, 5, 0), 3), Some((0, 2, 3, 2)));
         // Every pin two deep: +1 then +3 is a whole turn - each pin comes
         // out as itself, and the four stay four different root pins.
-        let pins: Vec<u8> = (1..=4).map(|pin| pin_at_root(&mut bus, at(2, 5, 0), pin).unwrap().2).collect();
+        let pins: Vec<u8> = (1..=4).map(|pin| pin_at_root(&mut bus, &found, at(2, 5, 0), pin).unwrap().2).collect();
         assert_eq!(pins, [1, 2, 3, 4]);
         // The device one deep in slot 1, every pin: +1.
-        let pins: Vec<u8> = (1..=4).map(|pin| pin_at_root(&mut bus, at(1, 1, 0), pin).unwrap().2).collect();
+        let pins: Vec<u8> = (1..=4).map(|pin| pin_at_root(&mut bus, &found, at(1, 1, 0), pin).unwrap().2).collect();
         assert_eq!(pins, [2, 3, 4, 1]);
         // A pin that is not one.
-        assert_eq!(pin_at_root(&mut bus, at(2, 5, 0), 0), None);
-        assert_eq!(pin_at_root(&mut bus, at(2, 5, 0), 5), None);
+        assert_eq!(pin_at_root(&mut bus, &found, at(2, 5, 0), 0), None);
+        assert_eq!(pin_at_root(&mut bus, &found, at(2, 5, 0), 5), None);
 
         // The bridges themselves, from the root down (K14's bridges).
-        assert_eq!(path_to_root(&mut bus, at(0, 4, 0)), Some((0, vec![])));
-        assert_eq!(path_to_root(&mut bus, at(1, 1, 0)), Some((0, vec![at(0, 2, 0)])));
-        assert_eq!(path_to_root(&mut bus, at(2, 5, 0)), Some((0, vec![at(0, 2, 0), at(1, 3, 0)])));
+        assert_eq!(path_to_root(&mut bus, &found, at(0, 4, 0)), Some((0, vec![])));
+        assert_eq!(path_to_root(&mut bus, &found, at(1, 1, 0)), Some((0, vec![at(0, 2, 0)])));
+        assert_eq!(path_to_root(&mut bus, &found, at(2, 5, 0)), Some((0, vec![at(0, 2, 0), at(1, 3, 0)])));
         // And the same pin worked out from them, as power's RoutePath does
         // with no bridge _PRT: the whole swizzle, PIN_AT_ROOT's answer.
-        let (_, path) = path_to_root(&mut bus, at(2, 5, 0)).unwrap();
+        let (_, path) = path_to_root(&mut bus, &found, at(2, 5, 0)).unwrap();
         let (mut slot, mut pin) = (5, 3);
         for bridge in path.iter().rev() {
             pin = swizzle(slot, pin);
             slot = bridge.device;
         }
-        assert_eq!(Some((0, slot, pin, path.len() as u8)), pin_at_root(&mut bus, at(2, 5, 0), 3));
+        assert_eq!(Some((0, slot, pin, path.len() as u8)), pin_at_root(&mut bus, &found, at(2, 5, 0), 3));
     }
 
     #[test]
@@ -1210,8 +1239,9 @@ mod tests {
         b.words[6] = 0x00_01_02; // primary 2, secondary 1
         bus.0.insert(at(1, 0, 0), a);
         bus.0.insert(at(2, 0, 0), b);
-        assert_eq!(pin_at_root(&mut bus, at(2, 0, 0), 1), None);
-        assert_eq!(path_to_root(&mut bus, at(2, 0, 0)), None);
+        let found = bridges(&scan(&mut bus));
+        assert_eq!(pin_at_root(&mut bus, &found, at(2, 0, 0), 1), None);
+        assert_eq!(path_to_root(&mut bus, &found, at(2, 0, 0)), None);
     }
 
     #[test]
@@ -1699,6 +1729,31 @@ mod tests {
     fn walk(bus: &mut Bus, target: Address) -> Result<Source, &'static str> {
         let devices = scan(bus);
         interrupt_source(bus, &devices, target, 0)
+    }
+
+    #[test]
+    fn the_buses_behind_numbered_bridges() {
+        let mut bus = Bus::default();
+        bus.0.insert(at(0, 0, 0), function(0x1AF4, 0x1001, 0x01_00_00, false));
+        assert_eq!(last_bus_behind(&mut bus, 0, 255), 0, "no bridge");
+        // Two bridges on the root bus, one with another behind it.
+        bus.0.insert(at(0, 2, 0), numbered_bridge(0, 1, 2, None));
+        bus.0.insert(at(1, 0, 0), numbered_bridge(1, 2, 2, None));
+        bus.0.insert(at(0, 3, 0), numbered_bridge(0, 3, 3, None));
+        assert_eq!(last_bus_behind(&mut bus, 0, 255), 3);
+        assert_eq!(last_bus_behind(&mut bus, 0, 2), 2, "no further than the host bridge's buses");
+        // One not numbered (as firmware may leave it), one numbered
+        // backwards, one whose primary is another bus: none counts.
+        let mut bus = Bus::default();
+        bus.0.insert(at(0, 1, 0), numbered_bridge(0, 0, 0, None));
+        bus.0.insert(at(0, 2, 0), numbered_bridge(0, 5, 4, None));
+        bus.0.insert(at(0, 3, 0), numbered_bridge(7, 8, 9, None));
+        assert_eq!(last_bus_behind(&mut bus, 0, 255), 0);
+        // A root bus that is not 0.
+        let mut bus = Bus::default();
+        bus.0.insert(at(4, 1, 0), numbered_bridge(4, 5, 6, None));
+        assert_eq!(last_bus_behind(&mut bus, 4, 255), 6);
+        assert_eq!(last_bus_behind(&mut bus, 0, 255), 0);
     }
 
     #[test]

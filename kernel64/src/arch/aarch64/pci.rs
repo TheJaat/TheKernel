@@ -109,8 +109,15 @@ pub fn init(host: &PciHost) -> bool {
             _ => alloc::string::String::new(),
         },
         // Not coherent: each driver's DMA memory is mapped uncached
-        // (K206, `device.rs`'s `uncached_for_device`).
-        if host.coherent { "device memory coherent with the caches" } else { "devices do NOT see the caches: their DMA memory uncached" }
+        // (K206, `device.rs`'s `uncached_for_device`) - where the CPU
+        // can say it (a RISC-V CPU needs Svpbmt, k206-1).
+        if host.coherent {
+            "device memory coherent with the caches"
+        } else if kernel64::paging::uncached_possible() {
+            "devices do NOT see the caches: their DMA memory uncached"
+        } else {
+            "devices do NOT see the caches, and this CPU cannot map their DMA memory uncached (no Svpbmt)"
+        }
     );
     if let Some(done) = done {
         NUMBERED.store(done.last_bus, Ordering::Relaxed);

@@ -43,6 +43,100 @@ macro_rules! program {
     };
 }
 
+/// MIPS64 (K173): every program, as on RISC-V (k173-4: init and the
+/// services, for the shell) - from the MIPS build's own target directory
+/// (the Makefile's MIPS64EL_CARGO), built by `kernel-mips64el` before
+/// the kernel. But the debugger's stepee, which is not built for MIPS
+/// (its _start and breakpoint are per CPU): empty, as on LoongArch.
+#[cfg(target_arch = "mips64")]
+macro_rules! mips_program {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/mips64el-cc/mips64el-unknown-none/release/", $name))
+    };
+}
+
+#[cfg(target_arch = "mips64")]
+macro_rules! program {
+    ("stepee") => { &[] };
+    ($name:literal) => { mips_program!($name) };
+}
+
+/// i686 (K175, k175-5b-2): every program, as on RISC-V - from the i686
+/// build's own target directory, built by `make user-i686` (which
+/// `kernel-i686` runs first) for targets/i686-unknown-none-hardfloat.json.
+#[cfg(target_arch = "x86")]
+macro_rules! program {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../user/target/i686-unknown-none-hardfloat/release/",
+            $name
+        ))
+    };
+}
+
+/// s390x (K172, k172-2): every program `make user-s390x` builds (k172-1),
+/// from its own target directory - but `debug` and `stepee`, which are
+/// not built for s390x yet (no s390x half of the debugger, K142): empty,
+/// as LoongArch's.
+#[cfg(target_arch = "s390x")]
+macro_rules! program {
+    ("debug") => {
+        &[]
+    };
+    ("stepee") => {
+        &[]
+    };
+    ($name:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/s390x-cc/s390x-unknown-none/release/", $name))
+    };
+}
+
+/// PowerPC64 little-endian (K171, k171-kernel-1): every program `make
+/// user-ppc64le` builds (k171-1), from its own target directory - but
+/// `debug` and `stepee`, not built for it (no PowerPC half of the
+/// debugger, K142): empty, as s390x's.
+#[cfg(target_arch = "powerpc64")]
+macro_rules! program {
+    ("debug") => {
+        &[]
+    };
+    ("stepee") => {
+        &[]
+    };
+    ($name:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/ppc64le-cc/powerpc64le-unknown-none/release/", $name))
+    };
+}
+
+/// ARMv7-A (K175, k175-armv7-1): every program, from the ARMv7 build's
+/// target directory, built by `make user-armv7` (which `kernel-armv7`
+/// runs first) for Rust's armv7a-none-eabihf.
+#[cfg(target_arch = "arm")]
+macro_rules! program {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../user/target/armv7a-none-eabihf/release/",
+            $name
+        ))
+    };
+}
+
+/// RV32 (K175, k175-rv32-1): every program, from the RV32 build's
+/// target directory, built by `make user-riscv32` (which
+/// `kernel-riscv32` runs first) for targets/riscv32gc-unknown-none-elf.json.
+#[cfg(target_arch = "riscv32")]
+macro_rules! program {
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../user/target/riscv32gc-unknown-none-elf/release/",
+            $name
+        ))
+    };
+}
+
 /// LoongArch64 (K170): no program is built for it yet (the port
 /// contract's step 6), so each is empty - not an ELF file, which the
 /// loader refuses - and nothing is started (boot_loongarch64.rs).
@@ -50,6 +144,24 @@ macro_rules! program {
 macro_rules! program {
     ($name:literal) => {
         &[]
+    };
+}
+
+/// SPARC64 (K173, k173-5): every program, as on MIPS64 - from the
+/// SPARC64 build's own target directory (the Makefile's SPARC64_CARGO),
+/// built by `kernel-sparc64` before the kernel. But `debug` and
+/// `stepee`, which are not built for SPARC64 (their breakpoint and
+/// registers are per CPU): empty.
+#[cfg(target_arch = "sparc64")]
+macro_rules! program {
+    ("debug") => {
+        &[]
+    };
+    ("stepee") => {
+        &[]
+    };
+    ($name:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/sparc64-cc/sparc64-unknown-none/release/", $name))
     };
 }
 
@@ -69,6 +181,10 @@ pub static MNT: &[u8] = program!("mnt");
 pub static FSCHECK: &[u8] = program!("fscheck");
 pub static MEMRO: &[u8] = program!("memro");
 pub static HEAPCHECK: &[u8] = program!("heapcheck");
+/// High memory's check (K175, k175-8): run by i686's, (k175-9) ARMv7's
+/// and (k175-rv32-2) RV32's boot with `hmem`.
+#[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "riscv32"))]
+pub static HMEMCHECK: &[u8] = program!("hmemcheck");
 /// The debugger's CPU-level checks (K262): `stepcheck` debugs `stepee`,
 /// which it starts by the launcher - so `stepee` is in `PROGRAMS`.
 pub static STEPCHECK: &[u8] = program!("stepcheck");
@@ -195,6 +311,9 @@ pub static USBAUDIO: &[u8] = program!("usbaudio");
 pub static GPU: &[u8] = program!("gpu");
 /// QEMU's standard VGA's driver (K217): the screen's mode, when asked.
 pub static BOCHS: &[u8] = program!("bochs");
+/// Intel's built-in graphics' driver, generations 9-12 (k217-kms-1): the
+/// screen's mode, when asked.
+pub static IGFX: &[u8] = program!("igfx");
 /// A laptop's touchpad on I2C (i2c-hid-1, K220): Intel's Serial IO I2C
 /// controllers and the HID-over-I2C devices the firmware puts on them.
 pub static I2CHID: &[u8] = program!("i2chid");
@@ -218,6 +337,38 @@ pub static EDU: &[u8] = program!("edu");
 pub static VCONSOLE: &[u8] = program!("vconsole");
 #[cfg(target_arch = "x86_64")]
 pub use pc::*;
+/// i686 (K175): `gs`, whose i686 case has nothing to test and says so -
+/// in the user check as the PC's is.
+#[cfg(target_arch = "x86")]
+pub static GS: &[u8] = program!("gs");
+
+/// Code made at run time behind the jit handle (jit-1), checked by the
+/// kernel's own self-test where the boots have no disk of C programs
+/// for jitcheck (ports-32-jit-1: selftest's `jit`; ports-64-jit-1: the
+/// 64-bit ports' too).
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "arm",
+    target_arch = "riscv32",
+    target_arch = "powerpc64",
+    target_arch = "s390x",
+    target_arch = "mips64",
+    target_arch = "sparc64"
+))]
+pub static JITRUN: &[u8] = program!("jitrun");
+/// K251's register messages through the 32-bit CPUs' argument block
+/// (ports-32-jit-1), and in the 64-bit ports' registers (ports-64-jit-1):
+/// in their user check, where no ipcbench runs.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "arm",
+    target_arch = "riscv32",
+    target_arch = "powerpc64",
+    target_arch = "s390x",
+    target_arch = "mips64",
+    target_arch = "sparc64"
+))]
+pub static REGSCHECK: &[u8] = program!("regscheck");
 
 /// AArch64 and RISC-V: it checks registers by name.
 #[cfg(not(target_arch = "x86_64"))]
@@ -227,6 +378,22 @@ pub static REGS: &[u8] = program!("regs");
 /// Makefile's `kernel-riscv64` into build/c-riscv64.
 #[cfg(target_arch = "riscv64")]
 pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-riscv64/ctls"));
+/// i686's first C program (k175-5b-2): the same check, of the
+/// thread-locals through GS. Built by the Makefile's `ctls-i686` into
+/// build/c-i686.
+#[cfg(target_arch = "x86")]
+pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-i686/ctls"));
+/// ARMv7's first C program (k175-armv7-2): the same check, of the
+/// thread-locals through TPIDRURO (clang's `mrc p15, 0, rN, c13, c0,
+/// 3`), which the switch loads (arch/arm/context.rs). Built by the
+/// Makefile's `cprogs-armv7` into build/c-armv7.
+#[cfg(target_arch = "arm")]
+pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-armv7/ctls"));
+/// RV32's first C program (k175-rv32-2): the same check, with its tp
+/// read and checked too. Built by the Makefile's `cprogs-riscv32`
+/// (which `kernel-riscv32` runs first) into build/c-riscv32.
+#[cfg(target_arch = "riscv32")]
+pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-riscv32/ctls"));
 /// AArch64 and RISC-V, so far: the disk driver's test. (The PC's disk
 /// holds the system's files, and is tested by using them.)
 #[cfg(not(target_arch = "x86_64"))]
@@ -276,6 +443,109 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
 /// LoongArch64 (K170): none yet.
 #[cfg(target_arch = "loongarch64")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
+
+/// SPARC64's first programs (K173, k173-5): MIPS64's checks (with
+/// regscheck, ports-64-jit-1: K251's register messages in %o1-%o5).
+#[cfg(target_arch = "sparc64")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+    ("regs", REGS, 0),
+    ("regscheck", REGSCHECK, 0),
+];
+
+/// MIPS64's first programs (K173): AArch64's checks (with regscheck,
+/// ports-64-jit-1: K251's register messages in a1-a5).
+#[cfg(target_arch = "mips64")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+    ("regs", REGS, 0),
+    ("regscheck", REGSCHECK, 0),
+];
+
+/// s390x's first programs (K172, k172-2): AArch64's checks but `regs`
+/// (whose registers are each CPU's own, and have no s390x half yet);
+/// regscheck (ports-64-jit-1): K251's register messages in r3-r7.
+#[cfg(target_arch = "s390x")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+    ("regscheck", REGSCHECK, 0),
+];
+
+/// PowerPC64's first programs (K171): s390x's - AArch64's checks but
+/// `regs`, which has no PowerPC half yet; regscheck (ports-64-jit-1):
+/// K251's register messages in r4-r8.
+#[cfg(target_arch = "powerpc64")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+    ("regscheck", REGSCHECK, 0),
+];
+
+/// i686 (K175, k175-5b-2): AArch64's checks but `regs` (not written for
+/// i686), with `gs`, whose i686 case says there is no `swapgs` to test
+/// and ends with 0, and ctls (the C library's thread-locals through GS),
+/// as RISC-V's.
+#[cfg(target_arch = "x86")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+    ("gs", GS, 0),
+    ("ctls", CTLS, 0),
+    ("regscheck", REGSCHECK, 0),
+];
+
+/// ARMv7-A's first programs (K175, k175-armv7-1): AArch64's checks but
+/// `regs` (not written for ARMv7 yet); and ctls, the first C program
+/// (k175-armv7-2), as RISC-V's and i686's.
+#[cfg(target_arch = "arm")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+    ("ctls", CTLS, 0),
+    ("regscheck", REGSCHECK, 0),
+];
+
+/// RV32's first programs (K175, k175-rv32-1): AArch64's checks but
+/// `regs` (not written for RV32 yet); ctls since k175-rv32-2, RV32's
+/// C library being built.
+#[cfg(target_arch = "riscv32")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+    ("ctls", CTLS, 0),
+    ("regscheck", REGSCHECK, 0),
+];
 
 /// RISC-V's first programs (K169): AArch64's checks, and ctls.
 #[cfg(target_arch = "riscv64")]
@@ -334,6 +604,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usbaudio", USBAUDIO),
     ("gpu", GPU),
     ("bochs", BOCHS),
+    ("igfx", IGFX),
     ("i2chid", I2CHID),
     ("tpmd", TPMD),
     ("audio", AUDIO),
@@ -402,6 +673,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("usbaudio", USBAUDIO),
     ("gpu", GPU),
     ("bochs", BOCHS),
+    ("igfx", IGFX),
     ("i2chid", I2CHID),
     ("tpmd", TPMD),
     ("audio", AUDIO),

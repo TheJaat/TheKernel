@@ -92,6 +92,13 @@ pub fn supports_no_execute() -> bool {
     leaf.edx & (1 << 20) != 0
 }
 
+/// Whether this CPU has 1 GiB pages (CPUID 0x80000001, EDX bit 26,
+/// "Page1GB"; K91). QEMU's default CPU model has not; `-cpu host` on a
+/// CPU that has them has.
+pub fn supports_giant_pages() -> bool {
+    __cpuid(0x8000_0001).edx & (1 << 26) != 0
+}
+
 /// Whether the CPU walks five levels of page tables (CR4.LA57, K205).
 /// The loader decides: the bit can only change while paging is off, so
 /// the kernel finds it set or not, and makes every table it builds the

@@ -1,12 +1,29 @@
 //! The network card the kernel keeps for debugging (TheTaaJ K225): with
-//! `netdebug=OURS,HOST[:PORT]` on the command line, the first Intel
-//! gigabit card (the `e1000` crate's: 82540EM, 82545EM, 82543GC, 82574L)
-//! is the kernel's own - never handed to init, so the network service
-//! uses another card or none - and every piece of the log goes to the
-//! host as a UDP datagram, as well as to the serial port. Polled, never
-//! an interrupt: it works with interrupts off and with every service
-//! dead, which is when it is wanted. Also while stopping: the last words
-//! go out the same way (`last_words`).
+//! `netdebug=OURS,HOST[:PORT]` on the command line, one network card is
+//! the kernel's own - never handed to init, so the network service uses
+//! another card or none - and every piece of the log goes to the host
+//! as a UDP datagram, as well as to the serial port. Polled, never an
+//! interrupt: it works with interrupts off and with every service dead,
+//! which is when it is wanted. Also while stopping: the last words go
+//! out the same way (`last_words`).
+//!
+//! The cards (k225-netdebug-1 added all but the first), the first found
+//! in this order of kinds, then bus order:
+//! - an Intel gigabit card of the `e1000` crate's: 82540EM, 82545EM,
+//!   82543GC, and the 82574L (QEMU's `e1000e`);
+//! - a Realtek RTL8139 (`rtl8139.rs`);
+//! - a virtio network card (`vnet.rs`), modern (its registers in memory,
+//!   as on QEMU's AArch64 and any machine's virtio 1.x) or legacy (I/O
+//!   ports, a PC's only).
+//! Intel's first: a machine with a real card and a virtual one keeps the
+//! real one for debugging and leaves the virtual one to init, and the
+//! tests give QEMU an e1000 for the kernel and a virtio card for init.
+//!
+//! The boot's first lines (k225-netdebug-1): everything said before the
+//! card is up - from the kernel's first line - is kept in `EARLY`, a
+//! fixed ring needing no allocator (`kernel64::netdebug::early`), and
+//! given to the link as the card starts: it goes to the host first,
+//! each line marked `[late] `, before what was said later.
 //!
 //! The protocol is `kernel64::netdebug`'s, host-tested; this is the card,
 //! the locks and when.
@@ -15,17 +32,41 @@
 //! (`gdb_byte`, `gdb_send`; netdebug-2): gdb's packets come to port
 //! 6667, and `tools/netdebug.py --gdb PORT` gives gdb a TCP port for them.
 //!
-//! Not yet: other cards (Realtek, the I219's PCH steps, virtio), AArch64.
+//! On AArch64 too (netdebug-aarch64-1): the same cards on the PCI Express
+//! bus the device tree describes, their BARs placed by the kernel as a
+//! driver's are, and only where the bus is cache-coherent (the tree's
+//! "dma-coherent"): the rings are ordinary cached memory, which a card
+//! on a bus that does not snoop the caches would read stale. The gdb
+//! stub is x86's only: AArch64 has none yet, over any wire.
+//!
+//! Not yet: the I219's PCH steps, a virtio card on virtio-mmio, Realtek's
+//! gigabit cards (the `rtl8168` crate's).
+
+mod rtl8139;
+mod vnet;
 
 use alloc::boxed::Box;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use kernel64::memory::addr::{phys_to_virt, PAGE_SIZE};
+use kernel64::netdebug::early::Boot;
 use kernel64::netdebug::{self, Link};
+use kernel64::pci::{Bar, Device};
 
 use crate::irqlock::IrqLock;
 
-/// The card's registers, mapped by the kernel.
+/// A card, as netcons uses it: frames in, frames out, polled.
+trait Wire {
+    /// Each frame the card has received, to `pass`, and its buffer
+    /// given back to the card.
+    fn receive(&mut self, pass: &mut dyn FnMut(&[u8]));
+    /// A frame to send; false if the card has no room for it now.
+    fn send(&mut self, frame: &[u8]) -> bool;
+    /// Whether the card has no room for another frame now.
+    fn transmit_full(&mut self) -> bool;
+}
+
+/// An Intel card's registers, mapped by the kernel.
 struct Registers {
     base: *mut u8,
     size: usize,
@@ -47,10 +88,7 @@ impl e1000::Bus for Registers {
 
     /// No sleeping here (interrupts may be off): a short spin.
     fn pause(&mut self) {
-        let until = crate::clock::monotonic() + 1_000_000;
-        while crate::clock::monotonic() < until {
-            core::hint::spin_loop();
-        }
+        spin(1_000_000);
     }
 
     /// The counter's time, which goes on with interrupts off, in ticks
@@ -60,8 +98,111 @@ impl e1000::Bus for Registers {
     }
 }
 
+impl Wire for e1000::Card<Registers> {
+    fn receive(&mut self, pass: &mut dyn FnMut(&[u8])) {
+        e1000::Card::receive(self, |frame, _| {
+            if let Some(frame) = frame {
+                pass(frame);
+            }
+        });
+    }
+
+    fn send(&mut self, frame: &[u8]) -> bool {
+        e1000::Card::send(self, frame)
+    }
+
+    fn transmit_full(&mut self) -> bool {
+        e1000::Card::transmit_full(self)
+    }
+}
+
+/// Waits `nanoseconds`, spinning: no sleeping here.
+fn spin(nanoseconds: u64) {
+    let until = crate::clock::monotonic() + nanoseconds;
+    while crate::clock::monotonic() < until {
+        core::hint::spin_loop();
+    }
+}
+
+/// Memory for a card's rings and buffers: `bytes`, whole pages side by
+/// side, zeroed, reachable by `device` through the IOMMU if there is one
+/// (at the same address: the card is given physical addresses). Where
+/// it is mapped here, and its physical address.
+fn dma(device: &Device, bytes: usize) -> Result<(*mut u8, u64), &'static str> {
+    let pages = bytes.div_ceil(PAGE_SIZE as usize);
+    let physical = crate::mm::with_frames(|frames| frames.allocate_contiguous(pages)).ok_or("no pages side by side for the card's rings")?;
+    let base = phys_to_virt(physical).as_mut_ptr::<u8>();
+    // SAFETY: just allocated, ours, `pages` pages long.
+    unsafe { base.write_bytes(0, pages * PAGE_SIZE as usize) };
+    // Through the IOMMU, if there is one: the card reaches these pages
+    // and nothing else (no unit: true, untranslated).
+    if !crate::iommu::attach(device.address) || !crate::iommu::map_own(device.address, physical.as_u64(), pages as u64) {
+        return Err("the IOMMU gave the card no room");
+    }
+    Ok((base, physical.as_u64()))
+}
+
+/// A memory BAR, mapped uncached: where, and how long.
+fn mapped(bar: Option<Bar>) -> Option<(*mut u8, usize)> {
+    match bar {
+        Some(Bar::Memory { base, size, .. }) if base != 0 && size != 0 => Some((crate::mm::map_mmio(base, size) as *mut u8, size as usize)),
+        _ => None,
+    }
+}
+
+/// The kinds of card, in the order they are preferred.
+#[derive(Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum Kind {
+    Intel,
+    Realtek,
+    Virtio,
+}
+
+fn kind(device: &Device) -> Option<(Kind, &'static str)> {
+    if let Some(model) = e1000::model(device.vendor, device.device) {
+        return Some((Kind::Intel, model));
+    }
+    if rtl8139::is(device) {
+        return Some((Kind::Realtek, "RTL8139"));
+    }
+    vnet::is(device).then_some((Kind::Virtio, "virtio-net"))
+}
+
+/// The card started: the kept card, its model as said, its MAC.
+fn open(device: &Device, kind: Kind, model: &'static str) -> Result<(Box<dyn Wire>, &'static str, [u8; 6]), &'static str> {
+    let bars = crate::devices::keep(device);
+    match kind {
+        Kind::Intel => {
+            let (base, size) = mapped(bars[0]).ok_or("its registers (BAR 0) are not memory")?;
+            let (memory, physical) = dma(device, e1000::layout::NEEDED)?;
+            let bus = Registers { base, size };
+            // SAFETY: the pages above, which only the card and this module use.
+            let dma = unsafe { e1000::Dma::new(memory, physical, e1000::layout::NEEDED) };
+            let card = e1000::Card::start(bus, dma)?;
+            let mac = card.address;
+            Ok((Box::new(card), model, mac))
+        }
+        Kind::Realtek => {
+            let (base, size) = mapped(bars[1]).ok_or("its registers (BAR 1) are not memory")?;
+            let (memory, physical) = dma(device, rtl8139::NEEDED)?;
+            // SAFETY: the registers just mapped, and the pages above,
+            // which only the card and this module use.
+            let card = unsafe { rtl8139::Card::start(base, size, memory, physical)? };
+            let mac = card.address;
+            Ok((Box::new(card), model, mac))
+        }
+        Kind::Virtio => {
+            let (memory, physical) = dma(device, vnet::NEEDED)?;
+            // SAFETY: the pages above, which only the card and this module use.
+            let (card, which) = unsafe { vnet::Card::start(device, &bars, memory, physical)? };
+            let mac = card.address;
+            Ok((Box::new(card), which, mac))
+        }
+    }
+}
+
 struct Net {
-    card: e1000::Card<Registers>,
+    card: Box<dyn Wire>,
     link: Link,
     /// Frames taken from the card, handled once it is free to send the
     /// answers: (bytes, length) each.
@@ -90,61 +231,53 @@ static HOLDER: AtomicUsize = AtomicUsize::new(0);
 /// this one already was.
 static BUSY: AtomicU64 = AtomicU64::new(0);
 
+/// The log until the card is up, from the kernel's first line (the
+/// boot's first lines, k225-netdebug-1): in the kernel's zeroed data,
+/// as no allocator exists yet when the first lines are said.
+static EARLY: IrqLock<Boot> = IrqLock::new(Boot::new());
+/// `EARLY` closed: the card is up (`ON` is set first), or none will be.
+/// Read without the lock, so that once closed the log does not take it.
+static EARLY_CLOSED: AtomicBool = AtomicBool::new(false);
+
 /// From the command line: the card found, kept and started, if
 /// `netdebug=` asks for it. After the clock and the IOMMU's tables, and
-/// before devices are handed to init.
+/// before devices are handed to init. Either way the boot's first lines
+/// stop being kept here: given to the link, or let go.
 pub fn start(line: Option<&str>) {
-    let Some(asked) = line.and_then(netdebug::options) else { return };
-    let options = match asked {
-        Ok(options) => options,
+    let net = line.and_then(netdebug::options).and_then(|asked| match asked {
+        Ok(options) => start_card(options),
         Err(why) => {
             kprintln!("[netdebug] {why} - not used");
-            return;
+            None
         }
-    };
-    let mut config = crate::arch::pci::Config;
-    let devices = crate::arch::pci::scan(&mut config);
-    let Some((device, model)) = devices.iter().find_map(|d| e1000::model(d.vendor, d.device).map(|model| (d, model))) else {
-        kprintln!("[netdebug] no Intel gigabit card the kernel can drive (82540EM, 82545EM, 82543GC, 82574L): the log stays on the serial port");
+    });
+    let Some((mut net, kept_card)) = net else {
+        EARLY.lock().close();
+        EARLY_CLOSED.store(true, Ordering::Release);
         return;
     };
-    let Some((registers, size)) = crate::devices::keep(device) else {
-        kprintln!("[netdebug] {} {model}: its registers (BAR 0) are not memory - not used", device.address);
-        return;
-    };
-    let pages = e1000::layout::NEEDED.div_ceil(PAGE_SIZE as usize);
-    let Some(physical) = crate::mm::with_frames(|frames| frames.allocate_contiguous(pages)) else {
-        kprintln!("[netdebug] no {pages} pages side by side for the card's rings - not used");
-        return;
-    };
-    let base = phys_to_virt(physical).as_mut_ptr::<u8>();
-    // SAFETY: just allocated, ours, `pages` pages long.
-    unsafe { base.write_bytes(0, pages * PAGE_SIZE as usize) };
-    // Through the IOMMU, if there is one: the card reaches these pages
-    // and nothing else (no unit: true, untranslated).
-    if !crate::iommu::attach(device.address) || !crate::iommu::map_own(device.address, physical.as_u64(), pages as u64) {
-        kprintln!("[netdebug] {}: the IOMMU gave the card no room - not used", device.address);
-        return;
-    }
-    let mapped = crate::mm::map_mmio(registers, size);
-    let bus = Registers { base: mapped as *mut u8, size: size as usize };
-    // SAFETY: the pages above, which only the card and this module use.
-    let dma = unsafe { e1000::Dma::new(base, physical.as_u64(), e1000::layout::NEEDED) };
-    let card = match e1000::Card::start(bus, dma) {
-        Ok(card) => card,
-        Err(why) => {
-            kprintln!("[netdebug] {} {model}: {why} - not used", device.address);
-            return;
-        }
-    };
-    let mac = card.address;
-    let link = Link::new(options, mac);
-    *NET.lock() = Some(Box::new(Net { card, link, inbox: Box::new([[0; 1536]; 4]), lengths: [0; 4], gdb: Box::new([0; GDB_IN]), gdb_at: 0, gdb_kept: 0 }));
+    // The kept lines move to the heap, to the link (64 KiB: zeroed on
+    // the heap, never on this stack; before the lock, as allocating may
+    // log). Under EARLY's lock the ring is emptied into it and closed,
+    // and the card made the log's: a piece said meanwhile, on another
+    // CPU or in an interrupt, waits for the lock, finds the ring closed
+    // and goes the live way - after the kept lines, and not in both.
+    let mut kept = zeroed_boot();
+    let mut early = EARLY.lock();
+    core::mem::swap(&mut *early, &mut *kept);
+    early.close();
+    kept.close();
+    net.link.late(kept);
+    *NET.lock() = Some(net);
     ON.store(true, Ordering::Release);
+    EARLY_CLOSED.store(true, Ordering::Release);
+    drop(early);
+    // Said once the card is the log's: the first line the host gets
+    // live, after the boot's first lines.
+    let Kept { address, model, mac, options } = kept_card;
     let [a, b, c, d] = options.host;
     kprintln!(
-        "[netdebug] {} {model} kept by the kernel, {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} at {}.{}.{}.{}: the log goes to {a}.{b}.{c}.{d}:{} too (UDP)",
-        device.address,
+        "[netdebug] {address} {model} kept by the kernel, {:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x} at {}.{}.{}.{}: the log goes to {a}.{b}.{c}.{d}:{} too (UDP)",
         mac[0],
         mac[1],
         mac[2],
@@ -159,6 +292,59 @@ pub fn start(line: Option<&str>) {
     );
 }
 
+/// A `Boot` on the heap, all zeroes: made there, as 64 KiB on the boot
+/// stack (64 KiB on a PC) would not fit.
+fn zeroed_boot() -> Box<Boot> {
+    let layout = core::alloc::Layout::new::<Boot>();
+    // SAFETY: Boot is byte arrays, counts and a bool, for each of which
+    // all zeroes is a value - the empty, open ring (`Boot::new`). The
+    // pointer comes from the global allocator with Boot's layout, as
+    // Box::from_raw needs; null is checked.
+    unsafe {
+        let memory = alloc::alloc::alloc_zeroed(layout).cast::<Boot>();
+        if memory.is_null() {
+            alloc::alloc::handle_alloc_error(layout);
+        }
+        Box::from_raw(memory)
+    }
+}
+
+/// The card netdebug= asks for, started; None (and why, said) if there
+/// is none it can use.
+fn start_card(options: netdebug::Options) -> Option<(Box<Net>, Kept)> {
+    let mut config = crate::arch::pci::Config;
+    let devices = crate::arch::pci::scan(&mut config);
+    let Some((device, kind, model)) = devices.iter().filter_map(|d| kind(d).map(|(kind, model)| (d, kind, model))).min_by_key(|&(_, kind, _)| kind) else {
+        kprintln!("[netdebug] no network card the kernel can drive (Intel 82540EM, 82545EM, 82543GC, 82574L; Realtek RTL8139; virtio): the log stays on the serial port");
+        return None;
+    };
+    // The rings are cached memory (below): a card that does not see the
+    // CPUs' caches would read old descriptors and write under the caches.
+    #[cfg(target_arch = "aarch64")]
+    if !crate::arch::pci::coherent() {
+        kprintln!("[netdebug] {} {model}: the PCI bus does not see the caches (no dma-coherent) - not used", device.address);
+        return None;
+    }
+    let (card, model, mac) = match open(device, kind, model) {
+        Ok(opened) => opened,
+        Err(why) => {
+            kprintln!("[netdebug] {} {model}: {why} - not used", device.address);
+            return None;
+        }
+    };
+    let link = Link::new(options, mac);
+    let net = Box::new(Net { card, link, inbox: Box::new([[0; 1536]; 4]), lengths: [0; 4], gdb: Box::new([0; GDB_IN]), gdb_at: 0, gdb_kept: 0 });
+    Some((net, Kept { address: device.address, model, mac, options }))
+}
+
+/// The card kept, for its line.
+struct Kept {
+    address: kernel64::pci::Address,
+    model: &'static str,
+    mac: [u8; 6],
+    options: netdebug::Options,
+}
+
 /// Whether the card is in use.
 pub fn on() -> bool {
     ON.load(Ordering::Acquire)
@@ -170,7 +356,15 @@ pub fn on() -> bool {
 /// middle, whose report comes here) loses it at once.
 pub fn log(bytes: &[u8]) {
     if !on() {
-        return;
+        // Before the card: kept for it (the boot's first lines). The
+        // ring found closed means the card came up meanwhile (ON is set
+        // before the ring closes, under its lock) - or never will.
+        if !EARLY_CLOSED.load(Ordering::Acquire) && EARLY.lock().keep(bytes) {
+            return;
+        }
+        if !on() {
+            return;
+        }
     }
     let me = crate::arch::cpu() + 1;
     if HOLDER.load(Ordering::Acquire) == me {
@@ -260,8 +454,8 @@ fn work(net: &mut Net, bytes: Option<&[u8]>) {
     // is often the first frame, and the kept log goes out on it.
     loop {
         let mut count = 0;
-        card.receive(|frame, _| {
-            if let (Some(frame), true) = (frame, count < inbox.len()) {
+        card.receive(&mut |frame| {
+            if count < inbox.len() {
                 let n = frame.len().min(1536);
                 inbox[count][..n].copy_from_slice(&frame[..n]);
                 lengths[count] = n;
@@ -272,7 +466,7 @@ fn work(net: &mut Net, bytes: Option<&[u8]>) {
             break;
         }
         for at in 0..count {
-            if let Some(bytes) = link.received(&inbox[at][..lengths[at]], &mut |frame| card.send(frame)) {
+            if let Some(bytes) = link.received(&inbox[at][..lengths[at]], &mut |frame| give(&mut **card, frame)) {
                 // For the stub; what does not fit is lost, and gdb, which
                 // waits for its '+', sends the packet again.
                 for &byte in bytes {
@@ -288,9 +482,26 @@ fn work(net: &mut Net, bytes: Option<&[u8]>) {
         }
     }
     match bytes {
-        Some(bytes) => link.log(bytes, now, &mut |frame| card.send(frame)),
-        None => link.ask(now, &mut |frame| card.send(frame)),
+        Some(bytes) => link.log(bytes, now, &mut |frame| give(&mut **card, frame)),
+        None => link.ask(now, &mut |frame| give(&mut **card, frame)),
     }
+}
+
+/// A frame to the card, waiting up to 1 ms for room if it has none: the
+/// boot's first lines and the backlog go out at once when the host
+/// answers - 50 datagrams and more - and a card with 4, 8 or 16 frames
+/// of room (RTL8139, virtio here, e1000) sends them in that time at any
+/// speed but the slowest. QEMU's e1000 sends a frame as it is given; its
+/// virtio and real cards do not. A frame still without room is counted
+/// lost by the link.
+fn give(card: &mut dyn Wire, frame: &[u8]) -> bool {
+    if card.transmit_full() {
+        let until = crate::clock::monotonic() + 1_000_000;
+        while card.transmit_full() && crate::clock::monotonic() < until {
+            core::hint::spin_loop();
+        }
+    }
+    card.send(frame)
 }
 
 /// `NET`, waited for however long another CPU holds it: for the gdb

@@ -29,15 +29,31 @@
 #![cfg_attr(target_arch = "aarch64", allow(dead_code))]
 // RISC-V 64 (K169) has come less far still: no programs yet, so more of
 // the shared modules go unused there.
-#![cfg_attr(target_arch = "riscv64", allow(dead_code, unused_imports, unused_variables))]
+#![cfg_attr(any(target_arch = "riscv64", target_arch = "riscv32"), allow(dead_code, unused_imports, unused_variables))]
 // LoongArch64 (K170) is at its first step: one CPU, no programs.
 #![cfg_attr(target_arch = "loongarch64", allow(dead_code, unused_imports, unused_variables))]
+// MIPS64 (K173) likewise; and MIPS's `asm!` is not stable yet.
+#![cfg_attr(target_arch = "mips64", allow(dead_code, unused_imports, unused_variables))]
+#![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
+#![cfg_attr(target_arch = "sparc64", allow(dead_code, unused_imports, unused_variables))]
+#![cfg_attr(target_arch = "sparc64", feature(asm_experimental_arch))]
+// i686 (K175) is at its first slice (k175-5a): the CPU's tables and the
+// console, no memory manager yet - most of the shared modules unused.
+#![cfg_attr(target_arch = "x86", allow(dead_code, unused_imports, unused_variables))]
+// s390x (K172) likewise: one CPU, no devices.
+#![cfg_attr(target_arch = "s390x", allow(dead_code, unused_imports, unused_variables))]
+// PowerPC64 (K171) likewise: one CPU, no devices.
+#![cfg_attr(target_arch = "powerpc64", allow(dead_code, unused_imports, unused_variables))]
+// ARMv7-A (K175, k175-armv7-1): one CPU, the checks' boots.
+#![cfg_attr(target_arch = "arm", allow(dead_code, unused_imports, unused_variables))]
 
 // Box, Vec, String and friends - backed by the heap in mm.rs.
 extern crate alloc;
 
 #[macro_use]
 mod console; // first, so its macros are visible in every later module
+#[cfg(target_arch = "x86_64")]
+mod cpuoff;
 
 mod alarms;
 mod arch;
@@ -51,7 +67,7 @@ mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod netcons;
 mod lastboot;
 mod efi;
@@ -72,12 +88,24 @@ mod pressure;
 mod reclaim;
 mod process;
 mod signals;
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
 mod mmio_devices;
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 mod boot_riscv64;
 #[cfg(target_arch = "loongarch64")]
 mod boot_loongarch64;
+#[cfg(target_arch = "mips64")]
+mod boot_mips64;
+#[cfg(target_arch = "sparc64")]
+mod boot_sparc64;
+#[cfg(target_arch = "x86")]
+mod boot_i686;
+#[cfg(target_arch = "s390x")]
+mod boot_s390x;
+#[cfg(target_arch = "powerpc64")]
+mod boot_powerpc64;
+#[cfg(target_arch = "arm")]
+mod boot_armv7;
 mod programs;
 mod random;
 mod selftest;
@@ -89,10 +117,10 @@ mod threads;
 mod spaces;
 mod tlb;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 use alloc::string::String;
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 use kernel64::acpi::{Acpi, IoApic, Madt};
 #[cfg(target_arch = "x86_64")]
 use kernel64::bootinfo::BootInfo;
@@ -183,7 +211,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
 
     // Interrupts: find the controllers, set them up, switch on.
     kprintln!();
-    let madt = read_madt(info.acpi_rsdp);
+    let madt = read_madt(&mm::DirectMap, info.acpi_rsdp);
     // The DMAR's word on the x2APIC (sched-27), before the APICs' mode
     // is chosen.
     #[cfg(target_arch = "x86_64")]
@@ -237,6 +265,10 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         arch::split::init_cpu(arch::split::boot_double_fault_stack());
     }
 
+    // Where memory is, by NUMA node (K256): before the other CPUs
+    // start, so that their stacks come from their own nodes.
+    arch::smp::numa_memory(info.acpi_rsdp);
+
     // The other CPUs: woken and checked. They wait until there are
     // threads for them to run.
     // SAFETY: once, on the boot CPU, after platform::init, before any
@@ -246,6 +278,8 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // Threads: the code running now becomes thread 1, "boot"; thread 0
     // is the idle thread.
     threads::init();
+    // Before any CPU idles in the scheduler's loop (K252, k252-wake-1).
+    threads::decide_halt_poll();
     // Still on one CPU: these checks are about taking turns, and turns
     // are only taken where there is one CPU to share.
     if selftest::full() {
@@ -259,6 +293,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     arch::watchdog::find(info);
     if selftest::full() {
         selftest::smp();
+        selftest::numa();
         selftest::wakeups();
         selftest::pressure();
         selftest::serial();
@@ -306,6 +341,7 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     thermals::init();
     energies::init();
 
+    cpuoff::start();
     start_init(info);
 
     // Only in a build with one of the `fault-*` features: proves each
@@ -375,6 +411,8 @@ fn start_memory(info: &'static BootInfo, info_address: u64) -> &'static BootInfo
         }
         _ => regions,
     };
+    // 1 GiB pages for the direct map where this CPU has them (K91).
+    kernel64::paging::set_x86_giant_pages(arch::mmu::supports_giant_pages());
     mm::init(&mm::BootMemory {
         regions,
         taken: [
@@ -507,6 +545,11 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         taken: [tree_range, 0..0, 0..0, 0..0],
         also_mapped: [crash.unwrap_or(0..0), 0..0],
     });
+    // Separate tables for programs (K94, decided in `init_cpu`): the
+    // trampoline's tree, as soon as there is memory to make it - the
+    // vectors already lead through the trampoline, and must find the
+    // kernel's tree in its data before anything comes from user mode.
+    arch::split::init();
 
     // The low addresses are gone, and the tree was read through them:
     // `tree` and `machine` point at nothing now. Read it again, where
@@ -552,6 +595,18 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         .and_then(kernel64::bootinfo::BootDisk::from_bytes);
     if let Some(disk) = boot_disk {
         kprintln!("  boot disk      {disk}");
+    }
+    // The tree's thermal zones (m7-power-1, K243 on ARM): each said -
+    // its sensor, trips and cooling devices. No sensor driver reads
+    // them yet (kernel64::dtthermal's note); QEMU's virt has none.
+    if let Some(Ok(tree)) = &tree {
+        let zones = kernel64::dtthermal::zones(tree);
+        if zones.is_empty() {
+            kprintln!("[thermal] the device tree has no thermal zones");
+        }
+        for zone in &zones {
+            kprintln!("[thermal] device tree zone {} - no driver reads its sensor yet", zone.describe());
+        }
     }
     // Its TaajFS volume id (usb-volid-1): a property of its own, 16
     // bytes, which a kernel of before passes over.
@@ -629,11 +684,30 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             start_clock(machine.rtc.and_then(arch::pl031_seconds), "the PL031", &mut seed);
             arch::enable_interrupts();
             selftest::timer();
+            // The card kept for debugging over the network (K225,
+            // netdebug-aarch64-1), as on a PC: after the clock (its
+            // waits) and the SMMU's tables (its DMA), before the PCI
+            // functions are handed to init.
+            netcons::start(machine.command_line.get());
             arch::selftest_interrupts();
 
             // The other CPUs, if the machine has any: woken, shown to
             // run at the same time, and then left waiting.
             kprintln!();
+            // Where memory is, by NUMA node (K256): before the other
+            // CPUs start, so that their stacks come from their nodes.
+            #[cfg(target_arch = "aarch64")]
+            arch::smp::numa_memory(&machine, tree.as_ref().and_then(|tree| tree.as_ref().ok()));
+            // ACPI's MADT, where QEMU gives one beside the device tree
+            // (K255): its GICC efficiency classes, for the CPUs' tiers
+            // when the tree gives no capacities.
+            if let Some(Ok(tree)) = &tree {
+                if let Some(blob) = fwcfg_file(tree, kernel64::fwcfg::ACPI_TABLES) {
+                    if let Some(madt) = kernel64::fwcfg::acpi_table(&blob, b"APIC") {
+                        arch::smp::set_acpi_madt(madt, "QEMU's fw_cfg");
+                    }
+                }
+            }
             // SAFETY: once, on the boot CPU, the controller and the
             // timer set up above, before any process exists.
             unsafe { arch::smp::start(&machine) };
@@ -654,8 +728,11 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             // Now all of them. Everything after this runs on
             // whichever CPU is free.
             arch::smp::release();
+            #[cfg(target_arch = "aarch64")]
+            arch::smp::numa(&machine);
             if selftest::full() {
                 selftest::smp();
+                selftest::numa();
                 selftest::wakeups();
                 selftest::pressure();
                 selftest::serial();
@@ -687,6 +764,9 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         }
         None => {
             kprintln!("[irq] the device tree describes no interrupt controller this kernel knows: no interrupts, no threads");
+            // No card without the clock's interrupts: the boot's first
+            // lines stop being kept for one (k225-netdebug-1).
+            netcons::start(None);
             false
         }
     };
@@ -769,8 +849,11 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
 /// serial port with an interrupt.
 /// The same on RISC-V (K169, rv-devices-2), whose `virt` has a 16550
 /// where AArch64's has a PL011 (`serial` drives either); its screen is
-/// ramfb too (rv-screen-1), and its power the SBI's.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+/// ramfb too (rv-screen-1), and its power the SBI's. And on MIPS64
+/// (k173-4): Malta's 16550 (on the i8259 pair's line 4), no screen, no
+/// power handle yet; on SPARC64 (k173-5) sun4u's 16550, on the PCI
+/// bridge's line 0x2B. RV32 and ARMv7-A (K175) as RISC-V 64 and AArch64.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm", target_arch = "mips64", target_arch = "sparc64"))]
 pub(crate) fn start_init(
     machine: &kernel64::devicetree::Machine,
     screen: Option<(abi::FramebufferInfo, memory_object::MemoryObject)>,
@@ -847,11 +930,14 @@ pub(crate) fn start_init(
     }
     #[cfg(target_arch = "aarch64")]
     power::offer(&to_init, machine.firmware_call);
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     power::offer(&to_init);
+    #[cfg(target_arch = "arm")]
+    power::offer(&to_init, machine.firmware_call);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     ipc::offer_linker(&to_init);
+    ipc::offer_jit(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
     // keeper's (K147): init's handles, which it hands each init it
@@ -866,9 +952,19 @@ pub(crate) fn start_init(
         (Object::System, Rights(abi::rights::ALL | abi::rights::POWER)),
     ];
     alarms::start();
+    // ARM's SBSA generic watchdog, if the tree has one (k223-arm-1).
+    #[cfg(target_arch = "aarch64")]
+    arch::watchdog::find(machine);
     // Every CPU is up and the clock runs: from now, a CPU that hangs is
     // found, and the hardware watchdog is fed (K223).
     watchdog::start();
+    // The test of K223 on AArch64 (k223-arm-1, `fault-hang`): a CPU other
+    // than 0 hangs at its next tick, its interrupts off - found by CPU
+    // 0's beat, where it was told by the dump's pseudo-NMI; or, with
+    // `fault-hang-all`, every CPU at once - found by the timer's
+    // pseudo-NMI. There is no reset on `virt`: the machine stays stopped.
+    #[cfg(all(target_arch = "aarch64", feature = "fault-hang"))]
+    watchdog::hang_soon();
     // A system process (K45): never stopped by job control, and the
     // one that may start init as one.
     let (keeper, _) = process::spawn_system("keeper", programs::KEEPER, handles).expect("starting keeper");
@@ -878,15 +974,43 @@ pub(crate) fn start_init(
 
 /// The screen's size. The PC's loader picks the same, so that both
 /// machines show the same console.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32"))]
 const SCREEN: (u32, u32) = (1024, 768);
+
+/// The fw_cfg file `name` (K255: "etc/acpi/tables"), read whole a byte
+/// at a time through the data register; None if there is no fw_cfg
+/// device, no such file, or it is larger than 1 MiB.
+#[cfg(target_arch = "aarch64")]
+fn fwcfg_file(tree: &kernel64::devicetree::Tree, name: &str) -> Option<alloc::vec::Vec<u8>> {
+    use kernel64::fwcfg;
+    let registers = tree.compatible("qemu,fw-cfg-mmio")?.reg().next()?;
+    if registers.size < fwcfg::DMA_ADDRESS + 8 {
+        return None;
+    }
+    let base = mm::map_mmio(registers.start, registers.size);
+    // SAFETY: the selector register, within the mapping just made.
+    let select = |selector: u16| unsafe { ((base + fwcfg::SELECTOR) as *mut u16).write_volatile(selector.to_be()) };
+    // SAFETY: the data register, within the mapping.
+    let byte = || unsafe { ((base + fwcfg::DATA) as *const u8).read_volatile() };
+    select(fwcfg::FILE_DIR);
+    let mut directory = alloc::vec::Vec::new();
+    directory.extend((0..4).map(|_| byte()));
+    let count = u32::from_be_bytes([directory[0], directory[1], directory[2], directory[3]]).min(1024) as usize;
+    directory.extend((0..count * fwcfg::DIR_ENTRY).map(|_| byte()));
+    let (selector, size) = fwcfg::find(&directory, name)?;
+    if size > 1 << 20 {
+        return None;
+    }
+    select(selector);
+    Some((0..size).map(|_| byte()).collect())
+}
 
 /// A screen, if QEMU was asked for one (`-device ramfb`): memory for
 /// its pixels, and QEMU told where it is (kernel64::fwcfg says how).
 /// None, and a line saying why, if there is no fw_cfg device, no
 /// "etc/ramfb" in it, or no memory. AArch64's and RISC-V's `virt` both
 /// have the fw_cfg device (`qemu,fw-cfg-mmio`) and take `-device ramfb`.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32"))]
 pub(crate) fn ramfb(tree: &kernel64::devicetree::Tree) -> Option<(abi::FramebufferInfo, memory_object::MemoryObject)> {
     use core::sync::atomic::{fence, Ordering};
     use kernel64::fwcfg;
@@ -1087,22 +1211,23 @@ fn check_big_image() {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 /// Reads the MADT, or - with no usable ACPI - assumes the standard PC
 /// layout: one CPU, the local APIC and one I/O APIC at their
-/// architectural default addresses, no overrides.
-fn read_madt(rsdp: u64) -> Madt {
-    let memory = mm::DirectMap;
-    let found = match Acpi::new(&memory, rsdp) {
+/// architectural default addresses, no overrides. Through `memory`:
+/// the direct map on x86_64; on i686 also tables above low memory
+/// (boot_i686.rs, k175-5b-1).
+pub(crate) fn read_madt(memory: &impl kernel64::acpi::PhysicalMemory, rsdp: u64) -> Madt {
+    let found = match Acpi::new(memory, rsdp) {
         Ok(acpi) => {
             let mut names = String::new();
-            for signature in acpi.signatures(&memory) {
+            for signature in acpi.signatures(memory) {
                 names.push_str(core::str::from_utf8(&signature).unwrap_or("????"));
                 names.push(' ');
             }
             kprintln!("[acpi] revision {}, OEM {:?}, tables: {names}", acpi.revision,
                 core::str::from_utf8(&acpi.oem).unwrap_or("?").trim_end());
-            acpi.find(&memory, b"APIC").and_then(|table| Madt::parse(&table))
+            acpi.find(memory, b"APIC").and_then(|table| Madt::parse(&table))
         }
         Err(error) => Err(error),
     };
@@ -1129,7 +1254,7 @@ fn read_madt(rsdp: u64) -> Madt {
 /// through a pointer of its own, and every reference to the tree made
 /// before is dead by then. The tree is read again afterwards, through
 /// the direct map, and finds zeroes in those properties.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm", target_arch = "loongarch64"))]
 pub(crate) fn take_tree_seed(device_tree: u64) -> kernel64::bootseed::Seed {
     use kernel64::memory::addr::{phys_to_virt, PhysAddr};
     let mut seed = kernel64::bootseed::Seed::new();
@@ -1182,8 +1307,8 @@ fn report_irq() {
     kprintln!("[irq] the interrupt controller: {}; the timer: {}", arch::interrupt_controller().name(), arch::timer().name());
 }
 
-#[cfg(target_arch = "x86_64")]
-fn report_platform(p: &arch::platform::Report) {
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+pub(crate) fn report_platform(p: &arch::platform::Report) {
     kprintln!("[irq] local APIC id {}; legacy PICs remapped and masked", p.cpu_apic_id);
     for &(id, address, gsi_base, inputs) in &p.io_apics {
         kprintln!("[irq] I/O APIC {id} at {address:#x}: GSIs {gsi_base}-{}", gsi_base + inputs - 1);
@@ -1213,13 +1338,19 @@ fn report_platform(p: &arch::platform::Report) {
     // night-c2: and when a length had no clean window - a host too busy
     // to leave the vCPU alone for 5 or 25 ms, 8 times over - that the
     // PIT's figure above is rough (check-boot.sh reads the words).
-    let (taken, short, long, spread, rough) = arch::platform::pit_windows();
+    let (taken, short, long, spread, rough, agreed) = arch::platform::pit_windows();
     let rough = if rough { ", none clean: the PIT's rate is rough" } else { "" };
+    // small-libc-clock-1: whether the rate came from windows another of
+    // their length agreed with, and how closely (check-boot.sh reads it).
+    let agreed = match agreed {
+        Some(ppm) => alloc::format!(", agreeing to {ppm} ppm"),
+        None => String::from(", none agreeing"),
+    };
     let source = if taken == 0 {
         // K259: a quick boot believed the stated rate, the PIT not read.
         alloc::format!("{source}; the PIT not read (selftest=quick: the stated rate believed, the bus clock timed by the TSC)")
     } else {
-        alloc::format!("{source}; PIT windows kept {short}+{long} of {taken}+{taken}, spread {spread} ppm{rough}")
+        alloc::format!("{source}; PIT windows kept {short}+{long} of {taken}+{taken}, spread {spread} ppm{agreed}{rough}")
     };
     kprintln!(
         "[irq] APIC timer at {} Hz (bus clock {} MHz), TSC {} Hz: {source}",
@@ -1250,6 +1381,17 @@ fn options(line: &str) {
     if line.split_ascii_whitespace().any(|word| word == "intremap=off") {
         iommu::intremap_off();
     }
+    // A CPU switched off and on under load (k256-offline-1's test).
+    #[cfg(target_arch = "x86_64")]
+    if line.split_ascii_whitespace().any(|word| word == "cpuoff=cycle") {
+        cpuoff::ask();
+        kprintln!("  cpuoff=cycle: CPU 1 is switched off and started again three times once its devices' interrupts flow (K256)");
+    }
+    #[cfg(target_arch = "x86_64")]
+    if line.split_ascii_whitespace().any(|word| word == "cpuoff=sleep") {
+        cpuoff::ask_sleep();
+        kprintln!("  cpuoff=sleep: CPU 1 is switched off before the next suspend to RAM, and started again after it (K256)");
+    }
     if line.split_ascii_whitespace().any(|word| word == "aslr=off") {
         process::set_aslr(false);
         kprintln!("  ASLR off: programs where they were linked, stacks and memory where they always were");
@@ -1264,6 +1406,15 @@ fn options(line: &str) {
         watchdog::nmi_off();
         kprintln!("  nmi_watchdog=0: no performance-counter NMI watches for a hang of every CPU at once (K223)");
     }
+    // Pseudo-NMIs off (k223-arm-1): AArch64 masks interrupts by PSTATE.I
+    // again, as on a GICv2 - for a GIC whose priorities misbehave. The
+    // NMI watchdog, the stop and the dump then reach no CPU stuck with
+    // its interrupts off.
+    #[cfg(target_arch = "aarch64")]
+    if line.split_ascii_whitespace().any(|word| word == "pseudo_nmi=0") {
+        arch::pnmi::turn_off();
+        kprintln!("  pseudo_nmi=0: interrupts masked by PSTATE.I; no NMI reaches a CPU with its interrupts off (K223)");
+    }
     if line.split_ascii_whitespace().any(|word| word == "selftest=quick") {
         selftest::set_quick();
         kprintln!("  self-tests: the quick ones only (selftest=quick, K259)");
@@ -1277,6 +1428,9 @@ fn options(line: &str) {
         match word {
             "apic=x2apic" => arch::platform::ask_for_apic_mode(true),
             "apic=xapic" => arch::platform::ask_for_apic_mode(false),
+            // Idle CPUs' poll before the halt (K252, k252-wake-1).
+            "idlepoll=on" => threads::ask_for_halt_poll(true),
+            "idlepoll=off" => threads::ask_for_halt_poll(false),
             _ => {}
         }
     }
@@ -1370,6 +1524,7 @@ fn start_init(info: &BootInfo) {
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     ipc::offer_linker(&to_init);
+    ipc::offer_jit(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
     // keeper's (K147): init's handles, which it hands each init it
@@ -1635,5 +1790,19 @@ const _: &[u8] = include_bytes!("../linker.ld");
 const _: &[u8] = include_bytes!("../linker-aarch64.ld");
 #[cfg(target_arch = "riscv64")]
 const _: &[u8] = include_bytes!("../linker-riscv64.ld");
+#[cfg(target_arch = "riscv32")]
+const _: &[u8] = include_bytes!("../linker-riscv32.ld");
 #[cfg(target_arch = "loongarch64")]
 const _: &[u8] = include_bytes!("../linker-loongarch64.ld");
+#[cfg(target_arch = "mips64")]
+const _: &[u8] = include_bytes!("../linker-mips64el.ld");
+#[cfg(target_arch = "sparc64")]
+const _: &[u8] = include_bytes!("../linker-sparc64.ld");
+#[cfg(target_arch = "x86")]
+const _: &[u8] = include_bytes!("../linker-i686.ld");
+#[cfg(target_arch = "s390x")]
+const _: &[u8] = include_bytes!("../linker-s390x.ld");
+#[cfg(target_arch = "powerpc64")]
+const _: &[u8] = include_bytes!("../linker-powerpc64le.ld");
+#[cfg(target_arch = "arm")]
+const _: &[u8] = include_bytes!("../linker-armv7.ld");

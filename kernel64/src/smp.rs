@@ -22,7 +22,12 @@ use crate::acpi::Processor;
 /// own descriptor tables; more than this are left asleep, and said so.
 /// 16 until K74 (journal entry 251); sets of CPUs were one `u64` until
 /// K102, which held it at 64. Now `CpuSet` is as wide as this says.
+/// 32 on a 32-bit CPU (K175, k175-design-1): the kernel's 2 GiB holds
+/// each CPU's temporary mappings (memory::windows) and stacks.
+#[cfg(target_pointer_width = "64")]
 pub const MAX_CPUS: usize = 256;
+#[cfg(target_pointer_width = "32")]
+pub const MAX_CPUS: usize = 32;
 
 /// Which CPU a device's interrupt entry `entry` is raised on (K79), of
 /// `cpus` started (numbered 0 up): entry n on CPU n, round the CPUs
@@ -31,6 +36,29 @@ pub const MAX_CPUS: usize = 256;
 /// local APICs, AArch64's GIC); none started yet, the boot CPU.
 pub fn entry_cpu(entry: usize, cpus: usize) -> usize {
     entry % cpus.max(1)
+}
+
+/// A value on a cache line of its own (K252, k252-wake-2): for a CPU's
+/// own counters and words kept in an array by CPU. Packed, eight or more
+/// CPUs' words shared a line, and each CPU's write - at every switch,
+/// tick, interrupt or system call - took the line from the others, whose
+/// next look then missed in their caches (false sharing, on the way of
+/// every wake-up). 64 bytes: the line of every x86_64 and AArch64 CPU
+/// the kernel runs on.
+#[repr(align(64))]
+pub struct Padded<T>(pub T);
+
+impl<T> Padded<T> {
+    pub const fn new(value: T) -> Padded<T> {
+        Padded(value)
+    }
+}
+
+impl<T> core::ops::Deref for Padded<T> {
+    type Target = T;
+    fn deref(&self) -> &T {
+        &self.0
+    }
 }
 
 /// How many 64-bit words a set of MAX_CPUS CPUs takes.
@@ -234,10 +262,19 @@ impl AtomicCpuSet {
     }
 
     /// Everything in it, which is left empty.
+    ///
+    /// A word that reads 0 is not swapped (K252, k252-wake-2): a swap of
+    /// 0 for 0 changes nothing a reader could tell from the load - an
+    /// insert after the load is taken by the next `take`, as one after
+    /// the swap would have been - but it is a write, and every CPU's
+    /// switch takes this set (`Scheduler::take_pokes`): each such write
+    /// took the line from the other CPUs, and their next switch missed.
     pub fn take(&self) -> CpuSet {
         let mut words = [0; WORDS];
         for (word, atomic) in words.iter_mut().zip(&self.0) {
-            *word = atomic.swap(0, core::sync::atomic::Ordering::SeqCst);
+            if atomic.load(core::sync::atomic::Ordering::SeqCst) != 0 {
+                *word = atomic.swap(0, core::sync::atomic::Ordering::SeqCst);
+            }
         }
         CpuSet(words)
     }
@@ -516,6 +553,24 @@ mod tests {
         assert_eq!(atomic.get().len(), 2, "get leaves it");
         assert_eq!(atomic.take().iter().collect::<Vec<_>>(), [3, 150]);
         assert!(atomic.take().is_empty(), "taken, it is empty");
+        // k252-wake-2: a take reads a word before it swaps; a word that
+        // holds CPUs is still taken whole, whichever word it is.
+        for cpu in [0, 63, 64, 127, 128, 255] {
+            atomic.insert(cpu);
+            assert_eq!(atomic.take().iter().collect::<Vec<_>>(), [cpu]);
+            assert!(atomic.get().is_empty());
+        }
+    }
+
+    /// k252-wake-2: a padded value starts a cache line, and the next one
+    /// in an array the line after.
+    #[test]
+    fn padded_values_are_on_lines_of_their_own() {
+        let values = [Padded::new(core::sync::atomic::AtomicU64::new(1)), Padded::new(core::sync::atomic::AtomicU64::new(2))];
+        assert_eq!(core::mem::align_of::<Padded<u8>>(), 64);
+        let (a, b) = ((&raw const values[0]) as usize, (&raw const values[1]) as usize);
+        assert_eq!((a % 64, b - a), (0, 64));
+        assert_eq!(values[1].load(core::sync::atomic::Ordering::Relaxed), 2, "read through it as the value");
     }
 
     use super::*;

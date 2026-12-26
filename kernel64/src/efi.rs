@@ -197,13 +197,13 @@ unsafe fn call(root: u64, table: u64, name: *const u16, vendor: &[u8; 16], attri
 
 /// SetVariable, on AArch64: `efi_set_variable_through` below.
 ///
-/// RISC-V and LoongArch: no runtime services are reached yet. `init`
+/// RISC-V, LoongArch and i686: no runtime services are reached yet. `init`
 /// is never given a table there, so `ROOT` stays 0 and `set_variable`
 /// answers Unavailable before this: EFI_UNSUPPORTED, should it be.
 ///
 /// # Safety
 /// None needed: it does nothing.
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "arm", target_arch = "s390x", target_arch = "powerpc64"))]
 unsafe fn call(_root: u64, _table: u64, _name: *const u16, _vendor: &[u8; 16], _attributes: u32, _size: usize, _data: *const u8) -> u64 {
     const UNSUPPORTED: u64 = 1 << 63 | 3;
     UNSUPPORTED
@@ -214,10 +214,11 @@ unsafe fn call(_root: u64, _table: u64, _name: *const u16, _vendor: &[u8; 16], _
 #[cfg(target_arch = "aarch64")]
 unsafe fn call(root: u64, table: u64, name: *const u16, vendor: &[u8; 16], attributes: u32, size: usize, data: *const u8) -> u64 {
     unsafe extern "C" {
-        fn efi_set_variable_through(name: *const u16, vendor: *const [u8; 16], attributes: u32, size: usize, data: *const u8, root: u64, entry: u64) -> u64;
+        fn efi_set_variable_through(name: *const u16, vendor: *const [u8; 16], attributes: u32, size: usize, data: *const u8, root: u64, entry: u64, empty: u64) -> u64;
     }
+    let empty = crate::arch::mmu::empty_root();
     // SAFETY: the caller's promise; the assembly below says what it does.
-    unsafe { efi_set_variable_through(name, vendor, attributes, size, data, root & 0x0000_FFFF_FFFF_FFFF, table + SET_VARIABLE) }
+    unsafe { efi_set_variable_through(name, vendor, attributes, size, data, root & 0x0000_FFFF_FFFF_FFFF, table + SET_VARIABLE, empty) }
 }
 
 // The call on AArch64, in assembly: every register the firmware may
@@ -229,11 +230,20 @@ unsafe fn call(root: u64, table: u64, name: *const u16, vendor: &[u8; 16], attri
 //    are allowed them, as `switch_context`'s are.
 // 2. x18: the platform register, which AArch64 UEFI firmware need not
 //    keep.
-// 3. TTBR0 and TCR: the low half switched to the services' tables, ASID
-//    0, and turned on (EPD0 clear); after the call both put back as they
-//    were. The TLB's ASID 0 entries are dropped before (another tree may
+// 3. TTBR0, TTBR1's ASID and TCR: the low half switched to the
+//    services' tables, ASID 0, and turned on (EPD0 clear); after the
+//    call all put back as they were. The ASID is TTBR1's (TCR_EL1.A1,
+//    K94): TTBR1 keeps its tree - the kernel's - and changes only its
+//    ASID. TTBR0 holds the empty table (mmu.rs, `EMPTY`) while the ASID
+//    changes, both ways, so that neither ASID walks the other's low
+//    half. The TLB's ASID 0 entries are dropped before (another tree may
 //    have left some) and after (these must not outlive the call). A
-//    process with an ASID of its own keeps its entries.
+//    process with an ASID of its own keeps its entries. On the way back
+//    TCR comes back before TTBR0 (k94-a64-2, bug 4): with the low half
+//    off, the caller's TTBR0 may be the boot's identity tables, whose
+//    blocks are global - EPD0 clear with them in TTBR0, for even a
+//    moment, would let the CPU walk and keep them, and no `tlbi aside1`
+//    would ever drop them.
 // 4. SetVariable's pointer is read from the table through the new tables
 //    (the table is runtime data, mapped where it is), then called with
 //    x0-x4 as the caller gave them.
@@ -244,11 +254,13 @@ core::arch::global_asm!(
     .arch_extension fp
     .arch_extension simd
     .global efi_set_variable_through
-efi_set_variable_through:  // (x0-x4 SetVariable's, x5 root, x6 &table.SetVariable)
+efi_set_variable_through:  // (x0-x4 SetVariable's, x5 root, x6 &table.SetVariable, x7 the empty table)
     sub     sp, sp, #640
     stp     x29, x30, [sp]
     stp     x18, x19, [sp, #16]
     stp     x20, x21, [sp, #32]
+    str     x22, [sp, #576]         // beyond the reach of stp, as below
+    str     x7, [sp, #584]          // x7: the firmware may change it
     mov     x29, sp
     stp     q0, q1, [sp, #48]
     stp     q2, q3, [sp, #80]
@@ -272,10 +284,16 @@ efi_set_variable_through:  // (x0-x4 SetVariable's, x5 root, x6 &table.SetVariab
     str     x10, [sp, #568]
     mrs     x19, ttbr0_el1
     mrs     x20, tcr_el1
-    msr     ttbr0_el1, x5           // ASID 0: the caller cleared bits 48-63
+    mrs     x22, ttbr1_el1
+    msr     ttbr0_el1, x7           // nothing below, while the ASID changes
+    isb
+    and     x9, x22, #0x0000ffffffffffff
+    msr     ttbr1_el1, x9           // the kernel's tree, ASID 0
     isb
     tlbi    aside1, xzr
     dsb     nsh
+    isb
+    msr     ttbr0_el1, x5           // the services' tables
     isb
     bic     x9, x20, #(1 << 7)      // EPD0 clear: the low half on
     msr     tcr_el1, x9
@@ -283,12 +301,17 @@ efi_set_variable_through:  // (x0-x4 SetVariable's, x5 root, x6 &table.SetVariab
     ldr     x9, [x6]                // SetVariable
     blr     x9
     mov     x21, x0
-    msr     tcr_el1, x20
+    ldr     x7, [sp, #584]
+    msr     ttbr0_el1, x7           // nothing below, while the ASID changes
     isb
-    msr     ttbr0_el1, x19
-    isb
-    tlbi    aside1, xzr
+    tlbi    aside1, xzr             // the services' entries gone
     dsb     nsh
+    isb
+    msr     ttbr1_el1, x22          // the ASID as it was
+    isb
+    msr     tcr_el1, x20            // EPD0 as it was, before TTBR0 is
+    isb
+    msr     ttbr0_el1, x19          // the caller's low half, walked only if it was on
     isb
     ldr     x9, [sp, #560]
     ldr     x10, [sp, #568]
@@ -311,6 +334,7 @@ efi_set_variable_through:  // (x0-x4 SetVariable's, x5 root, x6 &table.SetVariab
     ldp     q28, q29, [sp, #496]
     ldp     q30, q31, [sp, #528]
     mov     x0, x21
+    ldr     x22, [sp, #576]
     ldp     x20, x21, [sp, #32]
     ldp     x18, x19, [sp, #16]
     ldp     x29, x30, [sp]

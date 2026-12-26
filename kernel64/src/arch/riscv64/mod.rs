@@ -14,11 +14,27 @@
 //! Two registers have a meaning of the kernel's choosing: `tp` holds the
 //! CPU's number (`cpu`), set by entry.rs and never touched by compiled
 //! code; `sscratch` is free for the trap entry.
+//!
+//! RV32 (K175, k175-rv32-1) is built from these same files: what differs
+//! with the register's width is cfg'd on it - the first instructions
+//! (entry32.rs), Sv32's `satp` and walk (mmu.rs), the trap frame's and
+//! the switch's stores (`sx`/`lx`, traps.rs), the counter's and the
+//! compare's two halves (timer.rs), the SBI's u64 timer argument
+//! (sbi.rs), the system call's argument block (traps.rs) - and RV32's
+//! 64-bit atomics are calls to the lock-backed ones (atomic64.rs).
 
 pub mod context;
 pub mod energy;
 mod controller;
+#[cfg(target_arch = "riscv64")]
 mod entry;
+/// RV32's first instructions (K175, k175-rv32-1): Sv32, the image where
+/// it was loaded.
+#[cfg(target_arch = "riscv32")]
+mod entry32;
+/// RV32's 64-bit atomics, through locks (K175: "RV32 with locks").
+#[cfg(target_arch = "riscv32")]
+mod atomic64;
 pub mod mmu;
 /// PCI Express through ECAM: AArch64's code, which has nothing of
 /// AArch64 in it - the host bridge is the same generic one on QEMU's
@@ -33,11 +49,11 @@ pub mod smp;
 pub mod spec;
 pub mod thermal;
 pub mod timer;
-/// The hardware watchdog (K223): none yet, as on AArch64 - the same
-/// stubs. A hung CPU is still found and reported (`kernel/watchdog.rs`);
+/// The hardware watchdog (K223): none yet - the stubs AArch64 had
+/// until k223-arm-1 (`arch/watchdog_none.rs`). A hung CPU is still found and reported (`kernel/watchdog.rs`);
 /// the machine then stays stopped. (Added at night-b17's merge of
 /// watchdog-1, which came before the RISC-V port.)
-#[path = "../aarch64/watchdog.rs"]
+#[path = "../watchdog_none.rs"]
 pub mod watchdog;
 mod traps;
 mod uart;
@@ -117,7 +133,7 @@ pub fn init_cpu() {
     // SAFETY: once, from kernel_main, on the only CPU running.
     unsafe {
         traps::init();
-        asm!("csrc sstatus, {}", in(reg) sstatus::SUM, options(nomem, nostack));
+        asm!("csrc sstatus, {}", in(reg) sstatus::SUM as usize, options(nomem, nostack));
     }
     // FP registers off until a thread's first FP instruction (context.rs):
     // the firmware may have left them on, with its own values.
@@ -135,17 +151,17 @@ pub fn breakpoint() {
 }
 
 pub fn interrupts_enabled() -> bool {
-    let value: u64;
+    let value: usize;
     // SAFETY: reading a register.
     unsafe { asm!("csrr {}, sstatus", out(reg) value, options(nomem, nostack, preserves_flags)) };
-    value & sstatus::SIE != 0
+    value as u64 & sstatus::SIE != 0
 }
 
 pub fn disable_interrupts() -> bool {
-    let value: u64;
+    let value: usize;
     // SAFETY: clears SIE and returns the old sstatus.
     unsafe { asm!("csrrci {}, sstatus, 2", out(reg) value, options(nomem, nostack, preserves_flags)) };
-    value & sstatus::SIE != 0
+    value as u64 & sstatus::SIE != 0
 }
 
 pub fn restore_interrupts(were_enabled: bool) {
@@ -161,18 +177,18 @@ pub fn enable_interrupts() {
 
 #[inline(always)]
 pub fn frame_pointer() -> u64 {
-    let frame: u64;
+    let frame: usize;
     // SAFETY: reads a register.
     unsafe { asm!("mv {}, s0", out(reg) frame, options(nomem, nostack, preserves_flags)) };
-    frame
+    frame as u64
 }
 
 /// This CPU's number: `tp` (entry.rs).
 pub fn cpu() -> usize {
-    let number: u64;
+    let number: usize;
     // SAFETY: reads a register the kernel keeps for this.
     unsafe { asm!("mv {}, tp", out(reg) number, options(nomem, nostack, preserves_flags)) };
-    number as usize
+    number
 }
 
 pub fn interrupt_controller() -> &'static dyn crate::arch::irq::InterruptController {
@@ -209,7 +225,7 @@ pub fn cpu_back(_cpu: usize) {}
 /// (the SBI's HSM stop is a later step). So none of these is called.
 /// (Added at night-b18's merge of sched-25, which came before this
 /// port; boot-arch.md W.)
-pub fn can_power_off() -> bool {
+pub fn can_power_off(_cpu: usize) -> bool {
     false
 }
 
@@ -285,7 +301,7 @@ pub mod syscall {
         assert!(top != 0, "a program started on a thread without a kernel stack of its own");
         // SAFETY: the caller's promise; `top` is the top of the stack
         // this very code runs on, which the thread never needs again.
-        unsafe { super::traps::enter_user_frame(top, entry, stack, first, second, crate::threads::pointer()) }
+        unsafe { super::traps::enter_user(top, entry, stack, first, second, crate::threads::pointer()) }
     }
 }
 
@@ -317,13 +333,36 @@ pub struct Interrupts {
     pub sstc: bool,
 }
 
-/// Caches and devices: QEMU's `virt` devices see the caches (the tree
-/// says `dma-coherent`), so a fence that orders memory before the
-/// device is told is enough. A machine whose devices do not would need
-/// Zicbom's cache-block instructions here.
-pub fn dma_sync(_virt: u64, _length: u64, _to_device: bool) {
+/// Makes `length` bytes at `virt` (the direct map) agree between the
+/// caches and memory, for a device that does not see the caches (K164,
+/// K206): with Zicbom (`kernel64::riscv64::cbom`), each block written
+/// back (`cbo.clean`) before the device reads, written back and
+/// forgotten (`cbo.flush`) around its writing. A fence before, so that
+/// the CPU's stores come first, and one after - devices' accesses
+/// included - so that the device's access comes after.
+///
+/// Without Zicbom (or before boot has read the tree) the fences alone:
+/// right for a device that sees the caches, which every device of
+/// QEMU's `virt` does; a board whose devices do not and whose harts
+/// lack Zicbom cannot be served correctly, and `device.rs` says so.
+pub fn dma_sync(virt: u64, length: u64, to_device: bool) {
     // SAFETY: a fence only.
     unsafe { asm!("fence rw, rw", options(nostack, preserves_flags)) };
+    let block = kernel64::riscv64::cbom::block();
+    for at in kernel64::riscv64::cbom::blocks(virt, length, block) {
+        // SAFETY: cache maintenance by address on memory the kernel
+        // maps (the direct map); it changes no data. Only run when the
+        // tree said this hart has Zicbom (`cbom::set_block`).
+        unsafe {
+            if to_device {
+                asm!(".4byte {op}", op = const kernel64::riscv64::cbom::CLEAN_A0, in("a0") at as usize, options(nostack, preserves_flags));
+            } else {
+                asm!(".4byte {op}", op = const kernel64::riscv64::cbom::FLUSH_A0, in("a0") at as usize, options(nostack, preserves_flags));
+            }
+        }
+    }
+    // SAFETY: a fence only.
+    unsafe { asm!("fence iorw, iorw", options(nostack, preserves_flags)) };
 }
 
 /// Sets up the PLIC (or the AIA, rv-aia-1) and the timer the tree describes; also the test
@@ -352,7 +391,7 @@ pub unsafe fn init_interrupts(machine: &kernel64::devicetree::Machine) -> Option
             }
             _ => plic::init(machine.riscv.plic.as_ref()?, smp::boot_place(machine))?,
         };
-        asm!("csrs sie, {}", in(reg) interrupt_bit::EXTERNAL | interrupt_bit::SOFTWARE, options(nomem, nostack));
+        asm!("csrs sie, {}", in(reg) (interrupt_bit::EXTERNAL | interrupt_bit::SOFTWARE) as usize, options(nomem, nostack));
         timer::init(hz, machine.riscv.sstc);
         Some(Interrupts { lines, timer_hz: hz, sstc: machine.riscv.sstc })
     }
@@ -386,7 +425,7 @@ fn interrupt(code: u64) {
         cause::TIMER => timer::on_interrupt(),
         cause::SOFTWARE => {
             // SAFETY: clears this hart's software interrupt (SSIP).
-            unsafe { asm!("csrc sip, {}", in(reg) interrupt_bit::SOFTWARE, options(nomem, nostack)) };
+            unsafe { asm!("csrc sip, {}", in(reg) interrupt_bit::SOFTWARE as usize, options(nomem, nostack)) };
             // One software interrupt for two meanings: after
             // `stop_others`, it means halt.
             if smp::stopping() {

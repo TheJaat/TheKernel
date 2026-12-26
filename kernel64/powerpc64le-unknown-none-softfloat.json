@@ -1,0 +1,23 @@
+{
+  "abi": "elfv2",
+  "arch": "powerpc64",
+  "cpu": "ppc64le",
+  "crt-objects-fallback": "false",
+  "data-layout": "e-m:e-Fn32-i64:64-i128:128-n32:64",
+  "disable-redzone": true,
+  "features": "-altivec,-vsx,-power8-vector,-power9-vector,-crypto,-direct-move,-htm",
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "llvm-abiname": "elfv2",
+  "llvm-target": "powerpc64le-unknown-none-elf",
+  "max-atomic-width": 64,
+  "metadata": {
+    "description": "TheTaaJ's kernel on PowerPC64 little-endian (K171): ELFv2, the generic ppc64le CPU (POWER8 code: LLVM's pwr9 model pulls in fp16 conversions that need FP), no VMX or VSX, and MSR[FP] off in the kernel (its code has no FP), so a stray FP instruction traps, linked at 0xc000000000400000 (QEMU pseries's load address in the direct map)",
+    "host_tools": false,
+    "std": false,
+    "tier": 3
+  },
+  "panic-strategy": "abort",
+  "relocation-model": "static",
+  "target-pointer-width": 64
+}

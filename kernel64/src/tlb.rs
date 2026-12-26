@@ -35,7 +35,9 @@
 //! be shooting at each other at once; each, while it waits, answers
 //! its own mark, so neither waits for ever.
 
-#[cfg(target_arch = "x86_64")]
+// The same on i686 (k175-7), whose CPUs are started now: x86's `invlpg`
+// is this CPU's alone in 32-bit mode too.
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 mod x86 {
     use core::ops::Range;
     use core::sync::atomic::{AtomicBool, Ordering};
@@ -95,7 +97,10 @@ mod x86 {
         if running.contains(me) {
             forget(pages);
         }
-        while PENDING.iter().enumerate().any(|(cpu, pending)| others.contains(cpu) && pending.load(Ordering::SeqCst)) {
+        // Not for a CPU that went off since it was chosen (K256): it was
+        // still answering when chosen, then said it is off before
+        // seeing the request - it starts again with its TLB empty.
+        while PENDING.iter().enumerate().any(|(cpu, pending)| others.contains(cpu) && pending.load(Ordering::SeqCst) && crate::threads::answers(cpu)) {
             // Another CPU may be waiting on this one, with its
             // interrupts off too: answer it here.
             answer();
@@ -125,7 +130,7 @@ mod x86 {
             arch::interrupt_controller().send(others, arch::irq::CrossCpu::FlushTlb);
         }
         forget_all();
-        while KERNEL_PENDING.iter().enumerate().any(|(cpu, pending)| others.contains(cpu) && pending.load(Ordering::SeqCst)) {
+        while KERNEL_PENDING.iter().enumerate().any(|(cpu, pending)| others.contains(cpu) && pending.load(Ordering::SeqCst) && crate::threads::answers(cpu)) {
             answer();
             core::hint::spin_loop();
         }
@@ -149,6 +154,7 @@ mod x86 {
 
     /// Everything this CPU remembered, the kernel's global pages too: CR4's
     /// global-pages bit (PGE) switched off and on again does that.
+    #[cfg(target_arch = "x86_64")]
     fn forget_all() {
         const PGE: u64 = 1 << 7;
         // SAFETY: CR4 written back as it was, the bit flipped for a
@@ -169,6 +175,13 @@ mod x86 {
             );
         }
         crate::arch::mmu::user_tag_stale();
+    }
+
+    /// i686 has no global pages (CR4.PGE stays off, arch/x86/mmu.rs): a
+    /// reload of CR3 forgets everything.
+    #[cfg(target_arch = "x86")]
+    fn forget_all() {
+        reload();
     }
 
     /// This CPU forgets `pages` of the tables it runs: page by page if
@@ -198,13 +211,14 @@ mod x86 {
     }
 }
 
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 pub use x86::{answer, shootdown};
 
 /// The kernel took the pages `start..end` (virtual) out of its own map
 /// (K85, the heap giving back): every CPU forgets them before their
-/// frames go back. x86_64: each CPU forgets everything (`shootdown_kernel`).
-#[cfg(target_arch = "x86_64")]
+/// frames go back. x86_64: each CPU forgets everything (`shootdown_kernel`);
+/// i686 the same (k175-7).
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 pub fn kernel_unmapped(_start: u64, _end: u64) {
     x86::shootdown_kernel();
 }
@@ -228,8 +242,9 @@ pub fn shootdown(_process: &crate::process::Process, _pages: core::ops::Range<u6
 /// are fenced through the firmware (the SBI's RFENCE, which returns once
 /// they have). Every running hart: the kernel's pages are in every
 /// address space. LoongArch (K170) the same: `invtlb` is this CPU's
-/// alone, and its `forget_everywhere` says how far it reaches.
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+/// alone, and its `forget_everywhere` says how far it reaches. MIPS64
+/// (K173) too: `tlbwi` is this CPU's alone.
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "arm", target_arch = "mips64", target_arch = "sparc64", target_arch = "s390x", target_arch = "powerpc64"))]
 pub fn kernel_unmapped(start: u64, end: u64) {
     crate::arch::mmu::forget_everywhere(start, end);
 }
@@ -240,7 +255,7 @@ pub fn kernel_unmapped(start: u64, end: u64) {
 /// (spaces.rs). Without ASIDs, every other started hart, every ASID.
 /// The steps and their order are kernel64::riscv64::asid::shootdown's,
 /// host-tested; returns once every hart asked has answered.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>) {
     use crate::arch::mmu;
     use kernel64::smp::CpuSet;
@@ -286,8 +301,85 @@ pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>
 }
 
 /// LoongArch (K170): no address-space tags yet - every running CPU
-/// forgets the pages (its `forget_everywhere`).
-#[cfg(target_arch = "loongarch64")]
+/// forgets the pages (its `forget_everywhere`). ARMv7-A as AArch64: its
+/// flush (TLBIMVAAIS) reaches every CPU and every ASID (k175-armv7-2), so
+/// the generation need not move. (i686 has the x86 shootdown, k175-7.)
+#[cfg(any(target_arch = "loongarch64", target_arch = "arm"))]
+pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64>) {
+    crate::arch::mmu::forget_everywhere(pages.start, pages.end);
+}
+
+/// MIPS64 (k173-5, k173-8): ASIDs - a switch keeps what the TLB holds
+/// of a process - and since k173-8 more than one CPU on loongson3-virt.
+/// RISC-V's steps (kernel64::riscv64::asid::shootdown, host-tested):
+/// the process to a new generation, so a CPU that ran it before forgets
+/// its ASID when it next runs it; then the CPUs running its tables now
+/// are asked (smp.rs's FORGET request), and this one forgets too, all
+/// under its ASID. Returns once every CPU asked has answered.
+#[cfg(target_arch = "mips64")]
+pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>) {
+    use crate::arch::mmu;
+    use kernel64::smp::CpuSet;
+
+    struct Kernel<'a> {
+        process: &'a crate::process::Process,
+        pages: core::ops::Range<u64>,
+    }
+
+    impl kernel64::riscv64::asid::Harts for Kernel<'_> {
+        fn new_generation(&mut self) {
+            self.process.space().moved_on();
+            core::sync::atomic::fence(core::sync::atomic::Ordering::SeqCst);
+        }
+        fn running(&mut self) -> CpuSet {
+            crate::threads::cpus_running(self.process.root())
+        }
+        fn started(&mut self) -> CpuSet {
+            crate::arch::smp::started()
+        }
+        fn off(&mut self) -> CpuSet {
+            CpuSet::EMPTY
+        }
+        fn ask(&mut self, cpus: CpuSet, asid: Option<u16>) {
+            mmu::forget_on(cpus, self.pages.start, self.pages.end, asid);
+        }
+        fn forget_here(&mut self, asid: Option<u16>) {
+            mmu::forget_here(self.pages.start, self.pages.end, asid);
+        }
+    }
+
+    // Interrupts off: this CPU is not moved while it decides which CPUs
+    // are others (`forget_on` answers requests while it waits).
+    let were_enabled = crate::arch::disable_interrupts();
+    let me = crate::arch::cpu();
+    let tag = process.space().tag();
+    kernel64::riscv64::asid::shootdown(mmu::tags_on(), tag, me, &mut Kernel { process, pages });
+    crate::arch::restore_interrupts(were_enabled);
+}
+
+/// SPARC64 (k173-5): one CPU, with contexts - a switch keeps what the
+/// TLB holds of a process. Running the process's tables, this CPU
+/// forgets the pages (under its context); not running them, it may
+/// still hold them under the process's context, so the process moves to
+/// a new generation (spaces.rs), and the switch back to it forgets the
+/// whole context first. Interrupts off: with one CPU, no switch comes
+/// between the look and what it decides.
+#[cfg(target_arch = "sparc64")]
+pub fn shootdown(process: &crate::process::Process, pages: core::ops::Range<u64>) {
+    let were_enabled = crate::arch::disable_interrupts();
+    if crate::threads::cpus_running(process.root()).contains(crate::arch::cpu()) {
+        crate::arch::mmu::forget_everywhere(pages.start, pages.end);
+    } else {
+        process.space().moved_on();
+    }
+    crate::arch::restore_interrupts(were_enabled);
+}
+
+/// s390x (K172): this one forgets (its `forget_everywhere`). PowerPC64
+/// (K171, k171-3): `forget_everywhere` is `tlbie` under every running
+/// CPU's PID, which reaches every CPU and is waited for (`tlbsync;
+/// ptesync`) - a shootdown without an IPI, as AArch64's `tlbi ...is`.
+#[cfg(any(target_arch = "s390x", target_arch = "powerpc64"))]
 pub fn shootdown(_process: &crate::process::Process, pages: core::ops::Range<u64>) {
     crate::arch::mmu::forget_everywhere(pages.start, pages.end);
 }

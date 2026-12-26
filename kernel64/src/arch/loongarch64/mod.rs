@@ -32,11 +32,11 @@ pub mod smp;
 pub mod spec;
 pub mod thermal;
 pub mod timer;
-/// The hardware watchdog (K223): none yet, as on AArch64 - the same
-/// stubs. A hung CPU is still found and reported (`kernel/watchdog.rs`);
+/// The hardware watchdog (K223): none yet - the stubs AArch64 had
+/// until k223-arm-1 (`arch/watchdog_none.rs`). A hung CPU is still found and reported (`kernel/watchdog.rs`);
 /// the machine then stays stopped. (Added at night-b17's merge of
 /// watchdog-1, which came before the LoongArch port.)
-#[path = "../aarch64/watchdog.rs"]
+#[path = "../watchdog_none.rs"]
 pub mod watchdog;
 mod traps;
 /// QEMU `virt`'s serial port is a 16550, as RISC-V's: the same driver.
@@ -97,8 +97,9 @@ pub fn console_fill(_next: impl FnMut() -> Option<u8>) -> usize {
     0
 }
 
-/// Points the CPU at the trap entry. The FPU stays off (EUEN 0): the
-/// kernel is soft-float, and no program runs yet.
+/// Points the CPU at the trap entry. The FPU starts off (EUEN 0): the
+/// kernel is soft-float, and a program's first FP instruction turns it
+/// on for that thread (context.rs).
 pub fn init_cpu() {
     // SAFETY: once, from kernel_main, on the only CPU running.
     unsafe {
@@ -209,7 +210,7 @@ pub fn cpu_back(_cpu: usize) {}
 /// (the SBI's HSM stop is a later step). So none of these is called.
 /// (Added at night-b18's merge of sched-25, which came before this
 /// port; boot-arch.md W.)
-pub fn can_power_off() -> bool {
+pub fn can_power_off(_cpu: usize) -> bool {
     false
 }
 
@@ -254,10 +255,11 @@ pub fn hardware_random_name() -> &'static str {
 /// No I/O ports the kernel hands out: every device is in memory.
 pub fn set_io_bitmap(_ports: &kernel64::ioports::PortBitmap) {}
 
-/// Programs: not yet (the port contract's step 6). The entry to user
-/// mode is written (traps.rs, `enter_user_frame`) but nothing calls it:
-/// no program is built for LoongArch, and the programs list is empty
-/// here (programs.rs).
+/// Programs: the kernel's half of the port contract's step 6 (K170,
+/// `k170-1`). The entry to user mode goes through traps.rs's
+/// `enter_user_frame`, as RISC-V's; nothing reaches it yet, since no
+/// program is built for LoongArch and the programs list is empty here
+/// (programs.rs).
 pub mod syscall {
     /// As on AArch64 and RISC-V: nothing pushed, the gap only keeping
     /// the stack pointer a multiple of 16.
@@ -267,10 +269,24 @@ pub mod syscall {
         super::traps::set_kernel_stack(top);
     }
 
+    /// Drops to user mode (privilege 3) at `entry`, with stack pointer
+    /// `stack`, two arguments for `_start` in a0 and a1, and the
+    /// thread's pointer (THREAD_CREATE's, or 0) in tp. Every other
+    /// register is zero, so nothing of the kernel's leaks to the
+    /// program. `step` is never asked for here: STEP answers UnknownCall
+    /// on LoongArch (debug.rs).
+    ///
     /// # Safety
-    /// As RISC-V's; never reached yet.
-    pub unsafe fn enter_user(_entry: u64, _stack: u64, _first: u64, _second: u64, _step: bool) -> ! {
-        panic!("LoongArch: programs cannot run yet");
+    /// The current address space must map `entry` and the stack for
+    /// programs, and `set_kernel_stack` must have named this thread's
+    /// kernel stack.
+    pub unsafe fn enter_user(entry: u64, stack: u64, first: u64, second: u64, step: bool) -> ! {
+        debug_assert!(!step, "LoongArch cannot single-step a program");
+        let top = super::traps::kernel_stack();
+        assert!(top != 0, "a program started on a thread without a kernel stack of its own");
+        // SAFETY: the caller's promise; `top` is the top of the stack
+        // this very code runs on, which the thread never needs again.
+        unsafe { super::traps::enter_user_frame(top, entry, stack, first, second, crate::threads::pointer()) }
     }
 }
 

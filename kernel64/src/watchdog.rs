@@ -14,6 +14,10 @@
 //! also raises an NMI every couple of seconds (`on_nmi`), and a CPU
 //! whose own beat is older than `HUNG_MS` there writes the record itself
 //! - the one case the beats cannot see, where no CPU is left to look.
+//! On AArch64 (k223-arm-1) the NMI is a pseudo-NMI (`arch/aarch64/pnmi.rs`)
+//! from each CPU's physical timer, and it exists only where the GIC lets
+//! interrupts be masked by priority; the words of the lines come from
+//! `arch::watchdog::NMI_WHAT` and `NMI_EVERY`.
 
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use kernel64::smp::MAX_CPUS;
@@ -74,16 +78,17 @@ pub fn start() {
     // The NMI watchdog (nmi-watchdog-1): decided here, set on each CPU at
     // its next tick (`beat`).
     if !NMI_WANTED.load(Ordering::Relaxed) {
-        kprintln!("[watchdog] no performance-counter NMI (nmi_watchdog=0): a hang of every CPU at once is left to the hardware watchdog");
+        kprintln!("[watchdog] no {} (nmi_watchdog=0): a hang of every CPU at once is left to the hardware watchdog", crate::arch::watchdog::NMI_WHAT);
     } else {
         match crate::arch::watchdog::nmi_plan() {
             Ok(ms) => kprintln!(
-                "[watchdog] each CPU's performance counter raises an NMI every {ms} ms or sooner: a CPU silent for {} s is found even when every CPU's interrupts are off",
+                "[watchdog] {} every {ms} ms or sooner: a CPU silent for {} s is found even when every CPU's interrupts are off",
+                crate::arch::watchdog::NMI_EVERY,
                 hangs::HUNG_MS / 1000
             ),
             Err(why) => {
                 NMI_WANTED.store(false, Ordering::Relaxed);
-                kprintln!("[watchdog] no performance-counter NMI ({why}): a hang of every CPU at once is left to the hardware watchdog")
+                kprintln!("[watchdog] no {} ({why}): a hang of every CPU at once is left to the hardware watchdog", crate::arch::watchdog::NMI_WHAT)
             }
         }
     }
@@ -214,7 +219,12 @@ fn hung_in_nmi(cpu: usize, silent: u64, rip: u64) {
     // SAFETY: as in `hung`.
     unsafe { crate::console::break_lock() };
     kprintln!();
-    kprintln!("*** KERNEL HUNG: CPU {cpu} has had no timer interrupt for {silent} ms - found by its own performance-counter NMI, its interrupts off (the watchdog, K223)");
+    // The NMI's name is the architecture's: x86's performance counter,
+    // AArch64's timer pseudo-NMI (k223-arm-1). x86's words are as before.
+    kprintln!(
+        "*** KERNEL HUNG: CPU {cpu} has had no timer interrupt for {silent} ms - found by its own {}, its interrupts off (the watchdog, K223)",
+        crate::arch::watchdog::NMI_WHAT
+    );
     kprintln!("[watchdog] CPU {cpu} was at {}", crate::backtrace::name(rip, false));
     report_and_reset()
 }

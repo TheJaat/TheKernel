@@ -7,7 +7,8 @@
 # the temperatures it chooses:
 #   boot 1: 70 °C - over the fan's trip (40) and passive cooling's (60),
 #           under critical (100): the fan switched on through its power
-#           resource, the CPU held at the saver profile (`profile` says);
+#           resource, the CPU held at the saver profile (`profile` says),
+#           and `sysinfo` shows the zone (sysinfo-thermal-1);
 #           with two empty SSDTs more, three in all - one handle for all
 #           of them (a handle each made 9, over a message's 8: no power
 #           service at all on such a machine);
@@ -24,11 +25,20 @@
 #           and (tstates-apply-1) four T-states in its _TSS with _PTC
 #           and _TPC 1 (--tss 1): handed to the kernel, which refuses
 #           them in a virtual machine, so _TPC's 75 % stays a speed cap;
+#           and (m7-power-1, K157) its _CPC (--cpc 1: CPPC revision 3)
+#           read and said, and its _PSD (--psd 1: domain 0, SW_ALL, 2
+#           processors, which only it names) said as a software domain
+#           whose count disagrees - the table offered for one shared
+#           speed, still refused by the kernel here (no EIST in QEMU);
+#           and (m7-power-1, K247) `energy` says what each item saves:
+#           nothing by idle states or T-states (both refused here), the
+#           75 % cap, and the battery's 10000 mW drawn;
 #   boot 4: an embedded controller declared (PNP0C09, _CRS 0x62/0x66,
 #           an EmbeddedControl region the zone's _TMP reads) - and none
 #           on QEMU's board: the kernel hands the ports, `power` finds
 #           nothing answers there (0xFF), says so, does not hang, and
-#           the zone is unreadable; the shell still answers. (An EC
+#           the zone is unreadable; the shell still answers, and
+#           `sysinfo` says the zone cannot be read (sysinfo-thermal-1). (An EC
 #           that answers is host-tested: devices' acpi_ec, a simulated
 #           one.)
 #   boot 5: a GPE by the SCI (gpe-1). QEMU's q35 raises GPE 2 when a CPU
@@ -66,6 +76,14 @@
 #           (60 %, 27000 mWh). When the charge falls under it, _BST does
 #           Notify (BAT0, 0x80), as firmware does: power must set the
 #           trip, take the Notify, and set the next (55 %).
+#   boot 10: a zone that notifies (m7-power-1, K17; journal 1065's
+#           proposal): _TZP 600 (read every 60 s), at 50 °C under its
+#           passive trip (60); the lid's third reading - standing for
+#           the firmware's EC query - warms it to 62 °C and does Notify
+#           (\_TZ.TZ00, 0x80). power must read it at once (well inside
+#           its 60 s), start passive cooling, and work out the passive
+#           formula's first sample with _TC1 4, _TC2 3: 3 x 2.0 K off
+#           100 %, the CPU capped at 94 %.
 set -u
 ISO=$1
 DISK=$2
@@ -74,7 +92,7 @@ TOOL=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6, $LOG.7, $LOG.8, $LOG.9)"
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6, $LOG.7, $LOG.8, $LOG.9, $LOG.10)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -89,12 +107,13 @@ python3 -I "$TOOL" "$LOG.ec.aml" --ec 1 --crt 100 --psv 60 --ac0 40 || fail "the
 python3 -I "$TOOL" "$LOG.lid.aml" --lid-closes-after 30 --backlight 1 || fail "the lid SSDT could not be made"
 python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fail "the battery SSDT could not be made"
 python3 -I "$TOOL" "$LOG.flat.aml" --battery 1,1350,45000,10000 --ac 0 || fail "the flat battery SSDT could not be made"
-python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 --tss 1 || fail "the C-states SSDT could not be made"
+python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 --tss 1 --cpc 1 --psd 1 || fail "the C-states SSDT could not be made"
 python3 -I "$TOOL" "$LOG.trip.aml" --battery 1,30000,45000,10000 --ac 0 --drain 1000,26000 || fail "the notifying battery's SSDT could not be made"
 python3 -I "$TOOL" "$LOG.touchpad.aml" --touchpad 1 || fail "the touchpad's SSDT could not be made"
+python3 -I "$TOOL" "$LOG.tznotify.aml" --tmp 50 --crt 100 --psv 60 --tz-notify 3,62 || fail "the notifying zone's SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
-STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~"
+STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~ $(keys 'sysinfo') ret ~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.warm.aml -acpitable file=$LOG.empty.aml -acpitable file=$LOG.empty.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.1" 180 > /dev/null 2> "$LOG.1.err"
 has "$LOG.1" '^\[acpi\] power: .*, 3 SSDTs' "the kernel did not hand the three SSDTs to power"
 [ "$(text "$LOG.1" | grep -ac '^\[power\] ACPI: SSDT loaded')" = 3 ] || fail "power did not load the three SSDTs from their one object"
@@ -103,6 +122,10 @@ has "$LOG.1" '^\[power\] thermal: \\_TZ_\.TZ00 at 70\.0 °C, critical 100\.0 °C
 has "$LOG.1" '^\[power\] thermal: \\_TZ_\.TZ00 at 70\.0 °C - fan \\_SB_\.FAN0 on \(\\_SB_\.PFAN\._ON_\)$' "the fan was not switched on through its power resource"
 has "$LOG.1" '^\[power\] thermal: \\_TZ_\.TZ00 at 70\.0 °C - passive cooling on: the CPU held at the saver profile$' "passive cooling did not start"
 has "$LOG.1" '^profile: saver \(held at the saver: a thermal zone asks for passive cooling\)' "the profile was not held at the saver"
+# sysinfo-thermal-1 (K243): `sysinfo` asks power (THERMAL, through
+# power.watch), which reads the zone then: its temperature and trips in
+# whole degrees, the trips the table gives (no _HOT in it).
+has "$LOG.1" '^  zone +\\_TZ_\.TZ00 70 °C; critical 100 °C, passive 60 °C$' "sysinfo did not show the thermal zone"
 
 echo "Booting with a zone over its critical trip (log: $LOG.2)..."
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.hot.aml" "$HERE/qemu-boot.sh" "$ISO" "$LOG.2" 180 > /dev/null 2> "$LOG.2.err"
@@ -110,7 +133,7 @@ has "$LOG.2" '^\[power\] thermal: \\_TZ_\.TZ00 at 105\.0 °C, at or over its cri
 has "$LOG.2" '^\[power\] switching off: sleep type [0-9]+/[0-9]+ into PM1 control \(ACPI S5\)$' "the machine was not switched off cleanly"
 
 echo "Booting on a fake battery (log: $LOG.3)..."
-STEPS="see~~:power,source ~ $(keys 'profile auto') ret ~ $(keys 'profile balanced') ret ~ $(keys 'battery') ret ~ $(keys 'powerwatch 2') ret ~ $(keys 'top -n 2') ret ~~"
+STEPS="see~~:power,source ~ $(keys 'profile auto') ret ~ $(keys 'profile balanced') ret ~ $(keys 'battery') ret ~ $(keys 'powerwatch 2') ret ~ $(keys 'top -n 2') ret ~~ $(keys 'energy') ret ~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.battery.aml -acpitable file=$LOG.cst.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 180 > /dev/null 2> "$LOG.3.err"
 # cst-1 (K157): the fake processor's _CST read and said, QEMU's own
 # processors counted as having none.
@@ -135,6 +158,12 @@ fi
 # (a method) read and said - nothing handed to the kernel yet.
 has "$LOG.3" '^\[power\] P-states of \\_SB_\.CPX0: 2400 MHz 35000 mW, 1800 MHz 20000 mW, 800 MHz 6000 mW \(10 us\); control the CPU.s MSRs; _PPC 1: up to 1800 MHz$' "the processor's _PSS was not read"
 has "$LOG.3" '^\[power\] P-states: [0-9]+ of [0-9]+ processors have no _PSS$' "QEMU's processors (no _PSS) were not counted"
+# m7-power-1 (K157): CPPC's _CPC read and said; the _PSD's software
+# domain said, and its count (2) against the one processor naming it.
+has "$LOG.3" '\[power\] CPPC of \\_SB_\.CPX0: performance 8-40 \(nominal 30, lowest nonlinear 12\), 800-4000 MHz \(nominal 3000 MHz\); desired, minimum and maximum through the CPU.s MSRs; autonomous selection on$' "the processor's _CPC was not read"
+has "$LOG.3" '\[power\] CPPC: [0-9]+ of [0-9]+ processors have no _CPC$' "QEMU's processors (no _CPC) were not counted"
+has "$LOG.3" '\[power\] P-states: _PSD domain 0: 2 processors by its count, 1 name it - taken as coordinated by software$' "the _PSD domain's count was not checked"
+has "$LOG.3" '\[power\] P-states: domain 0: SW_ALL, 1 processor \(\\_SB_\.CPX0\) - coordinated by software$' "the software-coordinated _PSD domain was not said"
 # pss-2: the table handed to the kernel, which refuses it in QEMU (no
 # EIST; a hypervisor) - checked, and said by both.
 has "$LOG.3" '^\[perf\] a table refused: this CPU.s speed is not set through IA32_PERF_CTL here' "the kernel did not check the P-state table against the CPU"
@@ -164,14 +193,26 @@ has "$LOG.3" '^battery: 66%, discharging at 10000 mW, 3:00 left; on battery$' "t
 # typed can come first.)
 has "$LOG.3" 'powerwatch: power: on battery \(source 2\)$' "powerwatch was not told the source"
 has "$LOG.3" 'powerwatch: battery: 66% \(battery 66\)$' "powerwatch was not told the charge"
+# K247 (m7-power-1): `energy`'s savings, power's answer to SAVINGS -
+# the kernel took no idle states and no T-states here (no mwait or
+# clock modulation under QEMU), said so; _TPC's 75 % kept as the cap;
+# the battery's 10000 mW drawn, measured.
+has "$LOG.3" '^savings \(the power service.s\):$' "energy did not ask power what each item saves"
+has "$LOG.3" '^  idle states: none taken by the kernel \(halt only\) - nothing to save by them$' "energy's savings did not say the idle states saved nothing"
+has "$LOG.3" '^  throttling: not done by the kernel \(it refused the T-states\); _TPC.s 75 % kept as the speed cap$' "energy's savings did not say why nothing is throttled"
+has "$LOG.3" '^  speed cap: 75 % of the fastest - its saving not worked out' "energy's savings did not say the speed cap"
+has "$LOG.3" '^  drawn: 10000 mW from the battery now \(the firmware.s _BST\) - all items together$' "energy's savings did not say what is drawn from the battery"
 
 echo "Booting with an EC declared and none there (log: $LOG.4)..."
-STEPS="see~~:nothing,answers ~ $(keys 'profile') ret ~"
+STEPS="see~~:nothing,answers ~ $(keys 'profile') ret ~ $(keys 'sysinfo') ret ~"
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.ec.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.4" 180 > /dev/null 2> "$LOG.4.err"
 has "$LOG.4" '^\[acpi\] power: .*, EC 0x62/0x66 \(a PNP0C09 device: the PC.s ports\)' "the kernel did not hand the EC's ports"
 has "$LOG.4" '^\[power\] EC \\_SB_\.EC0_ at 0x62/0x66: nothing answers \(status 0xff\) - its regions are not read$' "power did not find the EC missing"
 has "$LOG.4" '^\[power\] thermal: \\_TZ_\.TZ00: its temperature cannot be read \(_TMP\)$' "the zone's EC-read temperature was not refused cleanly"
 has "$LOG.4" '^profile: ' "the shell did not answer after power's EC was found missing"
+# sysinfo-thermal-1: the zone whose _TMP reads the missing EC is said
+# unreadable, its trips all the same - and sysinfo is answered, not held.
+has "$LOG.4" '^  zone +\\_TZ_\.TZ00 not readable \(_TMP\); critical 100 °C, passive 60 °C$' "sysinfo did not say the zone's temperature cannot be read"
 
 echo "Booting for a GPE by the SCI: a CPU plugged in (log: $LOG.5)..."
 CPU_TYPE="${TAAJ_CPU:-qemu64}-x86_64-cpu"
@@ -278,7 +319,22 @@ has "$LOG.9" '\[power\] I2C-HID: \\_SB_\.PCI0\.I2C1\.TPD0 at 0x15, 400 kHz, on P
 text "$LOG.9" | grep -aq 'I2C-HID: .*TPD1' && fail "power took the touchpad that is switched off"
 text "$LOG.9" | grep -aq '\[i2chid\]' && fail "i2chid ran on a machine with no I2C controller"
 
-for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8" "$LOG.9"; do
+echo "Booting with a zone that notifies (log: $LOG.10)..."
+STEPS="see~~:cap:,94% ~ $(keys 'poweroff') ret"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.tznotify.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.10" 180 > /dev/null 2> "$LOG.10.err"
+has "$LOG.10" '^\[power\] thermal: \\_TZ_\.TZ00 at 50\.0 °C, critical 100\.0 °C, passive 60\.0 °C$' "the notifying zone was not read at the start"
+has "$LOG.10" '^\[power\] thermal: \\_TZ_\.TZ00: read every 60 s \(_TZP 600\)$' "the zone's _TZP was not taken"
+has "$LOG.10" '\[power\] thermal: \\_TZ_\.TZ00: the firmware notifies it - read at once, not only at its period$' "power did not take the zone's Notify"
+has "$LOG.10" '\[power\] thermal: \\_TZ_\.TZ00 at 62\.0 °C - passive cooling on: the CPU held at the saver profile$' "the notified zone was not read warmer"
+has "$LOG.10" '\[power\] thermal: \\_TZ_\.TZ00 at 62\.0 °C - the passive formula.s cap: 94% \(_TC1 4, _TC2 3\)$' "the passive formula's first sample was not 94 %"
+has "$LOG.10" '\[power\] thermal: the CPU capped at 94 % \(passive cooling\)$' "the passive formula's cap was not given to the kernel"
+# Read at once: the Notify taken before the warm reading (the zone's
+# own next read is 60 s off).
+told_at=$(grep -an 'TZ00: the firmware notifies it' "$LOG.10" | head -1 | cut -d: -f1)
+warm_at=$(grep -an 'TZ00 at 62.0 °C - passive cooling on' "$LOG.10" | head -1 | cut -d: -f1)
+[ -n "$told_at" ] && [ -n "$warm_at" ] && [ "$told_at" -lt "$warm_at" ] || fail "the zone was read warm before its Notify was taken"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8" "$LOG.9" "$LOG.10"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
-echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted; power.button was watched, across settingsd's restart"
+echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted; power.button was watched, across settingsd's restart; a zone that notifies was read at once and capped by its passive formula"

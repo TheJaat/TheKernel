@@ -36,6 +36,11 @@
 #   bigobj                   a memory object of 1.5 GiB (K93): made,
 #                            mapped on 2 MiB boundaries, every page
 #                            written and read back
+#   bigobj flood             paged objects of 4 GiB kept until one is
+#                            refused for want of memory (k85-half-1): 16
+#                            MiB of the kernel's heap each, which keeps a
+#                            quarter of its 256 MiB for every other call;
+#                            the kernel serves while they are held
 #   bigmem report            afterwards: a program's limit is the
 #                            machine's again, and all is well
 
@@ -81,6 +86,7 @@ steps="$steps $(keys 'echo == shoot-many ==') ret ~ $(keys 'bigmem shoot-many') 
 steps="$steps $(keys 'echo == exhaust ==') ret ~ $(keys 'bigmem hold &') ret see:holding"
 steps="$steps $(keys 'bigmem exhaust') ret ~~ $(keys 'wait') ret ~~"
 [ -n "$BIGOBJ" ] && steps="$steps $(keys 'echo == object ==') ret ~ $(keys 'bigobj') ret ~~"
+[ -n "$BIGOBJ" ] && steps="$steps $(keys 'echo == flood ==') ret ~ $(keys 'bigobj flood') ret ~~"
 steps="$steps $(keys 'echo == after ==') ret ~ $(keys 'bigmem report') ret ~"
 steps="$steps $(keys 'echo == end ==') ret ~ $(keys 'echo done') ret ~"
 
@@ -129,6 +135,8 @@ part exhaust | grep -aq 'never ran out' && fail "the machine never ran out of me
 if [ -n "$BIGOBJ" ]; then
     part object | grep -a '^bigobj: [0-9]* MiB made'
     has object '^bigobj: all passed$' "a memory object of 1.5 GiB was not made, mapped on 2 MiB boundaries and kept"
+    part flood | grep -a '^bigobj: flood: [0-9]'
+    has flood '^bigobj: flood: all passed$' "paged objects of 4 GiB were not refused for want of the kernel's memory while it went on serving"
 fi
 part overflow | grep -aq 'out of memory' && fail "a stack overflow was taken for running out of memory"
 has shoot '"bigmem" killed: ' "the reader of an unmapped page went on"

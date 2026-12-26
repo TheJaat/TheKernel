@@ -39,7 +39,7 @@
 //! the scheduler gives it (threads.rs).
 
 use core::arch::global_asm;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU32, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicPtr, AtomicU64, AtomicU32, AtomicUsize, Ordering};
 
 use alloc::boxed::Box;
 use alloc::string::String;
@@ -244,16 +244,31 @@ pub fn apic_id_of(cpu: usize) -> Option<u32> {
     (answered > 0).then(|| APIC_IDS[kernel64::smp::entry_cpu(cpu, answered)].load(Ordering::Relaxed))
 }
 
+/// The kernel's number of the CPU a device's message for `cpu` goes to
+/// (`apic_id_of`'s count round the CPUs); None before any has answered.
+pub fn message_cpu(cpu: usize) -> Option<usize> {
+    let answered = ANSWERED.load(Ordering::Acquire);
+    (answered > 0).then(|| kernel64::smp::entry_cpu(cpu, answered))
+}
+
+/// How many CPUs this kernel started, the boot CPU among them: the
+/// kernel's numbers 0 to this, less one.
+pub fn started_cpus() -> usize {
+    ANSWERED.load(Ordering::Acquire).max(1)
+}
+
 /// Sends a non-maskable interrupt to every CPU this kernel started but
 /// this one - to stop them (`stop_other_cpus`). Only those: the CPUs it
 /// left asleep are the firmware's, and an NMI is a triple fault there
-/// (kernel64::smp::nmi_message). Nothing happens before the APIC is
-/// mapped: no other CPU runs then.
+/// (kernel64::smp::nmi_message). Nor one switched off (K256): it is in
+/// INIT's wait for a SIPI, runs nothing, and has nothing to stop or
+/// say. Nothing happens before the APIC is mapped: no other CPU runs
+/// then.
 pub fn nmi_others() {
     let Some(me) = apic::local_id_if_mapped() else { return };
-    for id in APIC_IDS.iter().take(ANSWERED.load(Ordering::Acquire)) {
+    for (cpu, id) in APIC_IDS.iter().take(ANSWERED.load(Ordering::Acquire)).enumerate() {
         let id = id.load(Ordering::Relaxed);
-        if id != me {
+        if id != me && crate::threads::cpu_state(cpu) != kernel64::hotplug::State::Off {
             apic::nmi(id);
         }
     }
@@ -435,7 +450,9 @@ pub unsafe fn start(madt: &Madt) {
         let cpu = smp::Cpu { index: awake.len(), apic_id: listed.apic_id };
         // Two stacks of its own, each with a guard page below it: the
         // one it runs on, and the one for a double fault.
-        let (Some(stack), Some(double_fault_stack)) = (mm::allocate_stack(), mm::allocate_stack()) else {
+        // From its own NUMA node (K256), where the SRAT says one.
+        let node = numa_node_of_apic(listed.apic_id);
+        let (Some(stack), Some(double_fault_stack)) = (mm::allocate_stack_on(node), mm::allocate_stack_on(node)) else {
             kprintln!("[smp] no memory for CPU {}'s stacks: not started", cpu.index);
             continue;
         };
@@ -465,6 +482,7 @@ pub unsafe fn start(madt: &Madt) {
         }
 
         if wait_for(start, STARTING) && wait_for(start, ARRIVED) {
+            STARTS[cpu.index].store(start as *const Start as *mut Start, Ordering::Release);
             APIC_IDS[cpu.index].store(cpu.apic_id, Ordering::Relaxed);
             ANSWERED.store(cpu.index + 1, Ordering::Release);
             awake.push(cpu.index);
@@ -568,10 +586,23 @@ fn topology(cpus: usize) {
 /// of them.
 ///
 /// Called once by the boot CPU, after `threads::init`.
-/// Each CPU's NUMA node, from ACPI's SRAT (K256), told to the scheduler:
-/// a woken thread then prefers an idle CPU on the node it last ran on,
-/// where its memory is. Nothing with one node, or no SRAT.
-pub fn numa(rsdp: u64) {
+/// The SRAT, read before the other CPUs start (`numa_memory`), for
+/// their stacks and then the scheduler (`numa`). None with one node.
+static SRAT: SpinLock<Option<kernel64::topology::Srat>> = SpinLock::new(None);
+
+/// The NUMA node of the CPU with this APIC id, from the SRAT read by
+/// `numa_memory`.
+fn numa_node_of_apic(apic_id: u32) -> Option<usize> {
+    SRAT.lock().as_ref()?.domain_of(apic_id).map(|domain| domain as usize)
+}
+
+/// Where memory is, by NUMA node (K256): ACPI's SRAT read before the
+/// other CPUs start, its memory ranges told to the frame allocator,
+/// which then keeps each node's free blocks apart, and the SLIT's
+/// distances to the frame lists (`mm::NODE_LISTS`): a CPU takes frames
+/// from its own node, then the nearest. The other CPUs' stacks come
+/// from their nodes. Nothing with one node, or no SRAT.
+pub fn numa_memory(rsdp: u64) {
     use kernel64::acpi::Acpi;
     let memory = mm::DirectMap;
     let Ok(table) = Acpi::new(&memory, rsdp).and_then(|acpi| acpi.find(&memory, b"SRAT")) else {
@@ -584,15 +615,34 @@ pub fn numa(rsdp: u64) {
     if srat.domains() < 2 {
         return;
     }
+    let ranges: Vec<(u64, u64, u32)> = srat.memory.iter().map(|&(base, length, domain)| (base, base.saturating_add(length), domain)).collect();
+    let slit = Acpi::new(&memory, rsdp)
+        .and_then(|acpi| acpi.find(&memory, b"SLIT"))
+        .ok()
+        .and_then(|table| kernel64::topology::Slit::parse(&table.bytes));
+    mm::numa_tell_memory(&ranges, &srat.domain_list(), slit.as_ref(), "SRAT", "SLIT");
+    mm::NODE_LISTS.set_cpu(0, srat.domain_of(apic::local_id()).unwrap_or(u32::MAX));
+    *SRAT.lock() = Some(srat);
+}
+
+/// Each CPU's NUMA node, from ACPI's SRAT (K256), told to the scheduler:
+/// a woken thread then prefers an idle CPU on the node it last ran on,
+/// where its memory is - and to the frame lists, so each CPU's frames
+/// come from its node. Nothing with one node, or no SRAT.
+pub fn numa(rsdp: u64) {
+    let memory = mm::DirectMap;
+    let Some(srat) = SRAT.lock().take() else { return };
     // The CPUs that answered (`apic_id_of` wraps around past them).
     let cpus = ANSWERED.load(Ordering::Acquire);
     let mut named = 0;
     for cpu in 0..cpus {
         if let Some(domain) = apic_id_of(cpu).and_then(|id| srat.domain_of(id)) {
             crate::threads::set_node(cpu, domain as usize);
+            mm::NODE_LISTS.set_cpu(cpu, domain);
             named += 1;
         }
     }
+    mm::numa_tell_cpus(cpus);
     let megabytes: alloc::vec::Vec<alloc::string::String> = srat.memory.iter().map(|&(_, length, domain)| alloc::format!("{} MiB on node {domain}", length >> 20)).collect();
     kprintln!(
         "[smp] NUMA: {} nodes, {named} of {cpus} CPUs placed ({}); a woken thread prefers its node",
@@ -600,7 +650,9 @@ pub fn numa(rsdp: u64) {
         megabytes.join(", ")
     );
     distances(&memory, rsdp, &srat);
+    *SRAT.lock() = Some(srat);
 }
+
 
 /// The distances between the nodes, from ACPI's SLIT (slit-1), found
 /// as the SRAT is: for each node, the other nodes nearest first, where
@@ -703,8 +755,13 @@ extern "C" fn ap_main(start: &'static Start) -> ! {
         idt::load();
         syscall::init();
         super::spec::init_cpu(false);
-        // Separate tables for programs (K94), if on: this CPU's pages.
-        super::split::init_cpu(start.double_fault_stack - mm::STACK_BYTES..start.double_fault_stack);
+        // Separate tables for programs (K94), if on: this CPU's pages
+        // (exposed once: started again, they are there already).
+        if UP_BEFORE[(*start.block).index].load(Ordering::Acquire) {
+            super::split::init_cpu_again();
+        } else {
+            super::split::init_cpu(start.double_fault_stack - mm::STACK_BYTES..start.double_fault_stack);
+        }
     }
     note_kind(super::cpu());
     apic::enable_local(platform::SPURIOUS_VECTOR);
@@ -712,10 +769,13 @@ extern "C" fn ap_main(start: &'static Start) -> ! {
         kprintln!("[smp] CPU {}: its PAT is not the boot CPU's - the framebuffer's memory type differs here", percpu::index());
     }
 
+    let index = percpu::index();
+    let again = UP_BEFORE[index].load(Ordering::Acquire);
     kprintln!(
-        "[smp] CPU {} awake: APIC id {}, stack below {:#x}",
+        "[smp] CPU {} awake{}: APIC id {}, stack below {:#x}",
         // Not from `start`: from this CPU's own block, found through GS.
-        percpu::index(),
+        index,
+        if again { " again (K256)" } else { "" },
         apic::local_id(),
         start.stack_top
     );
@@ -726,6 +786,10 @@ extern "C" fn ap_main(start: &'static Start) -> ! {
         kprintln!("[smp] ...too late: the boot CPU had stopped waiting. Halted.");
         super::halt_forever();
     }
+    if again {
+        come_back(index);
+    }
+    UP_BEFORE[index].store(true, Ordering::Release);
 
     count();
     while !RELEASED.load(Ordering::Acquire) {
@@ -735,6 +799,225 @@ extern "C" fn ap_main(start: &'static Start) -> ! {
     IDLING.fetch_add(1, Ordering::Release);
     // Interrupts are still off; the idle loop turns them on as it
     // halts, and the first timer tick may already bring a thread.
+    crate::threads::run_idle()
+}
+
+// ---- switched off and started again (K256, k256-offline-1) ---------------
+//
+// A CPU taken offline is switched off by INIT: in INIT's wait for a SIPI
+// it runs nothing, reads no memory and takes no interrupt, until the
+// same start as at boot - INIT, then STARTUP twice - begins it again in
+// the trampoline. It then runs `ap_main` as it did the first time (its
+// control registers, FPU, tables, GDT and TSS, per-CPU block, IDT,
+// `syscall`, speculation guard, local APIC), on the same stack, its idle
+// thread's - nothing is left on it, the idle thread being what it ran -
+// and goes on in `come_back` instead of counting with the others: the
+// boot CPU's TSC taken if its own is behind, the MSRs set after the
+// first start asked for again, its timer, its watchdog, its idle thread.
+// No microcode is loaded at a start again because none is at boot.
+//
+// The CPU itself does its last part (`off_here`): every device interrupt
+// had been moved off it before it was asked (controller.rs); what had
+// reached its local APIC before the moves - pending in its IRR - is sent
+// on to the CPU each interrupt goes to now, a TLB request answered; then
+// it says it is halted, and halts with its interrupts off. Only then is
+// it sent INIT (`send_init`), by the thread taking it offline.
+
+/// Each CPU's `Start`, from its first start: what a start again hands it.
+static STARTS: [AtomicPtr<Start>; MAX_CPUS] = [const { AtomicPtr::new(core::ptr::null_mut()) }; MAX_CPUS];
+/// Set once a CPU has been through its first start: a start after it is
+/// a CPU coming back, which counts nothing and waits for no release.
+static UP_BEFORE: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Set by a CPU started again, set up and about to idle.
+static BACK: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// Set by a CPU going off once it has done its last: it only halts from
+/// then on, and may be sent INIT.
+static HALTED: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+/// What the CPU going off did with its pending vectors: sent on, and let
+/// go (for the log of the thread that took it offline).
+static SENT_ON: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+static LET_GO: [AtomicU32; MAX_CPUS] = [const { AtomicU32::new(0) }; MAX_CPUS];
+/// One start again at a time: the trampoline's page holds one stack.
+static STARTING_ONE: SpinLock<()> = SpinLock::new(());
+/// The TSC handshake of a start again: the CPU asks (its number + 1), the
+/// starter answers with its counter; the CPU says how far behind it was.
+static TSC_ASKED: AtomicUsize = AtomicUsize::new(0);
+static TSC_NOW: AtomicU64 = AtomicU64::new(0);
+static TSC_ANSWERED: AtomicUsize = AtomicUsize::new(0);
+static TSC_BEHIND: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+const TSC_MSR: u32 = 0x10;
+
+/// Whether CPU `cpu` can be started again once switched off: it was
+/// started by this kernel through the trampoline (the boot CPU never
+/// goes; a CPU the firmware alone started is not one).
+pub fn can_start_again(cpu: usize) -> bool {
+    cpu != 0 && cpu < MAX_CPUS && !STARTS[cpu].load(Ordering::Acquire).is_null()
+}
+
+/// The last a CPU going off does (K256), on itself, interrupts off,
+/// already said to be off (`hotplug::Cpus::going_off`: nobody waits for
+/// it from now on). Every device interrupt was moved off it before it
+/// was asked; what had reached its local APIC before that is in its IRR:
+/// each device line's sent on to where its interrupt goes now - the
+/// same vector, to that CPU, as an interrupt from another CPU, which
+/// the handler takes as the device's (a message is one event) - and a
+/// TLB request answered; the rest let go (a poke, its own tick). Then
+/// halted for good; the thread taking it offline sends INIT.
+pub fn off_here() -> ! {
+    let cpu = super::cpu();
+    super::watchdog::nmi_off_here(cpu);
+    apic::mask_timer();
+    let online = super::controller::taking_interrupts();
+    leave_one_pending(cpu, &online);
+    let pending = kernel64::irqmove::pending(&apic::pending_vectors(), super::controller::home_of_vector, platform::TLB_VECTOR, &online, super::controller::apic_u8);
+    let (mut sent, mut let_go) = (0, 0);
+    for what in pending {
+        match what {
+            kernel64::irqmove::Pending::SendOn { vector, apic: to } => {
+                apic::send(u32::from(to), kernel64::smp::interrupt_message(vector));
+                sent += 1;
+            }
+            kernel64::irqmove::Pending::Answer => crate::tlb::answer(),
+            kernel64::irqmove::Pending::LetGo(_) => let_go += 1,
+        }
+    }
+    // And a TLB request made just as it went off, its vector not yet
+    // here: answered too (its asker stops waiting for a CPU off anyway).
+    crate::tlb::answer();
+    SENT_ON[cpu].store(sent, Ordering::Relaxed);
+    LET_GO[cpu].store(let_go, Ordering::Relaxed);
+    HALTED[cpu].store(true, Ordering::Release);
+    loop {
+        // SAFETY: this CPU's own; nothing but INIT (or an NMI, which
+        // returns here) moves it from here.
+        unsafe { core::arch::asm!("cli", "hlt", options(nomem, nostack)) };
+    }
+}
+
+/// `cpuoff=cycle` (k256-offline-1): leave a device interrupt pending.
+pub static LEAVE_ONE_PENDING: AtomicBool = AtomicBool::new(false);
+
+/// For `cpuoff=cycle`: one of this CPU's own device lines - the one
+/// that fired least, a queue no one on it uses while it is off - raised
+/// here by itself with its interrupts off, so that it is in its local
+/// APIC's IRR when that is read, as one a device sent just before its
+/// entry moved would be: `off_here` must send it on, and the CPU that
+/// takes it says so (`platform::LEFT_TAKEN_ON`).
+fn leave_one_pending(cpu: usize, online: &kernel64::smp::CpuSet) {
+    if !LEAVE_ONE_PENDING.load(Ordering::Relaxed) {
+        return;
+    }
+    let quietest = (0..crate::interrupts::DEVICE_LINES)
+        .filter(|&n| super::controller::home_of_line(n) == Some(cpu) && kernel64::irqmove::target(cpu, online) != cpu)
+        .min_by_key(|&n| platform::LINE_TAKEN[n].load(Ordering::Relaxed));
+    let Some(n) = quietest else { return };
+    let vector = platform::device_vector(n).0;
+    platform::LEFT_TAKEN_ON.store(0, Ordering::Relaxed);
+    platform::LEFT_LINE.store(n + 1, Ordering::Release);
+    apic::send(APIC_IDS[cpu].load(Ordering::Relaxed), kernel64::smp::interrupt_message(vector));
+    // A fixed IPI to itself: in the IRR within a few cycles.
+    for _ in 0..100_000 {
+        if apic::pending_vectors()[usize::from(vector / 32)] & 1 << (vector % 32) != 0 {
+            break;
+        }
+        core::hint::spin_loop();
+    }
+}
+
+/// Waits (a second at most) for CPU `cpu`, asked to switch itself off,
+/// to have halted (`off_here`), then sends it INIT: from then on it is in
+/// INIT's wait for a SIPI. What it sent on and let go, for the log; Err
+/// if it never halted (then no INIT: it halts with interrupts off, and a
+/// start again begins with INIT anyway).
+pub fn send_init(cpu: usize) -> Result<(u32, u32), kernel64::psci::Refusal> {
+    let start = crate::interrupts::ticks();
+    while !HALTED[cpu].load(Ordering::Acquire) && crate::interrupts::ticks() < start + 100 {
+        crate::threads::sleep(1);
+    }
+    if !HALTED[cpu].load(Ordering::Acquire) {
+        return Err(kernel64::psci::Refusal::InternalFailure);
+    }
+    apic::send(APIC_IDS[cpu].load(Ordering::Relaxed), kernel64::smp::init_message());
+    Ok((SENT_ON[cpu].load(Ordering::Relaxed), LET_GO[cpu].load(Ordering::Relaxed)))
+}
+
+/// Starts CPU `cpu`, switched off (`send_init`), again: the trampoline
+/// filled in for it - its `Start`, its idle thread's stack, `ap_main` -
+/// then INIT, 10 ms, STARTUP twice, as at boot; its TSC handshake
+/// answered; returns once it is about to idle (`come_back`), with how
+/// far its TSC was behind this CPU's (0 if not), or why not.
+pub fn start_again(cpu: usize) -> Result<u64, kernel64::psci::Refusal> {
+    use kernel64::psci::Refusal;
+    if !can_start_again(cpu) {
+        return Err(Refusal::NotSupported);
+    }
+    let _one = STARTING_ONE.lock();
+    // SAFETY: leaked at its first start, never freed.
+    let start: &'static Start = unsafe { &*STARTS[cpu].load(Ordering::Acquire) };
+    let Some(page) = wake_trampoline(ap_main as *const () as u64, start as *const Start as u64, start.stack_top) else {
+        return Err(Refusal::InternalFailure);
+    };
+    let startup = smp::startup_message(page).ok_or(Refusal::InternalFailure)?;
+    let apic_id = APIC_IDS[cpu].load(Ordering::Relaxed);
+    BACK[cpu].store(false, Ordering::Relaxed);
+    HALTED[cpu].store(false, Ordering::Relaxed);
+    TSC_BEHIND[cpu].store(0, Ordering::Relaxed);
+    start.state.store(STARTING, Ordering::Release);
+    apic::send(apic_id, smp::init_message());
+    super::delay_us(10_000);
+    for _ in 0..2 {
+        apic::send(apic_id, startup);
+        super::delay_us(200);
+    }
+    if !(wait_for(start, STARTING) && wait_for(start, ARRIVED)) {
+        // Late, it halts where it arrives (`ap_main`): not started.
+        return Err(Refusal::InternalFailure);
+    }
+    let mut waited = 0;
+    while TSC_ASKED.load(Ordering::Acquire) != cpu + 1 && waited < START_TIMEOUT_US {
+        super::delay_us(1);
+        waited += 1;
+    }
+    if TSC_ASKED.load(Ordering::Acquire) == cpu + 1 {
+        TSC_NOW.store(super::tsc(), Ordering::Release);
+        TSC_ANSWERED.store(cpu + 1, Ordering::Release);
+    }
+    let mut waited = 0;
+    while !BACK[cpu].load(Ordering::Acquire) && waited < START_TIMEOUT_US {
+        super::delay_us(50);
+        waited += 50;
+    }
+    if BACK[cpu].load(Ordering::Acquire) { Ok(TSC_BEHIND[cpu].load(Ordering::Relaxed)) } else { Err(Refusal::InternalFailure) }
+}
+
+/// A CPU started again, set up by `ap_main` as at its first start: the
+/// rest of what its first start and the time since gave it, then its
+/// idle thread, from the top of the same stack. Interrupts off.
+fn come_back(cpu: usize) -> ! {
+    super::spec::cpu_started_again(cpu);
+    // The starter's TSC, taken only if this one is behind it: INIT
+    // leaves the counter running on a real CPU (it is reset only by
+    // RESET), so it is not; an emulator that reset it is, and takes it -
+    // as a CPU parked for S3 does (suspend.rs).
+    TSC_ASKED.store(cpu + 1, Ordering::Release);
+    let mut waited = 0;
+    while TSC_ANSWERED.load(Ordering::Acquire) != cpu + 1 && waited < START_TIMEOUT_US {
+        super::delay_us(1);
+        waited += 1;
+    }
+    let starter = TSC_NOW.load(Ordering::Acquire);
+    let mine = super::tsc();
+    if TSC_ANSWERED.load(Ordering::Acquire) == cpu + 1 && mine < starter {
+        // SAFETY: this CPU's TSC, set to the starter's.
+        unsafe { mmu::write_msr(TSC_MSR, starter) };
+        TSC_BEHIND[cpu].store(starter - mine, Ordering::Relaxed);
+    }
+    // SPEC_CTRL, the HWP request, the performance control: as noted when
+    // it went off (`suspend::note_msrs`, from `cpu_quiet`).
+    super::suspend::mend_after_start(cpu);
+    super::watchdog::nmi_forget_cpu(cpu);
+    platform::start_timer_here();
+    BACK[cpu].store(true, Ordering::Release);
     crate::threads::run_idle()
 }
 

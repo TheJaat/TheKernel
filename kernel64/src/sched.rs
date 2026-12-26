@@ -108,6 +108,7 @@ use core::hint;
 use core::sync::atomic::{compiler_fence, fence, AtomicBool, AtomicI8, AtomicU32, AtomicU64, AtomicU8, AtomicUsize, Ordering::SeqCst};
 
 use crate::smp::{AtomicCpuSet, CpuSet, MAX_CPUS};
+use crate::topology::Tier;
 use crate::sync::{SpinLock, SpinLockGuard};
 
 pub type ThreadId = u64;
@@ -134,6 +135,13 @@ const _: () = assert!(SLICE_NS == SLICE * 10_000_000, "the slice's nanoseconds a
 /// The same, in the unit of virtual time: microseconds of a nice-0
 /// thread's running.
 const SLICE_V: u64 = SLICE_NS / 1000;
+/// K257's packing without hyper-threads: a thread woken at least this
+/// many times, running on average no more than PACK_BURST_NS after
+/// each wake-up, is a short waker. 100 us is two of power-2's weighed
+/// wake-ups (`WAKEUP_AS_NS`, 50 us): work of about the cost of waking
+/// a CPU for it.
+const PACK_WAKES: u32 = 8;
+const PACK_BURST_NS: u64 = 100_000;
 
 /// Priorities: lower is more important, as with `nice`.
 pub type Priority = i8;
@@ -245,6 +253,24 @@ struct Rec {
     /// The group whose share it is part of (K100): its process's. None
     /// for the kernel's own threads, and in most host tests.
     group: Option<Arc<Group>>,
+    /// SCHED_FIFO (K253, k45-k253-1): in the real-time class, it keeps
+    /// its CPU at the end of a slice when only threads of its own
+    /// priority wait (`bound`); a more important one still takes it at
+    /// once, and a yield still puts it behind its equals. Without it a
+    /// real-time thread is SCHED_RR: its equals take turns each slice.
+    /// Nothing outside the real-time class. An atomic, not a setting:
+    /// `bound` reads it under the CPU's lock, which comes after the
+    /// settings' (see "Locks").
+    fifo: AtomicBool,
+    /// How it wakes (K257, the scheduler's own count beside power-2's
+    /// per-process `wakeups`): the nanoseconds run since it was last
+    /// woken (grown by `account`), the average of that per wake-up (an
+    /// eighth of each new one mixed in), and how many wake-ups it has
+    /// had (up to u32::MAX). A thread that wakes often for little work
+    /// (`short_waker`) is packed onto a busy CPU under the saver.
+    ran_ns: AtomicU64,
+    burst_ns: AtomicU64,
+    wakes: AtomicU32,
 }
 
 impl Rec {
@@ -262,6 +288,10 @@ impl Rec {
             settings: SpinLock::new(settings),
             vruntime: AtomicU64::new(0),
             group,
+            fifo: AtomicBool::new(false),
+            ran_ns: AtomicU64::new(0),
+            burst_ns: AtomicU64::new(0),
+            wakes: AtomicU32::new(0),
         })
     }
 
@@ -277,6 +307,24 @@ impl Rec {
         }
     }
 
+    /// A wake-up (K257): the run since the last one becomes part of the
+    /// average run per wake-up - the first one whole, then an eighth.
+    fn count_wake(&self) {
+        let ran = self.ran_ns.swap(0, SeqCst);
+        let wakes = self.wakes.load(SeqCst);
+        let burst = if wakes == 0 { ran } else { (self.burst_ns.load(SeqCst).saturating_mul(7).saturating_add(ran)) / 8 };
+        self.burst_ns.store(burst, SeqCst);
+        self.wakes.store(wakes.saturating_add(1), SeqCst);
+    }
+
+    /// Whether it wakes often for little work (K257): at least
+    /// PACK_WAKES wake-ups, running PACK_BURST_NS or less after each on
+    /// average - the threads worth packing onto a busy CPU rather than
+    /// waking a sleeping one (a timer's tick, an audio period, a poll).
+    fn short_waker(&self) -> bool {
+        self.wakes.load(SeqCst) >= PACK_WAKES && self.burst_ns.load(SeqCst) <= PACK_BURST_NS
+    }
+
     fn idle(id: ThreadId, cpu: usize, handle: usize) -> Arc<Rec> {
         let settings =
             Settings { priority: IDLE_PRIORITY, own: IDLE_PRIORITY, lent: None, affinity: CpuSet::one(cpu), last: cpu, until: 0, asleep_on: 0 };
@@ -289,6 +337,10 @@ impl Rec {
             settings: SpinLock::new(settings),
             vruntime: AtomicU64::new(0),
             group: None,
+            fifo: AtomicBool::new(false),
+            ran_ns: AtomicU64::new(0),
+            burst_ns: AtomicU64::new(0),
+            wakes: AtomicU32::new(0),
         })
     }
 }
@@ -501,23 +553,92 @@ fn virtual_slice(priority: Priority) -> u64 {
 /// by every count on the way out: three busy processes in one group,
 /// each of two busy threads, move as one thread does, beside a group
 /// of one process of one thread.
-#[derive(Default)]
+///
+/// Each group has a weight (K100, k100-weight-1; Linux's cgroup
+/// `cpu.weight`): abi::sched::WEIGHT_DEFAULT (100) unless set, from
+/// WEIGHT_MIN to WEIGHT_MAX. Groups in one parent share its share in
+/// proportion to their weights; at the default the counts above are
+/// all there is (`share`).
 pub struct Group {
-    runnable: AtomicUsize,
+    /// Its runnable count and its weight, in one word: the count in the
+    /// low 32 bits (read as signed - a moment's race takes it below
+    /// zero, see `up`), the weight above, `weight << 32 + count` with
+    /// wrapping arithmetic. One word so that a change of count and a
+    /// change of weight are ordered: each carries out to the parent
+    /// exactly the weight it changed there (`up`, `down`, `set_weight`),
+    /// and since the parent only adds those up, its sum is exact
+    /// whatever order they reach it in - as its count is.
+    state: AtomicU64,
+    /// For a group of groups: the sum of the weights of its members that
+    /// have a runnable thread (wrapping, like the count: a moment's race
+    /// can leave it off, `share` then weighs that level as 1). Unused in
+    /// a process's own group, whose members are threads.
+    weights: AtomicU64,
     /// The group this one is part of, if any: fixed when it is made, so
     /// that the chain is read with no lock.
     parent: Option<Arc<Group>>,
+    /// Its word at its terminal (K45's SIGTTOU, k45-2), when it is a
+    /// shell's job: kept here, not on each process, so that the shell's
+    /// one SET covers every member - those started later, and those its
+    /// programs start in groups inside it (`within`, `sibling`).
+    pub terminal: crate::job::Terminal,
+    /// Its number (K100, k100-proc-group-1): for showing which group a
+    /// process is in (process_list's `group`, /proc/PID/status's
+    /// `Group:`), never for reaching it - a group is reached only
+    /// through a handle. Given once, from 1 up, never given again while
+    /// the machine runs (a u64 does not wrap), so two processes showing
+    /// the same number are in the same group.
+    id: u64,
 }
+
+/// The next group's number (`Group::id`); 0 is never given: it means
+/// "in no group" (`Group::outer_id`).
+static NEXT_GROUP_ID: AtomicU64 = AtomicU64::new(1);
+
+/// A group's weight, from its `state`: the bits above the count, the
+/// count read as signed (so that a count a moment below zero, which
+/// borrowed from them, gives the weight back unchanged).
+fn weight_of(state: u64) -> u64 {
+    state.wrapping_add(1 << 31) >> 32
+}
+
+/// A group's runnable count, from its `state`: the low 32 bits.
+fn count_of(state: u64) -> u32 {
+    state as u32
+}
+
+/// The fixed point `Group::share`'s weighing is in: 1.0.
+pub const WEIGHING_ONE: u64 = 1 << 32;
 
 impl Group {
     pub fn new() -> Arc<Group> {
-        Arc::new(Group::default())
+        Group::made(None)
     }
 
     /// A group inside `parent`. Made with nothing runnable: the parent
     /// counts it from its first runnable thread on.
     pub fn within(parent: &Arc<Group>) -> Arc<Group> {
-        Arc::new(Group { runnable: AtomicUsize::new(0), parent: Some(parent.clone()) })
+        Group::made(Some(parent.clone()))
+    }
+
+    fn made(parent: Option<Arc<Group>>) -> Arc<Group> {
+        let state = AtomicU64::new(abi::sched::WEIGHT_DEFAULT << 32);
+        Arc::new(Group { state, weights: AtomicU64::new(0), parent, terminal: Default::default(), id: NEXT_GROUP_ID.fetch_add(1, SeqCst) })
+    }
+
+    /// Its number: unique among the groups made since the machine
+    /// started, never 0.
+    pub fn id(&self) -> u64 {
+        self.id
+    }
+
+    /// The number of the group this one is in - 0 for none (at the
+    /// top, among the sessions). What a process's group is shown as: a
+    /// process's own group is its alone (made for it at its start), so
+    /// "which group is it in" is the one around that - the job, or the
+    /// group libc's posix_spawn made for it - which its fellows share.
+    pub fn outer_id(&self) -> u64 {
+        self.parent.as_ref().map_or(0, |parent| parent.id)
     }
 
     /// A new group beside this one: in the same parent, or at the top
@@ -536,38 +657,126 @@ impl Group {
         self.parent.as_ref()
     }
 
+    /// Whether `group` is this one, or one it is inside (k45-2: a job's
+    /// members are the processes whose group is inside the job's).
+    pub fn is_in(&self, group: &Group) -> bool {
+        let mut at = Some(self);
+        while let Some(g) = at {
+            if core::ptr::eq(g, group) {
+                return true;
+            }
+            at = g.parent.as_deref();
+        }
+        false
+    }
+
+    /// The words at its terminal of this group and those around it that
+    /// have one, innermost first (k45-2): what `job::terminal_check`
+    /// decides by. With the index of each's group in the chain, for
+    /// `nth_out`.
+    pub fn terminal_levels(&self) -> alloc::vec::Vec<(usize, crate::job::Level)> {
+        let mut levels = alloc::vec::Vec::new();
+        let mut at = Some(self);
+        let mut n = 0;
+        while let Some(g) = at {
+            if let Some(level) = g.terminal.level() {
+                levels.push((n, level));
+            }
+            at = g.parent.as_deref();
+            n += 1;
+        }
+        levels
+    }
+
+    /// The group `n` steps out from this one (0: itself).
+    pub fn nth_out(self: &Arc<Group>, n: usize) -> Option<Arc<Group>> {
+        let mut at = self.clone();
+        for _ in 0..n {
+            at = at.parent.clone()?;
+        }
+        Some(at)
+    }
+
     /// How many of its threads are runnable - or, for a group of
     /// groups, how many of its groups have one.
     pub fn runnable(&self) -> usize {
-        self.runnable.load(SeqCst)
+        count_of(self.state.load(SeqCst)) as usize
+    }
+
+    /// Its weight (k100-weight-1): abi::sched::WEIGHT_DEFAULT unless
+    /// set.
+    pub fn weight(&self) -> u64 {
+        weight_of(self.state.load(SeqCst))
+    }
+
+    /// Gives it the weight `weight`, abi::sched::WEIGHT_MIN to
+    /// WEIGHT_MAX (the caller checks: call::SCHED_GROUP_WEIGHT), and
+    /// returns the one it had. Counted in its parent now, the parent's
+    /// sum changes by the difference - decided from the same word as
+    /// the count, so a thread going runnable or not at the same moment
+    /// carries the old weight or the new one, never a mix (`state`).
+    pub fn set_weight(&self, weight: u64) -> u64 {
+        let mut old = self.state.load(SeqCst);
+        loop {
+            let difference = weight.wrapping_sub(weight_of(old));
+            let new = old.wrapping_add(difference << 32);
+            match self.state.compare_exchange(old, new, SeqCst, SeqCst) {
+                Ok(_) => {
+                    if (count_of(old) as i32) > 0 {
+                        if let Some(parent) = &self.parent {
+                            parent.weights.fetch_add(difference, SeqCst);
+                        }
+                    }
+                    return weight_of(old);
+                }
+                Err(now) => old = now,
+            }
+        }
     }
 
     /// One more runnable: from none to one, it takes part in its
-    /// parent's share, and its parent counts it. Each step out is taken
-    /// only on that change, so a parent's count is exactly its members
-    /// with a count above zero - once the changes racing with it are
-    /// done. Between, a parent can be a moment behind, or even below
-    /// zero (a member's 1 to 0 carried out before the 0 to 1 that came
-    /// first): the count wraps and comes back, and `scale` takes the
-    /// wrapped value as MOST_IN_GROUP - one tick's time scaled wrongly,
-    /// no more. The wrapped value never goes further out: only a change
-    /// from exactly 0 or 1 does.
+    /// parent's share, and its parent counts it - and adds its weight to
+    /// the members' sum. Each step out is taken only on that change, so
+    /// a parent's count is exactly its members with a count above
+    /// zero, once the changes racing with it are done. Between, a parent can
+    /// be a moment behind, or even below zero (a member's 1 to 0 carried
+    /// out before the 0 to 1 that came first): the count wraps and comes
+    /// back, and `scale` takes the wrapped value as MOST_IN_GROUP - one
+    /// tick's time scaled wrongly, no more. The wrapped value never goes
+    /// further out: only a change from exactly 0 or 1 does. The weights'
+    /// sum is carried the same way, the weight read from the same word
+    /// the count changed in.
     fn up(&self) {
         let mut group = self;
-        while group.runnable.fetch_add(1, SeqCst) == 0 {
+        loop {
+            let old = group.state.fetch_add(1, SeqCst);
+            if count_of(old) != 0 {
+                break;
+            }
             match &group.parent {
-                Some(parent) => group = parent,
+                Some(parent) => {
+                    parent.weights.fetch_add(weight_of(old), SeqCst);
+                    group = parent;
+                }
                 None => break,
             }
         }
     }
 
-    /// One fewer runnable: down to none, its parent counts it no more.
+    /// One fewer runnable: down to none, its parent counts it no more,
+    /// nor its weight.
     fn down(&self) {
         let mut group = self;
-        while group.runnable.fetch_sub(1, SeqCst) == 1 {
+        loop {
+            let old = group.state.fetch_sub(1, SeqCst);
+            if count_of(old) != 1 {
+                break;
+            }
             match &group.parent {
-                Some(parent) => group = parent,
+                Some(parent) => {
+                    parent.weights.fetch_sub(weight_of(old), SeqCst);
+                    group = parent;
+                }
                 None => break,
             }
         }
@@ -576,20 +785,59 @@ impl Group {
     /// How many times over a thread of this group has its time counted:
     /// the product of the counts out to the outermost group, each taken
     /// as at least 1 and at most MOST_IN_GROUP, and the product too.
+    #[cfg(test)]
     fn scale(&self) -> u64 {
+        self.share().0
+    }
+
+    /// What `account` scales a thread of this group's time by: the
+    /// count's product (`scale`) and the weighing (k100-weight-1), a
+    /// fixed-point number (WEIGHING_ONE is 1).
+    ///
+    /// The weighing is, at each level out, the mean weight of the
+    /// parent's runnable members over this group's own: the parent's
+    /// share goes to its members in proportion to their weights, and the
+    /// parent as a whole still moves as one thread does (the members'
+    /// rates, `count × mean / weight` each, add up to the count's). At
+    /// the default weights the mean is the default and every factor
+    /// exactly 1: nothing changes. A level whose parent's sum is out of
+    /// its possible range (a moment's race, `up`) is weighed as 1. A
+    /// group at the top is not weighed: no parent shares among it.
+    /// Kept within 1/WEIGHING_RANGE to WEIGHING_RANGE.
+    fn share(&self) -> (u64, u64) {
         let mut many = 1u64;
+        let mut weighing = WEIGHING_ONE;
         let mut group = Some(self);
         while let Some(g) = group {
-            many = many.saturating_mul(g.runnable().clamp(1, MOST_IN_GROUP) as u64);
+            let state = g.state.load(SeqCst);
+            many = many.saturating_mul((count_of(state) as usize).clamp(1, MOST_IN_GROUP) as u64);
+            if let Some(parent) = &g.parent {
+                let own = weight_of(state).clamp(abi::sched::WEIGHT_MIN, abi::sched::WEIGHT_MAX);
+                let members = u64::from(count_of(parent.state.load(SeqCst)));
+                let sum = parent.weights.load(SeqCst);
+                let possible = members >= 1 && members <= u64::from(u32::MAX >> 1) && sum >= members * abi::sched::WEIGHT_MIN && sum <= members * abi::sched::WEIGHT_MAX;
+                // Skipped when exactly 1 (every default level): the
+                // weighing then stays exactly WEIGHING_ONE.
+                if possible && sum != members * own {
+                    let weighed = u128::from(weighing) * u128::from(sum) / (u128::from(members) * u128::from(own));
+                    weighing = (weighed.min(u128::from(u64::MAX)) as u64).clamp(WEIGHING_ONE / WEIGHING_RANGE, WEIGHING_ONE * WEIGHING_RANGE);
+                }
+            }
             group = g.parent.as_deref();
         }
-        many.min(MOST_IN_GROUP as u64)
+        (many.min(MOST_IN_GROUP as u64), weighing)
     }
 }
 
 /// The most a group's count scales a thread's virtual time by: past it,
 /// a process of very many threads gets a little more than one share.
 const MOST_IN_GROUP: usize = 64;
+
+/// The most the weighing (`Group::share`) scales a thread's virtual time
+/// by, either way: a group's share is in proportion to its weight while
+/// the ratios out to the top stay within it. WEIGHT_MAX over WEIGHT_MIN
+/// is 10000, so one level of the widest weights fits.
+const WEIGHING_RANGE: u64 = 1 << 14;
 
 
 /// What one CPU's lock covers.
@@ -673,9 +921,12 @@ struct Cpu {
     /// Its NUMA node (K256): where the memory nearest it is. 0 until
     /// `set_node`, as on a machine with one.
     node: AtomicUsize,
-    /// An efficiency core of a hybrid CPU (K255, CPUID 0x1A's "Atom"):
-    /// set by `set_efficiency`, false everywhere else.
-    efficient: AtomicBool,
+    /// Its tier on a CPU with cores of more than one speed (K255,
+    /// `topology::Tier` as a number): an efficiency core of a hybrid CPU
+    /// (CPUID 0x1A's "Atom") or a little core is Little, a mid core of
+    /// a three-tier chip Mid; Prime (0) everywhere else. Set by
+    /// `set_tier` (`set_efficiency`).
+    tier: AtomicU8,
     /// Taken offline (K256, `offline`): offered nothing, queued nothing,
     /// running only its idle thread, until `online`. Read under `local`'s
     /// lock wherever a thread is put in its queue, and set under it, so
@@ -712,7 +963,7 @@ impl Cpu {
             running_key: AtomicU64::new(ANYONE),
             core: AtomicUsize::new(usize::MAX),
             node: AtomicUsize::new(0),
-            efficient: AtomicBool::new(false),
+            tier: AtomicU8::new(Tier::Prime as u8),
             offline: AtomicBool::new(false),
             spread: AtomicBool::new(false),
             leader: AtomicUsize::new(usize::MAX),
@@ -798,6 +1049,18 @@ pub trait IdleCpu {
     /// A point at which an interrupt is taken, if they are let in. Nothing
     /// on a CPU, where that may be anywhere; the host tests interrupt here.
     fn between(&mut self) {}
+    /// How long to poll before halting, in ns (K252, k252-wake-1): 0 for
+    /// no poll - the default, and always where a halt is cheap to wake
+    /// (a real PC, AArch64). The mechanism keeps the window, grows and
+    /// shrinks it (`kernel64::idle::next_poll_limit`), and notes when
+    /// this idle began, for that.
+    fn poll_window_ns(&mut self) -> u64 {
+        0
+    }
+    /// Spins, interrupts on, until `done` says so or `window_ns` have
+    /// passed (`pause` between looks). Called only with a window from
+    /// `poll_window_ns`.
+    fn spin(&mut self, _window_ns: u64, _done: &dyn Fn() -> bool) {}
 }
 
 /// A value on a cache line of its own (64 bytes, both CPUs' line size):
@@ -836,15 +1099,21 @@ pub struct Scheduler {
     /// Counts every thread that joins a queue: among equally important
     /// threads, the one that joined first is taken first, whichever
     /// CPU's queue it waits in.
-    joined: AtomicU64,
+    ///
+    /// This and the three below are written by every CPU - at wake-ups,
+    /// offers and switches - so each is on a line of its own (K252,
+    /// k252-wake-2). Beside `cpus` and `count`, which every look at the
+    /// policy reads, each such write made every other CPU's next look
+    /// miss in its cache: false sharing on the whole way of a wake-up.
+    joined: OwnLine<AtomicU64>,
     /// The last `reference` found (K99): what a thread that becomes
     /// runnable is placed by when no fair thread is runnable anywhere.
-    reference: AtomicU64,
+    reference: OwnLine<AtomicU64>,
     /// The CPUs that must be interrupted, one bit each: idling CPUs
     /// that were offered a thread by another CPU and cannot know it.
     /// The policy cannot interrupt anyone; the caller collects this
     /// with `take_pokes` and does.
-    pokes: AtomicCpuSet,
+    pokes: OwnLine<AtomicCpuSet>,
     /// The CPUs whose queue has a thread waiting: `head` not EMPTY (K258,
     /// scale-2). Kept by `publish`, under the queue's lock, so it follows
     /// `head`. A CPU choosing looks into the queues named here, not into
@@ -852,7 +1121,7 @@ pub struct Scheduler {
     /// where the scan read a line of every CPU's at every switch (scale-1:
     /// a yield 1.2 ns slower for each CPU there is). Written only when a
     /// queue goes empty or stops being empty - not at every publish.
-    queued: AtomicCpuSet,
+    queued: OwnLine<AtomicCpuSet>,
     /// Whether any two CPUs share a core (K256): only then does placing
     /// a thread look at a CPU's siblings.
     smt: AtomicBool,
@@ -880,13 +1149,25 @@ pub struct Scheduler {
     /// read one, so that without a SLIT, or with two nodes (where the
     /// only other node is "the rest" anyway), the search is as before.
     ladders: AtomicBool,
-    /// Whether the CPUs are of two kinds, performance and efficiency
-    /// (K255): only then does placing a thread look at a CPU's kind.
+    /// Whether the CPUs are of more than one tier, performance and
+    /// efficiency (K255) or prime, mid and little: only then does
+    /// placing a thread look at a CPU's tier.
     hybrid: AtomicBool,
+    /// The tiers among the CPUs, a bit for each (`1 << Tier as u8`):
+    /// a pass for a tier no CPU has is skipped.
+    tiers: AtomicU8,
     /// Energy-aware placement (K257): with hyper-threads, a woken thread
     /// takes an idle sibling of a busy CPU first, so that whole idle
     /// cores stay asleep. Off: whole idle cores first, for speed.
     saving: AtomicBool,
+    /// Wake-ups packed onto a busy CPU (K257, `pack_onto`).
+    packed: AtomicU64,
+    /// Whether any CPU has said it sleeps in a state with an exit
+    /// latency (`set_idle_exit` above 0: an MWAIT table, K157). Until
+    /// then every CPU's is 0 and `offer`'s scan of the idle CPUs for the
+    /// shallowest would find them all alike: it is skipped (K258, at 128
+    /// CPUs a load of every CPU's state at every wake-up).
+    depths: AtomicBool,
 }
 
 /// A thread, as a wait queue keeps it to wake it later: its record,
@@ -948,17 +1229,20 @@ impl Scheduler {
             cpus: (0..MAX_CPUS).map(|_| Cpu::new()).collect(),
             count: AtomicUsize::new(0),
             threads: SpinLock::new(BTreeMap::new()),
-            joined: AtomicU64::new(0),
-            reference: AtomicU64::new(0),
-            pokes: AtomicCpuSet::new(),
-            queued: AtomicCpuSet::new(),
+            joined: OwnLine(AtomicU64::new(0)),
+            reference: OwnLine(AtomicU64::new(0)),
+            pokes: OwnLine(AtomicCpuSet::new()),
+            queued: OwnLine(AtomicCpuSet::new()),
             smt: AtomicBool::new(false),
             numa: AtomicBool::new(false),
             nearer: [const { [const { AtomicU8::new(NO_NODE) }; MAX_NODES] }; MAX_NODES],
             ranks: [const { [const { AtomicU8::new(UNRANKED) }; MAX_NODES] }; MAX_NODES],
             ladders: AtomicBool::new(false),
             hybrid: AtomicBool::new(false),
+            tiers: AtomicU8::new(1 << Tier::Prime as u8),
             saving: AtomicBool::new(false),
+            packed: AtomicU64::new(0),
+            depths: AtomicBool::new(false),
         };
         let idle_rec = Rec::idle(idle, 0, idle_handle);
         s.threads.lock().insert(idle, idle_rec.clone());
@@ -1047,13 +1331,30 @@ impl Scheduler {
     /// its kind first (`offer_from`): a background one (priority 19) to
     /// an efficiency core, any other to a performance one.
     pub fn set_efficiency(&self, cpu: usize, efficient: bool) {
+        self.set_tier(cpu, if efficient { Tier::Little } else { Tier::Prime });
+    }
+
+    /// Tells the scheduler CPU `cpu`'s tier (K255): two tiers as
+    /// `set_efficiency` says them, or three - prime, mid and little, as
+    /// on many phone chips (the device tree's capacities, or ACPI's
+    /// GICC efficiency classes). Once more than one tier is among the
+    /// CPUs, a thread made ready is offered to an idle CPU of the tier
+    /// it wants first: a background thread to a little core, then a mid
+    /// one; any other to a prime core, then a mid one; then any.
+    pub fn set_tier(&self, cpu: usize, tier: Tier) {
         if cpu >= MAX_CPUS {
             return;
         }
-        self.cpus[cpu].efficient.store(efficient, SeqCst);
+        self.cpus[cpu].tier.store(tier as u8, SeqCst);
         let count = self.cpu_count().max(cpu + 1).min(MAX_CPUS);
-        let some = |kind: bool| (0..count).any(|c| self.cpus[c].efficient.load(SeqCst) == kind);
-        self.hybrid.store(some(true) && some(false), SeqCst);
+        let present = (0..count).fold(0u8, |bits, c| bits | 1 << self.cpus[c].tier.load(SeqCst));
+        self.tiers.store(present, SeqCst);
+        self.hybrid.store(present.count_ones() > 1, SeqCst);
+    }
+
+    /// CPU `cpu`'s tier (K255), Prime unless `set_tier` said otherwise.
+    pub fn tier_of(&self, cpu: usize) -> Tier {
+        Tier::from_u8(self.cpus[cpu.min(MAX_CPUS - 1)].tier.load(SeqCst))
     }
 
     /// Tells the scheduler CPU `cpu`'s NUMA node (from ACPI's SRAT).
@@ -1272,11 +1573,24 @@ impl Scheduler {
     pub fn set_idle_exit(&self, cpu: usize, exit_us: u32) {
         if cpu < MAX_CPUS {
             self.cpus[cpu].idle_exit_us.store(exit_us, SeqCst);
+            // Once, and read-only after: the shared line is not written
+            // at every sleep.
+            if exit_us > 0 && !self.depths.load(SeqCst) {
+                self.depths.store(true, SeqCst);
+            }
         }
     }
 
     pub fn idling(&self, cpu: usize) -> bool {
         cpu < self.cpu_count() && self.cpus[cpu].idling.load(SeqCst)
+    }
+
+    /// Where `cpu`'s record is and how long it is - its lock, its queue,
+    /// what it publishes - for the mechanism to ask the CPU's cache for
+    /// it ahead of a choice (k252-wake-2). Nothing is read.
+    pub fn cpu_record(&self, cpu: usize) -> (*const u8, usize) {
+        let cpu = cpu.min(MAX_CPUS - 1);
+        ((&raw const self.cpus[cpu]).cast(), core::mem::size_of::<Cpu>())
     }
 
     /// Whether `id` is some CPU's idle thread.
@@ -1331,8 +1645,17 @@ impl Scheduler {
     /// `add_in_group` with its CPUs as a set, which may name CPUs past
     /// the first 64 (K258): a process's own, for its new threads.
     pub fn add_on(&self, id: ThreadId, cpu: usize, priority: Priority, affinity: CpuSet, handle: usize, group: Option<Arc<Group>>) {
+        self.add_on_fifo(id, cpu, priority, false, affinity, handle, group);
+    }
+
+    /// `add_on`, SCHED_FIFO or not (k45-k253-1): a program's new thread
+    /// takes its process's flag, set before it is first queued - so it
+    /// never runs a slice as SCHED_RR.
+    #[allow(clippy::too_many_arguments)] // add_on's, and the flag
+    pub fn add_on_fifo(&self, id: ThreadId, cpu: usize, priority: Priority, fifo: bool, affinity: CpuSet, handle: usize, group: Option<Arc<Group>>) {
         let priority = priority.clamp(HIGHEST, LOWEST);
         let rec = Rec::new(id, priority, affinity, cpu, handle, group);
+        rec.fifo.store(fifo, SeqCst);
         // A new thread starts where the fair threads are now: neither
         // owed time nor owing it.
         rec.vruntime.store(self.reference(), SeqCst);
@@ -1357,7 +1680,12 @@ impl Scheduler {
         if least == u64::MAX {
             return self.reference.load(SeqCst);
         }
-        self.reference.store(least, SeqCst);
+        // Written only when it moved (k252-wake-2): every wake-up comes
+        // here, from every CPU, and a store of the same value is a write
+        // all the same - the line taken from the CPU that wrote last.
+        if self.reference.load(SeqCst) != least {
+            self.reference.store(least, SeqCst);
+        }
         least
     }
 
@@ -1386,12 +1714,19 @@ impl Scheduler {
 
     /// `account`, `cpu`'s lock held.
     fn account_locked(&self, cpu: usize, l: &mut Local, ns: u64) {
-        if l.current.idle || level(l.priority) != FAIR {
+        if l.current.idle {
             return;
         }
-        let many = l.current.group.as_ref().map_or(1, |g| g.scale());
+        l.current.ran_ns.fetch_add(ns, SeqCst);
+        if level(l.priority) != FAIR {
+            return;
+        }
+        let (many, weighing) = l.current.group.as_ref().map_or((1, WEIGHING_ONE), |g| g.share());
         let weight = u64::from(crate::policy::weight(l.priority));
         let more = ns.saturating_mul(u64::from(crate::policy::NICE_0)).saturating_mul(many) / (weight * 1000);
+        // Its group's weight (k100-weight-1): at the default weighing,
+        // WEIGHING_ONE, `more` is exactly as it was before weights.
+        let more = ((u128::from(more) * u128::from(weighing)) >> 32).min(u128::from(u64::MAX)) as u64;
         let v = l.current.vruntime.fetch_add(more, SeqCst) + more;
         let this = &self.cpus[cpu];
         this.floor_running.store(v, SeqCst);
@@ -1415,6 +1750,11 @@ impl Scheduler {
         }
         match level(l.priority) {
             FAIR => key(FAIR, self.deadline(&l.current, l.priority)),
+            // SCHED_FIFO (k45-k253-1): only a more important level - the
+            // key just before its own level's first. Level 0 (-20) has
+            // none before it: 0, which no queued thread's key is (each
+            // `joined` is at least 1), so nobody.
+            level if level < FAIR && l.current.fifo.load(SeqCst) => key(level, 0).saturating_sub(1),
             level => key(level, PLACE),
         }
     }
@@ -1439,6 +1779,32 @@ impl Scheduler {
     /// The priority `id` runs at now: its own, or one lent to it.
     pub fn running_priority(&self, id: ThreadId) -> Option<Priority> {
         self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.settings.lock().priority)
+    }
+
+    /// Whether `id` is SCHED_FIFO (k45-k253-1); None for an idle thread
+    /// or one not known.
+    pub fn fifo(&self, id: ThreadId) -> Option<bool> {
+        self.rec(id).filter(|rec| !rec.idle).map(|rec| rec.fifo.load(SeqCst))
+    }
+
+    /// Makes `id` SCHED_FIFO or not (k45-k253-1). Running, its CPU is
+    /// asked to choose again if someone now may take it (SCHED_RR again
+    /// with an equal waiting), as `change` does for a new priority;
+    /// queued, nothing moves - its place among its equals is the same
+    /// either way, and the flag is read only while it runs (`bound`).
+    /// False as for set_priority.
+    pub fn set_fifo(&self, id: ThreadId, fifo: bool, cpu: usize) -> bool {
+        let Some(rec) = self.rec(id).filter(|rec| !rec.idle) else { return false };
+        rec.fifo.store(fifo, SeqCst);
+        let on = rec.rq.load(SeqCst);
+        if on != NOWHERE {
+            let mut guard = self.cpus[on].local.lock();
+            let l = local(&mut guard);
+            if Arc::ptr_eq(&l.current, &rec) && self.someone_waiting_for(on, l) {
+                self.ask(on, cpu);
+            }
+        }
+        true
     }
 
     /// The CPUs `id` may run on, as the 64-bit mask (`CpuSet::to_mask`).
@@ -1733,6 +2099,15 @@ impl Scheduler {
             here.between();
         }
         here.between();
+        // A poll before the halt (K252, k252-wake-1): under KVM a halted
+        // CPU costs whoever wakes it an interrupt (a VM exit on both
+        // sides) and the host's wake-up of the vCPU - 30-47 us here. A
+        // CPU that spins on its `reschedule` a while first, saying so in
+        // `polling`, is asked by the write alone (`needing_interrupt`).
+        if self.poll_before_halt(cpu, here) {
+            here.preempt();
+            return;
+        }
         here.disable_interrupts();
         // The mask is an instruction the compiler knows nothing of: the
         // look must not be moved before it. This fence is all that keeps
@@ -1765,6 +2140,51 @@ impl Scheduler {
         // (`polling` was cleared before this look: `needing_interrupt`.)
         if self.reschedule_pending(cpu) {
             here.preempt();
+        }
+    }
+
+    /// The poll before the halt (K252, k252-wake-1), interrupts on: true
+    /// if a request to choose came - the caller chooses, and does not
+    /// halt. False if there was no window, or it ran out, or an
+    /// interrupt ended it (`end_poll`): the masked look and the halt
+    /// follow, as without a poll.
+    ///
+    /// Why no wake-up is lost - the store-buffer pairing of
+    /// `needing_interrupt`, each side SeqCst. The asker stores
+    /// `reschedule`, then loads `polling`, and sends no interrupt only
+    /// if it reads true. This CPU stores `polling` true, then loads
+    /// `reschedule` in the spin; it stores `polling` false - here, when
+    /// the spin ends, or at an interrupt's entry (`end_poll`) - and only
+    /// after that store loads `reschedule` again: below, or in the
+    /// masked look that follows, or in the interrupt's end
+    /// (`preempt_if_needed`). An asker that read `polling` true made its
+    /// store before that clear, so one of those later loads sees it.
+    ///
+    /// Why the interrupt's entry must end the poll: interrupts are on
+    /// while it spins, and an interrupt's end may switch this CPU from
+    /// its idle thread to another. Were `polling` still set then, a CPU
+    /// asking this one to preempt that thread would send nothing, and
+    /// the request would wait for the next tick. Every way off the idle
+    /// thread during the spin is an interrupt, so clearing at the entry
+    /// covers them all.
+    fn poll_before_halt(&self, cpu: usize, here: &mut impl IdleCpu) -> bool {
+        let window = here.poll_window_ns();
+        if window == 0 {
+            return false;
+        }
+        let c = &self.cpus[cpu];
+        c.polling.store(true, SeqCst);
+        here.spin(window, &|| c.reschedule.load(SeqCst) || !c.polling.load(SeqCst));
+        c.polling.store(false, SeqCst);
+        self.reschedule_pending(cpu)
+    }
+
+    /// An interrupt entered on `cpu` (K252, k252-wake-1): a poll before
+    /// the halt is over - see `poll_before_halt`. A load, and a store
+    /// only if it was polling: every interrupt calls this.
+    pub fn end_poll(&self, cpu: usize) {
+        if cpu < MAX_CPUS && self.cpus[cpu].polling.load(SeqCst) {
+            self.cpus[cpu].polling.store(false, SeqCst);
         }
     }
 
@@ -1860,6 +2280,14 @@ impl Scheduler {
     /// the thread is there, find nothing and go back to idling.
     fn enqueue(&self, rec: &Arc<Rec>, settings: &Settings, cpu: usize) {
         let (offered, affinity, last) = (self.offer_key(rec, settings.priority), settings.affinity, settings.last);
+        // Packing without hyper-threads (K257): under the saver, a short
+        // waker goes first to a busy CPU it may take at once (one running
+        // somebody less important: a fair thread with a later deadline) -
+        // no sleeping CPU is woken for a moment's work. If there is none
+        // it is offered as any other: it never waits while a CPU idles.
+        if self.packs(rec) && self.pack_onto(rec, settings, offered, cpu).is_some() {
+            return;
+        }
         loop {
             let on = self.offer_from(offered, affinity, cpu, last, false).unwrap_or_else(|| self.home(affinity, last));
             race_window("chosen");
@@ -1875,6 +2303,63 @@ impl Scheduler {
         }
         race_window("queued");
         self.offer_from(offered, affinity, cpu, last, true);
+    }
+
+    /// Whether `rec`, made ready now, is packed onto a busy CPU (K257):
+    /// under the saver profile (`set_energy_saving`), on a machine
+    /// without hyper-threads (with them, `offer`'s first pass already
+    /// packs onto an awake core's idle sibling), a short waker.
+    fn packs(&self, rec: &Rec) -> bool {
+        self.saving.load(SeqCst) && !self.smt.load(SeqCst) && rec.short_waker()
+    }
+
+    /// Packs `rec` onto a busy CPU running somebody it may take the CPU
+    /// from (K257): queued there and that CPU asked, as `offer`'s second
+    /// pass asks a victim. None, and nothing done, if no allowed busy
+    /// CPU runs anyone less important - the caller then offers it to an
+    /// idle one. The CPU is chosen again under its lock: if it went idle
+    /// or was claimed meanwhile, the next is tried.
+    fn pack_onto(&self, rec: &Arc<Rec>, settings: &Settings, offered: u64, cpu: usize) -> Option<usize> {
+        let count = self.cpu_count();
+        for _ in 0..count {
+            let on = self.busy_victim(offered, settings.affinity, cpu)?;
+            let mut guard = self.cpus[on].local.lock();
+            let this = &self.cpus[on];
+            if this.offline.load(SeqCst) || this.idling.load(SeqCst) || this.running_key.load(SeqCst) <= offered {
+                continue;
+            }
+            self.push(on, local(&mut guard), rec.clone(), settings.priority, settings.affinity);
+            drop(guard);
+            self.packed.fetch_add(1, SeqCst);
+            self.ask(on, cpu);
+            return Some(on);
+        }
+        None
+    }
+
+    /// The allowed busy CPU running the least important thread `offered`
+    /// beats (`offer`'s victims, idle CPUs left out), this CPU first
+    /// among equals.
+    fn busy_victim(&self, offered: u64, affinity: CpuSet, cpu: usize) -> Option<usize> {
+        let count = self.cpu_count();
+        let mut victim: Option<(usize, u64)> = None;
+        for c in (0..count).map(|n| (cpu + n) % count) {
+            let this = &self.cpus[c];
+            if !affinity.contains(c) || this.offline.load(SeqCst) || this.idling.load(SeqCst) || this.reschedule.load(SeqCst) {
+                continue;
+            }
+            let theirs = this.running_key.load(SeqCst);
+            if theirs > offered && victim.is_none_or(|(_, worst)| theirs > worst) {
+                victim = Some((c, theirs));
+            }
+        }
+        victim.map(|(c, _)| c)
+    }
+
+    /// How many wake-ups were packed onto a busy CPU (K257) since boot:
+    /// each one a sleeping CPU not woken.
+    pub fn packed_wakeups(&self) -> u64 {
+        self.packed.load(SeqCst)
     }
 
     /// A sync wake-up's queueing (K192): on `cpu`, the waker's, offered
@@ -1978,17 +2463,22 @@ impl Scheduler {
         // every idle CPU in the only pass (sched-29's bug).
         let smt = self.smt.load(SeqCst);
         let pack = smt && self.saving.load(SeqCst);
-        // On a hybrid CPU (K255): first only the idle CPUs of the kind
-        // the thread wants - an efficiency core for a background thread,
-        // a performance core for any other - in the order below; then
-        // every idle CPU, as before. A background thread then leaves the
-        // fast cores to work someone waits for, and that work starts on
-        // a fast core when one idles. Not hybrid: one pass, the old one.
-        // The kind's pass is the outermost (full-1220, as MaK-WSL's
-        // mail 388 asked): within it, the shallowest idle state first.
-        let wants_efficient = level_of_key(offered) == BACKGROUND;
-        let kinds: &[Option<bool>] = if self.hybrid.load(SeqCst) { &[Some(wants_efficient), None] } else { &[None] };
-        for &kind in kinds {
+        // On a hybrid CPU (K255): first only the idle CPUs of the tier
+        // the thread wants - a little (efficiency) core for a background
+        // thread, a prime (performance) core for any other - then a mid
+        // core, on a chip of three tiers; then every idle CPU, as
+        // before. A background thread then leaves the fast cores to work
+        // someone waits for, and that work starts on a fast core when one
+        // idles. A tier no CPU has is skipped, so two tiers make the two
+        // passes of before. Not hybrid: one pass, the old one. The
+        // tier's pass is the outermost (full-1220, as MaK-WSL's mail 388
+        // asked): within it, the shallowest idle state first.
+        let wants_little = level_of_key(offered) == BACKGROUND;
+        let wanted = if wants_little { Tier::Little } else { Tier::Prime };
+        let present = self.tiers.load(SeqCst);
+        let passes = [Some(wanted), Some(Tier::Mid), None];
+        let kinds: &[Option<Tier>] = if self.hybrid.load(SeqCst) { &passes } else { &[None] };
+        for &kind in kinds.iter().filter(|kind| kind.is_none_or(|tier| present & 1 << tier as u8 != 0)) {
             for first in [true, false] {
                 // Then, on a NUMA machine, the CPUs on the node where the
                 // thread last ran - its memory's (K256) - before the rest.
@@ -2008,7 +2498,7 @@ impl Scheduler {
                 // pass's (K256, K257), or not of the kind wanted (K255).
                 let passed = |c: usize| {
                     (first && self.core_idles(c, count) == pack)
-                        || kind.is_some_and(|efficient| c >= count || self.cpus[c].efficient.load(SeqCst) != efficient)
+                        || kind.is_some_and(|tier| c >= count || self.cpus[c].tier.load(SeqCst) != tier as u8)
                 };
                 // `last` is guarded as above (`node`): any number may come.
                 let exit = |c: usize| self.cpus[c.min(MAX_CPUS - 1)].idle_exit_us.load(SeqCst);
@@ -2017,11 +2507,16 @@ impl Scheduler {
                 // (K157, idle-depth-1): the woken thread starts sooner, and a
                 // CPU deep asleep stays so. The least exit latency among
                 // them is found first; if all are alike (no table, as in
-                // QEMU), one pass in the old order.
-                let (shallow, deep) = rest()
-                    .filter(|&c| !passed(c) && allowed(c) && self.cpus[c].idling.load(SeqCst))
-                    .map(exit)
-                    .fold((u32::MAX, 0), |(low, high), e| (low.min(e), high.max(e)));
+                // QEMU), one pass in the old order. No CPU has ever said a
+                // depth (`depths`): all alike, without looking (K258).
+                let (shallow, deep) = if self.depths.load(SeqCst) {
+                    rest()
+                        .filter(|&c| !passed(c) && allowed(c) && self.cpus[c].idling.load(SeqCst))
+                        .map(exit)
+                        .fold((u32::MAX, 0), |(low, high), e| (low.min(e), high.max(e)))
+                } else {
+                    (u32::MAX, 0)
+                };
                 let bounds: &[u32] = if shallow < deep { &[shallow, u32::MAX] } else { &[u32::MAX] };
                 let order = [cpu, last]
                     .into_iter()
@@ -2071,6 +2566,7 @@ impl Scheduler {
     /// Ends the sleep or block of `rec`, its settings held. If it has not
     /// left its CPU yet it stays there, running; otherwise it is queued.
     fn make_runnable(&self, rec: &Arc<Rec>, settings: &Settings, cpu: usize, sync: bool) {
+        rec.count_wake();
         if rec.kind.load(SeqCst) == SLEEPING {
             self.cpus[settings.asleep_on].sleepers.lock().remove(&(settings.until, rec.id));
         }
@@ -2409,7 +2905,7 @@ impl Scheduler {
             // Work in a queue whose lock was busy: look again soon.
             this.reschedule.store(true, SeqCst);
         }
-        let Some((to, priority, affinity)) = chosen else {
+        let Some((to, priority, affinity, own)) = chosen else {
             if may_stay {
                 l.slice_left = SLICE;
                 self.publish_current(cpu, l);
@@ -2428,6 +2924,16 @@ impl Scheduler {
             return switch.map(|s| (s, from.handle, l.current.handle));
         };
         let to_handle = to.handle;
+        // Taken from this CPU's queue: published now - unless the thread
+        // that gave way goes back into it below, whose `push` publishes
+        // the queue as it ends up (k252-wake-2). Until then, under this
+        // lock, other CPUs see it as it was: a thread there that is not,
+        // which they look for under the lock and do not find - never a
+        // queue that seems empty with a thread in it.
+        let requeue = still_running && !from.idle;
+        if own && !requeue {
+            self.publish(cpu, &l.queue);
+        }
         // The switch comes first: `from` is on no CPU from here on, and
         // only then may it be queued.
         let switch = self.switch_to(cpu, l, to, priority, affinity);
@@ -2453,7 +2959,13 @@ impl Scheduler {
             }
         }
         if still_running {
-            if !from.idle {
+            if !from.idle && self.packs(&l.current) {
+                // It gave way to a short waker packed here (K257): it
+                // waits here for that moment's work, rather than wake a
+                // sleeping CPU - which would undo the packing. This CPU
+                // is busy, so it is not left behind an idle one unasked.
+                self.push(cpu, l, from.clone(), mine, my_affinity);
+            } else if !from.idle {
                 // It gave way on this CPU; another may be idling, or
                 // running someone less important.
                 self.requeue(cpu, l, from.clone(), mine, my_affinity);
@@ -2618,7 +3130,11 @@ impl Scheduler {
     ///
     /// Of queues with equal keys, the one on the nearest NUMA node when
     /// ACPI's SLIT gave the distances (`closer`), else the lowest CPU.
-    fn choose(&self, cpu: usize, l: &mut Local, bound: u64) -> (Option<(Arc<Rec>, Priority, CpuSet)>, bool) {
+    ///
+    /// The thread's last field says whether it was taken from this CPU's
+    /// own queue: if so, that queue is not yet published - the caller
+    /// must, before it lets the lock go (`publish`).
+    fn choose(&self, cpu: usize, l: &mut Local, bound: u64) -> (Option<(Arc<Rec>, Priority, CpuSet, bool)>, bool) {
         let count = self.cpu_count();
         // What each other queue has for this CPU, once looked into.
         let mut seen = Seen::new();
@@ -2691,13 +3207,16 @@ impl Scheduler {
                 let (entry, priority) = theirs.queue.take(place);
                 self.publish(c, &theirs.queue);
                 entry.rec.rq.store(cpu, SeqCst); // both locks held
-                return (Some((entry.rec, priority, entry.affinity)), missed);
+                return (Some((entry.rec, priority, entry.affinity, false)), missed);
             }
         }
+        // Not published here (k252-wake-2): the caller does, once it is
+        // done with this queue under the lock still held - a thread that
+        // gave way is put back in it straight after (`requeue`), and two
+        // publishes were twice the stores other CPUs then missed on.
         let taken = own.map(|place| {
             let (entry, priority) = l.queue.take(place);
-            self.publish(cpu, &l.queue);
-            (entry.rec, priority, entry.affinity)
+            (entry.rec, priority, entry.affinity, true)
         });
         (taken, missed)
     }
@@ -3306,6 +3825,114 @@ mod tests {
     }
 
     #[test]
+    fn a_fifo_thread_keeps_its_cpu_from_its_equals_but_not_from_a_more_important_one() {
+        // K253, k45-k253-1: SCHED_FIFO among equals. One CPU, two threads
+        // of one real-time priority.
+        let s = Scheduler::new(IDLE);
+        s.add_on_fifo(1, 0, -3, true, ANY, 0, None);
+        s.pick_next(0);
+        assert_eq!(s.current(0), 1);
+        assert_eq!(s.fifo(1), Some(true));
+        s.add_with(2, 0, -3, ANY_CPU);
+        assert_eq!(s.fifo(2), Some(false), "SCHED_RR unless asked");
+        // Slice after slice, the FIFO thread keeps the CPU: its equal waits.
+        for _ in 0..5 {
+            end_slice(&s, 0);
+            assert_eq!(s.current(0), 1, "a SCHED_FIFO thread is not turned over at its slice's end");
+        }
+        // A yield puts it behind its equals, as POSIX's sched_yield.
+        s.pick_next_yielding(0);
+        assert_eq!(s.current(0), 2, "a yield gives its equal the CPU");
+        // Thread 2 is SCHED_RR: at its slice's end, its equal (1) waiting
+        // takes the CPU - round robin.
+        end_slice(&s, 0);
+        assert_eq!(s.current(0), 1, "a SCHED_RR thread gives way to an equal at its slice's end");
+        // A more important thread takes the CPU from a FIFO one at once.
+        s.add_with(3, 0, -10, ANY_CPU);
+        if s.take_reschedule(0) {
+            s.pick_next(0);
+        }
+        assert_eq!(s.current(0), 3, "a more important thread takes a SCHED_FIFO thread's CPU");
+        // Made SCHED_RR again (set_fifo), it takes turns again.
+        s.suspend_current(0, State::Blocked);
+        s.pick_next(0);
+        let (running, waiting) = (s.current(0), if s.current(0) == 1 { 2 } else { 1 });
+        assert!(s.set_fifo(1, false, 0));
+        assert_eq!(s.fifo(1), Some(false));
+        end_slice(&s, 0);
+        assert_eq!(s.current(0), waiting, "SCHED_RR: turns again (was {running})");
+        assert!(!s.set_fifo(99, true, 0), "no such thread");
+        sleepers_match(&s);
+    }
+
+    #[test]
+    fn a_jobs_word_covers_the_groups_inside_it() {
+        // k45-2 (TheJat-WSL's review, mail 449, risk 4): the word on the
+        // job's group, read by every member - a pipeline's programs
+        // (`within` the job), and a program one of them starts (a group
+        // `sibling` to its starter's, and the child `within` that).
+        use crate::job::Level;
+        use abi::job_terminal::{BACKGROUND, TOSTOP};
+        let job = Group::new();
+        job.terminal.set(BACKGROUND | TOSTOP, 5);
+        let member = Group::within(&job);
+        let made = member.sibling();
+        let grandchild = Group::within(&made);
+        let elsewhere = job.sibling();
+        assert!(member.is_in(&job) && grandchild.is_in(&job) && job.is_in(&job));
+        assert!(!elsewhere.is_in(&job) && !job.is_in(&member));
+        let behind = Level { word: BACKGROUND | TOSTOP, orphaned: false };
+        assert_eq!(member.terminal_levels(), alloc::vec![(1, behind)]);
+        assert_eq!(grandchild.terminal_levels(), alloc::vec![(2, behind)]);
+        assert!(Arc::ptr_eq(&grandchild.nth_out(2).unwrap(), &job));
+        assert!(grandchild.nth_out(3).is_none(), "past the outermost");
+        assert!(elsewhere.terminal_levels().is_empty(), "no job's group around it");
+        // Set later (the shell's `fg`): every member reads it at once.
+        job.terminal.set(TOSTOP, 5);
+        assert_eq!(grandchild.terminal_levels(), alloc::vec![(2, Level { word: TOSTOP, orphaned: false })]);
+        // An inner shell's job inside: innermost first.
+        let inner = Group::within(&grandchild);
+        inner.terminal.set(BACKGROUND, 6);
+        let theirs = Group::within(&inner);
+        assert_eq!(
+            theirs.terminal_levels(),
+            alloc::vec![(1, Level { word: BACKGROUND, orphaned: false }), (4, Level { word: TOSTOP, orphaned: false })]
+        );
+    }
+
+    #[test]
+    fn a_fifo_thread_of_the_highest_priority_is_never_turned_over() {
+        // Level 0 has no level before it (`bound`'s saturating 0).
+        let s = Scheduler::new(IDLE);
+        s.add_on_fifo(1, 0, HIGHEST, true, ANY, 0, None);
+        s.pick_next(0);
+        s.add_with(2, 0, HIGHEST, ANY_CPU);
+        s.add_with(3, 0, -1, ANY_CPU);
+        for _ in 0..3 {
+            end_slice(&s, 0);
+            assert_eq!(s.current(0), 1);
+        }
+        // SCHED_FIFO means nothing in the fair class: a fair thread with the
+        // flag takes turns by its deadline as ever.
+        // The same turns with the flag as without.
+        let turns = |fifo: bool| {
+            let f = Scheduler::new(IDLE);
+            f.add_on_fifo(1, 0, DEFAULT, fifo, ANY, 0, None);
+            f.pick_next(0);
+            f.add_with(2, 0, DEFAULT, ANY_CPU);
+            (0..6)
+                .map(|_| {
+                    end_slice(&f, 0);
+                    f.current(0)
+                })
+                .collect::<Vec<_>>()
+        };
+        let fair = turns(false);
+        assert!(fair.contains(&2), "fair threads take turns: {fair:?}");
+        assert_eq!(turns(true), fair, "the flag is nothing to a fair thread");
+    }
+
+    #[test]
     fn a_thread_left_waiting_by_a_cpu_that_woke_for_another_goes_to_an_idle_one() {
         // K252, round 39's race: a woken thread's CPU is claimed while it
         // idles, then takes another thread before it answers - and the
@@ -3636,6 +4263,112 @@ mod tests {
         assert!(s.wake(b, 0));
         assert_eq!(s.take_pokes().to_mask(), 1 << 1, "the idle CPU 1 interrupted");
         assert_eq!(s.current(0), a);
+    }
+
+    /// K257 without hyper-threads: a thread that wakes often for little
+    /// work, woken while CPU 0 runs a long fair thread and CPUs 1-3
+    /// sleep. Saving energy, after PACK_WAKES wake-ups it is packed onto
+    /// CPU 0 - no sleeping CPU interrupted - and the long thread waits
+    /// there for it, then runs again; not saving, every wake-up wakes
+    /// CPU 1. Returns the idle CPUs interrupted in `rounds` wake-ups,
+    /// and the wake-ups packed.
+    fn short_waker_rounds(saving: bool, run_ns: u64, rounds: usize) -> (u32, u64) {
+        let s = Scheduler::new(IDLE);
+        for cpu in 1..4 {
+            s.add_cpu(100 * (cpu as u64 + 1));
+        }
+        s.set_energy_saving(saving);
+        s.add(1, 0);
+        s.pick_next(0);
+        assert_eq!(s.current(0), 1);
+        s.add_with(2, 1, DEFAULT, ANY_CPU);
+        s.take_reschedule(1);
+        s.pick_next(1);
+        assert_eq!(s.current(1), 2);
+        s.take_pokes();
+        let mut interrupted = 0;
+        for _ in 0..rounds {
+            let on = s.cpu_of(2).expect("the short waker runs");
+            s.account(on, run_ns);
+            s.suspend_current(on, State::Blocked);
+            s.take_reschedule(on);
+            s.pick_next(on);
+            assert_eq!(s.current(0), 1, "the long thread runs again after the short one");
+            // The long thread runs on: its deadline far behind the woken
+            // one's.
+            s.account(0, 20_000_000);
+            s.take_pokes();
+            assert!(s.wake(2, 0));
+            let pokes = s.take_pokes();
+            interrupted += pokes.to_mask().count_ones();
+            // Whichever CPU was asked takes it - and the thread it
+            // takes the CPU from (packed) is not sent to a sleeping one.
+            let asked = (0..4).find(|&c| s.take_reschedule(c)).expect("some CPU asked to take the woken thread");
+            s.pick_next(asked);
+            assert_eq!(s.current(asked), 2);
+            interrupted += s.take_pokes().to_mask().count_ones();
+            s.check_consistent();
+        }
+        (interrupted, s.packed_wakeups())
+    }
+
+    #[test]
+    fn saving_without_hyper_threads_a_short_waker_is_packed_onto_a_busy_cpu() {
+        // 40 wake-ups of 20 us each.
+        let (spread, none) = short_waker_rounds(false, 20_000, 40);
+        assert_eq!((spread, none), (40, 0), "not saving: every wake-up wakes a sleeping CPU");
+        let (packed_pokes, packed) = short_waker_rounds(true, 20_000, 40);
+        // The first PACK_WAKES - 1 wake-ups (the average not yet known)
+        // wake CPU 1, as before; every later one is packed onto CPU 0,
+        // the waker's own (no interrupt at all).
+        assert_eq!(packed_pokes, PACK_WAKES - 1);
+        assert_eq!(packed, 40 - u64::from(PACK_WAKES - 1));
+        // A thread that runs long after each wake-up is never packed.
+        let (long_pokes, long_packed) = short_waker_rounds(true, 2_000_000, 40);
+        assert_eq!((long_pokes, long_packed), (40, 0), "2 ms a wake-up: not a short waker");
+    }
+
+    /// K257's average: the first wake-up's run counts whole, each later
+    /// one an eighth.
+    #[test]
+    fn the_run_per_wake_up_is_averaged() {
+        let rec = Rec::new(9, DEFAULT, ANY, 0, 0, None);
+        rec.ran_ns.store(800_000, SeqCst);
+        rec.count_wake();
+        assert_eq!(rec.burst_ns.load(SeqCst), 800_000, "the first counts whole");
+        rec.count_wake(); // ran nothing since
+        assert_eq!(rec.burst_ns.load(SeqCst), 700_000);
+        assert_eq!(rec.ran_ns.load(SeqCst), 0);
+        assert_eq!(rec.wakes.load(SeqCst), 2);
+        assert!(!rec.short_waker());
+    }
+
+    /// Saving, but nobody busy it may take a CPU from (the busy CPU runs
+    /// a real-time thread): the short waker goes to an idle CPU at once,
+    /// never waiting behind the busy one.
+    #[test]
+    fn a_short_waker_never_waits_while_a_cpu_idles() {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(200);
+        s.set_energy_saving(true);
+        s.add_with(1, 0, -1, ANY_CPU);
+        s.pick_next(0);
+        s.add_with(2, 1, DEFAULT, ANY_CPU);
+        s.take_reschedule(1);
+        s.pick_next(1);
+        for _ in 0..PACK_WAKES + 2 {
+            s.account(1, 10_000);
+            s.suspend_current(1, State::Blocked);
+            s.pick_next(1);
+            s.take_pokes();
+            assert!(s.wake(2, 0));
+            assert_eq!(s.take_pokes().to_mask(), 1 << 1, "the idle CPU, not a wait behind the real-time thread");
+            s.take_reschedule(1);
+            s.pick_next(1);
+            assert_eq!(s.current(1), 2);
+        }
+        assert_eq!(s.packed_wakeups(), 0);
+        s.check_consistent();
     }
 
     /// On two NUMA nodes, a thread woken goes to an idle CPU on the node
@@ -4829,6 +5562,143 @@ mod tests {
         assert_eq!((left.to_mask(), polled), (1 << 1, 0));
     }
 
+    /// k252-wake-1: an idle CPU polling before its halt. What happens
+    /// during the spin is `during`'s: another CPU asking it, an
+    /// interrupt, or nothing (the window runs out).
+    #[derive(Clone, Copy, PartialEq, Debug)]
+    enum DuringPoll {
+        Asked,
+        Interrupted,
+        Nothing,
+        /// An interrupt, then CPU 0 asks CPU 1 (after the interrupt's
+        /// entry cleared `polling`, before the masked look).
+        InterruptedThenAsked,
+    }
+
+    struct HaltPollModel<'a> {
+        s: &'a Scheduler,
+        window: u64,
+        during: DuringPoll,
+        enabled: bool,
+        /// Interrupts masked at some point: the look before the halt.
+        masked: bool,
+        spun: bool,
+        /// What CPU 0's ask left to send, and how many it counted as
+        /// told with no interrupt.
+        sent: Option<(CpuSet, u32)>,
+        halted: bool,
+        preempted: bool,
+    }
+
+    impl HaltPollModel<'_> {
+        fn ask_from_0(&mut self) {
+            self.s.ask(1, 0);
+            self.sent = Some(self.s.needing_interrupt(self.s.take_pokes()));
+        }
+    }
+
+    impl IdleCpu for HaltPollModel<'_> {
+        fn write_queued(&mut self) -> bool {
+            false
+        }
+        fn disable_interrupts(&mut self) {
+            self.enabled = false;
+            self.masked = true;
+        }
+        fn enable_interrupts(&mut self) {
+            self.enabled = true;
+        }
+        fn stop_ticks(&mut self) {}
+        fn halt(&mut self) {
+            assert!(!self.s.cpus[1].polling.load(SeqCst), "never halted still saying it polls");
+            self.halted = true;
+        }
+        fn preempt(&mut self) {
+            assert!(!self.s.cpus[1].polling.load(SeqCst), "never chooses still saying it polls");
+            self.preempted = self.s.take_reschedule(1);
+        }
+        fn poll_window_ns(&mut self) -> u64 {
+            self.window
+        }
+        fn spin(&mut self, window_ns: u64, done: &dyn Fn() -> bool) {
+            assert!(self.enabled && window_ns == self.window, "spins with interrupts on, for its window");
+            assert!(self.s.cpus[1].polling.load(SeqCst), "says it polls while it spins");
+            self.spun = true;
+            assert!(!done(), "nothing yet");
+            match self.during {
+                DuringPoll::Asked => self.ask_from_0(),
+                // The interrupt's entry (x86's `handle_interrupt`).
+                DuringPoll::Interrupted => self.s.end_poll(1),
+                DuringPoll::InterruptedThenAsked => {
+                    self.s.end_poll(1);
+                    self.ask_from_0();
+                }
+                DuringPoll::Nothing => return, // the window ran out
+            }
+            assert!(done(), "the spin ends on it");
+        }
+    }
+
+    fn halt_poll_round(window: u64, during: DuringPoll) -> HaltPollModel<'static> {
+        let s: &'static Scheduler = Box::leak(Box::new(one_busy_one_idle()));
+        s.take_pokes();
+        let mut m = HaltPollModel { s, window, during, enabled: true, masked: false, spun: false, sent: None, halted: false, preempted: false };
+        s.idle_round(1, &mut m);
+        m
+    }
+
+    #[test]
+    fn a_cpu_polling_before_its_halt_is_asked_with_no_interrupt() {
+        let m = halt_poll_round(50_000, DuringPoll::Asked);
+        let (left, polled) = m.sent.expect("asked during the poll");
+        assert!(left.is_empty() && polled == 1, "no interrupt for the polling CPU, counted as told");
+        assert!(m.spun && m.preempted && !m.halted, "it chose at once, without halting");
+        assert!(!m.masked, "straight from the poll: no masked look, no arming");
+        assert!(!m.s.cpus[1].polling.load(SeqCst));
+    }
+
+    #[test]
+    fn an_interrupt_ends_the_poll_and_asking_then_interrupts() {
+        // The interrupt alone: the poll ends, the masked look finds
+        // nothing, and the CPU halts.
+        let m = halt_poll_round(50_000, DuringPoll::Interrupted);
+        assert!(m.spun && m.halted && !m.preempted);
+        // An ask after the interrupt's entry: polling is over, so the
+        // interrupt is sent - and the CPU, which may have been switched
+        // to another thread by that interrupt's end, hears it. Here it
+        // stayed idle: the request is seen before the halt.
+        let m = halt_poll_round(50_000, DuringPoll::InterruptedThenAsked);
+        assert_eq!(m.sent.map(|(left, polled)| (left.to_mask(), polled)), Some((1 << 1, 0)), "interrupted, not counted as polled");
+        assert!(m.preempted && !m.halted, "the look after the poll found it");
+    }
+
+    #[test]
+    fn a_poll_whose_window_runs_out_halts_as_before() {
+        let m = halt_poll_round(50_000, DuringPoll::Nothing);
+        assert!(m.spun && m.halted && !m.preempted);
+        assert!(!m.s.cpus[1].polling.load(SeqCst));
+        // Asked while halted: the interrupt is sent.
+        m.s.ask(1, 0);
+        assert_eq!(m.s.needing_interrupt(m.s.take_pokes()).0.to_mask(), 1 << 1);
+        // No window (no KVM, AArch64): no spin at all.
+        let m = halt_poll_round(0, DuringPoll::Asked);
+        assert!(!m.spun && m.halted && m.sent.is_none());
+    }
+
+    /// The end of a poll by an interrupt is only a clear of this CPU's
+    /// word, and only when it was set.
+    #[test]
+    fn end_poll_clears_only_its_own_cpu() {
+        let s = one_busy_one_idle();
+        s.set_polling(0, true);
+        s.set_polling(1, true);
+        s.end_poll(1);
+        assert!(s.cpus[0].polling.load(SeqCst) && !s.cpus[1].polling.load(SeqCst));
+        s.end_poll(1);
+        s.end_poll(MAX_CPUS); // out of range: nothing
+        assert!(!s.cpus[1].polling.load(SeqCst));
+    }
+
     /// spawn-6: the idle loop's work ahead runs with interrupts on, a
     /// step at a time, until there is none; and a request to choose that
     /// comes between two steps is answered before the next.
@@ -5049,6 +5919,22 @@ mod tests {
         assert_eq!(s.take_pokes().to_mask(), 1 << 1);
     }
 
+    /// K258: until a CPU says a depth, no scan for the shallowest; the
+    /// first depth said turns it on for good, and a CPU back at 0 (awake)
+    /// does not turn it off.
+    #[test]
+    fn idle_depths_are_looked_at_only_once_a_cpu_has_one() {
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        assert!(!s.depths.load(SeqCst));
+        s.set_idle_exit(1, 0);
+        assert!(!s.depths.load(SeqCst), "0 is awake, not a depth");
+        s.set_idle_exit(1, 3);
+        assert!(s.depths.load(SeqCst));
+        s.set_idle_exit(1, 0);
+        assert!(s.depths.load(SeqCst));
+    }
+
     /// K255: on a hybrid CPU a woken thread goes to an idle core of its
     /// kind first - a background one to an efficiency core, any other to
     /// a performance core - and to any idle CPU once those are taken.
@@ -5076,6 +5962,62 @@ mod tests {
         assert_eq!(s.queued_on(2), [4], "every fast core taken: any idle CPU");
         assert_eq!(s.take_pokes().to_mask(), 1 << 2);
         s.check_consistent();
+    }
+
+    /// K255's third tier: on a chip of prime, mid and little cores, a
+    /// default thread goes to the prime core, then a mid one; a
+    /// background thread to a little core, then a mid one; then any.
+    #[test]
+    fn three_tiers_place_threads_fastest_or_slowest_first() {
+        let s = Scheduler::new(IDLE);
+        for cpu in 1..6 {
+            s.add_cpu(100 * (cpu as u64 + 1));
+        }
+        s.add(1, 0);
+        s.pick_next(0); // CPU 0 busy; CPUs 1-5 idle
+        s.take_pokes();
+        // CPU 0 and 5 prime, 2 and 4 mid, 1 and 3 little: in CPU order
+        // a little core comes before each mid one.
+        for (cpu, tier) in [(0, Tier::Prime), (1, Tier::Little), (2, Tier::Mid), (3, Tier::Little), (4, Tier::Mid), (5, Tier::Prime)] {
+            s.set_tier(cpu, tier);
+        }
+        assert_eq!(s.tier_of(2), Tier::Mid);
+        s.add_with(2, 0, DEFAULT, ANY_CPU);
+        assert_eq!(s.queued_on(5), [2], "a default thread: the idle prime core");
+        s.add_with(3, 0, DEFAULT, ANY_CPU);
+        assert_eq!(s.queued_on(2), [3], "no prime core idle: a mid core before the little CPU 1");
+        s.add_with(4, 0, LOWEST, ANY_CPU);
+        assert_eq!(s.queued_on(1), [4], "a background thread: a little core");
+        s.add_with(5, 0, LOWEST, ANY_CPU);
+        assert_eq!(s.queued_on(3), [5], "the other little core");
+        s.add_with(6, 0, DEFAULT, ANY_CPU);
+        assert_eq!(s.queued_on(4), [6], "the last idle CPU, a mid core");
+        s.check_consistent();
+    }
+
+    /// Two tiers set by `set_tier` (prime and little) behave exactly as
+    /// `set_efficiency`'s two kinds; a mid core alone beside prime ones
+    /// is a tier of its own.
+    #[test]
+    fn two_tiers_are_the_two_kinds() {
+        let s = Scheduler::new(IDLE);
+        for cpu in 1..4 {
+            s.add_cpu(100 * (cpu as u64 + 1));
+        }
+        s.add(1, 0);
+        s.pick_next(0);
+        s.take_pokes();
+        s.set_tier(1, Tier::Mid);
+        s.set_tier(2, Tier::Mid);
+        s.add_with(2, 0, DEFAULT, ANY_CPU);
+        assert_eq!(s.queued_on(3), [2], "prime and mid: a default thread to the prime core");
+        s.add_with(3, 0, LOWEST, ANY_CPU);
+        assert_eq!(s.queued_on(1), [3], "no little core: a background thread to a mid one");
+        // Back to one tier: the old order.
+        for cpu in 0..4 {
+            s.set_tier(cpu, Tier::Prime);
+        }
+        assert!(!s.hybrid.load(SeqCst));
     }
 
     /// One kind only - every CPU marked efficient, or none, as on every
@@ -6096,6 +7038,30 @@ mod tests {
         assert!(init.sibling().parent().is_none(), "beside a top-level process is the top");
     }
 
+    /// K100 (k100-proc-group-1): every group has its own number, never
+    /// 0; a process's group shows the number of the one around it, so
+    /// the processes of one job show the same, and one at the top
+    /// shows 0.
+    #[test]
+    fn a_processs_group_is_shown_by_the_number_of_the_one_around_it() {
+        let services = Group::new();
+        let job = Group::within(&services);
+        let (a, b) = (Group::within(&job), Group::within(&job));
+        let ids = [services.id(), job.id(), a.id(), b.id()];
+        assert!(ids.iter().all(|&id| id != 0), "0 is kept for none");
+        let unique: BTreeSet<u64> = ids.iter().copied().collect();
+        assert_eq!(unique.len(), ids.len(), "each group its own number");
+        assert_eq!((a.outer_id(), b.outer_id()), (job.id(), job.id()), "one job's processes show one group");
+        assert_eq!(job.outer_id(), services.id());
+        assert_eq!(services.outer_id(), 0, "a group at the top is in none");
+        // A child handed no group goes beside its starter: in the same
+        // group, with a number of its own.
+        let child = a.sibling();
+        assert_eq!(child.outer_id(), job.id());
+        assert!(child.id() != a.id());
+        assert_eq!(services.sibling().outer_id(), 0);
+    }
+
     /// K100: threads of many processes going runnable and not at once
     /// leave each parent counting exactly its members with a runnable
     /// thread - whatever order the changes reached it in.
@@ -6121,6 +7087,155 @@ mod tests {
         assert_eq!(user.runnable(), 2);
     }
 
+    /// The groups' share of `ticks` ticks on one CPU, `groups[i]` given
+    /// weight `weights[i]` (0: left at the default) and `threads[i]`
+    /// busy threads, all in `parent` - beside `alone`, one busy thread
+    /// at the top, if given. Thread ids: 100 × (i + 1) + n; the lone
+    /// one is 1.
+    fn weighed_run(parent: &Arc<Group>, weights: &[u64], threads: &[u64], alone: bool, ticks: u64) -> (Vec<u64>, u64) {
+        let s = Scheduler::new(IDLE);
+        let groups: Vec<Arc<Group>> = weights.iter().map(|_| Group::within(parent)).collect();
+        for (i, (group, &weight)) in groups.iter().zip(weights).enumerate() {
+            if weight != 0 {
+                group.set_weight(weight);
+            }
+            // A process's group inside it, as the kernel makes one.
+            let process = Group::within(group);
+            for n in 0..threads[i] {
+                s.add_in_group(100 * (i as u64 + 1) + n, 0, 0, ANY_CPU, 0, Some(process.clone()));
+            }
+        }
+        if alone {
+            s.add_in_group(1, 0, 0, ANY_CPU, 0, Some(Group::new()));
+        }
+        s.pick_next(0);
+        let had = run_ticks(&s, ticks);
+        let of = |i: usize| (0..threads[i]).map(|n| had.get(&(100 * (i as u64 + 1) + n)).copied().unwrap_or(0)).sum();
+        ((0..weights.len()).map(of).collect(), had.get(&1).copied().unwrap_or(0))
+    }
+
+    /// K100 (k100-weight-1): groups in one parent share it in proportion
+    /// to their weights - 300 to 100 about 3 to 1, 200 to 100 to 100
+    /// about 2 to 1 to 1 - however many threads each has.
+    #[test]
+    fn groups_share_their_parent_in_proportion_to_their_weights() {
+        let (had, _) = weighed_run(&Group::new(), &[300, 100], &[1, 1], false, 8000);
+        let ratio = had[0] as f64 / had[1] as f64;
+        assert!((2.7..=3.3).contains(&ratio), "weights 300 and 100 had {had:?}: {ratio:.2} to 1");
+        // Three of them, the heavy one of three threads, a light one of
+        // two: threads do not change a group's share.
+        let (had, _) = weighed_run(&Group::new(), &[200, 100, 0], &[3, 2, 1], false, 12000);
+        let total: u64 = had.iter().sum();
+        for (i, wanted) in [0.5, 0.25, 0.25].into_iter().enumerate() {
+            let share = had[i] as f64 / total as f64;
+            assert!((share - wanted).abs() < 0.04, "group {i} had {share:.3} of the time, not {wanted}: {had:?}");
+        }
+        // The light end of the range: 10000 to 1 leaves the light one
+        // next to nothing, but not nothing (WEIGHING_RANGE).
+        let (had, _) = weighed_run(&Group::new(), &[10000, 1], &[1, 1], false, 20000);
+        assert!(had[1] * 1000 < had[0], "weights 10000 and 1 had {had:?}");
+    }
+
+    /// k100-weight-1: weights share out the parent's share, never more -
+    /// a parent of weights 300 and 100 still gets what a lone thread
+    /// beside it gets, its heavy member three quarters of it.
+    #[test]
+    fn a_weighed_parent_still_gets_one_share() {
+        let (had, alone) = weighed_run(&Group::new(), &[300, 100], &[1, 2], true, 16000);
+        let group = had[0] + had[1];
+        let ratio = group as f64 / alone as f64;
+        assert!((0.85..=1.18).contains(&ratio), "the weighed parent had {group}, a lone thread {alone}: {ratio:.2} to 1");
+        let heavy = had[0] as f64 / group as f64;
+        assert!((0.70..=0.80).contains(&heavy), "the heavy member had {heavy:.3} of the parent's time: {had:?}");
+    }
+
+    /// k100-weight-1: at the default weights nothing changes - the
+    /// weighing is exactly 1 at every level, wrapped counts too, and a
+    /// run with every weight set to 100 by hand ticks exactly as one
+    /// with none set.
+    #[test]
+    fn default_weights_change_nothing() {
+        let outer = Group::new();
+        let middle = Group::within(&outer);
+        let inner = [Group::within(&middle), Group::within(&middle)];
+        assert_eq!(inner[0].weight(), abi::sched::WEIGHT_DEFAULT);
+        for _ in 0..3 {
+            inner[0].up();
+        }
+        inner[1].up();
+        assert_eq!(inner[0].share(), (6, WEIGHING_ONE));
+        assert_eq!(outer.share(), (1, WEIGHING_ONE), "nothing runnable: 1");
+        // A member's count a moment below zero: still weighed as 1.
+        let wrapped = Group::within(&middle);
+        wrapped.down();
+        assert_eq!(wrapped.weight(), abi::sched::WEIGHT_DEFAULT, "a count below zero borrowed from the weight");
+        assert_eq!(wrapped.share().1, WEIGHING_ONE);
+        wrapped.up();
+        assert_eq!((wrapped.runnable(), wrapped.weight(), middle.runnable()), (0, 100, 2));
+        // The whole scheduler, deterministic: the same ticks to each
+        // thread, set or not.
+        let left = weighed_run(&Group::new(), &[0, 0, 0], &[1, 2, 3], true, 3000);
+        let set = weighed_run(&Group::new(), &[100, 100, 100], &[1, 2, 3], true, 3000);
+        assert_eq!(left, set);
+    }
+
+    /// k100-weight-1: a weight set while the group is counted changes
+    /// its parent's sum by the difference; set while it is not, nothing
+    /// until it is; and it stays through its threads going and coming.
+    #[test]
+    fn a_weight_reaches_the_parents_sum_once() {
+        let parent = Group::new();
+        let (a, b) = (Group::within(&parent), Group::within(&parent));
+        assert_eq!(a.set_weight(400), 100, "the weight it had");
+        assert_eq!(parent.weights.load(SeqCst), 0, "not counted: not in the sum");
+        a.up();
+        b.up();
+        assert_eq!(parent.weights.load(SeqCst), 500);
+        // 500 / 2 = 250 mean: a at 250/400 = 0.625, b at 2.5.
+        assert_eq!(a.share(), (2, WEIGHING_ONE * 5 / 8));
+        assert_eq!(b.share(), (2, WEIGHING_ONE * 5 / 2));
+        assert_eq!(b.set_weight(50), 100);
+        assert_eq!(parent.weights.load(SeqCst), 450);
+        a.up();
+        a.down();
+        assert_eq!((a.weight(), parent.weights.load(SeqCst)), (400, 450), "a second thread changes neither");
+        a.down();
+        b.down();
+        assert_eq!((parent.runnable(), parent.weights.load(SeqCst)), (0, 0));
+        assert_eq!((a.weight(), b.weight()), (400, 50));
+    }
+
+    /// k100-weight-1: weights set while threads go runnable and not, all
+    /// at once, leave the parent's sum exactly the weights of its
+    /// members with a runnable thread.
+    #[test]
+    fn a_parents_weights_are_exact_after_racing_changes() {
+        let user = Group::new();
+        let members: Vec<Arc<Group>> = (0..4).map(|_| Group::within(&user)).collect();
+        std::thread::scope(|scope| {
+            for t in 0..8usize {
+                let member = members[t % 4].clone();
+                scope.spawn(move || {
+                    for n in 0..20000u64 {
+                        member.up();
+                        if t >= 4 {
+                            member.set_weight(1 + (n * 37 + t as u64) % abi::sched::WEIGHT_MAX);
+                        }
+                        member.down();
+                    }
+                    if t < 2 {
+                        member.up(); // members 0 and 1 stay runnable
+                    }
+                });
+            }
+        });
+        let weights: Vec<u64> = members.iter().map(|m| m.weight()).collect();
+        assert!(weights.iter().all(|&w| (1..=abi::sched::WEIGHT_MAX).contains(&w)), "{weights:?}");
+        assert_eq!(members.iter().map(|m| m.runnable()).collect::<Vec<_>>(), [1, 1, 0, 0]);
+        assert_eq!(user.runnable(), 2);
+        assert_eq!(user.weights.load(SeqCst), weights[0] + weights[1]);
+    }
+
     /// K99: a fair thread woken after a long sleep is placed where the
     /// others are - owed a slice at most, not all the time it slept.
     #[test]
@@ -6141,6 +7256,30 @@ mod tests {
         s.pick_next(0);
         let had = run_ticks(&s, 400);
         assert!(had[&1] < 250, "the sleeper ran {} of 400 ticks on its return", had[&1]);
+    }
+
+    /// The fair class's place in virtual time is kept when no fair thread
+    /// is runnable (K99), for the next one to start there - not at 0,
+    /// owed everything the others ran. k252-wake-2 writes it only when it
+    /// moved: a write left out where it did move would start the next
+    /// thread at 0.
+    #[test]
+    fn a_thread_started_when_none_is_runnable_starts_where_the_last_left_off() {
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 0, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        s.account(0, 10_000_000_000);
+        // Started while 1 runs: at 1's virtual time.
+        s.add_with(2, 0, 0, ANY_CPU);
+        let at = s.rec(2).unwrap().vruntime.load(SeqCst);
+        assert!(at >= s.rec(1).unwrap().vruntime.load(SeqCst) - SLICE_V, "2 started at {at}");
+        s.suspend_current(0, State::Blocked);
+        assert_eq!(next(&s), 2);
+        s.suspend_current(0, State::Blocked);
+        assert_eq!(next(&s), IDLE);
+        // Nobody fair is runnable: 3 starts where they left off.
+        s.add_with(3, 0, 0, ANY_CPU);
+        assert!(s.rec(3).unwrap().vruntime.load(SeqCst) >= at, "a thread started with nobody runnable was owed all the time before");
     }
 
     /// A fair thread that yields gives the CPU to a waiting fair thread

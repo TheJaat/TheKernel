@@ -194,6 +194,14 @@ exception_return:
     ldp     x30, x1, [sp, #240]
     msr     spsr_el1, x2
     msr     elr_el1, x1
+    // K94 (split.rs): x1 nonzero if this goes to a program with
+    // separate tables on - then the way out is the trampoline's.
+    mov     x1, #0
+    tst     x2, #0xf
+    b.ne    4f
+    adrp    x1, {separate}
+    ldr     x1, [x1, :lo12:{separate}]
+4:
     ldp     x28, x29, [sp, #224]
     ldp     x26, x27, [sp, #208]
     ldp     x24, x25, [sp, #192]
@@ -208,9 +216,14 @@ exception_return:
     ldp     x6, x7, [sp, #48]
     ldp     x4, x5, [sp, #32]
     ldp     x2, x3, [sp, #16]
+    cbnz    x1, 5f
     ldp     x0, x1, [sp]
     add     sp, sp, #272
     eret
+5:
+    ldp     x0, x1, [sp]
+    add     sp, sp, #272
+    b       tramp_exit              // K94: TTBR1 and the ASID, then eret
 
     // void enter_user_frame(u64 top, u64 entry, u64 stack, u64 first, u64 second, u64 state)
     //
@@ -313,6 +326,7 @@ interrupt_round_trip:
     ret
 "#,
     overflow_mask = const OVERFLOW_MASK,
+    separate = sym super::split::K94_SEPARATE,
 );
 
 /// How far up its slot a kernel stack pointer must be for an exception
@@ -371,7 +385,10 @@ pub fn interrupted_round_trip(ticks: &core::sync::atomic::AtomicU64, wait: u64) 
 /// # Safety
 /// Once per CPU, before anything can raise an exception on purpose.
 pub unsafe fn init() {
-    let table = &raw const exception_vectors;
+    // With separate tables (K94) the trampoline's table, whose slots
+    // lead here (split.rs): this CPU's, which differs only on a CPU with
+    // Qualcomm's erratum 1003.
+    let table = if super::split::decided() { super::split::vectors() as *const u8 } else { &raw const exception_vectors };
     // SAFETY: the table is in the kernel's text, mapped and complete;
     // `isb` makes the new value apply to the very next instruction.
     // The pointer is only a number to put in the register: the
@@ -485,8 +502,41 @@ fn fault_address() -> u64 {
 
 /// Called by the assembly above for every exception, with the number
 /// of the vector slot (0 to 15) and what was saved.
+///
+/// With pseudo-NMIs (k223-arm-1, `pnmi.rs`) the masks are set here on
+/// the way in and put back on the way out. The CPU set PSTATE.I on
+/// taking the exception, and the assembly has saved ELR and SPSR in the
+/// frame, so a nested exception from here on loses nothing. PMR is not
+/// in SPSR: it is kept in this function's frame - the thread's own
+/// stack - so a thread switched away inside the handler gets its own
+/// back, whatever the thread that switched to it left.
 #[no_mangle]
 extern "C" fn exception(vector: u64, frame: &mut Frame) {
+    if !super::pnmi::on() {
+        return handle(vector, frame);
+    }
+    let entry_pmr = super::pnmi::read_pmr();
+    match kernel64::pnmi::entry(vector, entry_pmr) {
+        // Interrupts were off by priority: only an NMI can have come, and
+        // the interrupted code may hold any lock. PSTATE.I stays set; PMR
+        // is not touched, so it is as it was on the way out.
+        kernel64::pnmi::Entry::NmiOnly => return super::nmi(frame),
+        // Interrupts were on: `interrupt` acknowledges each with PMR as it
+        // is - an acknowledgement under PMR_OFF would find nothing - and
+        // only then masks by priority and clears PSTATE.I, so an NMI can
+        // preempt the handler and a hang inside it is still found.
+        // A synchronous exception: PSTATE.I as the CPU set it, until the
+        // handler turns interrupts on (a system call does at once) -
+        // ESR_EL1 and FAR_EL1 are read with nothing able to come between.
+        kernel64::pnmi::Entry::Irq | kernel64::pnmi::Entry::Other => {}
+    }
+    handle(vector, frame);
+    // A program always runs with interrupts on (`exit_pmr`).
+    super::pnmi::leaving(kernel64::pnmi::exit_pmr(entry_pmr, frame.spsr & 0xF == 0));
+}
+
+/// `exception`'s work, whichever masks are used.
+fn handle(vector: u64, frame: &mut Frame) {
     if vector == STACK_RAN_OUT {
         stack_ran_out(frame);
     }
@@ -495,7 +545,7 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
         // The profiler's sample (K140): where the interrupt found this
         // CPU - at every interrupt here, which is mostly the timer's.
         crate::tracing::point(abi::trace::kind::SAMPLE, frame.elr);
-        super::interrupt();
+        super::interrupt(frame);
         // About to return to a program - possibly long after the
         // interrupt, if it took the CPU away. A program that never
         // makes a system call still passes here on every timer tick:
@@ -563,8 +613,14 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
                 crate::signals::on_return(frame);
                 return;
             }
-            let args = [frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5]];
-            frame.x[0] = crate::syscall::dispatch(frame.x[8], args);
+            let number = frame.x[8];
+            let mut args = [frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5]];
+            frame.x[0] = crate::syscall::dispatch_returning_args(number, &mut args);
+            // A register message's answer (K251, abi::regs): back in x1
+            // to x5, before a signal's entry saves them.
+            if crate::syscall::returns_args(number) {
+                frame.x[1..6].copy_from_slice(&args[1..6]);
+            }
             crate::signals::deliver_pending(frame);
             // A debugger's step over this `svc`: it stops here (K262).
             crate::debug::after_syscall(frame);
@@ -592,13 +648,22 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
             // Or a write a page there does not allow: a program's page
             // still shared with its file, copied now (K87).
             let copy = matches!(abort.cause, Cause::NotAllowed { .. }) && abort.access == Access::Write;
-            if (matches!(abort.cause, Cause::NotMapped { .. }) || copy) && abort.access != Access::Execute {
-                match crate::process::fault_in(fault_address(), abort.access == Access::Write) {
+            // An instruction fetch that found no page: the program's code
+            // not read from its file yet (J29 part 2, `fetch_in`).
+            let fetch = abort.access == Access::Execute;
+            if matches!(abort.cause, Cause::NotMapped { .. }) || (copy && !fetch) {
+                let fault = if fetch { crate::process::fetch_in(fault_address()) } else { crate::process::fault_in(fault_address(), abort.access == Access::Write) };
+                match fault {
                     crate::process::Fault::Filled => {
                         crate::signals::on_return(frame);
                         return;
                     }
                     crate::process::Fault::NotOurs => {}
+                    // Its pager gone, none attached in time (k88-restart-1).
+                    crate::process::Fault::PagerGone => {
+                        crate::signals::bus_error(frame);
+                        return;
+                    }
                     fault => {
                         kprintln!("[process] {abort} at {:#x}, for {:#x}", frame.elr, fault_address());
                         crate::process::out_of_memory(fault);

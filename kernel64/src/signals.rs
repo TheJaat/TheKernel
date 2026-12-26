@@ -67,6 +67,16 @@ pub fn deliver(frame: &mut impl UserFrame, signal: u64, entry: u64) {
     deliver_with(frame, &Info::kernel(signal), entry);
 }
 
+/// A touch of a page whose pager is gone, no new one attached in time
+/// (k88-restart-1, `process::Fault::PagerGone`): SIGBUS - the program's
+/// handler runs if it catches it; else it ends, by SIGBUS.
+pub fn bus_error(frame: &mut impl UserFrame) {
+    match process::fault_signal(abi::signal::SIGBUS) {
+        Some(entry) => deliver(frame, abi::signal::SIGBUS, entry),
+        None => process::out_of_memory(process::Fault::PagerGone),
+    }
+}
+
 /// Delivers `info`'s signal to the program `frame` belongs to, at
 /// `entry`, the info right above the context (sigqueue-1): the handler
 /// finds it at `context + CONTEXT_SIZE`. A program whose stack cannot
@@ -94,6 +104,11 @@ pub fn deliver_with(frame: &mut impl UserFrame, info: &Info, entry: u64) {
     let mut bytes = [0u8; CONTEXT_SIZE + INFO_SIZE];
     bytes[..CONTEXT_SIZE].copy_from_slice(&context.to_bytes());
     bytes[CONTEXT_SIZE..].copy_from_slice(&info.to_bytes());
+    // PowerPC64's ELFv2 (K171) gives a function 288 bytes below its
+    // stack pointer, not x86_64's 128: those are left alone there.
+    #[cfg(target_arch = "powerpc64")]
+    let at = kernel64::ppc64::elfv2::signal_frame(top, bytes.len() as u64);
+    #[cfg(not(target_arch = "powerpc64"))]
     let at = top.checked_sub(STACK_SKIP + bytes.len() as u64).map(|at| at & !15);
     match at.map(|at| (at, process::copy_to_user(at, &bytes))) {
         Some((at, Ok(()))) => {

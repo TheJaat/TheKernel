@@ -28,6 +28,16 @@
 //!   few milliseconds - would otherwise hold the CPU at full speed while
 //!   sound plays, defeating saver on battery. Such a thread keeps its
 //!   priority; only its first wake-up in a quiet spell boosts.
+//! - **Shared speed** (m7-power-1, K157's `_PSD`): where the firmware
+//!   says the CPUs' speeds are coordinated by software (SW_ALL, SW_ANY
+//!   domains), power hands the table over for abi::perf::SHARED and
+//!   `set_shared` is on: each CPU still works out its own choice
+//!   (`wanted`), but runs at the fastest any CPU of the same table
+//!   wants - one request for the whole machine, which keeps every
+//!   domain together whatever its CPUs (Linux's policy per domain is
+//!   the same rule, narrower; the processor-to-CPU match that would
+//!   narrow it is a later step). A CPU moves to a faster neighbour's
+//!   choice at its own next window, as within one window.
 //! - **Never waiting**: the table is read with `try_read`; while power
 //!   writes a new one, nothing changes until the next look.
 //!
@@ -186,7 +196,10 @@ pub enum Change {
 /// The table as `TABLE::try_read` gives it, and its version.
 pub type Reading = ([Entry; abi::perf::ENTRIES_MAX], usize, usize, u64);
 
-/// One CPU's row.
+/// One CPU's row, on lines of its own (k252-wake-2): 72 bytes, each
+/// CPU's shared lines with its neighbours', and `busy`, added to at
+/// every switch, made the next CPU's switch miss.
+#[repr(align(64))]
 struct Cpu {
     /// Busy nanoseconds since boot: the idle thread's time not counted.
     busy: AtomicU64,
@@ -206,10 +219,15 @@ struct Cpu {
     asked: AtomicU64,
     /// The boost, judged: taken by the next `decide`.
     boost: AtomicBool,
+    /// Its own last choice (NONE: none of this table yet) - what the
+    /// shared speed is the fastest of.
+    wanted: AtomicU64,
 }
 
 pub struct Governor<const CPUS: usize> {
     cpus: [Cpu; CPUS],
+    /// One speed for every CPU (abi::perf::SHARED).
+    shared: AtomicBool,
 }
 
 impl<const CPUS: usize> Governor<CPUS> {
@@ -226,9 +244,32 @@ impl<const CPUS: usize> Governor<CPUS> {
                     boosted_until: AtomicU64::new(0),
                     asked: AtomicU64::new(0),
                     boost: AtomicBool::new(false),
+                    wanted: AtomicU64::new(NONE as u64),
                 }
             }; CPUS],
+            shared: AtomicBool::new(false),
         }
+    }
+
+    /// Every CPU at the fastest any wants (abi::perf::SHARED: a
+    /// software-coordinated `_PSD`), or each at its own (false). Set
+    /// before the table it goes with is published.
+    pub fn set_shared(&self, shared: bool) {
+        self.shared.store(shared, Relaxed);
+    }
+
+    pub fn shared(&self) -> bool {
+        self.shared.load(Relaxed)
+    }
+
+    /// The fastest entry (the lowest index) any CPU of table `version`
+    /// wants, `own` counted. Entries are fastest first.
+    fn fastest_wanted(&self, version: u64, own: usize) -> usize {
+        self.cpus
+            .iter()
+            .filter(|c| c.version.load(Relaxed) == version)
+            .map(|c| c.wanted.load(Relaxed) as usize)
+            .fold(own, usize::min)
     }
 
     /// `cpu` worked `ns` more (threads::charge, not for the idle thread).
@@ -316,6 +357,7 @@ impl<const CPUS: usize> Governor<CPUS> {
             c.start.store(now, Relaxed);
             c.busy_at_start.store(busy, Relaxed);
             c.boosted_until.store(0, Relaxed);
+            c.wanted.store(NONE as u64, Relaxed);
             let was = c.written.swap(NONE as u64, Relaxed) as usize;
             if entries.is_empty() || !boost {
                 // Nothing to go by yet. A CPU now past a lower limit
@@ -342,6 +384,14 @@ impl<const CPUS: usize> Governor<CPUS> {
         };
         c.start.store(now, Relaxed);
         c.busy_at_start.store(busy, Relaxed);
+        // Shared (abi::perf::SHARED): this CPU's own choice kept, and
+        // the fastest of every CPU's run.
+        let index = if self.shared.load(Relaxed) {
+            c.wanted.store(index as u64, Relaxed);
+            self.fastest_wanted(version, index)
+        } else {
+            index
+        };
         if index == written {
             return None;
         }
@@ -364,6 +414,14 @@ mod tests {
     use super::*;
 
     const MS: u64 = 1_000_000;
+
+    /// k252-wake-2: each CPU's row starts a cache line, and no two share
+    /// one - every switch adds to its CPU's `busy`.
+    #[test]
+    fn each_cpus_row_is_on_lines_of_its_own() {
+        assert_eq!(core::mem::align_of::<Cpu>(), 64);
+        assert_eq!(core::mem::size_of::<Cpu>() % 64, 0);
+    }
 
     fn e(mhz: u32, ratio: u32, latency_us: u32) -> Entry {
         Entry { mhz, control: ratio << 8, latency_us, power_mw: 0 }
@@ -499,6 +557,54 @@ mod tests {
         assert_eq!(g.written(1), NONE);
         assert_eq!(g.busy_ns(0), 40 * MS);
         assert_eq!(g.busy_ns(1), 0);
+    }
+
+    /// m7-power-1 (K157's `_PSD`): shared, every CPU runs at the fastest
+    /// any CPU of the table wants; each moves at its own window; a new
+    /// table forgets the old choices; not shared, each its own.
+    #[test]
+    fn a_shared_speed_is_the_fastest_any_cpu_wants() {
+        let g: Governor<3> = Governor::new();
+        g.set_shared(true);
+        assert!(g.shared());
+        let t = table();
+        let at = |ms: u64| 1000 * MS + ms * MS;
+        let index = |c: Option<Change>| c.map(|c| match c {
+            Change::To { index, .. } => index,
+            Change::Stop => NONE,
+        });
+        for cpu in 0..2 {
+            assert_eq!(g.decide(cpu, at(0), reading(&t, 0, 1), Policy::Balanced), None);
+        }
+        // Both idle: the slowest.
+        assert_eq!(index(g.decide(0, at(10), reading(&t, 0, 1), Policy::Balanced)), Some(4));
+        assert_eq!(index(g.decide(1, at(10), reading(&t, 0, 1), Policy::Balanced)), Some(4));
+        // CPU 1 fully busy at 800: it wants 1400 (3); CPU 0, idle, wants
+        // the slowest, but runs at 1400 too - at its own next window.
+        g.busy(1, 10 * MS);
+        assert_eq!(index(g.decide(1, at(20), reading(&t, 0, 1), Policy::Balanced)), Some(3));
+        assert_eq!(index(g.decide(0, at(20), reading(&t, 0, 1), Policy::Balanced)), Some(3), "the fastest wanted, not its own");
+        // CPU 2 never took this table: not counted (a CPU that is off).
+        assert_eq!(g.written(2), NONE);
+        // CPU 1 idle again: both back to the slowest, each at its window.
+        assert_eq!(index(g.decide(1, at(30), reading(&t, 0, 1), Policy::Balanced)), Some(4));
+        assert_eq!(index(g.decide(0, at(30), reading(&t, 0, 1), Policy::Balanced)), Some(4));
+        // A new table: the old choices forgotten - CPU 1's 3 of table 1
+        // does not count for table 2.
+        g.busy(1, 10 * MS);
+        assert_eq!(index(g.decide(1, at(40), reading(&t, 0, 1), Policy::Balanced)), Some(3));
+        assert_eq!(g.decide(0, at(41), reading(&t, 0, 2), Policy::Balanced), Some(Change::Stop));
+        // CPU 1 takes table 2 too: its version is 2 now, its old choice
+        // forgotten with it.
+        assert_eq!(g.decide(1, at(42), reading(&t, 0, 2), Policy::Balanced), Some(Change::Stop));
+        assert_eq!(index(g.decide(0, at(51), reading(&t, 0, 2), Policy::Balanced)), Some(4), "CPU 1's choice was of the old table");
+        // Not shared: each its own again.
+        g.set_shared(false);
+        // Half busy at an unknown speed (taken as the limit, 2601; CPU 1
+        // stopped at 42): 1625 wanted - 2000 (2).
+        g.busy(1, 5 * MS);
+        assert_eq!(index(g.decide(1, at(52), reading(&t, 0, 2), Policy::Balanced)), Some(2));
+        assert_eq!(g.decide(0, at(62), reading(&t, 0, 2), Policy::Balanced), None, "idle: stays at the slowest");
     }
 
     #[test]

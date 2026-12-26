@@ -35,6 +35,10 @@
 /// time (the C library's `time` and `gettimeofday`).
 pub const TICKS_PER_SECOND: u64 = 100;
 
+/// 64-bit atomics through locks, for RV32 (K175): the libcalls' work,
+/// shared by the kernel and the programs.
+pub mod atomic64;
+
 /// The system log's ring, shared by the kernel and the log service
 /// (TheTaaJ K136).
 pub mod log;
@@ -245,7 +249,9 @@ pub mod call {
     /// clock(which) - nanoseconds on one of the clocks in `clock`:
     /// since boot, since 1970 (the time of day), or the CPU time the
     /// calling process has used. Read from the CPU's counter, so finer
-    /// than a tick; InvalidArgument for another `which`.
+    /// than a tick; InvalidArgument for another `which`. clock(
+    /// PROCESS_CPU_OF, process) - another process's, by a handle to it
+    /// (J122).
     pub const CLOCK: u64 = 34;
     /// signal_setup(entry, caught, ignored, on_stack) - how this
     /// process takes signals (see `signal`): `entry` is where a caught
@@ -324,10 +330,16 @@ pub mod call {
     /// an `id` of 0, the process's pid. InvalidArgument for an `id`
     /// above 2^31 - 1 (C's pid_t).
     pub const PROCESS_NOTIFY: u64 = 42;
-    /// memory_protect(start, length, access) - what this process may do
-    /// with the pages of `start..start+length` in its reserved memory
-    /// (MEMORY_RESERVE): one of `access`'s values - nothing, read, or
-    /// read and write; never run. Pages already touched keep their bytes
+    /// memory_protect(start, length, access, jit) - what this process may
+    /// do with the pages of `start..start+length` in its reserved memory
+    /// (MEMORY_RESERVE): one of `access`'s values - nothing, read, read
+    /// and write, or read and run (READ_EXECUTE, code made at run time:
+    /// jit-1). Never written and run at once. READ_EXECUTE needs `jit`,
+    /// the kernel's jit handle (`access::READ_EXECUTE` says who has it;
+    /// AccessDenied without it); `jit` is read for nothing else. A page
+    /// that became code stays code: any other access asked for it is
+    /// AccessDenied, as is READ_EXECUTE for a page with no access. Pages
+    /// already touched keep their bytes
     /// whatever the access: a page with no access is still the
     /// program's, only out of its reach (and of every system call's)
     /// until it is given access again. `start` and `length` whole pages,
@@ -533,6 +545,34 @@ pub mod call {
     /// waiting for it is ended, "a page lost", and it is asked for again
     /// at its next touch. Nothing if nobody asked for it.
     pub const MEMORY_SUPPLY: u64 = 66;
+    /// memory_attach(handle, channel, key) - a new pager for a paged
+    /// object whose pager is gone (K88, k88-restart-1): its pages not
+    /// there are asked for through `channel` from now on (an end the
+    /// caller made, as MEMORY_PAGED's), with `key` in each message, and
+    /// every toucher waiting for one - asked of the old pager, never
+    /// answered, or waiting since for a new one - asks again. A pager's
+    /// service started again finds its objects this way: it kept their
+    /// handles in its hold (K146; a pager's handle, `PagerMemory`, holds
+    /// the object weakly - PeerClosed once it has gone), and the kernel
+    /// knows nothing of what they were made from. `channel` 0: no pager
+    /// will come - a touch of a page not there fails at once, as after
+    /// `pager::ORPHAN_WAIT_NS` (the service cannot give the pages again:
+    /// the file changed while it was not there, say). Needs WRITE (a
+    /// pager's handle has it). AccessDenied while its pager is still
+    /// there (the channel's other end open): a live pager is never
+    /// replaced.
+    ///
+    /// While its pager is gone and no new one attached, a toucher of a
+    /// page not there waits for one, up to `pager::ORPHAN_WAIT_NS` from
+    /// when the kernel first found it gone; after that - or once told no
+    /// pager will come - the touch fails: a program's touch is a SIGBUS
+    /// (its handler runs if it catches it; else it ends, by SIGBUS), a
+    /// system call's is BadAddress (EFAULT). Its pages there stay, and
+    /// memory short does not drop them while it has no pager to fill
+    /// them again (K89's reclaim passes such an object over).
+    // 110, not 109: k45-k253-1 (MaK-WSL) took 109 for JOB_TERMINAL after
+    // k100-weight-1's 108; the merge raises LAST to the higher of the two.
+    pub const MEMORY_ATTACH: u64 = 110;
     /// memory_compose(pieces, count) - a new memory object made of pages
     /// of others (spawn-5): `count` pieces at `pieces`, each three u64s -
     /// a memory object's handle, its first page, how many pages - in
@@ -856,6 +896,81 @@ pub mod call {
     /// armed again, nothing taken. (107: 106 is THROTTLE_STATES, on
     /// tstates-apply-1, K157.)
     pub const PORT_REPLY_RECEIVE: u64 = 107;
+    /// SCHED_GROUP_WEIGHT(group, weight) -> the weight it had (K100,
+    /// k100-weight-1): a group's weight, as Linux's cgroup `cpu.weight`:
+    /// the groups in one parent share its share in proportion to their
+    /// weights, sched::WEIGHT_DEFAULT (100) each unless set.
+    /// `weight` sched::WEIGHT_MIN to WEIGHT_MAX sets it, and needs WRITE
+    /// on the group's handle; 0 only reads it (no right needed).
+    /// InvalidArgument past WEIGHT_MAX, WrongType for a handle that is
+    /// not a group. WRITE is given only to the maker of a group inside a
+    /// group it holds (SCHED_GROUP_CREATE with a parent): it only shares
+    /// out a share it already holds the handle of. Never to a group
+    /// made beside its maker, nor to one handed over at a start
+    /// (startup::GROUP): a program cannot weigh itself up against its
+    /// fellows. 108: after 106 (THROTTLE_STATES) and 107
+    /// (PORT_REPLY_RECEIVE); 109 is JOB_TERMINAL.
+    pub const SCHED_GROUP_WEIGHT: u64 = 108;
+    /// memory_same_account(a, b) (K290, swap-limits-1) - 1 if the pages
+    /// of the memory objects behind both handles are counted against one
+    /// account, 0 if not (or if either is counted against none). A
+    /// process's account is its own (an exec keeps it; a child started
+    /// gets a new one), so this says whether one process made both:
+    /// swapd's budget per process, which a program opening several
+    /// sessions must not escape. Only "the same or not" is said, never
+    /// anything that names an account, so nothing of the kernel's memory
+    /// or of other programs is shown. A pager's handle too (as
+    /// MEMORY_SIZE). WRITE needed on both (AccessDenied without): a
+    /// handle stripped of its rights, passed on as a token, must not say
+    /// where it came from; a pager holds WRITE, which MEMORY_SUPPLY
+    /// needs (TheJat-WSL's review, mail 492). PeerClosed for a pager's
+    /// handle whose object has gone. (115: 108 to 114 are
+    /// taken on branches not yet merged - 108 k100-weight-1, 109
+    /// k45-k253-1, 110 k88-restart-1, 111 k251-rings-1, 112 and 113
+    /// k251-regs-1, 114 held for TheJat-WSL's j79 lane (mail 480). In
+    /// the night stack stack-night-1: 108, 109, 112 and 113 are in
+    /// (k251-regs-1 came with ports-64-jit-1); 110, 111 and 114 not.)
+    pub const MEMORY_SAME_ACCOUNT: u64 = 115;
+    /// channel_call_regs(handle, length, w0, w1, w2, w3) - channel_call
+    /// with its request and its answer in registers (K251, register
+    /// messages; k251-regs-1): no memory of the program's read or
+    /// written. The request is `length` bytes (at most regs::MAX), the
+    /// first in the low byte of w0, as regs::pack puts them; no handles,
+    /// no deadline. Sent on `handle` (SEND and RECEIVE, as channel_call),
+    /// then the answer waited for at the same end. Returns the answer's
+    /// length, its bytes in the registers w0 to w3 came in (regs::unpack),
+    /// and in `length`'s register regs::SENT or regs::NOT_SENT: whether
+    /// the request went (an error after it went is the wait's; the answer
+    /// still comes, for a receive). An answer longer than regs::MAX, or
+    /// carrying handles, is left at the end with BufferTooSmall, for a
+    /// channel_receive to take. Every other rule is channel_call's: the
+    /// request lends the caller's priority (K65) and the server is
+    /// switched to straight (K251's direct switch); a request a receiver
+    /// already waits for goes straight to it, in its registers or into its
+    /// buffer, with nothing queued; else it is queued, charged to the
+    /// caller (K103), as any message. A signal: Interrupted. The registers
+    /// (`regs` says which, per CPU) are only written back by a kernel whose
+    /// CPU's code returns them: elsewhere UnknownCall, nothing done.
+    /// (112: 108 to 111 are taken on unmerged branches - k100-weight-1's
+    /// SCHED_GROUP_WEIGHT, k45-k253-1's JOB_TERMINAL, k88-restart-1's
+    /// MEMORY_ATTACH, and one kept for jit-1.)
+    pub const CHANNEL_CALL_REGS: u64 = 112;
+    /// channel_reply_receive_regs(handle, length, w0, w1, w2, w3) - a
+    /// server's answer in registers and its wait for the next request in
+    /// registers, in one call (K251, register messages; k251-regs-1): the
+    /// answer of `length` bytes (w0-w3, as channel_call_regs's request)
+    /// sent on `handle` (SEND) - a `length` of regs::NO_ANSWER sends none
+    /// (a server's first wait) - then the next message at the same end
+    /// waited for (RECEIVE), as channel_reply_receive with `reply_end` the
+    /// same end: the shape of a server answering channel_call. Returns as
+    /// channel_call_regs: the request's length, its bytes in w0-w3,
+    /// regs::SENT in `length`'s register if the answer went or there was
+    /// none, regs::NOT_SENT if it was refused (its error returned, nothing
+    /// waited for). A request longer than regs::MAX or with handles: left
+    /// at the end, BufferTooSmall, for a channel_receive. The answer wakes
+    /// its caller as channel_reply_receive's does (K199, the direct
+    /// switch); the request taken lends its sender's priority (K65).
+    pub const CHANNEL_REPLY_RECEIVE_REGS: u64 = 113;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -930,7 +1045,10 @@ pub mod call {
     /// `count` (at most abi::perf::ENTRIES_MAX) entries of
     /// abi::perf::ENTRY_BYTES, fastest first; `limit` (the firmware's
     /// `_PPC`) is the fastest entry allowed, an index into it; `domain`
-    /// is abi::perf::ALL_CPUS (per-domain tables are a later step).
+    /// is abi::perf::ALL_CPUS (each CPU its own speed), or
+    /// abi::perf::SHARED (m7-power-1: every CPU at the fastest any CPU
+    /// wants - the firmware's `_PSD` coordinates by software); per-domain
+    /// tables are a later step.
     /// The kernel checks every entry against the CPU (Intel's EIST, no
     /// hypervisor, each ratio inside MSR_PLATFORM_INFO's range) and
     /// takes the whole table or none: InvalidArgument for a table it
@@ -978,7 +1096,121 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = PORT_REPLY_RECEIVE;
+    /// (MEMORY_SAME_ACCOUNT, 115, swap-limits-1: the highest; 109 is
+    /// JOB_TERMINAL, 108 SCHED_GROUP_WEIGHT, 112 and 113 K251's register
+    /// calls; 110, 111 and 114 free in this stack.)
+    pub const LAST: u64 = MEMORY_SAME_ACCOUNT;
+    /// job_terminal(handle, op, value) (K45, k45-k253-1, k45-2): a job's
+    /// place at its terminal, which its shell keeps on the job's group of
+    /// processes - `job_terminal`'s module says each op. SET and SIGNAL
+    /// on a group handle (call::SCHED_GROUP_CREATE's) with KILL: the
+    /// shell's own copy of its job's group, never the copies its
+    /// programs are handed (made without KILL), so a program does not
+    /// bring itself to the front; GET on SELF, a process or a group;
+    /// CHECK on SELF only, before the program writes to its terminal or
+    /// changes its settings: SIGTTOU as POSIX's terminal driver sends it.
+    /// 109: after 108, SCHED_GROUP_WEIGHT (k100-weight-1).
+    pub const JOB_TERMINAL: u64 = 109;
+}
+
+/// call::JOB_TERMINAL (K45's SIGTTOU, k45-k253-1; on groups since
+/// k45-2). TheTaaJ has no process groups and no terminal driver that
+/// knows a foreground group (k45-ttin-1's decision: the job is the
+/// group, and the shell, which started its programs, is the one who
+/// knows which job is in front). The job is the kernel's group of
+/// processes the shell makes for each line (K100's SCHED_GROUP_CREATE):
+/// every program of the line starts in it, and every program one of
+/// them starts - a pipeline's, a script's, `make`'s compilers - in a
+/// group inside it. So the shell writes the job's group a word, once:
+/// BACKGROUND while the job is not in front, TOSTOP while `stty tostop`
+/// is on - and it holds for every member, now and later. The program's
+/// own library asks (CHECK) before it writes to the terminal or changes
+/// its settings, and the kernel sends SIGTTOU as POSIX's driver would,
+/// to the whole job: for a write only with TOSTOP, for a change of
+/// settings always - unless the program ignores SIGTTOU, or blocks it
+/// (libc says that, as it keeps the mask; the kernel's own hold too),
+/// when the write or the change goes ahead and nothing is sent. A job
+/// whose shell has ended is orphaned: nobody could continue it, so
+/// instead of stopping it the call answers ORPHANED (POSIX's EIO).
+///
+/// Groups inside groups (a shell started by a shell's job, its own jobs
+/// inside): a member is behind if any group with a word around it says
+/// so, and its write stops if any of them says BACKGROUND with TOSTOP -
+/// so no program escapes its job by making a group of its own, and an
+/// inner shell's background job is behind even while the outer job is
+/// in front, as on Unix.
+pub mod job_terminal {
+    /// The ops.
+    pub const SET: u64 = 0;
+    pub const GET: u64 = 1;
+    pub const CHECK: u64 = 2;
+    /// SIGNAL (k45-2): `value`, a signal, sent to every process of the
+    /// group - its programs, and the programs they started (POSIX's
+    /// killpg): the shell's `fg` and `bg` continue a stopped grandchild
+    /// with it, whom it holds no handle to.
+    pub const SIGNAL: u64 = 3;
+    /// The word's bits.
+    pub const BACKGROUND: u64 = 1;
+    pub const TOSTOP: u64 = 2;
+    pub const ALL: u64 = BACKGROUND | TOSTOP;
+    /// CHECK's `value`: what the program is about to do.
+    pub const OUTPUT: u64 = 0;
+    pub const SETTINGS: u64 = 1;
+    /// CHECK's answers.
+    /// Go ahead: in front, or a write with TOSTOP off, or SIGTTOU ignored
+    /// or held.
+    pub const GO: u64 = 0;
+    /// It was stopped by SIGTTOU and has been continued since: ask
+    /// again (POSIX's write is tried again, and stops again while the
+    /// job is still behind).
+    pub const STOPPED: u64 = 1;
+    /// SIGTTOU was sent and is caught by a handler: the handler runs on
+    /// the way back. Nothing stopped.
+    pub const CAUGHT: u64 = 2;
+    /// The job is behind and its shell has ended (k45-2): nobody could
+    /// continue it, so nothing is sent and the write or the change fails
+    /// - POSIX's EIO for an orphaned process group.
+    pub const ORPHANED: u64 = 3;
+
+    /// Whether a program whose word is `word` must be sent SIGTTOU for
+    /// `what` (OUTPUT or SETTINGS): POSIX's rule - a background job's
+    /// write only under `tostop`, its change of the terminal's settings
+    /// always. None for a `what` that is neither.
+    pub fn must_stop(word: u64, what: u64) -> Option<bool> {
+        let behind = word & BACKGROUND != 0;
+        match what {
+            OUTPUT => Some(behind && word & TOSTOP != 0),
+            SETTINGS => Some(behind),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn posix_rule_for_sigttou() {
+            assert_eq!(must_stop(0, OUTPUT), Some(false), "in front: writes");
+            assert_eq!(must_stop(TOSTOP, OUTPUT), Some(false), "in front with tostop: writes");
+            assert_eq!(must_stop(BACKGROUND, OUTPUT), Some(false), "behind, tostop off: writes (POSIX's default)");
+            assert_eq!(must_stop(BACKGROUND | TOSTOP, OUTPUT), Some(true), "behind with tostop: stopped");
+            assert_eq!(must_stop(BACKGROUND, SETTINGS), Some(true), "behind: a change of settings stops, tostop or not");
+            assert_eq!(must_stop(TOSTOP, SETTINGS), Some(false), "in front: changes them");
+            assert_eq!(must_stop(BACKGROUND, 7), None);
+        }
+
+        #[test]
+        fn the_answers_are_apart() {
+            let answers = [GO, STOPPED, CAUGHT, ORPHANED];
+            let ops = [SET, GET, CHECK, SIGNAL];
+            for list in [answers, ops] {
+                for (i, a) in list.iter().enumerate() {
+                    assert!(list[i + 1..].iter().all(|b| b != a), "{list:?}: two the same");
+                }
+            }
+        }
+    }
 }
 
 /// OBJECT_WAIT_UNLESS's request (wait-unless-1): its words, in order.
@@ -1027,6 +1259,34 @@ mod last_call_test {
         let highest = numbers.iter().copied().max().unwrap();
         assert_eq!(super::call::LAST, highest, "a call numbered {highest} exists: raise call::LAST to it");
     }
+
+    /// k100-weight-1: no two calls share a number - SCHED_GROUP_WEIGHT
+    /// took 108 beside two branches' 106 and 107, so this catches a
+    /// merge that numbers two alike - and a group's weight
+    /// range is Linux's cpu.weight's, its default inside it, and its
+    /// widest fits the 32 bits above a group's count in the kernel.
+    #[test]
+    fn calls_have_numbers_of_their_own_and_weights_their_range() {
+        let source = include_str!("lib.rs");
+        let start = source.find("\npub mod call {").expect("the call module");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("the call module's end")];
+        extern crate std;
+        let mut seen = std::collections::BTreeMap::new();
+        for line in body.lines() {
+            let Some(rest) = line.trim().strip_prefix("pub const ") else { continue };
+            let Some((name, value)) = rest.split_once(": u64 = ") else { continue };
+            if let Ok(n) = value.trim_end_matches(';').parse::<u64>() {
+                if let Some(other) = seen.insert(n, name) {
+                    panic!("calls {other} and {name} are both {n}");
+                }
+            }
+        }
+        assert_eq!(seen.get(&108), Some(&"SCHED_GROUP_WEIGHT"));
+        use super::sched::{WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN};
+        assert_eq!((WEIGHT_MIN, WEIGHT_DEFAULT, WEIGHT_MAX), (1, 100, 10000));
+        const { assert!(WEIGHT_MAX < 1 << 31) };
+    }
 }
 
 /// CONSOLE_HANDOVER's operations (K280).
@@ -1065,6 +1325,11 @@ pub mod idle {
 /// power service's to refuse, and there is no field for it.
 pub mod perf {
     pub const ALL_CPUS: u64 = u64::MAX;
+    /// PERF_STATES' `domain` for one speed shared by every CPU (K157's
+    /// `_PSD`, m7-power-1): each CPU's governor still chooses, and every
+    /// CPU runs at the fastest choice - what a software-coordinated
+    /// domain (SW_ALL, SW_ANY) needs, for any grouping of the CPUs.
+    pub const SHARED: u64 = u64::MAX - 1;
     pub const ENTRIES_MAX: usize = 16;
     pub const ENTRY_BYTES: usize = 16;
     /// The longest transition latency taken: 10 ms.
@@ -1185,10 +1450,16 @@ pub mod energy {
 /// warns; then one reading a CPU.
 pub mod thermal {
     pub const HEADER_WORDS: usize = 4;
-    /// No sensor the kernel can read: an emulator, KVM, AMD, AArch64.
+    /// No sensor the kernel can read: an emulator, KVM, an AMD CPU
+    /// before family 10h, AArch64.
     pub const SENSOR_NONE: u64 = 0;
     /// Intel's digital thermal sensors (IA32_THERM_STATUS).
     pub const SENSOR_INTEL: u64 = 1;
+    /// AMD's (m7-power-1, K243): the package's temperature only (Tctl
+    /// less the brand's offset, the header's third word), no per-core
+    /// readings; the second word is AMD's limit for the family (95 °C
+    /// on Zen), not a TjMax register's.
+    pub const SENSOR_AMD: u64 = 2;
     pub const CPUS_MAX: usize = 256;
 }
 
@@ -1226,7 +1497,11 @@ pub mod image {
 
 /// A pager's messages (K88, E5): a kind byte, the object's key (u64)
 /// and the page's offset (u64), little-endian; a STORE then has the
-/// page's bytes.
+/// page's bytes, a FORGET its pages' counts (K291).
+///
+/// Kinds are added, never changed: a pager skips a kind it does not
+/// know (swapd always has), so a newer kernel's messages never trouble
+/// an older pager - it only misses what they tell it.
 pub mod pager {
     /// A page is wanted: answer with MEMORY_SUPPLY.
     pub const FILL: u8 = 1;
@@ -1241,8 +1516,43 @@ pub mod pager {
     /// it. MEMORY_DISCARD of a writable mapping of one drops its pages,
     /// zero again at their next touch. A heap made of swap.
     pub const ZERO: u64 = 2;
+    /// Pages of a SWAP object dropped by MEMORY_DISCARD (K291): the
+    /// pager may forget its copies of them. The header's offset is the
+    /// first page's; then, for each page in order, two bytes (u16,
+    /// little-endian): the number of STOREs of that page the kernel had
+    /// sent when it was discarded, wrapping at 2^16 - the count
+    /// `give_back_word` speaks of. A pager that has read exactly that
+    /// many STOREs of the page holds only bytes from before the discard,
+    /// and drops them; one that has read more holds a later STORE's
+    /// bytes - the page written again after the discard, and sent before
+    /// this message - and keeps them. Never more than FORGET_PAGES_MAX
+    /// pages, so a FORGET is never bigger than a STORE of a 4 KiB page:
+    /// every pager reads it whole. Sent only for a run of pages one of
+    /// which had ever been sent in a STORE; never waited for - a full
+    /// channel drops it, and the copies are forgotten when the pager's
+    /// object goes (swapd: when its session ends).
+    pub const FORGET: u8 = 3;
+    /// The most pages one FORGET names: two bytes each, 4096 bytes.
+    pub const FORGET_PAGES_MAX: usize = 2048;
+    /// MEMORY_PAGED's flag, alone (J29 part 2): a clean object - a file's
+    /// bytes as they were when it was made, which its pager gives again
+    /// whenever a page is asked for (the file service keeps the version
+    /// it was made from). Sealed from the start (J58): no writable
+    /// mapping of it is ever made, so every page is as its pager gave it,
+    /// and a program may be started from it, its read-only pages read in
+    /// only when first touched. Its pages are counted against nobody:
+    /// reclaim (K89) can always give them back, and the pager fill them
+    /// again. Never with SWAP or ZERO.
+    pub const CLEAN: u64 = 4;
     /// A message's bytes before a STORE's page.
     pub const HEADER: usize = 17;
+    /// How long a toucher of a paged object whose pager is gone waits
+    /// for a new one to be attached (MEMORY_ATTACH, k88-restart-1),
+    /// counted from when the kernel first found the pager gone: 20 s -
+    /// room for a service init starts again (the file service mounting
+    /// its disk and taking back its hold on a slow machine), and no hang
+    /// when none comes. In nanoseconds.
+    pub const ORPHAN_WAIT_NS: u64 = 20_000_000_000;
     /// MEMORY_SUPPLY's fourth word, for a page a SWAP object's pager
     /// gives back unasked (K288: it cannot keep it - the disk full):
     /// the number of STOREs of that page the pager has read, wrapping
@@ -1261,6 +1571,18 @@ pub mod pager {
         let header = message.get(..HEADER)?;
         let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap_or([0; 8]));
         Some((header[0], word(1), word(9)))
+    }
+
+    /// A FORGET's (key, first page's offset, the pages' STORE counts in
+    /// order), if `message` is one: at least one page, at most
+    /// FORGET_PAGES_MAX, two bytes each.
+    pub fn forgotten(message: &[u8]) -> Option<(u64, u64, impl Iterator<Item = u16> + '_)> {
+        let (kind, key, offset) = decode(message)?;
+        let counts = &message[HEADER..];
+        if kind != FORGET || counts.is_empty() || counts.len() % 2 != 0 || counts.len() / 2 > FORGET_PAGES_MAX {
+            return None;
+        }
+        Some((key, offset, counts.chunks_exact(2).map(|count| u16::from_le_bytes([count[0], count[1]]))))
     }
 
     /// A message's header.
@@ -1393,6 +1715,15 @@ pub mod sched {
     pub const CEILING: u64 = 2;
     /// SCHED_GET only, target THREAD, id 0: the calling thread's number.
     pub const THREAD_ID: u64 = 3;
+    /// Whether a real-time thread runs first-in first-out (1) or round
+    /// robin (0, the default) among the threads of its priority (K253,
+    /// k45-k253-1): SCHED_FIFO's thread keeps its CPU at the end of a
+    /// slice when only its equals wait, SCHED_RR's gives it to the one
+    /// that waited longest. Set for a thread, or a process (every thread
+    /// of it and those it makes), by whoever may set its priority; no
+    /// ceiling to it - it orders a thread only among its equals. Nothing
+    /// to a thread outside the real-time class. Read back as set.
+    pub const FIFO: u64 = 4;
 
     /// call::SCHED_AFFINITY's `op` (K258).
     pub const AFFINITY_GET: u64 = 0;
@@ -1400,6 +1731,13 @@ pub mod sched {
     /// The most bytes call::SCHED_AFFINITY reads or writes: one bit for
     /// each CPU the kernel can have (256).
     pub const AFFINITY_BYTES: u64 = 32;
+
+    /// A group's weight (call::SCHED_GROUP_WEIGHT, K100): Linux's cgroup
+    /// `cpu.weight`'s default and range. Two groups of weight 200 and 100
+    /// in one parent get two thirds and one third of its share.
+    pub const WEIGHT_DEFAULT: u64 = 100;
+    pub const WEIGHT_MIN: u64 = 1;
+    pub const WEIGHT_MAX: u64 = 10000;
 
     pub const HIGHEST: i64 = -20;
     pub const LOWEST: i64 = 19;
@@ -1472,11 +1810,50 @@ pub mod sched {
         }
     }
 
-    /// The policy a kernel priority reads back as: the real-time class
-    /// is SCHED_RR (its threads take turns each slice, K253), the rest
-    /// SCHED_OTHER.
-    pub fn policy_of(priority: i64) -> i32 {
-        if posix(priority).is_some() { SCHED_RR } else { SCHED_OTHER }
+    /// The policy a kernel priority and FIFO flag read back as: the
+    /// real-time class is SCHED_FIFO with the flag (no turns among
+    /// equals), SCHED_RR without it (they take turns each slice, K253);
+    /// the rest SCHED_OTHER, whatever the flag. So what
+    /// sched_setscheduler set is what sched_getscheduler says
+    /// (k45-k253-1; until then SCHED_FIFO read back as SCHED_RR).
+    pub fn policy_of(priority: i64, fifo: bool) -> i32 {
+        match posix(priority) {
+            Some(_) if fifo => SCHED_FIFO,
+            Some(_) => SCHED_RR,
+            None => SCHED_OTHER,
+        }
+    }
+
+    /// The FIFO flag `policy` gives (SCHED_SET of FIFO): set for
+    /// SCHED_FIFO only.
+    pub fn fifo_of(policy: i32) -> bool {
+        policy == SCHED_FIFO
+    }
+
+    /// Sets a policy's two kernel words through `set` (SCHED_SET's
+    /// `what` and `value`) so that a failure leaves the policy as it was
+    /// (k45-2; TheJat-WSL's review, mail 449): the priority first - the
+    /// one a ceiling refuses, refused before anything changed - then the
+    /// FIFO flag; and if the flag is refused, the priority it had (`was`,
+    /// a level) put back. Not one step for a program watching between
+    /// the two calls: it may see the new priority with the old flag - the
+    /// flag only orders a thread among its equals, so for one slice at
+    /// most. libc's sched_setscheduler and sched_setparam.
+    pub fn set_policy_words<E>(was: u64, level: u64, fifo: bool, mut set: impl FnMut(u64, u64) -> Result<(), E>) -> Result<(), E> {
+        set(PRIORITY, level)?;
+        if let Err(error) = set(FIFO, u64::from(fifo)) {
+            let _ = set(PRIORITY, was);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// What a started program is given before its first instruction:
+    /// a priority, and the FIFO flag with it.
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    pub struct Given {
+        pub priority: i64,
+        pub fifo: bool,
     }
 
     /// Whether a process whose ceiling is `ceiling` may give `priority`
@@ -1487,18 +1864,32 @@ pub mod sched {
         priority >= ceiling
     }
 
-    /// The priority a program posix_spawn starts must be given before
-    /// its first instruction, from the attributes' flags
-    /// (POSIX_SPAWN_SETSCHEDULER `scheduler`, POSIX_SPAWN_SETSCHEDPARAM
-    /// `param`), its policy and `sched_priority` (`posix`), and the
-    /// caller's own priority (`caller`). POSIX: SETSCHEDULER gives the
-    /// attributes' policy and priority; SETSCHEDPARAM alone the
-    /// attributes' priority in the caller's policy. A new process starts
-    /// at DEFAULT (the kernel's `Process`), so that is `current` for
-    /// SETSCHEDULER - and Ok(None) when the answer is DEFAULT too:
-    /// nothing to give, the start as without the flags.
-    /// Err(InvalidArgument) for a policy or priority that is no use
-    /// (posix_spawn's EINVAL).
+    /// The priority (and FIFO flag) a program posix_spawn starts must
+    /// be given before its first instruction, from the attributes'
+    /// flags (POSIX_SPAWN_SETSCHEDULER `scheduler`,
+    /// POSIX_SPAWN_SETSCHEDPARAM `param`), its policy and
+    /// `sched_priority` (`posix`), and the caller's own priority and
+    /// flag (`caller`, `caller_fifo`: its process's). POSIX:
+    /// SETSCHEDULER gives the attributes' policy and priority;
+    /// SETSCHEDPARAM alone the attributes' priority in the caller's
+    /// policy; neither flag, the caller's policy and priority - the
+    /// child inherits them. A new process starts at DEFAULT (the
+    /// kernel's `Process`), so that is `current` for SETSCHEDULER - and
+    /// Ok(None) when the answer is DEFAULT too: nothing to give, the
+    /// start as without the flags. Err(InvalidArgument) for a policy or
+    /// priority that is no use (posix_spawn's EINVAL).
+    ///
+    /// Neither flag (k45-k253-1): a fair caller's priority, its nice,
+    /// the kernel gives the child already (it takes the priority of
+    /// whoever made its image, K190 - libc does, at its priority now),
+    /// so Ok(None) - no stopped start for it. A real-time caller's the
+    /// kernel does not: it clamps the inherited priority to the child's
+    /// ceiling, DEFAULT, so that the shell, which init runs at -5, does
+    /// not start everything in real time (its programs are not started
+    /// by posix_spawn). A C program that is in real time and starts one
+    /// is another matter: POSIX's child inherits, so it is given the
+    /// caller's priority and FIFO flag - within the caller's ceiling,
+    /// as any priority it gives (libc asks it, `spawn_level`).
     ///
     /// SETSCHEDPARAM alone from a SCHED_OTHER caller (spawn-sched-2):
     /// the child keeps the caller's nice, as on Linux - glibc's child
@@ -1508,13 +1899,16 @@ pub mod sched {
     /// and a niced caller's child is given that nice (`for_policy`'s
     /// "keeps a nice"); a real-time caller's priority is not a nice and
     /// `for_policy` ignores it for the real-time policies.
-    pub fn spawned(scheduler: bool, param: bool, policy: i32, posix: i64, caller: i64) -> Result<Option<i64>, super::Error> {
+    pub fn spawned(scheduler: bool, param: bool, policy: i32, posix: i64, caller: i64, caller_fifo: bool) -> Result<Option<Given>, super::Error> {
         if !scheduler && !param {
-            return Ok(None);
+            let realtime = self::posix(caller).is_some();
+            return Ok(realtime.then_some(Given { priority: caller, fifo: caller_fifo }));
         }
-        let (policy, current) = if scheduler { (policy, DEFAULT) } else { (policy_of(caller), caller) };
+        let (policy, current) = if scheduler { (policy, DEFAULT) } else { (policy_of(caller, caller_fifo), caller) };
         let priority = for_policy(policy, posix, current).ok_or(super::Error::InvalidArgument)?;
-        Ok((priority != DEFAULT).then_some(priority))
+        // The flag only where it means something: in the real-time class.
+        let fifo = fifo_of(policy) && self::posix(priority).is_some();
+        Ok((priority != DEFAULT || fifo).then_some(Given { priority, fifo }))
     }
 
     #[cfg(test)]
@@ -1531,41 +1925,92 @@ pub mod sched {
             assert_eq!(for_policy(SCHED_FIFO, 0, 0), None);
             assert_eq!(for_policy(SCHED_RR, 100, 0), None);
             assert_eq!(for_policy(3, 0, 0), None, "SCHED_BATCH and the rest are unknown here");
-            assert_eq!(policy_of(-1), SCHED_RR);
-            assert_eq!(policy_of(0), SCHED_OTHER);
-            assert_eq!(policy_of(LOWEST), SCHED_OTHER);
+            assert_eq!(policy_of(-1, false), SCHED_RR);
+            assert_eq!(policy_of(0, false), SCHED_OTHER);
+            assert_eq!(policy_of(LOWEST, false), SCHED_OTHER);
+            // k45-k253-1: SCHED_FIFO reads back as itself.
+            assert_eq!(policy_of(-1, true), SCHED_FIFO, "SCHED_FIFO reads back as set");
+            assert_eq!(policy_of(HIGHEST, true), SCHED_FIFO);
+            assert_eq!(policy_of(0, true), SCHED_OTHER, "the flag means nothing outside real time");
+            assert!(fifo_of(SCHED_FIFO) && !fifo_of(SCHED_RR) && !fifo_of(SCHED_OTHER));
+        }
+
+        fn given(priority: i64) -> Option<Given> {
+            Some(Given { priority, fifo: false })
         }
 
         #[test]
         fn posix_spawn_scheduling_attributes() {
-            // Neither flag: nothing given, whatever the attributes hold.
-            assert_eq!(spawned(false, false, 77, 500, -10), Ok(None));
             // SETSCHEDULER: the attributes' policy and priority.
-            assert_eq!(spawned(true, false, SCHED_RR, 50, DEFAULT), Ok(realtime(50)));
-            assert_eq!(spawned(true, true, SCHED_FIFO, 1, DEFAULT), Ok(Some(REALTIME_LEAST)));
+            assert_eq!(spawned(true, false, SCHED_RR, 50, DEFAULT, false), Ok(realtime(50).and_then(given)));
+            assert_eq!(spawned(true, true, SCHED_FIFO, 1, DEFAULT, false), Ok(Some(Given { priority: REALTIME_LEAST, fifo: true })));
             // SCHED_OTHER 0 is what a new process has anyway: no stop.
-            assert_eq!(spawned(true, false, SCHED_OTHER, 0, -10), Ok(None));
+            assert_eq!(spawned(true, false, SCHED_OTHER, 0, -10, true), Ok(None));
             // From a real-time caller too: SETSCHEDULER is the attributes' policy, not the caller's.
-            assert_eq!(spawned(true, true, SCHED_OTHER, 0, HIGHEST), Ok(None));
-            assert_eq!(spawned(true, false, SCHED_OTHER, 5, DEFAULT), Err(crate::Error::InvalidArgument));
-            assert_eq!(spawned(true, false, 9, 0, DEFAULT), Err(crate::Error::InvalidArgument));
-            assert_eq!(spawned(true, false, SCHED_RR, 0, DEFAULT), Err(crate::Error::InvalidArgument));
+            assert_eq!(spawned(true, true, SCHED_OTHER, 0, HIGHEST, false), Ok(None));
+            assert_eq!(spawned(true, false, SCHED_OTHER, 5, DEFAULT, false), Err(crate::Error::InvalidArgument));
+            assert_eq!(spawned(true, false, 9, 0, DEFAULT, false), Err(crate::Error::InvalidArgument));
+            assert_eq!(spawned(true, false, SCHED_RR, 0, DEFAULT, false), Err(crate::Error::InvalidArgument));
             // SETSCHEDPARAM alone: the caller's policy, the attributes' priority
             // (the attributes' policy is not looked at).
-            assert_eq!(spawned(false, true, SCHED_RR, 0, DEFAULT), Ok(None), "a SCHED_OTHER caller: 0 is right");
-            assert_eq!(spawned(false, true, SCHED_RR, 50, 10), Err(crate::Error::InvalidArgument), "and 50 is not");
-            assert_eq!(spawned(false, true, SCHED_OTHER, 50, -3), Ok(realtime(50)), "a real-time caller: 50 is");
-            assert_eq!(spawned(false, true, SCHED_OTHER, 0, -3), Err(crate::Error::InvalidArgument), "and 0 is not");
+            assert_eq!(spawned(false, true, SCHED_RR, 0, DEFAULT, false), Ok(None), "a SCHED_OTHER caller: 0 is right");
+            assert_eq!(spawned(false, true, SCHED_RR, 50, 10, false), Err(crate::Error::InvalidArgument), "and 50 is not");
+            assert_eq!(spawned(false, true, SCHED_OTHER, 50, -3, false), Ok(realtime(50).and_then(given)), "a real-time caller: 50 is");
+            assert_eq!(spawned(false, true, SCHED_OTHER, 0, -3, false), Err(crate::Error::InvalidArgument), "and 0 is not");
+            // k45-k253-1: a SCHED_FIFO caller's policy is SCHED_FIFO.
+            assert_eq!(
+                spawned(false, true, SCHED_RR, 50, -3, true),
+                Ok(Some(Given { priority: realtime(50).unwrap(), fifo: true })),
+                "SETSCHEDPARAM alone from a SCHED_FIFO caller: SCHED_FIFO"
+            );
             // spawn-sched-2: SETSCHEDPARAM 0 alone from a niced SCHED_OTHER
             // caller keeps its nice, as Linux's sched_setparam in the child;
             // a non-zero priority stays EINVAL. SETSCHEDULER is unchanged:
-            // the attributes' SCHED_OTHER 0 is the default, whatever the
-            // caller's nice (Linux keeps the nice there too, as for a start
-            // with no flag: the inheriting item, spawn-sched-2's journal).
-            assert_eq!(spawned(false, true, SCHED_OTHER, 0, 5), Ok(Some(5)), "a niced caller's child keeps nice 5");
-            assert_eq!(spawned(false, true, SCHED_RR, 0, LOWEST), Ok(Some(LOWEST)), "the attributes' policy is not looked at");
-            assert_eq!(spawned(false, true, SCHED_OTHER, 1, 5), Err(crate::Error::InvalidArgument), "SCHED_OTHER takes 0 only");
-            assert_eq!(spawned(true, true, SCHED_OTHER, 0, 5), Ok(None), "SETSCHEDULER: the attributes' SCHED_OTHER 0");
+            // the attributes' SCHED_OTHER 0 is the default, and the kernel
+            // gives the child its starter's nice (K190), as Linux keeps it.
+            assert_eq!(spawned(false, true, SCHED_OTHER, 0, 5, false), Ok(given(5)), "a niced caller's child keeps nice 5");
+            assert_eq!(spawned(false, true, SCHED_RR, 0, LOWEST, false), Ok(given(LOWEST)), "the attributes' policy is not looked at");
+            assert_eq!(spawned(false, true, SCHED_OTHER, 1, 5, false), Err(crate::Error::InvalidArgument), "SCHED_OTHER takes 0 only");
+            assert_eq!(spawned(true, true, SCHED_OTHER, 0, 5, false), Ok(None), "SETSCHEDULER: the attributes' SCHED_OTHER 0");
+        }
+
+        #[test]
+        fn a_refused_policy_changes_nothing() {
+            // k45-2 (mail 449's nit): set_policy's two words, failure-atomic.
+            let run = |refuse: u64| {
+                let mut words = [7u64, 0u64]; // PRIORITY's level, FIFO
+                let mut calls = 0;
+                let result = set_policy_words(7, 3, true, |what, value| {
+                    calls += 1;
+                    if what == refuse && calls <= 2 {
+                        return Err(what);
+                    }
+                    words[if what == PRIORITY { 0 } else { 1 }] = value;
+                    Ok(())
+                });
+                (result, words)
+            };
+            assert_eq!(run(99), (Ok(()), [3, 1]), "both set");
+            assert_eq!(run(PRIORITY), (Err(PRIORITY), [7, 0]), "the priority refused: nothing changed, the flag not tried");
+            assert_eq!(run(FIFO), (Err(FIFO), [7, 0]), "the flag refused: the priority put back");
+        }
+
+        #[test]
+        fn a_started_program_inherits_its_starters_policy() {
+            // k45-k253-1: neither flag, whatever the attributes hold - the
+            // caller's policy and priority (POSIX's inheritance).
+            assert_eq!(spawned(false, false, 77, 500, -10, false), Ok(given(-10)), "a SCHED_RR caller's child is SCHED_RR at its priority");
+            assert_eq!(
+                spawned(false, false, SCHED_OTHER, 0, REALTIME_LEAST, true),
+                Ok(Some(Given { priority: REALTIME_LEAST, fifo: true })),
+                "a SCHED_FIFO caller's child is SCHED_FIFO"
+            );
+            assert_eq!(spawned(false, false, SCHED_RR, 50, HIGHEST, true), Ok(Some(Given { priority: HIGHEST, fifo: true })));
+            // A fair caller's priority the kernel gives already (K190):
+            // nothing to give, no stopped start.
+            assert_eq!(spawned(false, false, SCHED_FIFO, 50, DEFAULT, false), Ok(None));
+            assert_eq!(spawned(false, false, SCHED_FIFO, 50, 7, false), Ok(None), "a niced caller: the kernel's inheritance");
+            assert_eq!(spawned(false, false, SCHED_FIFO, 50, LOWEST, true), Ok(None), "the flag outside real time is nothing to give");
         }
 
         #[test]
@@ -1611,6 +2056,21 @@ pub mod access {
     pub const READ: u64 = 1;
     /// Read and write.
     pub const READ_WRITE: u64 = 2;
+    /// Read and run, never written (jit-1, the user's option A for code
+    /// made at run time - a JIT's: LLVM's for llvmpipe and lavapipe, a
+    /// browser's JavaScript). Only with the jit handle, which the kernel
+    /// offers init ("jit") and init serves only to programs whose
+    /// manifest says `uses jit`; libc finds it by that name. Only for
+    /// reserved memory - never a memory object, a file's mapping, a late
+    /// image - and only from read or read and write: a writable page is
+    /// made read-only on every CPU first, then code, its instruction
+    /// cache made right (AArch64, RISC-V, LoongArch). One way: the page
+    /// never becomes writable, read-only or out of reach again - only
+    /// unmapping the reservation ends it. A page not yet touched when it
+    /// is made code is zeros, and stays out of the CPU's reach for
+    /// running (a fetch there faults): only what the program wrote
+    /// before is code.
+    pub const READ_EXECUTE: u64 = 3;
 }
 
 /// The most RANDOM gives in one call.
@@ -1625,16 +2085,37 @@ pub const SIGNAL_STACK_MIN: u64 = 4096;
 /// A program's main stack (the kernel's elf.rs and process.rs; libc's
 /// pthread_getattr_np reads it from here): it ends just below `TOP`, and
 /// is `DEFAULT` bytes, or what the program's PT_GNU_STACK header asks
-/// for - at least `MIN` and at most `MAX`, rounded up to whole pages.
+/// for - at least `MIN` and at most `MAX`, rounded up to whole pages:
+/// `size` rounds to the smallest page; the kernel and libc then round
+/// that up to the machine's page (k161-pagesize-2).
+///
+/// `TOP` and `MAX` are per address width (K175, k175-4), as `USER_END`
+/// is: a program built for a 32-bit CPU reads the 32-bit ones.
 pub mod stack {
-    pub const TOP: u64 = 0x0000_7FFF_FFFF_0000;
+    /// `user_space::NATIVE.stack_top`: 128 TiB less 64 KiB on the PC,
+    /// AArch64 and LoongArch; 256 GiB less 64 KiB on RISC-V 64
+    /// (k169-sv39-1).
+    #[cfg(target_pointer_width = "64")]
+    pub const TOP: u64 = crate::user_space::NATIVE.stack_top;
+    /// 32 bits: 64 KiB below `USER_END` (0x8000_0000).
+    #[cfg(target_pointer_width = "32")]
+    pub const TOP: u64 = 0x7FFF_0000;
     /// The least stack a program gets when it asks for one: 64 KiB.
     pub const MIN: u64 = 64 << 10;
     /// The stack a program gets when it does not ask: 8 MiB, as on Linux.
     pub const DEFAULT: u64 = 8 << 20;
     /// The most stack a program may ask for: 1 GiB - of address space;
     /// only the pages it touches take memory.
+    #[cfg(target_pointer_width = "64")]
     pub const MAX: u64 = 1 << 30;
+    /// 32 bits: 128 MiB, so that the lowest stack - `TOP` lowered by
+    /// all of `SHIFT_MAX`, then `MAX` deep - still ends above
+    /// `MAPPING_AREA` (a test below says so).
+    #[cfg(target_pointer_width = "32")]
+    pub const MAX: u64 = 128 << 20;
+    /// How far below `TOP` ASLR (K25, the kernel's process.rs) may move
+    /// a new process's stack: 64 MiB, on every width.
+    pub const SHIFT_MAX: u64 = 64 << 20;
 
     /// The stack a program whose PT_GNU_STACK header says `wanted`
     /// bytes (0: no header, or no size) gets; None above MAX.
@@ -1661,6 +2142,20 @@ pub mod stack {
             assert_eq!(size(MAX), Some(MAX));
             assert_eq!(size(MAX + 1), None, "too much");
             assert!(TOP % 4096 == 0 && TOP - MAX > 0);
+        }
+
+        #[test]
+        fn the_stack_stays_above_the_mapping_area() {
+            for (top, max, mappings) in [
+                (0x0000_7FFF_FFFF_0000u64, 1u64 << 30, crate::layout::W64.mapping_area),
+                (0x7FFF_0000, 128 << 20, crate::layout::W32.mapping_area),
+            ] {
+                // The lowest stack, with its guard page under it.
+                let lowest = top - SHIFT_MAX - max - 4096;
+                assert!(lowest >= mappings.end, "{top:#x}: a stack down to {lowest:#x} reaches the mapping area's end {:#x}", mappings.end);
+            }
+            assert_eq!(TOP, crate::layout::NATIVE.stack_top);
+            assert_eq!(MAX, crate::layout::NATIVE.stack_max);
         }
     }
 }
@@ -1768,7 +2263,10 @@ pub mod signal {
     /// rcx, rdx, rsi, rdi, rbp, r8 to r15 (16); on AArch64: x0 to x30;
     /// on RISC-V: x1 to x31 (x2, the stack pointer, also in `sp`).
     /// `flags` is RFLAGS or SPSR; 0 on RISC-V, which has none a program
-    /// may set.
+    /// may set. On s390x r0 to r15, and the PSW's mask in `flags`. The
+    /// bytes are in the CPU's order (k172-4): the kernel writes them,
+    /// libc's C reads them as a C structure - on a big-endian CPU,
+    /// little-endian bytes would be every word swapped.
     #[repr(C)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Context {
@@ -1792,7 +2290,7 @@ pub mod signal {
             let rest = [self.sp, self.pc, self.flags, self.signal, self.reserved];
             let words = self.registers.iter().chain(&rest);
             for (slot, word) in bytes.chunks_exact_mut(8).zip(words) {
-                slot.copy_from_slice(&word.to_le_bytes());
+                slot.copy_from_slice(&word.to_ne_bytes());
             }
             bytes
         }
@@ -1801,7 +2299,7 @@ pub mod signal {
             if bytes.len() != CONTEXT_SIZE {
                 return None;
             }
-            let mut words = bytes.chunks_exact(8).map(|w| u64::from_le_bytes(w.try_into().unwrap_or([0; 8])));
+            let mut words = bytes.chunks_exact(8).map(|w| u64::from_ne_bytes(w.try_into().unwrap_or([0; 8])));
             let mut context = Context::zeroed();
             for register in &mut context.registers {
                 *register = words.next()?;
@@ -1817,6 +2315,20 @@ pub mod signal {
 
     pub const CONTEXT_SIZE: usize = 36 * 8;
     const _: () = assert!(core::mem::size_of::<Context>() == CONTEXT_SIZE && CONTEXT_SIZE % 16 == 0);
+    // The same place for every field on 32 bits as on 64 (K175): checked
+    // by every build, so building abi for i686, whose u64 is aligned to
+    // 4, proves it (`make check-i686`). Only the size and the places are
+    // the ABI; the alignment differs (4 on i686) and the kernel puts the
+    // context at a 16-byte boundary anyway.
+    const _: () = {
+        use core::mem::offset_of;
+        assert!(offset_of!(Context, registers) == 0);
+        assert!(offset_of!(Context, sp) == 31 * 8);
+        assert!(offset_of!(Context, pc) == 32 * 8);
+        assert!(offset_of!(Context, flags) == 33 * 8);
+        assert!(offset_of!(Context, signal) == 34 * 8);
+        assert!(offset_of!(Context, reserved) == 35 * 8);
+    };
 
     /// How far below the interrupted stack pointer the context goes:
     /// x86_64's "red zone", 128 bytes a function may use below its stack
@@ -1853,6 +2365,8 @@ pub mod signal {
     /// sender's, filled by the kernel for a signal from another process
     /// (SIGNAL_QUEUE): a sender cannot choose them. 0 for the kernel's
     /// own. `uid` is 0 while processes have no users of their own.
+    /// In the CPU's byte order, as the `Context` below it (k172-4): libc's
+    /// C reads both as C structures.
     #[repr(C)]
     #[derive(Debug, Clone, Copy, PartialEq, Eq)]
     pub struct Info {
@@ -1871,6 +2385,19 @@ pub mod signal {
 
     pub const INFO_SIZE: usize = 32;
     const _: () = assert!(core::mem::size_of::<Info>() == INFO_SIZE && INFO_SIZE % 16 == 0);
+    // As Context's (K175). `status` follows four 4-byte fields, so it is
+    // at 16 whether an i64 is aligned to 8 or, on i686, to 4; a field
+    // added before it that is not a multiple of 8 would move it on one
+    // and not the other, and stop this build.
+    const _: () = {
+        use core::mem::offset_of;
+        assert!(offset_of!(Info, signal) == 0);
+        assert!(offset_of!(Info, code) == 4);
+        assert!(offset_of!(Info, pid) == 8);
+        assert!(offset_of!(Info, uid) == 12);
+        assert!(offset_of!(Info, status) == 16);
+        assert!(offset_of!(Info, value) == 24);
+    };
 
     /// si_code's values, Linux's numbers.
     pub mod code {
@@ -1946,12 +2473,12 @@ pub mod signal {
 
         pub fn to_bytes(&self) -> [u8; INFO_SIZE] {
             let mut bytes = [0u8; INFO_SIZE];
-            bytes[0..4].copy_from_slice(&self.signal.to_le_bytes());
-            bytes[4..8].copy_from_slice(&self.code.to_le_bytes());
-            bytes[8..12].copy_from_slice(&self.pid.to_le_bytes());
-            bytes[12..16].copy_from_slice(&self.uid.to_le_bytes());
-            bytes[16..24].copy_from_slice(&self.status.to_le_bytes());
-            bytes[24..32].copy_from_slice(&self.value.to_le_bytes());
+            bytes[0..4].copy_from_slice(&self.signal.to_ne_bytes());
+            bytes[4..8].copy_from_slice(&self.code.to_ne_bytes());
+            bytes[8..12].copy_from_slice(&self.pid.to_ne_bytes());
+            bytes[12..16].copy_from_slice(&self.uid.to_ne_bytes());
+            bytes[16..24].copy_from_slice(&self.status.to_ne_bytes());
+            bytes[24..32].copy_from_slice(&self.value.to_ne_bytes());
             bytes
         }
 
@@ -1959,8 +2486,8 @@ pub mod signal {
             if bytes.len() != INFO_SIZE {
                 return None;
             }
-            let word = |at: usize| u64::from_le_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]));
-            let half = |at: usize| u32::from_le_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4]));
+            let word = |at: usize| u64::from_ne_bytes(bytes[at..at + 8].try_into().unwrap_or([0; 8]));
+            let half = |at: usize| u32::from_ne_bytes(bytes[at..at + 4].try_into().unwrap_or([0; 4]));
             Some(Info { signal: half(0), code: half(4) as i32, pid: half(8), uid: half(12), status: word(16) as i64, value: word(24) })
         }
     }
@@ -2027,6 +2554,31 @@ pub mod signal {
             assert_eq!(&bytes[32 * 8..33 * 8], &0x40_1234u64.to_le_bytes());
         }
 
+        /// K175: the structures as they lie in memory are their encodings,
+        /// byte for byte - so a 32-bit program, whose layouts the build's
+        /// offset assertions pin to these, reads what the kernel wrote.
+        #[test]
+        fn the_memory_image_is_the_encoding() {
+            extern crate std;
+            let mut context = Context::zeroed();
+            for (n, register) in context.registers.iter_mut().enumerate() {
+                *register = 0x0101_0101_0101_0101 * (n as u64 + 1);
+            }
+            (context.sp, context.pc, context.flags, context.signal, context.reserved) = (32, 33, 34, 35, 36);
+            // SAFETY: Context is repr(C), all u64s: no padding to read.
+            let image = unsafe { core::slice::from_raw_parts((&raw const context).cast::<u8>(), CONTEXT_SIZE) };
+            assert_eq!(image, &context.to_bytes()[..]);
+
+            let info = Info { signal: 17, code: -6, pid: 0x0102_0304, uid: 5, status: -1, value: 0x1122_3344_5566_7788 };
+            // SAFETY: Info is repr(C) with no padding (the offsets above).
+            let image = unsafe { core::slice::from_raw_parts((&raw const info).cast::<u8>(), INFO_SIZE) };
+            let mut expected = std::vec::Vec::new();
+            for field in [&17u32.to_le_bytes()[..], &(-6i32).to_le_bytes(), &0x0102_0304u32.to_le_bytes(), &5u32.to_le_bytes(), &(-1i64).to_le_bytes(), &0x1122_3344_5566_7788u64.to_le_bytes()] {
+                expected.extend_from_slice(field);
+            }
+            assert_eq!(image, &expected[..]);
+        }
+
         #[test]
         fn defaults() {
             assert_eq!(exit_code(SIGINT), -1102);
@@ -2063,6 +2615,16 @@ pub mod clock {
     /// a moment in which a host stops a virtual CPU counts to the thread
     /// that was on it.
     pub const PROCESS_CPU: u64 = 2;
+    /// The CPU time of the process the call's second word names, a
+    /// handle to it (J122): what clock::PROCESS_CPU would say in it, up
+    /// to its threads' last switch or tick - all it ever used once it
+    /// has ended (an exec's next self's included). Any handle to the
+    /// process will do, as for waiting: whoever may wait for a process
+    /// may know what it used. A parent reads it for a child it has
+    /// waited for, before it lets the handle go: `times`' tms_cutime,
+    /// getrusage's RUSAGE_CHILDREN, wait4's usage. WrongType for a
+    /// handle that is no process.
+    pub const PROCESS_CPU_OF: u64 = 3;
 
     /// CLOCK_SET's third word (ntp-slew-1): the time of day set to the
     /// second word, nanoseconds since 1970 - a jump (K156's, and what a
@@ -2135,7 +2697,8 @@ pub mod startup {
     /// file is not there, how it should have been called. It is a
     /// second output so that it can go somewhere else: when the result
     /// is sent to a file or to another program, the complaint still
-    /// reaches whoever is watching. For now it is always the screen.
+    /// reaches whoever is watching. It is the screen unless
+    /// ERROR_ELSEWHERE says otherwise.
     pub const STDERR: u64 = 1 << 5;
     /// Not a handle: standard input is the keyboard - a person, typing.
     /// The program gets a channel for its input as always (STDIN), but
@@ -2180,6 +2743,14 @@ pub mod startup {
     /// whose grants are plain handles (no flags) finds them where they
     /// always were, and the group after them.
     pub const GROUP: u64 = 1 << 10;
+    /// No handle: standard error (STDERR) is not the screen but a file
+    /// or another program - the shell's `2> FILE`, or `2>&1` with the
+    /// output so sent (J82, j82-shell-1). The runtime then writes it as
+    /// it writes any output that is not the screen: it waits for room
+    /// and never drops what is written (a file must not have holes), it
+    /// does not copy it to the kernel's log, and it is not a terminal.
+    /// Without the flag standard error is the screen, as it always was.
+    pub const ERROR_ELSEWHERE: u64 = 1 << 11;
     /// The program was started by an exec (J57, PROCESS_EXEC): it took
     /// the place of the program before, with the same pid. Two words of
     /// that program's are at the top of its stack, `EXEC_WORDS` bytes
@@ -2215,6 +2786,12 @@ pub mod startup {
 ///   [descriptor] [READ]       + one handle: a stream to read from
 ///   [descriptor] [WRITE]      + one handle: a stream to write to
 ///   [0]          [MOUNT] [path] + one handle: a directory, mounted
+///   [0]          [MASK] [mask, 2 bytes]   no handle: the file mode mask
+///
+/// A MASK is not a descriptor either: the parent's umask (J122), which
+/// a child starts with as POSIX says - sent only when it is not 022,
+/// what a program that is told none starts with. A child's library
+/// from before it drops the entry, as any kind it does not know.
 ///
 /// A MOUNT is not a descriptor: it is one of the parent's mounts (J62,
 /// a namespace per process: `taaj::files::Files::mounted`), handed down
@@ -2233,6 +2810,7 @@ pub mod descriptors {
     pub const READ: u8 = 2;
     pub const WRITE: u8 = 3;
     pub const MOUNT: u8 = 4;
+    pub const MASK: u8 = 5;
 
     /// One descriptor, as a message says it.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -2247,6 +2825,9 @@ pub mod descriptors {
         /// A directory mounted at `path` (from the root) in the
         /// parent's namespace; its channel travels with the message.
         Mount { path: &'a str },
+        /// The parent's file mode mask (umask, J122): the permission
+        /// bits, 0o777 at most. No handle comes with it.
+        Mask { mask: u16 },
     }
 
     impl<'a> Entry<'a> {
@@ -2276,6 +2857,15 @@ pub mod descriptors {
                     out[2..length].copy_from_slice(path.as_bytes());
                     Some(length)
                 }
+                Entry::Mask { mask } => {
+                    if out.len() < 4 {
+                        return None;
+                    }
+                    out[0] = 0;
+                    out[1] = MASK;
+                    out[2..4].copy_from_slice(&mask.to_le_bytes());
+                    Some(4)
+                }
                 Entry::Read { descriptor } | Entry::Write { descriptor } => {
                     if out.len() < 2 {
                         return None;
@@ -2304,6 +2894,10 @@ pub mod descriptors {
                     let path = core::str::from_utf8(rest).ok().filter(|path| path.starts_with('/'))?;
                     Some(Entry::Mount { path })
                 }
+                MASK if descriptor == 0 => {
+                    let mask = u16::from_le_bytes(*<&[u8; 2]>::try_from(rest).ok()?);
+                    (mask <= 0o777).then_some(Entry::Mask { mask })
+                }
                 _ => None,
             }
         }
@@ -2312,14 +2906,14 @@ pub mod descriptors {
             match *self {
                 Entry::File { descriptor, .. } | Entry::Read { descriptor } | Entry::Write { descriptor } => descriptor,
                 // Not a descriptor: 0, which no entry is ever for.
-                Entry::Mount { .. } => 0,
+                Entry::Mount { .. } | Entry::Mask { .. } => 0,
             }
         }
 
-        /// Whether a handle comes with it: every kind has one (a file
-        /// its channel, since J60; a mount its directory's).
+        /// Whether a handle comes with it: every kind but a MASK has one
+        /// (a file its channel, since J60; a mount its directory's).
         pub fn has_handle(&self) -> bool {
-            true
+            !matches!(self, Entry::Mask { .. })
         }
     }
 }
@@ -2349,6 +2943,11 @@ pub mod stream {
     pub const DATA: u8 = super::display::TEXT;
     /// Most bytes in one message.
     pub const DATA_MAX: usize = super::MESSAGE_MAX as usize - 1;
+    /// The bytes of data a stream channel (channel_flags::STREAM: a
+    /// pipe's) holds at an end before a send is QueueFull: Linux's pipe's
+    /// 64 KiB (pipe-capacity-1). A plain channel counts messages instead
+    /// (CHANNEL_QUEUE_MAX), and so does a stream channel as well.
+    pub const CAPACITY: usize = 64 << 10;
     /// From the reader: it is waiting for input.
     pub const WANT: u8 = 0x57;
 
@@ -2960,6 +3559,146 @@ pub const CALL_REPLY_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
 /// channel_call's, and the word the kernel writes 0 to if the answer was
 /// not sent.
 pub const REPLY_RECEIVE_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
+/// Register messages (K251, k251-regs-1): channel_call_regs and
+/// channel_reply_receive_regs carry a message of at most MAX bytes in
+/// WORDS registers, both ways, with no memory read or written. The
+/// registers are the system call's arguments 2 to 6 (argument 1 is the
+/// handle) - written back by the kernel on the way out:
+///
+/// ```text
+///              length   w0    w1    w2    w3     (in and out)
+///   x86_64     RSI      RDX   R10   R8    R9
+///   AArch64    x1       x2    x3    x4    x5
+///   RISC-V 64  a1       a2    a3    a4    a5
+///   LoongArch  a1       a2    a3    a4    a5
+///   PowerPC64  r4       r5    r6    r7    r8     (ports-64-jit-1)
+///   s390x      r3       r4    r5    r6    r7
+///   MIPS64     a1 (r5)  a2    a3    a4    a5 (r9)
+///   SPARC64    %o1      %o2   %o3   %o4   %o5
+///   i686, ARMv7, RV32: the argument block's words 1 to 5 (abi::Arguments)
+/// ```
+///
+/// A 32-bit CPU takes its six arguments as a block of u64s in memory
+/// (abi::Arguments): there the "registers" are the block's words, and
+/// the kernel writes words 1 to 5 back into it on the way out
+/// (`BLOCK_OUT`, `block_out`; ports-32-jit-1) - the whole message, 8
+/// bytes a word, as on the 64-bit CPUs. The block must be writable: a
+/// block the kernel cannot write is BadAddress, before anything is sent.
+///
+/// Byte i of a message is byte i % 8 (the lowest first) of word i / 8:
+/// the same bytes a little-endian CPU has in memory, so a message sent in
+/// registers and received into a buffer (or the other way) is the same
+/// message.
+pub mod regs {
+    /// Registers of message.
+    pub const WORDS: usize = 4;
+    /// The longest message in them, in bytes.
+    pub const MAX: u64 = WORDS as u64 * 8;
+    /// channel_reply_receive_regs's length for no answer: only the wait.
+    pub const NO_ANSWER: u64 = u64::MAX;
+    /// In the length's register on the way out: the message went (or,
+    /// for channel_reply_receive_regs, there was none to send).
+    pub const SENT: u64 = 1;
+    /// In the length's register on the way out: it did not; its error is
+    /// the call's, and nothing was waited for.
+    pub const NOT_SENT: u64 = 0;
+
+    /// Where a 32-bit CPU's answer goes (ports-32-jit-1): the argument
+    /// block's words 1 to 5 (the length's, then w0 to w3), bytes 8 to 48
+    /// of the block.
+    pub const BLOCK_OUT: core::ops::Range<usize> = 1..6;
+
+    /// The bytes the kernel writes at the argument block's byte
+    /// `BLOCK_OUT.start * 8` on a 32-bit CPU: `args`' words 1 to 5,
+    /// little-endian (the block's byte order: every 32-bit CPU here is
+    /// little-endian).
+    pub fn block_out(args: &[u64; super::ARGUMENTS]) -> [u8; 40] {
+        let mut bytes = [0u8; 40];
+        for (chunk, word) in bytes.chunks_exact_mut(8).zip(&args[BLOCK_OUT]) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// `bytes` (at most MAX of them; any more are not taken) as the
+    /// registers carry them; the bytes past the message are 0.
+    pub fn pack(bytes: &[u8]) -> [u64; WORDS] {
+        let mut words = [0u64; WORDS];
+        for (i, &byte) in bytes.iter().take(MAX as usize).enumerate() {
+            words[i / 8] |= u64::from(byte) << (8 * (i % 8));
+        }
+        words
+    }
+
+    /// The first `length` bytes the registers carry, into `out`; how
+    /// many were written (`length`, at most MAX and `out`'s length).
+    pub fn unpack(words: &[u64; WORDS], length: u64, out: &mut [u8]) -> usize {
+        let n = (length.min(MAX) as usize).min(out.len());
+        for (i, byte) in out[..n].iter_mut().enumerate() {
+            *byte = (words[i / 8] >> (8 * (i % 8))) as u8;
+        }
+        n
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn bytes_go_in_as_a_little_endian_cpu_has_them_in_memory() {
+            let bytes: [u8; 32] = core::array::from_fn(|i| i as u8 + 1);
+            let words = pack(&bytes);
+            for (n, word) in words.iter().enumerate() {
+                assert_eq!(word.to_le_bytes(), bytes[n * 8..n * 8 + 8]);
+            }
+            assert_eq!(pack(&[0xab]), [0xab, 0, 0, 0]);
+            assert_eq!(pack(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), [0x0807_0605_0403_0201, 9, 0, 0]);
+        }
+
+        #[test]
+        fn a_message_comes_out_as_it_went_in_and_no_further() {
+            for length in 0..=MAX as usize {
+                let bytes: [u8; 32] = core::array::from_fn(|i| (i * 7 + 3) as u8);
+                let words = pack(&bytes[..length]);
+                // Nothing past the message.
+                let mut all = [0u8; 32];
+                unpack(&words, MAX, &mut all);
+                assert_eq!(&all[..length], &bytes[..length]);
+                assert!(all[length..].iter().all(|&b| b == 0), "length {length}");
+                let mut out = [0xeeu8; 40];
+                assert_eq!(unpack(&words, length as u64, &mut out), length);
+                assert_eq!(&out[..length], &bytes[..length]);
+                assert!(out[length..].iter().all(|&b| b == 0xee), "written past {length}");
+            }
+            // Never more than MAX, nor than `out` holds.
+            let mut short = [0u8; 3];
+            assert_eq!(unpack(&[u64::MAX; WORDS], 100, &mut short), 3);
+            let mut long = [0u8; 64];
+            assert_eq!(unpack(&[u64::MAX; WORDS], 100, &mut long), 32);
+            assert_eq!(pack(&[0xff; 40]), [u64::MAX; WORDS]);
+        }
+
+        #[test]
+        fn a_32_bit_block_gets_words_1_to_5_back_where_they_came_from() {
+            let args: [u64; crate::ARGUMENTS] = core::array::from_fn(|i| 0x1111_1111_1111_1111 * (i as u64 + 1));
+            let out = block_out(&args);
+            // The block as a program has it: six words; the kernel's
+            // bytes over words 1 to 5 leave word 0 (the handle) alone.
+            let mut block = [0u8; crate::ARGUMENTS * 8];
+            block[BLOCK_OUT.start * 8..BLOCK_OUT.end * 8].copy_from_slice(&out);
+            for n in 0..crate::ARGUMENTS {
+                let word = u64::from_le_bytes(block[n * 8..n * 8 + 8].try_into().unwrap());
+                assert_eq!(word, if n == 0 { 0 } else { args[n] }, "word {n}");
+            }
+            // A message comes back as it went in, through the block.
+            let message: [u8; 32] = core::array::from_fn(|i| (i * 11 + 5) as u8);
+            let words = pack(&message);
+            let out = block_out(&[9, SENT, words[0], words[1], words[2], words[3]]);
+            assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), SENT);
+            assert_eq!(&out[8..], &message[..]);
+        }
+    }
+}
 /// The u64s port_reply_receive's request is made of (K251,
 /// k251-port-1): `port_request` names them.
 pub const PORT_REPLY_RECEIVE_REQUEST_WORDS: usize = 12;
@@ -2993,6 +3732,31 @@ pub mod port_request {
 pub const MESSAGE_HANDLES_MAX: u64 = 8;
 /// Messages waiting at one channel end before sends fail with QueueFull.
 pub const CHANNEL_QUEUE_MAX: usize = 32;
+
+/// channel_create's second argument (pipe-capacity-1): 0 for a channel
+/// of messages, as every channel was before.
+pub mod channel_flags {
+    /// A byte stream (abi::stream): a pipe's. Its room at each end is
+    /// stream::CAPACITY bytes of data as well as CHANNEL_QUEUE_MAX
+    /// messages, and a send without handles whose first byte (the
+    /// stream's tag) is the last waiting message's, and whose bytes fit
+    /// in that message (MESSAGE_MAX), is appended to it rather than
+    /// queued in a place of its own: a program writing a byte at a time
+    /// fills 64 KiB, not 32 messages of a byte. Its bytes go whole into
+    /// one message, so a send of up to stream::DATA_MAX bytes (PIPE_BUF)
+    /// is never split, nor mixed with another sender's. A send is
+    /// accepted while its bytes fit; WRITABLE is room for a whole
+    /// message (DATA_MAX bytes, and a place), so a writer told there is
+    /// room is never refused. Messages with handles, or another first
+    /// byte, keep their own place, as on any channel. A receive into a
+    /// buffer smaller than a data message (and room for its tag and a
+    /// byte) takes its tag and as many bytes as fit, the rest left first
+    /// for the next receive - by any reader, as a pipe's read is - where
+    /// a plain channel refuses it (BufferTooSmall).
+    pub const STREAM: u64 = 1;
+    /// Every flag there is.
+    pub const KNOWN: u64 = STREAM;
+}
 
 /// The longest command line the kernel hands init, in bytes (as the
 /// "cmdline" message, K132/K133): what the UEFI loader's menu allows.
@@ -3160,6 +3924,45 @@ pub const RESERVE_MAX: u64 = 64 << 30;
 /// run time (`call::PAGE_SIZE`, K161): it may be bigger (AArch64's 16
 /// and 64 KiB pages).
 pub const PAGE_SIZE_MIN: u64 = 4096;
+/// The largest page of any CPU TheTaaJ runs on: AArch64's 64 KiB
+/// granule (K161, K205). What is laid out so that no two things share a
+/// page of any size (imaged's libraries) is this far apart.
+pub const PAGE_SIZE_MAX: u64 = 64 << 10;
+
+/// The page size a program takes from `call::PAGE_SIZE`'s raw answer
+/// (K161): the kernel's, if it is one a page can be - a power of two
+/// from PAGE_SIZE_MIN to PAGE_SIZE_MAX; PAGE_SIZE_MIN for a kernel older
+/// than the call (UnknownCall) or any other answer. The one place a
+/// program's runtime reads it (`taaj::page_size`), so that libc's
+/// sysconf, getpagesize and AT_PAGESZ and every rounding to a page
+/// agree, and none is ever 0 or not a power of two (a mask of `size -
+/// 1` would then be wrong).
+pub fn page_size_from(raw: u64) -> u64 {
+    match decode(raw) {
+        Ok(size) if size.is_power_of_two() && (PAGE_SIZE_MIN..=PAGE_SIZE_MAX).contains(&size) => size,
+        _ => PAGE_SIZE_MIN,
+    }
+}
+
+#[cfg(test)]
+mod page_size_tests {
+    use super::{encode, page_size_from, Error, PAGE_SIZE_MAX, PAGE_SIZE_MIN};
+
+    /// Each page size a kernel may run with is taken as it is; an older
+    /// kernel, an error or a size no page can be is PAGE_SIZE_MIN.
+    #[test]
+    fn the_kernels_answer_or_the_smallest() {
+        for size in [4096, 16 << 10, 64 << 10] {
+            assert_eq!(page_size_from(encode(Ok(size))), size, "{size}");
+        }
+        assert_eq!(PAGE_SIZE_MAX, 64 << 10);
+        assert_eq!(page_size_from(encode(Err(Error::UnknownCall))), PAGE_SIZE_MIN, "a kernel without the call");
+        assert_eq!(page_size_from(encode(Err(Error::InvalidArgument))), PAGE_SIZE_MIN);
+        for nonsense in [0, 1, 2048, 4097, 12 << 10, 128 << 10, 1 << 40, i64::MAX as u64] {
+            assert_eq!(page_size_from(encode(Ok(nonsense))), PAGE_SIZE_MIN, "{nonsense}");
+        }
+    }
+}
 
 /// Most handles one process may hold.
 pub const HANDLES_MAX: usize = 1024;
@@ -3242,7 +4045,29 @@ pub fn encode(result: Result<u64, Error>) -> u64 {
     }
 }
 
-/// Unpacks RAX.
+/// How many arguments a system call has, after its number.
+pub const ARGUMENTS: usize = 6;
+
+/// A system call's arguments as a block in memory: how a 32-bit CPU
+/// passes them (K175), having too few registers for six u64s and a
+/// number. The number goes in one register, the block's address in
+/// another, and the answer - the same u64 as on a 64-bit CPU - comes
+/// back in a pair:
+///
+/// ```text
+///              instruction   number   the block's address   answer
+///   i686       int 0x80      eax      ebx                   edx:eax
+///   ARMv7      svc #0        r7       r0                    r1:r0
+///   RV32       ecall         a7       a0                    a1:a0
+/// ```
+///
+/// The kernel copies the block in and calls the same dispatch as the
+/// 64-bit CPUs, which take the six in registers. One ABI for both
+/// widths: every argument is a u64 either way, a pointer zero-extended.
+pub type Arguments = [u64; ARGUMENTS];
+const _: () = assert!(core::mem::size_of::<Arguments>() == 48);
+
+/// Unpacks RAX (on a 32-bit CPU, the register pair as one u64).
 pub fn decode(raw: u64) -> Result<u64, Error> {
     let signed = raw as i64;
     if signed < 0 {
@@ -3255,8 +4080,246 @@ pub fn decode(raw: u64) -> Result<u64, Error> {
 /// Most bytes one debug_write may carry.
 pub const DEBUG_WRITE_MAX: u64 = 4096;
 
-/// The highest user address + 1: the lower half of the address space.
-pub const USER_END: u64 = 0x0000_8000_0000_0000;
+/// The highest user address + 1: the lower half of the address space -
+/// `user_space::WIDE`'s on x86-64, AArch64 and LoongArch, and
+/// `user_space::SV39`'s on RISC-V 64 (k169-sv39-1). On a 32-bit CPU
+/// (K175's 2 GiB / 2 GiB split) 2 GiB: programs below 0x8000_0000, the
+/// kernel above. (stack-night-1: k169-sv39-2's per-CPU half and
+/// k175-4's per-width layout, both.)
+#[cfg(target_pointer_width = "64")]
+pub const USER_END: u64 = user_space::NATIVE.end;
+#[cfg(target_pointer_width = "32")]
+pub const USER_END: u64 = 0x8000_0000;
+
+/// Where memory objects are mapped and reserved memory is put (the
+/// kernel's process.rs): far from the program and from the stack. Per
+/// address width, as `USER_END`.
+pub const MAPPING_AREA: core::ops::Range<u64> = layout::NATIVE.mapping_area;
+/// Where position-independent programs go (K25, the kernel's
+/// process.rs): below the mapping area, far from a fixed program's
+/// 4 MiB. Per address width, as `USER_END`.
+pub const PROGRAM_AREA: core::ops::Range<u64> = layout::NATIVE.program_area;
+
+/// A program's address space, per address width (K175, k175-4): the
+/// values `USER_END`, `stack::TOP`, `stack::MAX`, `MAPPING_AREA` and
+/// `PROGRAM_AREA` are this width's. Both widths' are here, whatever the
+/// CPU built for, so a host test checks the 32-bit one too.
+///
+/// ```text
+///                 64 bits                          32 bits
+///   lowest        0x1_0000 (the kernel's elf.rs)   0x1_0000
+///   fixed program from 4 MiB                       from 4 MiB
+///   programs      0x1_0000_0000..0x101_0000_0000   0x0040_0000..0x3FF0_0000
+///   mappings      0x1000_0000_0000..0x7000_0000_0000  0x4000_0000..0x7000_0000
+///   stack top     0x7FFF_FFFF_0000 (1 GiB at most) 0x7FFF_0000 (128 MiB at most)
+///   user end      0x8000_0000_0000                 0x8000_0000
+/// ```
+/// The shape of a program's half of the address space, per CPU (K169,
+/// k169-sv39-1). Both are here, whatever the build is for, so that the
+/// host's tests check the RISC-V numbers too.
+pub mod user_space {
+    /// Where a program's half ends and where its main stack ends.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Shape {
+        /// The highest user address + 1.
+        pub end: u64,
+        /// The main stack ends just below this (`stack::TOP`).
+        pub stack_top: u64,
+    }
+
+    /// 47 bits, 128 TiB: the lower half of four-level tables - x86-64's,
+    /// AArch64's (TTBR0, 48-bit), LoongArch's.
+    pub const WIDE: Shape = Shape { end: 0x0000_8000_0000_0000, stack_top: 0x0000_7FFF_FFFF_0000 };
+
+    /// 38 bits, 256 GiB: the lower half of Sv39, the one paging mode
+    /// every RV64 hart with an MMU has. The user's choice (2026-12-24,
+    /// k169-2's journal, option (a)): one layout for every RISC-V 64
+    /// machine, so a program sees the same addresses whether the kernel
+    /// found Sv39 or Sv48 at boot. Under Sv48 the root's entry 0 alone
+    /// holds it; boards whose cores lack Sv48 (SiFive's U74, T-Head's
+    /// C906 and C910) run the same programs unchanged.
+    pub const SV39: Shape = Shape { end: 0x0000_0040_0000_0000, stack_top: 0x0000_003F_FFFF_0000 };
+
+    /// The shape of the CPU this is built for.
+    pub const NATIVE: Shape = if cfg!(target_arch = "riscv64") { SV39 } else { WIDE };
+
+    // Checked in every build, for whatever CPU (the host's tests run on a
+    // PC only): RISC-V 64 has the 256 GiB half, every other CPU the
+    // numbers it had before k169-sv39-1.
+    // 64-bit builds only (a 32-bit CPU's half is `layout::W32`'s, K175).
+    #[cfg(target_pointer_width = "64")]
+    const _: () = assert!(if cfg!(target_arch = "riscv64") {
+        crate::USER_END == 0x0000_0040_0000_0000 && crate::stack::TOP == 0x0000_003F_FFFF_0000
+    } else {
+        crate::USER_END == 0x0000_8000_0000_0000 && crate::stack::TOP == 0x0000_7FFF_FFFF_0000
+    });
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_wide_shape_is_what_it_always_was() {
+            // x86-64, AArch64 and LoongArch must not move (k169-sv39-1
+            // changes RISC-V only): the numbers before it, written out.
+            assert_eq!(WIDE.end, 0x0000_8000_0000_0000);
+            assert_eq!(WIDE.stack_top, 0x0000_7FFF_FFFF_0000);
+            if !cfg!(target_arch = "riscv64") {
+                assert_eq!(crate::USER_END, 0x0000_8000_0000_0000);
+                assert_eq!(crate::stack::TOP, 0x0000_7FFF_FFFF_0000);
+            }
+        }
+
+        #[test]
+        fn every_riscv_user_address_fits_sv39s_lower_half() {
+            // Sv39: bits 63-39 copy bit 38; the lower half is bit 38 clear.
+            assert_eq!(SV39.end, 1 << 38);
+            assert!(SV39.stack_top < SV39.end && (SV39.end - 1) >> 38 == 0);
+        }
+
+        #[test]
+        fn each_stack_ends_one_unmapped_page_group_below_the_end() {
+            // 64 KiB below the end, as on the PC: room for the largest
+            // page size (AArch64's 64 KiB, K205) between the stack and
+            // the end.
+            for shape in [WIDE, SV39] {
+                assert_eq!(shape.end - shape.stack_top, 64 << 10, "{shape:?}");
+                assert_eq!(shape.stack_top % (64 << 10), 0, "{shape:?}");
+                assert!(shape.stack_top - super::super::stack::MAX > 0, "{shape:?}");
+            }
+        }
+    }
+}
+
+pub mod layout {
+    use core::ops::Range;
+
+    pub struct UserLayout {
+        pub user_end: u64,
+        pub stack_top: u64,
+        pub stack_max: u64,
+        pub mapping_area: Range<u64>,
+        pub program_area: Range<u64>,
+    }
+
+    pub const W64: UserLayout = UserLayout {
+        user_end: 0x0000_8000_0000_0000,
+        stack_top: 0x0000_7FFF_FFFF_0000,
+        stack_max: 1 << 30,
+        mapping_area: 0x0000_1000_0000_0000..0x0000_7000_0000_0000,
+        program_area: 0x1_0000_0000..0x101_0000_0000,
+    };
+
+    /// The 2 GiB of a 32-bit program. Position-independent programs
+    /// from 4 MiB to just under 1 GiB, with a 1 MiB gap under the
+    /// mapping area: the kernel places a program below
+    /// `MAPPING_AREA.start` less a page, so the area must end below
+    /// that, or a program put at its very top would not load.
+    pub const W32: UserLayout = UserLayout {
+        user_end: 0x8000_0000,
+        stack_top: 0x7FFF_0000,
+        stack_max: 128 << 20,
+        mapping_area: 0x4000_0000..0x7000_0000,
+        program_area: 0x0040_0000..0x3FF0_0000,
+    };
+
+    /// RISC-V 64's 256 GiB half (k169-sv39-1, `user_space::SV39`): the
+    /// areas of the kernel's `memory::user_layout::SV39`, said here
+    /// once more for programs (stack-night-1, where k175-4's layout met
+    /// k169-sv39-2's; process.rs checks the two agree).
+    pub const SV39: UserLayout = UserLayout {
+        user_end: super::user_space::SV39.end,
+        stack_top: super::user_space::SV39.stack_top,
+        stack_max: 1 << 30,
+        mapping_area: 0x10_0000_0000..0x38_0000_0000,
+        program_area: 0x1_0000_0000..0x9_0000_0000,
+    };
+
+    #[cfg(target_pointer_width = "64")]
+    pub const NATIVE: UserLayout = if cfg!(target_arch = "riscv64") { SV39 } else { W64 };
+    #[cfg(target_pointer_width = "32")]
+    pub const NATIVE: UserLayout = W32;
+
+    /// What both layouts must be; checked at every build (so a 32-bit
+    /// build checks the 32-bit one) and by the host tests.
+    pub const fn sound(l: &UserLayout, top: u64) -> bool {
+        const LOWEST: u64 = 0x1_0000; // the kernel's elf::LOWEST_ADDRESS
+        const GAP: u64 = 1 << 20; // more than the biggest page (64 KiB)
+        LOWEST < l.program_area.start
+            && l.program_area.start < l.program_area.end
+            && l.program_area.end + GAP <= l.mapping_area.start
+            && l.mapping_area.start < l.mapping_area.end
+            && l.mapping_area.end + super::stack::SHIFT_MAX + l.stack_max + 4096 <= l.stack_top
+            && l.stack_top < l.user_end
+            && l.user_end <= top
+            && l.stack_top % 65536 == 0
+            && l.program_area.start % (2 << 20) == 0
+            && l.mapping_area.start % (2 << 20) == 0
+            && l.mapping_area.end % (2 << 20) == 0
+    }
+
+    const _: () = assert!(sound(&W64, 0x0000_8000_0000_0000));
+    const _: () = assert!(sound(&W32, 0x8000_0000));
+    const _: () = assert!(sound(&SV39, super::user_space::SV39.end));
+    const _: () = assert!(NATIVE.user_end == super::USER_END && NATIVE.stack_top == super::stack::TOP);
+    const _: () = assert!(NATIVE.stack_max == super::stack::MAX);
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_64_bit_layout_is_as_it_was() {
+            // The values before k175-4, written out again.
+            assert_eq!(W64.user_end, 0x0000_8000_0000_0000);
+            assert_eq!(W64.stack_top, 0x0000_7FFF_FFFF_0000);
+            assert_eq!(W64.stack_max, 1 << 30);
+            assert_eq!(W64.mapping_area, 0x0000_1000_0000_0000..0x0000_7000_0000_0000);
+            assert_eq!(W64.program_area, 0x1_0000_0000..0x101_0000_0000);
+            assert_eq!(super::super::USER_END, W64.user_end, "the host is 64-bit");
+            assert_eq!(super::super::MAPPING_AREA, W64.mapping_area);
+            assert_eq!(super::super::PROGRAM_AREA, W64.program_area);
+        }
+
+        #[test]
+        fn the_32_bit_layout_fits_below_2_gib() {
+            assert_eq!(W32.user_end, 0x8000_0000);
+            for a in [&W32.program_area, &W32.mapping_area] {
+                assert!(a.end <= W32.stack_top && a.end <= u64::from(u32::MAX), "{a:#x?}");
+            }
+            assert!(W32.program_area.end <= W32.mapping_area.start - 4096);
+            // A program as big as the kernel's elf::MEMORY_MAX (1 GiB)
+            // does not fit: the area is 1019 MiB.
+            assert_eq!(W32.program_area.end - W32.program_area.start, 1019 << 20);
+            assert!(sound(&W32, 0x8000_0000) && sound(&W64, 0x0000_8000_0000_0000));
+        }
+
+        #[test]
+        fn soundness_catches_overlaps() {
+            let bad = |f: fn(&mut UserLayout)| {
+                let mut l = UserLayout { mapping_area: W32.mapping_area.clone(), program_area: W32.program_area.clone(), ..W32 };
+                f(&mut l);
+                !sound(&l, 0x8000_0000)
+            };
+            assert!(bad(|l| l.program_area.end = l.mapping_area.start), "no gap under the mappings");
+            assert!(bad(|l| l.mapping_area.end = 0x7400_0000), "mappings into the stack");
+            assert!(bad(|l| l.stack_max = 256 << 20), "a stack into the mappings");
+            assert!(bad(|l| l.user_end = 0x8000_1000), "past the kernel's half");
+            assert!(bad(|l| l.stack_top = 0x7FFF_8000), "the top not 64 KiB aligned");
+            assert!(bad(|l| l.program_area.start = 0x1_0000), "programs at the lowest address");
+            assert!(bad(|l| l.stack_top = l.user_end), "the stack top at the end");
+        }
+
+        #[test]
+        fn the_riscv_layout_is_sound_and_the_kernel_s() {
+            // stack-night-1: abi's SV39 layout and the kernel's user_layout::SV39 must agree.
+            assert!(sound(&SV39, 1 << 38));
+            assert_eq!(SV39.user_end, 1 << 38);
+            assert_eq!((SV39.program_area.start, SV39.program_area.end), (0x1_0000_0000, 0x9_0000_0000));
+            assert_eq!((SV39.mapping_area.start, SV39.mapping_area.end), (0x10_0000_0000, 0x38_0000_0000));
+        }
+    }
+}
 
 /// Exit code the kernel records for a process it killed for a fault.
 pub const KILLED: i64 = -1000;
@@ -3548,6 +4611,30 @@ pub mod display {
     /// shell (`display mousekeys on|off`), a window's Setting, or the
     /// keyboard itself: Shift+Alt+NumLock.
     pub const MOUSE_KEYS: u8 = 31;
+
+    /// Two bytes follow (K232, desktop-k232-1): an output (0 to 3, the
+    /// GPU's scanout order; 0 the one monitor of any other screen) and
+    /// its scale - 1 to 3 chosen by hand, or 0, automatic: the one its
+    /// size calls for (`gui::screen::scale`). The desktop is laid out
+    /// again, each window drawing at its monitor's new scale if its
+    /// program can. From the shell: `display scale N|auto [OUTPUT]`.
+    /// 32: every number below is taken on every branch (checked
+    /// 2026-12-25).
+    pub const SCALE: u8 = 32;
+    /// One byte follows, 0, 1 or 2 (K231, m8-small-1): text in grey, or
+    /// for an LCD with RGB or BGR stripes (`gui::subpixel`) - the
+    /// display's own and every window's program told
+    /// (`gui::protocol::Event::Subpixel`); kept by settingsd as
+    /// `desktop.text`. From the settings window, or the shell (`display
+    /// text grey|rgb|bgr`).
+    pub const SUBPIXEL: u8 = 33; // 32 is SCALE (MaK-WSL's desktop-k232-1, stacked earlier)
+
+    /// One byte follows, 0 to 4 (K127, m8-small-1): mouse keys' speed,
+    /// slowest to fastest (`input::mousekeys::SPEEDS`; 2, the default, is
+    /// X's acceleration) - how soon the pointer is at full speed and how
+    /// fast that is. Kept by settingsd in `desktop.access`. From the
+    /// settings window or the shell (`display mousekeys speed N`).
+    pub const MOUSE_KEYS_SPEED: u8 = 34;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
@@ -4044,15 +5131,24 @@ pub struct ProcessEntry {
     /// wake-up costs power - a CPU brought out of its idle state -
     /// beyond its CPU time).
     pub wakeups: u64,
+    /// The scheduling group it is in (K100, k100-proc-group-1): the
+    /// number of the group its own share sits in - the job, or the
+    /// group its starter handed it (`startup::GROUP`) - so that the
+    /// processes sharing one share show the same number. 0: in none,
+    /// at the top among the sessions. A number to show only: a group is
+    /// reached through a handle, never through this. Added as the last
+    /// word (WORDS 9 -> 10), as `wakeups` was: every program that asks
+    /// for the list is built with the kernel.
+    pub group: u64,
 }
 
 impl ProcessEntry {
-    pub const WORDS: usize = 9;
+    pub const WORDS: usize = 10;
     const RUNNING: u64 = i64::MIN as u64;
 
     pub fn to_words(&self) -> [u64; Self::WORDS] {
         let name = |half: usize| u64::from_le_bytes(self.name[half * 8..half * 8 + 8].try_into().unwrap());
-        [self.pid, name(0), name(1), self.exit_code.map_or(Self::RUNNING, |c| c as u64), self.cpu_ns, self.memory, self.threads, self.handles, self.wakeups]
+        [self.pid, name(0), name(1), self.exit_code.map_or(Self::RUNNING, |c| c as u64), self.cpu_ns, self.memory, self.threads, self.handles, self.wakeups, self.group]
     }
 
     pub fn from_words(w: [u64; Self::WORDS]) -> ProcessEntry {
@@ -4068,6 +5164,7 @@ impl ProcessEntry {
             threads: w[6],
             handles: w[7],
             wakeups: w[8],
+            group: w[9],
         }
     }
 
@@ -4245,7 +5342,10 @@ pub mod device {
     ///
     /// Only through an IOMMU (K27), which confines the device to what is
     /// mapped: NotFound without one - a driver then copies through the
-    /// device's DMA memory, as before.
+    /// device's DMA memory, as before. NotFound too for a device that
+    /// does not see the CPUs' caches (`COHERENT` 0, k206-1): the
+    /// driver's memory is cached, and only the device's DMA memory is
+    /// mapped uncached for it.
     pub const DMA_MAP: u64 = 7;
     /// `argument` pages for a display controller's screens (K232): one
     /// memory object made of runs of contiguous pages, each at most
@@ -4331,6 +5431,90 @@ pub mod device {
     /// window, and on a device handle: a device's own handle writes no
     /// configuration space (its driver's registers are its BARs). 14.
     pub const CONFIG_WRITE: u64 = 14;
+    /// Intel's built-in graphics only (k217-kms-1): its IGD OpRegion -
+    /// the memory through which the firmware tells the graphics driver
+    /// its outputs (the VBT, at 0x400) and asks it for the backlight -
+    /// as a memory object: the whole pages holding the
+    /// `OPREGION_SIZE` bytes at the physical address the firmware wrote
+    /// in the function's ASLS register (configuration 0xFC), mapped
+    /// cached (it is firmware memory, not registers). The driver reads
+    /// ASLS itself (CONFIG_READ) for where in the first page the region
+    /// starts. Only if every byte of those pages is memory the
+    /// firmware's map does not call usable - so an ASLS pointing into
+    /// RAM gives nobody the kernel's or another program's pages.
+    /// NotFound for a device that is not an Intel display controller
+    /// (vendor 0x8086, class 3) or whose ASLS is 0 or all ones;
+    /// AccessDenied for a region overlapping usable memory. `argument`
+    /// and `out` are not used. 19, not 15: TheJat-WSL's k172-3 (s390x)
+    /// took 15-18 for CHANNEL_START, CHANNEL_STATUS, CHANNEL_NOTIFY and
+    /// CONSOLE_READ first, so both stack without a clash (mail 565).
+    pub const OPREGION: u64 = 19;
+    /// The IGD OpRegion's size: 8 KiB (its header's own size field and
+    /// the ACPI tables' `OperationRegion` say so on every machine).
+    pub const OPREGION_SIZE: u64 = 0x2000;
+
+    /// A subchannel's (s390x, K172 k172-3: a device on the channel
+    /// subsystem, described to init as an MmioDeviceInfo of version
+    /// `MmioDeviceInfo::VERSION_CHANNEL`): one channel command, started.
+    /// `argument` is a memory object of the caller's - plain, its own -
+    /// and `out` is `channel_start(command, flags, count, offset)`: the
+    /// command's data is `count` bytes at `offset` in that object, which
+    /// the kernel finds the frames of and holds until the command ends.
+    /// The kernel builds the command word itself (format 1) and starts
+    /// it: the driver never names a physical address to the channel, and
+    /// the only flag it may set is SLI (`CHANNEL_SLI`). The handle needs
+    /// WRITE for a command that stores into memory (read, sense), READ
+    /// for the others. One command at a time: QueueFull while one is
+    /// running; NotFound for a subchannel that is gone. 15.
+    pub const CHANNEL_START: u64 = 15;
+    /// The last started command's ending status, once it has ended (its
+    /// interrupt fires the device's line): `channel_status(device,
+    /// subchannel, residual)` - the device status, the subchannel status
+    /// and the count left over. NotFound if none has ended since the last
+    /// ask (or none was started). 16.
+    pub const CHANNEL_STATUS: u64 = 16;
+    /// virtio-ccw's notification (DIAG 0x500, function 3): "queue
+    /// `argument` has new buffers", for this subchannel and no other. The
+    /// hypervisor's answer (a cookie). 17.
+    pub const CHANNEL_NOTIFY: u64 = 17;
+    /// The console's input (s390x, k172-3: the SCLP's VT220 console, on
+    /// the handle init is given for its terminal): up to `argument` bytes
+    /// typed, at most 256, copied to `out`, in the order typed. How many
+    /// (0: none waiting; its line fires when some come). 18.
+    pub const CONSOLE_READ: u64 = 18;
+    /// CHANNEL_START's one flag a driver may give: suppress the
+    /// incorrect-length indication.
+    pub const CHANNEL_SLI: u8 = 0x20;
+
+    /// CHANNEL_START's `out`: the command, its flags, how many bytes, and
+    /// where in the memory object.
+    pub const fn channel_start(command: u8, flags: u8, count: u16, offset: u32) -> u64 {
+        (command as u64) << 56 | (flags as u64) << 48 | (count as u64) << 32 | offset as u64
+    }
+
+    /// CHANNEL_START's `out` read back: (command, flags, count, offset).
+    pub const fn channel_start_of(word: u64) -> (u8, u8, u16, u32) {
+        ((word >> 56) as u8, (word >> 48) as u8, (word >> 32) as u16, word as u32)
+    }
+
+    /// CHANNEL_STATUS's answer.
+    pub const fn channel_status(device: u8, subchannel: u8, residual: u16) -> u64 {
+        (device as u64) << 24 | (subchannel as u64) << 16 | residual as u64
+    }
+
+    /// CHANNEL_STATUS's answer read back: (device status, subchannel
+    /// status, residual count).
+    pub const fn channel_status_of(answer: u64) -> (u8, u8, u16) {
+        ((answer >> 24) as u8, (answer >> 16) as u8, answer as u16)
+    }
+
+    /// Whether CHANNEL_STATUS's answer is a command done cleanly: channel
+    /// end and device end, no unit check or exception, nothing wrong in
+    /// the subchannel.
+    pub const fn channel_ok(answer: u64) -> bool {
+        let (device, subchannel, _) = channel_status_of(answer);
+        device & 0x0C == 0x0C && device & 0x03 == 0 && subchannel == 0
+    }
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
@@ -4607,6 +5791,22 @@ pub mod power {
     /// descriptor register, GPIO pin and the controller's SCL counts; a
     /// count of 0 where there are none (or no ACPI).
     pub const I2C_HID: u8 = 14;
+    /// To power, number 15 (sysinfo-thermal-1, K243): "what do the
+    /// ACPI thermal zones say?" - THERMAL alone, with one handle, the
+    /// channel the answer goes on (power closes it after). Sent on
+    /// "power.watch", passed on by init as I2C_HID is. power reads each
+    /// zone's `_TMP`, `_CRT`, `_HOT` and `_PSV` when asked (no poll for
+    /// it); the answer is `devices::acpi_thermal::encode_zones`'s bytes
+    /// (protocols::power::ThermalZones), a count of 0 where there are
+    /// none (or no ACPI). For `sysinfo`.
+    pub const THERMAL: u8 = 15;
+    /// To power, number 16 (m7-power-1, K247): "what does each power
+    /// item save?" - SAVINGS alone, with one handle, the channel the
+    /// answer goes on (power closes it after). Sent on "power.watch",
+    /// passed on by init as THERMAL is. The answer: lines of text
+    /// (protocols::power::SavingsLines, `devices::savings`'s), worked
+    /// out when asked. For `energy`.
+    pub const SAVINGS: u8 = 16;
 
     /// PowerInfo::kind: ACPI, through I/O ports. The handles: the DSDT
     /// (read-only memory, `dsdt` into its first page), then I/O ports -
@@ -4829,7 +6029,7 @@ pub struct MmioDeviceInfo {
     pub version: u32,
     /// Where the registers are in physical memory, and how many bytes.
     /// The registers handle maps whole pages, so in the mapping they
-    /// begin `registers % 4096` bytes in.
+    /// begin `offset_in_page(page_size)` bytes in.
     pub registers: u64,
     pub registers_size: u32,
     /// As in `PciDeviceInfo`.
@@ -4843,9 +6043,23 @@ pub struct MmioDeviceInfo {
 impl MmioDeviceInfo {
     pub const SIZE: usize = 37;
 
-    /// Where the registers begin in a mapping of the registers handle.
-    pub const fn offset_in_page(&self) -> usize {
-        (self.registers % 4096) as usize
+    /// `version` for a virtio device on s390x's channel subsystem
+    /// (virtio-ccw, K172 k172-3): no registers - `registers` is its
+    /// subchannel's id, `registers_size` its device number - and it is
+    /// driven through its device handle's CHANNEL_ calls (abi::device).
+    /// `interrupt`: its I/O interruptions, as a line.
+    pub const VERSION_CHANNEL: u32 = 0x3832;
+
+    /// Where the registers begin in a mapping of the registers handle:
+    /// the kernel maps the machine's page they are in, so the offset is
+    /// in that page - `page_size` is the program's `taaj::page_size()`.
+    /// It was `% 4096`: with 16 KiB pages QEMU's virt places at
+    /// 0xa003e00 are 0x3e00 into their page, not 0xe00, and blk read
+    /// another place's registers (k161-pagesize-2). A `page_size` that
+    /// is no power of two is the smallest page's (`page_size_from`'s rule).
+    pub const fn offset_in_page(&self, page_size: u64) -> usize {
+        let page = if page_size.is_power_of_two() { page_size } else { PAGE_SIZE_MIN };
+        (self.registers & (page - 1)) as usize
     }
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
@@ -4909,10 +6123,13 @@ pub mod block {
     /// INFO's answer, after the status byte: sectors, read-only, depth;
     /// and since the protocol's version 3 (J117), whether the disk takes
     /// DISCARD (1 or 0), its granularity in sectors (at least 1), and
-    /// the most sectors one DISCARD names (u32 LE each). A client that
-    /// reads only the first fields still works; one that wants the
-    /// discard fields checks the answer's length.
-    pub const INFO_SIZE: usize = 8 + 1 + 1 + 1 + 4 + 4;
+    /// the most sectors one DISCARD names (u32 LE each); and since
+    /// version 4 (j115-commit-2), whether it takes WRITE_MANY_FUA (1 or
+    /// 0). A client that reads only the first fields still works; one
+    /// that wants the later fields checks the answer's length.
+    pub const INFO_SIZE: usize = INFO_SIZE_V3 + 1;
+    /// The answer's length in version 3: no WRITE_MANY_FUA field.
+    pub const INFO_SIZE_V3: usize = 8 + 1 + 1 + 1 + 4 + 4;
     /// The answer's length before version 3: no discard fields.
     pub const INFO_SIZE_V2: usize = 8 + 1 + 1;
     /// Payload: the sector. One sector, carried in the messages: the
@@ -4987,6 +6204,16 @@ pub mod block {
     /// worn-out SSD. On either channel, as STALL.
     pub const FAIL: u8 = 12;
     pub const FAIL_WRITES: u64 = 1 << 63;
+    /// As WRITE_MANY - the same payload and memory object - but answered
+    /// only once its sectors are on the medium, not in the disk's cache
+    /// (j115-commit-2): the disk's Force Unit Access (NVMe's FUA bit;
+    /// what a FLUSH after the write would give, for this write alone,
+    /// without the second request). It says nothing about any other
+    /// write: one answered before it and not flushed may still be lost.
+    /// Only where INFO says the disk takes it - UNSUPPORTED elsewhere.
+    /// Only on the channel that may write. In flight with others as a
+    /// WRITE_MANY is; the crash and fail tests count it as a write.
+    pub const WRITE_MANY_FUA: u8 = 13;
     pub const DISCARD_REQUEST_SIZE: usize = 1 + 8 + 4;
 
     /// A DISCARD request.
@@ -5038,7 +6265,7 @@ pub mod block {
     /// Whether a FAIL in force is for this request.
     pub fn fails(op: Option<u8>, only_writes: bool) -> bool {
         match op {
-            Some(WRITE | WRITE_MANY | FLUSH | DISCARD) => true,
+            Some(WRITE | WRITE_MANY | WRITE_MANY_FUA | FLUSH | DISCARD) => true,
             Some(READ | READ_MANY) => !only_writes,
             _ => false,
         }
@@ -5977,11 +7204,24 @@ pub mod audio {
     /// Reply payload: the card's description, as text.
     pub const INFO: u8 = 1;
     /// Payload: the rate in Hz (u32 LE), then the channels (1 byte: 1
-    /// or 2). The sound is silent until samples come.
+    /// or 2 for a driver; 1 to 8 for the audio service). The sound is
+    /// silent until samples come. A sixth byte asks for samples of 24
+    /// or 32 bits (K242). Ten bytes (audio-k239-k242-1): the sixth
+    /// byte, then the channels' layout - a u32 LE of `SPEAKER_*` bits,
+    /// one a channel, in the bits' order (WAVE_FORMAT_EXTENSIBLE's
+    /// channel mask); 0 is the default for the count (`default_layout`).
+    /// Without it the layout is that default - an old program's stereo
+    /// is stereo. A driver given a layout it cannot play (or from
+    /// before it: ten bytes) says UNSUPPORTED or BAD_REQUEST; the audio
+    /// service asks a card for its most channels that way and folds
+    /// every stream to them.
     pub const START: u8 = 2;
     /// Payload: samples. Answered once they are all in the card's ring
     /// - at most a fraction of a second ahead of what is being heard,
-    /// which is how a program keeps pace with the sound.
+    /// which is how a program keeps pace with the sound. A driver's
+    /// answer (K239) is `[status, ahead u32 LE]` - the bytes fed and
+    /// not yet played - and (audio-k239-k242-1) a u32 LE more, its
+    /// underruns since START: the audio service's POSITION.
     pub const SAMPLES: u8 = 3;
     /// Answered once everything sent has been played; then the sound
     /// stops.
@@ -5993,7 +7233,14 @@ pub mod audio {
     /// taken before is dropped. A sixth byte, as START's, asks for 24
     /// or 32 bits (sound-7), each sample in four bytes at their top -
     /// UNSUPPORTED if the card's input does not take it (ask for 16).
+    /// A seventh byte (K242, k242-voice-1) holds flags: `RECORD_ECHO`.
+    /// Five or six bytes mean no flags, as before; a flag the driver
+    /// does not know, or a driver from before them, is BAD_REQUEST.
     pub const RECORD: u8 = 6;
+    /// RECORD's seventh byte: what the card plays is taken out of what
+    /// it records - the echo of the speakers in the microphone
+    /// (`hda::echo`). Only the `audio` driver (HD Audio) does it.
+    pub const RECORD_ECHO: u8 = 1;
     /// Reply payload: what has been recorded since the last TAKE, as
     /// much as a message holds - nothing, if nothing new has come. A
     /// program takes at least once every third of a second (the ring),
@@ -6025,8 +7272,358 @@ pub mod audio {
     /// driver; the audio service passes it on. (Drivers from before it:
     /// BAD_REQUEST.) Said by the `soundlag` command.
     pub const LATENCY: u8 = 12;
+    /// Is there a device to play on now (K240, k240-switch-1)? Asked by
+    /// the audio service, about once a second, of a card whose device
+    /// comes and goes: a USB speaker's `usbaudio`, a Bluetooth headset's
+    /// "bluetooth.audio". Reply payload: one byte, 1 if there is, 0 if
+    /// not. A driver from before it answers BAD_REQUEST, which the
+    /// service takes as "there" - its START then says if it is not.
+    pub const PRESENT: u8 = 13;
+    /// The audio service's cards (K240, k240-switch-1; the service's
+    /// alone, a driver answers BAD_REQUEST): reply payload a `Cards` -
+    /// every card it was given, whether each is there, which one the
+    /// sound goes to, and the choice (`CHOOSE`).
+    pub const CARDS: u8 = 14;
+    /// The card the sound goes to (K240, k240-switch-1; the service's
+    /// alone): `[CHOOSE, follow, NAME...]` - NAME a card's name
+    /// (`card_name_ok`), or none for automatic (the first card there,
+    /// in the order init gave them: the built-in ones first). `follow`
+    /// 1: a card plugged in later takes the sound over; 0, it does not
+    /// unless it is the one chosen. What is playing moves to the card at
+    /// once, with a gap of a few milliseconds; a chosen card that is not
+    /// there is still chosen, and takes the sound once it comes. The
+    /// choice is kept by `volumed` from settingsd's `audio.output`
+    /// (`KEPT_OUTPUT`), not by the service.
+    pub const CHOOSE: u8 = 15;
+    /// The audio service's (audio-k239-k242-1, K239): `[PACE, ms]` -
+    /// this session's queue held to `ms` (1 to 255; 0 is the default,
+    /// `QUEUE_MOST` of the service, 400 ms). Its SAMPLES is then
+    /// answered only once the queue is under `ms`: when the service
+    /// has taken the sound out to mix it - at the card's pace. A
+    /// program that wants its sound heard soon (a game's, a synth's, a
+    /// key's click) writes a little, waits for the answer and writes
+    /// the next: the answer is its cue, as a frame callback is a
+    /// window's. Too short a queue for the program's own wake is
+    /// silence where it was late. A driver answers BAD_REQUEST.
+    pub const PACE: u8 = 16;
+    /// The audio service's (audio-k239-k242-1, K239): reply payload a
+    /// u32 LE - how many of the service's frames (48 kHz) are ahead of
+    /// the next one this session sends: its queue, the block the card
+    /// has not yet taken, and what of the card's ring was ahead of where
+    /// the controller said it was reading at the service's last answer,
+    /// less the time since. A sample sent now is heard about that long
+    /// from now - and the controller's FIFO and the codec after it: a
+    /// few samples on a PC, QEMU's own buffer under QEMU, the same for
+    /// every sample of a stream. `snd_pcm_delay`'s answer. A driver
+    /// answers BAD_REQUEST.
+    pub const DELAY: u8 = 17;
+    /// The audio service's (audio-k239-k242-1, for vplay's clock - TheJat-WSL's
+    /// mail 464): reply payload a `Position` - how many of this
+    /// session's frames, at its own START rate, have been played at the
+    /// card since its START, and the gaps it heard. Reckoned from the
+    /// card's own position (HD Audio's DMA position, the USB speaker's
+    /// packets, virtio-sound's buffers given back - what each driver's
+    /// SAMPLES answer says is still ahead of the card), the time since
+    /// that answer added: so as exact as the card's reporting, to the
+    /// block of the service in flight. It stands still while the card
+    /// plays the session's silence (its queue ran dry, or the card's
+    /// did), so the frames it says are heard ones; it never goes back.
+    /// A driver answers BAD_REQUEST.
+    pub const POSITION: u8 = 18;
 
-    /// LATENCY's answer. Times in microseconds.
+    /// Speaker positions (audio-k239-k242-1, K242's surround): START's
+    /// layout bits - WAVE_FORMAT_EXTENSIBLE's `dwChannelMask` (Microsoft's
+    /// SPEAKER_FRONT_LEFT and the rest), the same numbers as
+    /// `hda::mix::speaker`.
+    pub const SPEAKER_FL: u32 = 0x1;
+    pub const SPEAKER_FR: u32 = 0x2;
+    pub const SPEAKER_FC: u32 = 0x4;
+    pub const SPEAKER_LFE: u32 = 0x8;
+    pub const SPEAKER_BL: u32 = 0x10;
+    pub const SPEAKER_BR: u32 = 0x20;
+    pub const SPEAKER_FLC: u32 = 0x40;
+    pub const SPEAKER_FRC: u32 = 0x80;
+    pub const SPEAKER_BC: u32 = 0x100;
+    pub const SPEAKER_SL: u32 = 0x200;
+    pub const SPEAKER_SR: u32 = 0x400;
+    /// Every position START takes: the eleven above.
+    pub const SPEAKERS_KNOWN: u32 = 0x7FF;
+    /// 5.1 and 7.1, as WAVE and FLAC order them.
+    pub const LAYOUT_51: u32 = SPEAKER_FL | SPEAKER_FR | SPEAKER_FC | SPEAKER_LFE | SPEAKER_BL | SPEAKER_BR;
+    pub const LAYOUT_71: u32 = LAYOUT_51 | SPEAKER_SL | SPEAKER_SR;
+
+    /// The layout a START of `channels` without one means: the WAVE and
+    /// FLAC orders (mono is FC; 2 FL FR; 3 FL FR FC; 4 FL FR BL BR; 5
+    /// FL FR FC BL BR; 6 5.1; 7 FL FR FC LFE BC SL SR; 8 7.1). None
+    /// outside 1 to 8.
+    pub const fn default_layout(channels: u8) -> Option<u32> {
+        Some(match channels {
+            1 => SPEAKER_FC,
+            2 => SPEAKER_FL | SPEAKER_FR,
+            3 => SPEAKER_FL | SPEAKER_FR | SPEAKER_FC,
+            4 => SPEAKER_FL | SPEAKER_FR | SPEAKER_BL | SPEAKER_BR,
+            5 => SPEAKER_FL | SPEAKER_FR | SPEAKER_FC | SPEAKER_BL | SPEAKER_BR,
+            6 => LAYOUT_51,
+            7 => SPEAKER_FL | SPEAKER_FR | SPEAKER_FC | SPEAKER_LFE | SPEAKER_BC | SPEAKER_SL | SPEAKER_SR,
+            8 => LAYOUT_71,
+            _ => return None,
+        })
+    }
+
+    /// Whether `mask` is a layout for `channels` START takes: 0 (the
+    /// default), or known positions, one bit a channel, 1 to 8.
+    pub const fn layout_ok(channels: u8, mask: u32) -> bool {
+        channels >= 1 && channels <= 8 && (mask == 0 || (mask & !SPEAKERS_KNOWN == 0 && mask.count_ones() == channels as u32))
+    }
+
+    /// What init sends on the audio service's cards channel (K240,
+    /// k240-switch-1), one message a card: `[kind, NAME...]` and one
+    /// handle, the card's requests (abi::audio, a driver's). `kind`
+    /// CARD_BUILT_IN (a PCI or memory-mapped card: there while the
+    /// machine is) or CARD_REMOVABLE (asked PRESENT).
+    pub const CARD_BUILT_IN: u8 = 0;
+    pub const CARD_REMOVABLE: u8 = 1;
+
+    /// A card's flags in a `Cards`: there now; the sound goes to it;
+    /// it can come and go.
+    pub const CARD_PRESENT: u8 = 1;
+    pub const CARD_PLAYING: u8 = 2;
+    pub const CARD_IS_REMOVABLE: u8 = 4;
+    /// The longest card name, and the most cards a `Cards` holds.
+    pub const CARD_NAME_MAX: usize = 24;
+    pub const CARDS_MAX: usize = 8;
+
+    /// A card's name as the service, the setting and `sound` take it:
+    /// 1 to CARD_NAME_MAX bytes of a-z, 0-9, '.', '-' and '_', and not
+    /// "auto" (the setting's word for no choice).
+    pub fn card_name_ok(name: &[u8]) -> bool {
+        (1..=CARD_NAME_MAX).contains(&name.len())
+            && name != b"auto"
+            && name.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'))
+    }
+
+    /// CARDS's answer, read: `[follow, n, CHOSEN (n bytes)]` and then a
+    /// card at a time `[flags, n, NAME (n bytes)]` - at most CARDS_MAX,
+    /// to the end of the payload. CHOSEN empty: automatic.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Cards<'a> {
+        pub follow: bool,
+        pub chosen: &'a str,
+        entries: &'a [u8],
+    }
+
+    impl<'a> Cards<'a> {
+        /// Read untrusted (the service is another program): the flag 0
+        /// or 1, CHOSEN empty or a card name, every card a card name
+        /// with only the three flags, at most one playing, at most
+        /// CARDS_MAX, and nothing left over.
+        pub fn decode(bytes: &'a [u8]) -> Option<Cards<'a>> {
+            let (&follow, rest) = bytes.split_first()?;
+            let (&n, rest) = rest.split_first()?;
+            if follow > 1 || rest.len() < usize::from(n) {
+                return None;
+            }
+            let (chosen, entries) = rest.split_at(usize::from(n));
+            if !chosen.is_empty() && !card_name_ok(chosen) {
+                return None;
+            }
+            let cards = Cards { follow: follow == 1, chosen: core::str::from_utf8(chosen).ok()?, entries };
+            let (mut count, mut playing, mut at) = (0, 0, 0);
+            while at < entries.len() {
+                let (flags, name, next) = Cards::entry(entries, at)?;
+                if flags & !(CARD_PRESENT | CARD_PLAYING | CARD_IS_REMOVABLE) != 0 || !card_name_ok(name.as_bytes()) {
+                    return None;
+                }
+                count += 1;
+                playing += usize::from(flags & CARD_PLAYING != 0);
+                at = next;
+            }
+            (count <= CARDS_MAX && playing <= 1).then_some(cards)
+        }
+
+        /// The card at `at`: its flags, its name, and where the next is.
+        fn entry(entries: &'a [u8], at: usize) -> Option<(u8, &'a str, usize)> {
+            let flags = *entries.get(at)?;
+            let n = usize::from(*entries.get(at + 1)?);
+            let name = entries.get(at + 2..at + 2 + n)?;
+            Some((flags, core::str::from_utf8(name).ok()?, at + 2 + n))
+        }
+
+        /// The cards, in the service's order: (flags, name).
+        pub fn iter(&self) -> impl Iterator<Item = (u8, &'a str)> + 'a {
+            let entries = self.entries;
+            let mut at = 0;
+            core::iter::from_fn(move || {
+                let (flags, name, next) = Cards::entry(entries, at)?;
+                at = next;
+                Some((flags, name))
+            })
+        }
+
+        /// Writes the start of an answer (`follow`, `chosen`) into
+        /// `out`; its length, or None if it does not fit or `chosen` is
+        /// not empty nor a name.
+        pub fn encode_head(follow: bool, chosen: &str, out: &mut [u8]) -> Option<usize> {
+            if !chosen.is_empty() && !card_name_ok(chosen.as_bytes()) {
+                return None;
+            }
+            let length = 2 + chosen.len();
+            let out = out.get_mut(..length)?;
+            out[0] = u8::from(follow);
+            out[1] = chosen.len() as u8;
+            out[2..].copy_from_slice(chosen.as_bytes());
+            Some(length)
+        }
+
+        /// Writes one card into `out`; its length, or None.
+        pub fn encode_card(flags: u8, name: &str, out: &mut [u8]) -> Option<usize> {
+            if !card_name_ok(name.as_bytes()) {
+                return None;
+            }
+            let length = 2 + name.len();
+            let out = out.get_mut(..length)?;
+            out[0] = flags;
+            out[1] = name.len() as u8;
+            out[2..].copy_from_slice(name.as_bytes());
+            Some(length)
+        }
+    }
+
+    /// The setting the card the sound goes to is kept in (K240,
+    /// k240-switch-1): settingsd's `audio.output` - `auto` or a card's
+    /// name, and ` follow` after it if a card plugged in later takes the
+    /// sound over. Written by `sound`, read and watched by `volumed`,
+    /// which puts it on the audio service (CHOOSE).
+    pub const KEPT_OUTPUT: &str = "audio.output";
+
+    /// `audio.output`'s value read: `(card, follow)`, the card None for
+    /// `auto`. Read untrusted, as `parse_kept_volume`: a name
+    /// (`card_name_ok`) or `auto`, alone or with ` follow` after one
+    /// space, nothing else.
+    pub fn parse_kept_output(text: &str) -> Option<(Option<&str>, bool)> {
+        let (card, follow) = match text.split_once(' ') {
+            Some((card, "follow")) => (card, true),
+            Some(_) => return None,
+            None => (text, false),
+        };
+        match card {
+            "auto" => Some((None, follow)),
+            _ if card_name_ok(card.as_bytes()) => Some((Some(card), follow)),
+            _ => None,
+        }
+    }
+
+    /// The value written for `(card, follow)`: `parse_kept_output` reads
+    /// it back. None if the card is not a name.
+    pub fn kept_output<'a>(card: Option<&str>, follow: bool, out: &'a mut [u8; CARD_NAME_MAX + 7]) -> Option<&'a str> {
+        let card = card.unwrap_or("auto");
+        if card != "auto" && !card_name_ok(card.as_bytes()) {
+            return None;
+        }
+        let mut n = card.len();
+        out[..n].copy_from_slice(card.as_bytes());
+        if follow {
+            out[n..n + 7].copy_from_slice(b" follow");
+            n += 7;
+        }
+        core::str::from_utf8(&out[..n]).ok()
+    }
+
+    #[cfg(test)]
+    mod cards_tests {
+        use super::*;
+
+        fn answer(follow: bool, chosen: &str, cards: &[(u8, &str)], out: &mut [u8; 512]) -> usize {
+            let mut n = Cards::encode_head(follow, chosen, out).unwrap();
+            for &(flags, name) in cards {
+                n += Cards::encode_card(flags, name, &mut out[n..]).unwrap();
+            }
+            n
+        }
+
+        #[test]
+        fn cards_are_read_back_as_written() {
+            let mut out = [0u8; 512];
+            let list = [(CARD_PRESENT | CARD_PLAYING, "hda"), (CARD_IS_REMOVABLE, "usbaudio"), (CARD_PRESENT | CARD_IS_REMOVABLE, "bluetooth.audio")];
+            let n = answer(true, "usbaudio", &list, &mut out);
+            let cards = Cards::decode(&out[..n]).unwrap();
+            assert!(cards.follow);
+            assert_eq!(cards.chosen, "usbaudio");
+            assert!(cards.iter().eq(list.iter().copied()));
+            assert_eq!(&out[..6], &[1, 8, b'u', b's', b'b', b'a']);
+            let n = answer(false, "", &[], &mut out);
+            let none = Cards::decode(&out[..n]).unwrap();
+            assert_eq!((none.follow, none.chosen, none.iter().count()), (false, "", 0));
+        }
+
+        #[test]
+        fn what_is_not_cards_is_refused() {
+            let mut out = [0u8; 512];
+            let n = answer(false, "hda", &[(CARD_PRESENT | CARD_PLAYING, "hda"), (CARD_PRESENT, "usbaudio")], &mut out);
+            let good = &out[..n];
+            assert!(Cards::decode(good).is_some());
+            assert_eq!(Cards::decode(&[]), None, "empty");
+            assert_eq!(Cards::decode(&good[..1]), None, "no chosen length");
+            assert_eq!(Cards::decode(&good[..n - 1]), None, "a name cut short");
+            let mut bad = good.to_vec();
+            bad[0] = 2;
+            assert_eq!(Cards::decode(&bad), None, "follow is 0 or 1");
+            let mut bad = good.to_vec();
+            bad[5] = 0x10;
+            assert_eq!(Cards::decode(&bad), None, "an unknown flag");
+            let mut bad = good.to_vec();
+            bad[5] |= CARD_PLAYING;
+            bad[10] |= CARD_PLAYING;
+            assert_eq!(Cards::decode(&bad), None, "two playing");
+            let mut bad = good.to_vec();
+            bad[2] = b'H';
+            assert_eq!(Cards::decode(&bad), None, "a chosen that is not a name");
+            let mut bad = good.to_vec();
+            bad[7] = b' ';
+            assert_eq!(Cards::decode(&bad), None, "a card that is not a name");
+            let nine: [(u8, &str); 9] = [(0, "a"), (0, "b"), (0, "c"), (0, "d"), (0, "e"), (0, "f"), (0, "g"), (0, "h"), (0, "i")];
+            let n = answer(false, "", &nine, &mut out);
+            assert_eq!(Cards::decode(&out[..n]), None, "more than CARDS_MAX");
+            let n = answer(false, "", &nine[..8], &mut out);
+            assert!(Cards::decode(&out[..n]).is_some(), "CARDS_MAX");
+            assert_eq!(Cards::encode_head(false, "auto", &mut out), None);
+            assert_eq!(Cards::encode_card(0, "", &mut out), None);
+            assert_eq!(Cards::encode_card(0, "hda", &mut out[..4]), None, "no room");
+        }
+
+        #[test]
+        fn card_names() {
+            for good in ["hda", "usbaudio", "bluetooth.audio", "virtio-sound", "a", "x_1", "abcdefghijklmnopqrstuvwx"] {
+                assert!(card_name_ok(good.as_bytes()), "{good}");
+            }
+            for bad in ["", "auto", "HDA", "usb audio", "a/b", "abcdefghijklmnopqrstuvwxy", "é"] {
+                assert!(!card_name_ok(bad.as_bytes()), "{bad}");
+            }
+        }
+
+        #[test]
+        fn a_kept_output_is_read_back_as_written() {
+            let mut out = [0u8; CARD_NAME_MAX + 7];
+            for card in [None, Some("hda"), Some("bluetooth.audio"), Some("abcdefghijklmnopqrstuvwx")] {
+                for follow in [false, true] {
+                    let text = kept_output(card, follow, &mut out).unwrap();
+                    assert_eq!(parse_kept_output(text), Some((card, follow)), "{text}");
+                }
+            }
+            assert_eq!(kept_output(None, true, &mut out), Some("auto follow"));
+            assert_eq!(kept_output(Some("usbaudio"), false, &mut out), Some("usbaudio"));
+            assert_eq!(kept_output(Some("Bad"), false, &mut out), None);
+        }
+
+        #[test]
+        fn anything_else_is_not_an_output() {
+            for text in ["", " ", "auto ", " auto", "hda  follow", "hda Follow", "hda follow x", "HDA", "a b", "auto auto"] {
+                assert_eq!(parse_kept_output(text), None, "{text:?}");
+            }
+            assert_eq!(parse_kept_output("auto"), Some((None, false)));
+            assert_eq!(parse_kept_output("hda follow"), Some((Some("hda"), true)));
+        }
+    }
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Latency {
         /// A sound is playing now: the numbers are of it; else of the
@@ -6046,6 +7643,45 @@ pub mod audio {
         pub ahead_most: u32,
         pub ahead_average: u32,
         pub ahead_count: u32,
+    }
+
+    /// POSITION's answer (audio-k239-k242-1).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Position {
+        /// The session's frames played at the card since its START, in
+        /// its own rate's frames (the service's 48 kHz ones scaled: its
+        /// resampler keeps the two in step, frame 0 to frame 0).
+        pub played: u64,
+        /// The times its queue ran dry while it played: the program
+        /// fell behind, and the card played silence for it.
+        pub gaps: u32,
+        /// The card's underruns since the session's START: the driver
+        /// fell behind the card (each a gap of a few milliseconds for
+        /// every session). Drivers from before it do not say: 0.
+        pub card_underruns: u32,
+    }
+
+    impl Position {
+        pub const BYTES: usize = 16;
+
+        pub fn encode(&self) -> [u8; Position::BYTES] {
+            let mut out = [0u8; Position::BYTES];
+            out[..8].copy_from_slice(&self.played.to_le_bytes());
+            out[8..12].copy_from_slice(&self.gaps.to_le_bytes());
+            out[12..].copy_from_slice(&self.card_underruns.to_le_bytes());
+            out
+        }
+
+        /// Exactly `BYTES`, else None.
+        pub fn decode(bytes: &[u8]) -> Option<Position> {
+            if bytes.len() != Position::BYTES {
+                return None;
+            }
+            let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+            let mut played = [0u8; 8];
+            played.copy_from_slice(&bytes[..8]);
+            Some(Position { played: u64::from_le_bytes(played), gaps: word(8), card_underruns: word(12) })
+        }
     }
 
     impl Latency {
@@ -6130,6 +7766,58 @@ pub mod audio {
             }
             let none = Latency { ahead_count: 0, ahead_least: 0, ahead_average: 0, ahead_most: 0, ..some() };
             assert_eq!(Latency::decode(&none.encode()), Some(none), "nothing measured");
+        }
+    }
+
+    #[cfg(test)]
+    mod position_tests {
+        use super::*;
+
+        /// audio-k239-k242-1: POSITION's answer round-trips, little
+        /// endian, 16 bytes exactly.
+        #[test]
+        fn a_position_is_sixteen_bytes() {
+            let p = Position { played: 0x0102_0304_0506_0708, gaps: 3, card_underruns: 0xA0B0_C0D0 };
+            let bytes = p.encode();
+            assert_eq!(&bytes[..8], &0x0102_0304_0506_0708u64.to_le_bytes());
+            assert_eq!(&bytes[8..12], &3u32.to_le_bytes());
+            assert_eq!(&bytes[12..], &0xA0B0_C0D0u32.to_le_bytes());
+            assert_eq!(Position::decode(&bytes), Some(p));
+            assert_eq!(Position::decode(&bytes[..15]), None);
+            let mut long = [0u8; 17];
+            long[..16].copy_from_slice(&bytes);
+            assert_eq!(Position::decode(&long), None);
+            assert_ne!(POSITION, DELAY);
+            assert_ne!(POSITION, PACE);
+        }
+    }
+
+    #[cfg(test)]
+    mod layout_tests {
+        use super::*;
+
+        /// audio-k239-k242-1: the default layouts are the WAVE/FLAC
+        /// orders, one bit a channel; a layout is taken only with known
+        /// bits, one a channel.
+        #[test]
+        fn layouts_are_wave_channel_masks() {
+            for channels in 1..=8u8 {
+                let mask = default_layout(channels).unwrap();
+                assert_eq!(mask.count_ones(), u32::from(channels));
+                assert!(layout_ok(channels, mask) && layout_ok(channels, 0));
+            }
+            assert_eq!(default_layout(6), Some(0x3F));
+            assert_eq!(default_layout(8), Some(0x63F));
+            assert_eq!(default_layout(7), Some(0x70F));
+            assert_eq!((default_layout(0), default_layout(9)), (None, None));
+            assert!(!layout_ok(2, SPEAKER_FL), "one bit for two channels");
+            assert!(!layout_ok(2, SPEAKER_FL | SPEAKER_FR | SPEAKER_FC));
+            assert!(!layout_ok(1, 0x800), "a top speaker: not known");
+            assert!(!layout_ok(0, 0) && !layout_ok(9, 0));
+            assert!(layout_ok(2, SPEAKER_SL | SPEAKER_SR));
+            assert_ne!(PACE, DELAY);
+            assert!(![INFO, START, SAMPLES, DRAIN, STOP, RECORD, TAKE, RECORD_STOP, OPEN, VOLUME, VOLUME_GET, LATENCY, PRESENT, CARDS, CHOOSE].contains(&PACE));
+            assert!(![INFO, START, SAMPLES, DRAIN, STOP, RECORD, TAKE, RECORD_STOP, OPEN, VOLUME, VOLUME_GET, LATENCY, PRESENT, CARDS, CHOOSE].contains(&DELAY));
         }
     }
 
@@ -7057,6 +8745,32 @@ pub mod net {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn a_forget_round_trips_and_a_wrong_one_is_none() {
+        // no_std: std asked for by name, as the other tests do.
+        extern crate std;
+        use crate::pager::{encode, forgotten, FORGET, FORGET_PAGES_MAX, HEADER, STORE};
+        let mut message = [0u8; HEADER + 2 * FORGET_PAGES_MAX + 2];
+        message[..HEADER].copy_from_slice(&encode(FORGET, 0x1122_3344_5566_7788, 0x5000));
+        for (i, count) in message[HEADER..].chunks_exact_mut(2).enumerate() {
+            count.copy_from_slice(&((i as u16).wrapping_mul(257)).to_le_bytes());
+        }
+        let (key, offset, counts) = forgotten(&message[..HEADER + 6]).unwrap();
+        assert_eq!((key, offset), (0x1122_3344_5566_7788, 0x5000));
+        assert_eq!(counts.collect::<std::vec::Vec<u16>>(), [0, 257, 514]);
+        // The most pages, and no more: as big as a 4 KiB page's STORE.
+        assert_eq!(forgotten(&message[..HEADER + 2 * FORGET_PAGES_MAX]).unwrap().2.count(), FORGET_PAGES_MAX);
+        assert_eq!(HEADER + 2 * FORGET_PAGES_MAX, HEADER + 4096);
+        assert!(forgotten(&message).is_none(), "one page too many");
+        assert!(forgotten(&message[..HEADER]).is_none(), "no page");
+        assert!(forgotten(&message[..HEADER + 3]).is_none(), "half a count");
+        assert!(forgotten(&message[..HEADER - 1]).is_none(), "no header");
+        message[0] = STORE;
+        assert!(forgotten(&message[..HEADER + 2]).is_none(), "another kind");
+        // An older pager's decode still reads the header, and skips the kind.
+        assert_eq!(crate::pager::decode(&message[..HEADER + 2]).map(|m| m.0), Some(STORE));
+    }
+
+    #[test]
     fn a_pci_route_round_trips() {
         use crate::device::{at_root, at_root_of, route, route_of};
         assert_eq!(route_of(route(16, true, false)), Some((16, true, false)));
@@ -7142,8 +8856,10 @@ mod tests {
         let mut name = [0u8; 16];
         name[..7].copy_from_slice(b"cprimes");
         for exit_code in [None, Some(0), Some(-1), Some(i64::MAX)] {
-            let entry = super::ProcessEntry { pid: 42, name, exit_code, cpu_ns: 1_234_567_890, memory: 3 << 20, threads: 4, handles: 9, wakeups: 77 };
+            let entry = super::ProcessEntry { pid: 42, name, exit_code, cpu_ns: 1_234_567_890, memory: 3 << 20, threads: 4, handles: 9, wakeups: 77, group: 31 };
             assert_eq!(super::ProcessEntry::from_words(entry.to_words()), entry);
+            // The group is the last word, after wakeups (added last).
+            assert_eq!(entry.to_words()[9], 31);
         }
         assert_eq!(super::ProcessEntry::default().name(), "");
     }
@@ -7187,6 +8903,26 @@ mod tests {
         assert_eq!(Entry::decode(&[3, 9]), None);
         assert_eq!(Entry::decode(&[3, READ, 0]), None);
         assert_eq!(Entry::decode(&[3, FILE, 0, 0]), None);
+    }
+
+    /// J122: the umask goes down with the descriptors - no handle, for
+    /// no descriptor, the permission bits only.
+    #[test]
+    fn a_mask_goes_with_the_descriptors() {
+        use super::descriptors::*;
+        let mask = Entry::Mask { mask: 0o077 };
+        let mut out = [0u8; 8];
+        let n = mask.encode(&mut out).unwrap();
+        assert_eq!(&out[..n], b"\0\x05\x3f\0");
+        assert_eq!(Entry::decode(&out[..n]), Some(mask.clone()));
+        assert!(!mask.has_handle(), "nothing travels with it");
+        assert_eq!(mask.descriptor(), 0);
+        assert_eq!(Entry::decode(&[0, MASK, 0xff, 0x01]), Some(Entry::Mask { mask: 0o777 }));
+        assert_eq!(Entry::decode(&[0, MASK, 0, 0x02]), None, "past the permission bits");
+        assert_eq!(Entry::decode(&[3, MASK, 0x3f, 0]), None, "for no descriptor");
+        assert_eq!(Entry::decode(&[0, MASK, 0x3f]), None, "cut short");
+        assert_eq!(Entry::decode(&[0, MASK, 0x3f, 0, 0]), None, "too long");
+        assert_eq!(mask.encode(&mut [0u8; 3]), None);
     }
 
     #[test]
@@ -7661,7 +9397,16 @@ mod tests {
         };
         let bytes = info.to_bytes();
         assert_eq!(MmioDeviceInfo::from_bytes(&bytes), Some(info));
-        assert_eq!(info.offset_in_page(), 0xe00);
+        assert_eq!(info.offset_in_page(4096), 0xe00);
+        // In the machine's page: 16 and 64 KiB (k161-pagesize-2).
+        assert_eq!(info.offset_in_page(16384), 0x3e00);
+        assert_eq!(info.offset_in_page(65536), 0x3e00);
+        let high = MmioDeviceInfo { registers: 0x0a01_7200, ..info };
+        assert_eq!(high.offset_in_page(4096), 0x200);
+        assert_eq!(high.offset_in_page(16384), 0x3200);
+        assert_eq!(high.offset_in_page(65536), 0x7200);
+        assert_eq!(high.offset_in_page(0), 0x200);
+        assert_eq!(high.offset_in_page(12288), 0x200);
         // A wrong length is no description at all - and a PCI one is a
         // wrong length, which is how a driver tells the two apart.
         assert_eq!(MmioDeviceInfo::from_bytes(&bytes[..36]), None);

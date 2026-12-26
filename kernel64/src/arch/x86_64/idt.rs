@@ -889,13 +889,22 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
         // page still shared with its file, copied now (K87).
         let missing = frame.error_code & 1 == 0;
         let written = frame.error_code & 2 != 0;
-        if frame.vector == PAGE_FAULT && frame.error_code & 16 == 0 && (missing || written) {
-            match crate::process::fault_in(read_cr2(), frame.error_code & 2 != 0) {
+        // An instruction fetch that found no page: the program's code
+        // not read from its file yet (J29 part 2, `fetch_in`).
+        let fetch = frame.error_code & 16 != 0;
+        if frame.vector == PAGE_FAULT && (missing || (written && !fetch)) {
+            let fault = if fetch { crate::process::fetch_in(read_cr2()) } else { crate::process::fault_in(read_cr2(), written) };
+            match fault {
                 crate::process::Fault::Filled => {
                     crate::signals::on_return(frame);
                     return;
                 }
                 crate::process::Fault::NotOurs => {}
+                // Its pager gone, none attached in time (k88-restart-1).
+                crate::process::Fault::PagerGone => {
+                    crate::signals::bus_error(frame);
+                    return;
+                }
                 fault => {
                     kprintln!("[process] page fault at {:#x} in user mode, for {:#x}", frame.rip, read_cr2());
                     crate::process::out_of_memory(fault);

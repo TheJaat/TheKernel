@@ -44,7 +44,7 @@ fn words() -> [u64; 2] {
 /// (bit 0 'a', bit 25 'z'). Programs are built for rv64gc and the kernel
 /// keeps their F and D registers (context.rs): I, M, A, F, D and C.
 /// Linux gives no AT_HWCAP2 here.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 fn words() -> [u64; 2] {
     let letter = |c: u8| 1u64 << (c - b'a');
     [b"imafdc".iter().fold(0, |word, &c| word | letter(c)), 0]
@@ -56,4 +56,56 @@ fn words() -> [u64; 2] {
 #[cfg(target_arch = "loongarch64")]
 fn words() -> [u64; 2] {
     [1, 0]
+}
+
+/// s390x: Linux's HWCAP_S390 bits for what every program here is built
+/// for (z10, k172-1): ZARCH (2), STFLE (4), LDISP (16), EIMM (32), and
+/// HIGH_GPRS (512) - the 64-bit registers are whole; and VXRS (2048)
+/// where the kernel keeps v0-v31 (k172-6: the vector facility, on).
+#[cfg(target_arch = "s390x")]
+fn words() -> [u64; 2] {
+    [kernel64::s390x::hwcap::word(crate::arch::context::vectors_on()), 0]
+}
+
+/// MIPS64 (K173): Linux gives MIPS programs no AT_HWCAP bits a
+/// release-2 core has (they name release 6, MSA, CRC and the like).
+#[cfg(any(target_arch = "mips64", target_arch = "sparc64"))]
+fn words() -> [u64; 2] {
+    [0, 0]
+}
+
+/// i686 (K175): nothing said yet - Linux's i386 AT_HWCAP is CPUID 1's
+/// edx, which the kernel reads with the rest of the CPU in k175-5b-2.
+#[cfg(target_arch = "x86")]
+fn words() -> [u64; 2] {
+    [0, 0]
+}
+
+/// PowerPC64 (K171).
+#[cfg(target_arch = "powerpc64")]
+fn words() -> [u64; 2] {
+    // Linux's PPC_FEATURE_* (AT_HWCAP) and PPC_FEATURE2_* (AT_HWCAP2) for
+    // what the kernel lets programs use (K171): 64-bit, FPU, AltiVec,
+    // VSX, ISA 2.06/2.07/3.00, true little-endian; no HTM, no MMA.
+    const FEATURE_64: u64 = 0x4000_0000;
+    const HAS_ALTIVEC: u64 = 0x1000_0000;
+    const HAS_FPU: u64 = 0x0800_0000;
+    const HAS_MMU: u64 = 0x0400_0000;
+    const TRUE_LE: u64 = 0x0000_0002;
+    const ARCH_2_06: u64 = 0x0000_0100;
+    const HAS_VSX: u64 = 0x0000_0080;
+    const ARCH_2_07: u64 = 0x8000_0000;
+    const ARCH_3_00: u64 = 0x0080_0000;
+    [FEATURE_64 | HAS_ALTIVEC | HAS_FPU | HAS_MMU | TRUE_LE | ARCH_2_06 | HAS_VSX, ARCH_2_07 | ARCH_3_00]
+}
+
+/// ARMv7-A (K175, k175-armv7-1): Linux's ARM bits for what every
+/// ARMv7-A with a VFPv3 has and the kernel keeps - HALF (1), THUMB (2),
+/// FAST_MULT (4), VFP (6), EDSP (7), VFPv3 (13), TLS (15, TPIDRURO),
+/// LPAE (20) - and VFPD32 (19) where the switch keeps d16-d31. Not NEON
+/// or IDIV, which the kernel has not asked the CPU about yet.
+#[cfg(target_arch = "arm")]
+fn words() -> [u64; 2] {
+    let bits = [1, 2, 4, 6, 7, 13, 15, 20].iter().fold(0u64, |word, bit| word | 1 << bit);
+    [bits | u64::from(crate::arch::context::d32()) << 19, 0]
 }

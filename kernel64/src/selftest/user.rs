@@ -49,7 +49,12 @@ pub fn user() {
     // Files that are not programs - which the disk may now hold - are
     // refused, and cost nothing: text, and a program cut in half.
     assert!(process::load("text", &[b'x'; 200][..]).is_err());
-    assert!(process::load("half", &programs::HELLO[..programs::HELLO.len() / 2]).is_err());
+    // An eighth, not a half (K173): MIPS64's hello keeps its symbol
+    // table after its segments, which end at 31 KiB of its 64 - its
+    // first half is a whole program. Any cut short of the last
+    // segment's end must be refused, and an eighth is short of it on
+    // every CPU.
+    assert!(process::load("cut", &programs::HELLO[..programs::HELLO.len() / 8]).is_err());
     assert_eq!(mm::unused_frames(), frames, "refused programs leaked frames");
 
     // "hello exited 42, spin and heapcheck exited 0, peek, cli and
@@ -70,8 +75,8 @@ pub fn user() {
     use core::sync::atomic::Ordering::Relaxed;
     kprintln!(
         "[selftest] spaces: every TLB tag given back; {} switches kept what the TLB held, {} forgot it{}",
-        crate::spaces::KEPT.load(Relaxed),
-        crate::spaces::FORGOT.load(Relaxed),
+        crate::spaces::kept(),
+        crate::spaces::forgot(),
         if crate::arch::mmu::tags_on() { "" } else { " (no PCIDs on this CPU: every switch forgets)" }
     );
     // spawn-6: how many of the page faults so far found a frame zeroed
@@ -87,6 +92,139 @@ pub fn user() {
         kprintln!("[selftest] speculation: branch guesses dropped {} times between programs (K110)", crate::arch::spec::DROPPED.load(Relaxed));
     }
     aslr();
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "riscv32",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "mips64",
+        target_arch = "sparc64"
+    ))]
+    jit();
+}
+
+/// Code made at run time (jit-1) on the 32-bit ports, whose boots have
+/// no disk of C programs for jitcheck (ports-32-jit-1). First the
+/// tables' own refusal: a program's page writable and runnable is
+/// refused by `PageTables::map` in this CPU's format, before any table
+/// is made for it. Then jitrun, started with the jit handle, writes
+/// code into reserved memory and runs it (from read-write straight to
+/// code, and from read-only) and finds code stays code; started
+/// without it, every READ_EXECUTE is refused. The instruction caches
+/// are made right on the way to code (`process::code_cache_steps`):
+/// once per page on ARMv7 (DCCMVAU, then ICIALLUIS and BPIALLIS), once
+/// per call on RV32 (`fence.i` here and the SBI's on the other harts)
+/// and on i686 (nothing to do: the PC's fetches follow writes). The
+/// 64-bit ports (ports-64-jit-1), whose boots run no jitcheck either:
+/// once per page on PowerPC64 (dcbst, sync, icbi, isync), MIPS64
+/// (synci and a hazard barrier; then each other CPU drops its
+/// instruction cache on an IPI, once a call) and SPARC64 (flush every
+/// 8 bytes), once per call on s390x (a
+/// serialisation: no cache instruction to give). Twice, and nothing may
+/// be left.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "arm",
+    target_arch = "riscv32",
+    target_arch = "powerpc64",
+    target_arch = "s390x",
+    target_arch = "mips64",
+    target_arch = "sparc64"
+))]
+fn jit() {
+    use crate::ipc::Object;
+    use crate::{process, programs};
+    use kernel64::cap::Rights;
+    use kernel64::memory::addr::{PhysAddr, VirtAddr};
+    use kernel64::paging::{Flags, Format, MapError, PageSize};
+
+    // A program's page, writable and runnable: refused - with a frame
+    // no one uses, at a program's address, in the kernel's own tables
+    // (nothing is made there when the map is refused). Not on a PC CPU
+    // without NX (QEMU's qemu32): no entry can say "not executable"
+    // there, so every page a program may read it may also run, and
+    // there is nothing to refuse (i686-test's jit boot has NX).
+    let nx = mm::no_execute().contains(Flags::NO_EXECUTE);
+    if nx {
+        let refused = mm::with_memory(|tables, frames| {
+            let virt = VirtAddr::new(0x40_0000);
+            let answer = tables.map(virt, PhysAddr::new(0x10_0000), PageSize::Size4K, Flags::USER | Flags::WRITABLE, frames);
+            if answer.is_ok() {
+                let _ = tables.unmap(virt);
+            }
+            answer
+        });
+        assert_eq!(refused, Err(MapError::WritableAndExecutable), "W^X: a program's page writable and runnable was not refused");
+    }
+
+    let run = |with_jit: bool| {
+        let handles = if with_jit { alloc::vec![(Object::Jit, Rights(abi::rights::DUPLICATE | abi::rights::TRANSFER))] } else { Vec::new() };
+        let (jitrun, thread) = process::spawn("jitrun", programs::JITRUN, handles).expect("loading jitrun");
+        threads::join(thread);
+        assert_eq!(jitrun.exit_code(), Some(0), "jitrun failed, with the jit handle: {with_jit} (the code is the failed check's)");
+    };
+    let steps = process::code_cache_steps();
+    #[cfg(target_arch = "mips64")]
+    let (synced, here) = (
+        crate::arch::smp::CODE_SYNCED.load(core::sync::atomic::Ordering::Relaxed),
+        crate::arch::smp::CODE_HERE.load(core::sync::atomic::Ordering::Relaxed),
+    );
+    run(true);
+    run(false);
+    // Two pages made code: one step each on ARMv7, PowerPC64, MIPS64 and
+    // SPARC64, one a call elsewhere.
+    let made = process::code_cache_steps() - steps;
+    assert_eq!(made, 2, "the instruction caches were not made right for each piece of code");
+    // MIPS64: every other CPU's instruction cache dropped too, once a
+    // call (`synci` is each CPU's own).
+    #[cfg(target_arch = "mips64")]
+    let others = {
+        let others = crate::arch::smp::started().len() as u64 - 1;
+        let synced = crate::arch::smp::CODE_SYNCED.load(core::sync::atomic::Ordering::Relaxed) - synced;
+        let here = crate::arch::smp::CODE_HERE.load(core::sync::atomic::Ordering::Relaxed) - here;
+        // A request each MEMORY_PROTECT to code and each program loaded
+        // (jitrun twice): the asking CPU's own cache first, then each
+        // other's (ports-64-jit-1, from review: the asker may not be
+        // the CPU that ran the `synci`s).
+        // At least these: another program loaded meanwhile (a service,
+        // with init) asks too, and its answers count with them.
+        let asked = if others > 0 { 4 } else { 0 };
+        assert!(here >= asked, "code was made without the asking CPU's own instruction cache dropped ({here} of {asked})");
+        assert!(synced >= here * others, "code was made without every other CPU's instruction cache dropped ({synced} of {})", here * others);
+        others
+    };
+    threads::yield_now();
+    let frames = mm::unused_frames();
+    run(true);
+    run(false);
+    threads::yield_now();
+    assert_eq!(mm::unused_frames(), frames, "jitrun leaked frames");
+    #[cfg(not(target_arch = "mips64"))]
+    let how = if cfg!(target_arch = "arm") {
+        "each page's data cache cleaned (DCCMVAU) and the instruction caches dropped (ICIALLUIS)"
+    } else if cfg!(target_arch = "riscv32") {
+        "fence.i here and on the other harts (the SBI's)"
+    } else if cfg!(target_arch = "powerpc64") {
+        "each page's data cache lines stored (dcbst) and instruction cache lines dropped on every CPU (icbi), then isync"
+    } else if cfg!(target_arch = "sparc64") {
+        "each page flushed a doubleword at a time (flush)"
+    } else if cfg!(target_arch = "s390x") {
+        "a serialisation only (z/Architecture's fetches follow stores)"
+    } else {
+        "no instruction-cache step (the PC's fetches follow writes)"
+    };
+    #[cfg(target_arch = "mips64")]
+    let how = alloc::format!("each page's lines synchronised (synci) and a hazard barrier (jr.hb); {others} other CPU(s) dropped their instruction caches on an IPI");
+    let tables = if nx {
+        "a program's page writable and runnable refused"
+    } else {
+        "no NX on this CPU: no page can be kept from running, W^X not held by the tables"
+    };
+    kprintln!(
+        "[selftest] jit: {tables} ({:?}); jitrun with the jit handle ran code written at run time, from read-write and from read-only, and it stayed code; without it every READ_EXECUTE refused; {how}; nothing leaked",
+        Format::native()
+    );
 }
 
 /// K25: one program loaded eight times gets its stack, its memory and
@@ -117,14 +255,30 @@ fn aslr() {
         kprintln!("[selftest] aslr: off - one program loaded 8 times, all in one place, its code at {:#x}", layouts[0].2);
         return;
     }
+    // The memory's base in the first quarter of the mapping area, the
+    // code in the program area: abi's areas for this width (K175,
+    // k175-4) and on 64 bits this CPU (k169-sv39-1: RISC-V's inside its
+    // 256 GiB half, the PC's as they always were; process.rs checks abi's
+    // agree with the kernel's user_layout). stack-night-1 joined the two.
+    let quarter = (abi::MAPPING_AREA.end - abi::MAPPING_AREA.start) / 4;
+    let (base_range, entry_range) = (abi::MAPPING_AREA.start..abi::MAPPING_AREA.start + quarter, abi::PROGRAM_AREA);
+    // SPARC64's programs are fixed where they were linked (k173-2: lld
+    // makes no SPARC PIE), so their code stays there, every time; their
+    // stack and memory still move (k173-5).
+    let code_moves = cfg!(not(target_arch = "sparc64"));
     for &(stack, base, entry) in &layouts {
         assert!(stack % 4096 == 0 && base % 4096 == 0, "ASLR: not page-aligned: {stack:#x}, {base:#x}");
-        assert!((abi::stack::TOP - (64 << 20)..=abi::stack::TOP).contains(&stack), "ASLR: a stack top out of range: {stack:#x}");
-        assert!((0x0000_1000_0000_0000..0x0000_2800_0000_0000).contains(&base), "ASLR: a memory base out of range: {base:#x}");
-        assert!((0x1_0000_0000..0x101_0000_0000).contains(&entry), "ASLR: code out of its range: {entry:#x}");
+        assert!((abi::stack::TOP - abi::stack::SHIFT_MAX..=abi::stack::TOP).contains(&stack), "ASLR: a stack top out of range: {stack:#x}");
+        assert!(base_range.contains(&base), "ASLR: a memory base out of range: {base:#x}");
+        assert!(!code_moves || entry_range.contains(&entry), "ASLR: code out of its range: {entry:#x}");
     }
-    assert!(stacks > 1 && bases > 1 && entries > 1, "ASLR: 8 loads, {stacks} stack tops, {bases} memory bases, {entries} code places");
-    kprintln!("[selftest] aslr: one program loaded 8 times: {stacks} stack tops, {bases} memory bases, {entries} places for its code");
+    let code_ok = if code_moves { entries > 1 } else { entries == 1 };
+    assert!(stacks > 1 && bases > 1 && code_ok, "ASLR: 8 loads, {stacks} stack tops, {bases} memory bases, {entries} code places");
+    if code_moves {
+        kprintln!("[selftest] aslr: one program loaded 8 times: {stacks} stack tops, {bases} memory bases, {entries} places for its code");
+    } else {
+        kprintln!("[selftest] aslr: one program loaded 8 times: {stacks} stack tops, {bases} memory bases; its code where it was linked, {:#x} (fixed)", layouts[0].2);
+    }
 }
 
 /// IPC: a service and its client, connected by one channel the kernel
@@ -323,7 +477,7 @@ pub fn kill() {
 /// restarting a crashed driver will be. Then nothing may be left; and
 /// the device must have interrupted, or the driver was not waiting for
 /// it but asking over and over.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm", target_arch = "s390x"))]
 pub fn disk(found: Option<&(abi::MmioDeviceInfo, alloc::sync::Arc<crate::device::Device>)>) {
     use crate::memory_object::MemoryObject;
     use crate::{arch, ipc, process, programs};
@@ -339,10 +493,17 @@ pub fn disk(found: Option<&(abi::MmioDeviceInfo, alloc::sync::Arc<crate::device:
     // the queue and headers, then 128 KiB for each of the 8 requests blk
     // has in flight at most (K10) - so that blkcheck's requests sent
     // together are in flight together here too.
+    // The table's pages are 4 KiB ones (its layouts are worked out when
+    // built); the kernel's may be 16 or 64 KiB, so the bytes are asked
+    // for in those, rounded up, as init does (`devices::in_pages_of`).
+    // Taken as the kernel's own pages they were 4 or 16 times the memory,
+    // contiguous (k161-pagesize-2).
     const BLK_DMA_PAGES: u64 = 9 + 8 * 32;
+    const BLK_DMA_BYTES: u64 = BLK_DMA_PAGES * 4096;
+    let pages = BLK_DMA_BYTES.div_ceil(kernel64::memory::addr::PAGE_SIZE);
     // The same device object init will be handed: one interrupt line.
     let device = ipc::Object::Device(alloc::sync::Arc::clone(device));
-    let (dma, dma_physical) = MemoryObject::contiguous(BLK_DMA_PAGES).expect("contiguous memory for the disk's DMA");
+    let (dma, dma_physical) = MemoryObject::contiguous(pages).expect("contiguous memory for the disk's DMA");
     let info = abi::MmioDeviceInfo { dma_physical, dma_size: dma.size(), ..*described };
     let dma = ipc::Object::Memory(alloc::sync::Arc::new(dma));
     let run = || {

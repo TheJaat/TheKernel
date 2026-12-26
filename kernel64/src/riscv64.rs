@@ -28,18 +28,176 @@ pub const DEVICE_SLOTS: usize = 512;
 /// this stops at once rather than run unmapped.
 pub const KERNEL_REACH: u64 = 32 << 20;
 
+/// How many low GiBs Sv39's boot root can map to themselves: 256, its
+/// lower half (k169-sv39-2). entry.rs maps the image's GiB and the
+/// tree's at their own addresses, as root entries of 1 GiB; in Sv39 a
+/// GiB n of 256 or more would be entry n all right, but the address
+/// n GiB is not canonical there (bit 38 set, the bits above clear), so
+/// the next instruction fetched, or the tree's first byte read, faults.
+/// So the Sv39 path stops, saying why, past this - not past 510, where
+/// the windows' entries begin, as k169-sv39-1 had it. Under Sv48 every
+/// GiB below 512 is in the root's entry 0, canonical.
+pub const SV39_SELF_MAPPED_GIBS: u64 = 256;
+
 /// `satp`: the root of the page tables, and how to read them.
 pub mod satp {
-    /// Sv48: four levels, 48-bit addresses - the same halves as x86's
-    /// four-level tables, so the same layout (mm.rs) fits.
+    /// Sv39: three levels, 39-bit addresses - every RV64 hart with an
+    /// MMU has it (the manual: Sv48 implies Sv39). Halves of 256 GiB.
+    pub const MODE_SV39: u64 = 8 << 60;
+    /// Sv48: four levels, 48-bit addresses. Kept where the hart has it
+    /// (k169-sv39-1); the layout is Sv39's either way, so under Sv48 the
+    /// root's entries 0 and 511 are the only ones used.
     pub const MODE_SV48: u64 = 9 << 60;
+    /// The mode field, bits 60-63.
+    pub const MODE_MASK: u64 = 0xF << 60;
     /// Where the address-space tag (ASID) goes: bits 44-59.
     pub const ASID_SHIFT: u32 = 44;
 
-    /// The value that makes the table at physical `root` the CPU's,
-    /// tagged `asid`.
+    /// The value that makes the table at physical `root` the CPU's, read
+    /// in `mode` (MODE_SV39 or MODE_SV48), tagged `asid`.
+    pub const fn make(mode: u64, root: u64, asid: u16) -> u64 {
+        mode | ((asid as u64) << ASID_SHIFT) | (root >> 12)
+    }
+
+    /// `make` in Sv48.
     pub const fn sv48(root: u64, asid: u16) -> u64 {
-        MODE_SV48 | ((asid as u64) << ASID_SHIFT) | (root >> 12)
+        make(MODE_SV48, root, asid)
+    }
+}
+
+/// The paging mode the kernel runs in (k169-sv39-1): Sv48 where the hart
+/// has it, else Sv39. Chosen once, at boot, by entry.rs.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Mode {
+    Sv39,
+    Sv48,
+}
+
+impl Mode {
+    /// `satp`'s mode field for it.
+    pub const fn bits(self) -> u64 {
+        match self {
+            Mode::Sv39 => satp::MODE_SV39,
+            Mode::Sv48 => satp::MODE_SV48,
+        }
+    }
+
+    /// How many levels its tree has.
+    pub const fn levels(self) -> u32 {
+        match self {
+            Mode::Sv39 => 3,
+            Mode::Sv48 => 4,
+        }
+    }
+
+    /// How many bits of address it translates.
+    pub const fn va_bits(self) -> u32 {
+        match self {
+            Mode::Sv39 => 39,
+            Mode::Sv48 => 48,
+        }
+    }
+
+    /// The mode `satp` holds, if it is one of these (Bare, Sv57 or a
+    /// reserved value: None).
+    pub const fn of_satp(value: u64) -> Option<Mode> {
+        match value & satp::MODE_MASK {
+            satp::MODE_SV39 => Some(Mode::Sv39),
+            satp::MODE_SV48 => Some(Mode::Sv48),
+            _ => None,
+        }
+    }
+
+    /// What a CPU node's `mmu-type` says the kernel can use: the deepest
+    /// mode the hart has, cut to Sv48 (the kernel never needs Sv57, which
+    /// implies Sv48). Read for the log and as a cross-check only - the
+    /// probe decides, since a tree can be wrong or say nothing.
+    pub fn from_mmu_type(name: &[u8]) -> Option<Mode> {
+        match name {
+            b"riscv,sv39" => Some(Mode::Sv39),
+            b"riscv,sv48" | b"riscv,sv57" => Some(Mode::Sv48),
+            _ => None,
+        }
+    }
+
+    /// Whether `virt` is canonical in this mode: the bits above the top
+    /// one all copies of it.
+    pub const fn canonical(self, virt: u64) -> bool {
+        let unused = 64 - self.va_bits();
+        ((virt as i64) << unused >> unused) as u64 == virt
+    }
+
+    /// The probe, as entry.rs makes it in assembly (the privileged
+    /// manual's rule, and Linux's `set_satp_mode`): a `satp` write with
+    /// a mode the hart lacks changes nothing, so each mode is written in
+    /// turn, deepest first, and the first that reads back as written is
+    /// the one. `write_and_read(value)` is the hart: it writes `value`
+    /// and says what `satp` then holds. None: no mode stuck - the hart
+    /// has no MMU the kernel can use.
+    pub fn probe(sv48_root: u64, sv39_root: u64, mut write_and_read: impl FnMut(u64) -> u64) -> Option<Mode> {
+        [(Mode::Sv48, sv48_root), (Mode::Sv39, sv39_root)].into_iter().find_map(|(mode, root)| {
+            let value = satp::make(mode.bits(), root, 0);
+            (write_and_read(value) == value).then_some(mode)
+        })
+    }
+}
+
+/// The kernel's half on RISC-V 64 (k169-sv39-1): the compact layout of
+/// k169-2's journal, section 3, inside Sv39's top 256 GiB - so it holds
+/// under Sv39 and, unchanged, under Sv48 (where it is all in the root's
+/// entry 511). The PC's and AArch64's halves start at
+/// 0xFFFF_8000_0000_0000, which Sv39 cannot even form.
+pub mod half {
+    /// The bottom of Sv39's upper half: bit 38 and all above it set.
+    pub const START: u64 = 0xFFFF_FFC0_0000_0000;
+    /// All physical memory below `DIRECT_MAP_SIZE`, read/write.
+    pub const DIRECT_MAP: u64 = START;
+    /// 128 GiB: memory above it is not used (boot_riscv64.rs drops it,
+    /// saying so). Every board K174 names has a few GiB, from 2 GiB.
+    pub const DIRECT_MAP_SIZE: u64 = 128 << 30;
+    /// The kernel heap: 32 GiB of room (mm.rs uses up to HEAP_MAX).
+    pub const HEAP_START: u64 = DIRECT_MAP + DIRECT_MAP_SIZE;
+    pub const HEAP_SIZE: u64 = 32 << 30;
+    /// Kernel thread stacks: 32 GiB of room (mm.rs uses 1 GiB).
+    pub const STACKS_START: u64 = HEAP_START + HEAP_SIZE;
+    pub const STACKS_SIZE: u64 = 32 << 30;
+    /// Device registers, up to the kernel's window: about 62 GiB.
+    pub const MMIO_START: u64 = STACKS_START + STACKS_SIZE;
+    pub const MMIO_SIZE: u64 = super::KERNEL_WINDOW - MMIO_START;
+    /// A page nothing else uses, for the paging self-tests (selftest.rs,
+    /// and 2 MiB above it arch/riscv64/mmu.rs's): half way into the
+    /// heap's room, of which mm.rs uses 256 MiB. (The PC's,
+    /// 0xFFFF_D000_0000_0000, is not an Sv39 address.)
+    pub const SELFTEST_PAGE: u64 = HEAP_START + HEAP_SIZE / 2;
+
+    /// Where the device tree should be read from for good (k169-sv39-2):
+    /// `Ok(None)` where it is (below `DIRECT_MAP_SIZE`, so the direct map
+    /// holds it), `Ok(Some(at))` a page-aligned place to copy it to
+    /// first, `Err(())` no such place.
+    ///
+    /// Why: QEMU's `virt` puts the tree at the top of memory (it was at
+    /// 0x20_FFE0_0000 with 130 GiB), and the kernel keeps reading it
+    /// after the boot tables' low mapping is gone - `Machine` borrows its
+    /// strings - through the direct map, which ends at 128 GiB. So a
+    /// tree past it is copied down while the low mapping still reaches
+    /// both: into `usable` memory inside `reach` (the image's GiB,
+    /// entry.rs's), below 128 GiB, clear of everything `occupied` lists
+    /// (the reserved ranges and the kernel's image - what mm::init
+    /// keeps the frame bitmap off too). `usable` and `occupied` are
+    /// functions, as `find_free_space_avoiding` takes them: no heap yet.
+    pub fn tree_home<U, R, I>(tree: core::ops::Range<u64>, usable: U, occupied: R, reach: core::ops::Range<u64>) -> Result<Option<u64>, ()>
+    where
+        U: IntoIterator<Item = core::ops::Range<u64>>,
+        R: Fn() -> I,
+        I: IntoIterator<Item = core::ops::Range<u64>>,
+    {
+        use crate::memory::{addr::PAGE_SIZE, layout};
+        if tree.end <= DIRECT_MAP_SIZE {
+            return Ok(None);
+        }
+        let below = 0..DIRECT_MAP_SIZE;
+        let room = usable.into_iter().filter_map(|range| layout::inside(&range, &reach)).filter_map(|range| layout::inside(&range, &below));
+        layout::find_free_space_avoiding(room, occupied, tree.end - tree.start, PAGE_SIZE, DIRECT_MAP_SIZE).map(Some).ok_or(())
     }
 }
 
@@ -70,8 +228,10 @@ pub mod pte {
     }
 }
 
-/// The index of `virt` in the table of each level of Sv48: 3 is the
-/// root (bits 47-39), 0 the last (bits 20-12).
+/// The index of `virt` in the table of each level: 0 the last (bits
+/// 20-12), 2 Sv39's root (bits 38-30), 3 Sv48's (bits 47-39). The same
+/// in both modes below the root, so one walk serves both, from
+/// `Mode::levels() - 1` down.
 pub const fn index(virt: u64, level: u32) -> usize {
     ((virt >> (12 + 9 * level)) & 0x1FF) as usize
 }
@@ -190,6 +350,7 @@ pub const fn instruction_length(low: u16) -> u64 {
 
 pub mod aia;
 pub mod asid;
+pub mod cbom;
 pub mod fp;
 pub mod harts;
 pub mod spurious;
@@ -200,6 +361,11 @@ pub mod sbi {
     /// The console, one byte at a time (legacy extension 1): for when
     /// the tree describes no serial port the kernel knows.
     pub const LEGACY_PUTCHAR: u64 = 0x01;
+    /// The debug console ("DBCN", SBI 2.0): a whole string in one call -
+    /// its length, then its physical address (low, high). entry.rs's
+    /// word when the hart has no MMU it can use (k169-sv39-1).
+    pub const DEBUG_CONSOLE: u64 = 0x4442_434E;
+    pub const DEBUG_CONSOLE_WRITE: u64 = 0;
     /// The timer ("TIME"): set the next interrupt.
     pub const TIMER: u64 = 0x5449_4D45;
     /// Inter-processor interrupts ("sPI").
@@ -287,12 +453,160 @@ mod tests {
     }
 
     #[test]
+    fn the_windows_are_entries_510_and_511_of_sv39s_root() {
+        // entry.rs makes the Sv39 root from boot_gib_low with these two
+        // entries copied from boot_gib_high: the same tables, one level up.
+        assert_eq!(index(KERNEL_WINDOW, 2), 510);
+        assert_eq!(index(DEVICE_WINDOW, 2), 511);
+        assert!(Mode::Sv39.canonical(KERNEL_WINDOW) && Mode::Sv39.canonical(DEVICE_WINDOW));
+        // A low GiB n mapped to itself is its own entry n in the same
+        // table - but only below SV39_SELF_MAPPED_GIBS is that address
+        // canonical (sv39_maps_only_its_lower_half_to_itself).
+        assert_eq!(index(255 << 30, 2), 255);
+    }
+
+    #[test]
+    fn sv39_maps_only_its_lower_half_to_itself() {
+        // k169-sv39-2: entry.rs's Sv39 path stops for an image or a tree
+        // at SV39_SELF_MAPPED_GIBS or above. Every GiB below it is a
+        // canonical Sv39 address, first byte and last, and its own root
+        // entry; the next one is not canonical, though still below 510.
+        const GIB: u64 = 1 << 30;
+        for n in 0..SV39_SELF_MAPPED_GIBS {
+            let (first, last) = (n * GIB, n * GIB + GIB - 1);
+            assert!(Mode::Sv39.canonical(first) && Mode::Sv39.canonical(last), "GiB {n}");
+            assert_eq!(index(first, 2), n as usize);
+        }
+        assert!(!Mode::Sv39.canonical(SV39_SELF_MAPPED_GIBS * GIB), "GiB 256 is not an Sv39 address");
+        assert!(!Mode::Sv39.canonical(509 * GIB), "k169-sv39-1's limit of 510 let GiB 509 through");
+        // And it stays below the windows' entries, which the Sv39 root
+        // takes from boot_gib_high.
+        assert!(SV39_SELF_MAPPED_GIBS <= index(KERNEL_WINDOW, 2) as u64);
+        // Under Sv48 the low mapping is the root's entry 0: all 512 GiBs.
+        assert!(Mode::Sv48.canonical(511 * GIB + GIB - 1) && index(511 * GIB, 3) == 0);
+    }
+
+    #[test]
+    fn a_tree_past_the_direct_map_finds_a_home_below_it() {
+        // k169-sv39-2: QEMU's `virt` with 130 GiB put the tree at
+        // 0x20_FFE0_0000; the kernel stopped at "the device tree ... is
+        // past the 128 GiB the direct map holds". Now it is copied down.
+        use half::{tree_home, DIRECT_MAP_SIZE};
+        const GIB: u64 = 1 << 30;
+        let reach = 2 * GIB..3 * GIB; // the image's GiB: loaded at 0x8020_0000
+        let usable = || [0x8000_0000..DIRECT_MAP_SIZE];
+        let firmware = 0x8000_0000..0x8006_0000; // OpenSBI, reserved
+        let kernel = 0x8020_0000..0x80E0_0000;
+        let occupied = || [firmware.clone(), kernel.clone()];
+        let tree = 0x20_FFE0_0000..0x20_FFE0_2454; // 9300 bytes
+
+        // Below the direct map's end: stays, wherever it is.
+        assert_eq!(tree_home(0x9FE0_0000..0x9FE0_2454, usable(), occupied, reach.clone()), Ok(None));
+        assert_eq!(tree_home(DIRECT_MAP_SIZE - 0x2454..DIRECT_MAP_SIZE, usable(), occupied, reach.clone()), Ok(None));
+        // Past it: the first free page in the image's GiB, clear of the
+        // firmware and of the kernel.
+        assert_eq!(tree_home(tree.clone(), usable(), occupied, reach.clone()), Ok(Some(0x8006_0000)));
+        // One byte over the end is enough to move it.
+        assert!(matches!(tree_home(DIRECT_MAP_SIZE - 0x2454..DIRECT_MAP_SIZE + 1, usable(), occupied, reach.clone()), Ok(Some(_))));
+        // A gap too small for it is skipped: after the kernel, then.
+        let crowded = || [0x8000_0000..0x801F_E000, kernel.clone()];
+        let small = 0x20_FFE0_0000..0x20_FFE0_3000; // three pages; two free before the kernel
+        let at = tree_home(small.clone(), usable(), crowded, reach.clone()).unwrap().unwrap();
+        assert_eq!(at, kernel.end);
+        // Never into memory the direct map does not hold, nor outside
+        // the low mapping: a GiB with no usable memory gives no home.
+        assert_eq!(tree_home(tree.clone(), [DIRECT_MAP_SIZE..DIRECT_MAP_SIZE + GIB], occupied, DIRECT_MAP_SIZE..DIRECT_MAP_SIZE + GIB), Err(()));
+        assert_eq!(tree_home(tree.clone(), [4 * GIB..5 * GIB], occupied, reach.clone()), Err(()));
+        // Whatever it picks is usable, in reach, page-aligned, and clear
+        // of everything occupied.
+        for gaps in [&[0x8000_0000..0x8006_0000][..], &[0x8000_0000..0x8006_0000, 0x8006_1000..0x8008_0000], &[0x8000_0000..0x80FF_F000]] {
+            let occupied = || gaps.iter().cloned().chain([kernel.clone()]);
+            let at = tree_home(tree.clone(), usable(), occupied, reach.clone()).unwrap().unwrap();
+            let home = at..at + (tree.end - tree.start);
+            assert!(at % 4096 == 0 && reach.start <= home.start && home.end <= reach.end, "{home:x?}");
+            assert!(occupied().into_iter().all(|o| home.end <= o.start || o.end <= home.start), "{home:x?} over {gaps:x?}");
+        }
+    }
+
+    #[test]
+    fn the_kernel_half_fits_sv39_and_sv48() {
+        use half::*;
+        let regions = [
+            (DIRECT_MAP, DIRECT_MAP_SIZE),
+            (HEAP_START, HEAP_SIZE),
+            (STACKS_START, STACKS_SIZE),
+            (MMIO_START, MMIO_SIZE),
+            (KERNEL_WINDOW, 1 << 30),
+            (DEVICE_WINDOW, 1 << 30),
+        ];
+        let mut end = START;
+        for (start, size) in regions {
+            assert!(start >= end, "{start:#x} overlaps the region below it");
+            assert!(size > 0 && start % (1 << 30) == 0, "{start:#x}: whole GiBs");
+            let last = start + (size - 1);
+            for mode in [Mode::Sv39, Mode::Sv48] {
+                assert!(mode.canonical(start) && mode.canonical(last), "{start:#x} in {mode:?}");
+            }
+            // Under Sv48 the whole half is the root's last entry.
+            assert_eq!((index(start, 3), index(last, 3)), (511, 511));
+            end = start.wrapping_add(size);
+        }
+        assert_eq!(end, 0, "the regions reach the top of the address space");
+        // The journal's numbers (k169-2, section 3).
+        assert_eq!((HEAP_START, STACKS_START, MMIO_START), (0xFFFF_FFE0_0000_0000, 0xFFFF_FFE8_0000_0000, 0xFFFF_FFF0_0000_0000));
+        // The self-tests' pages: in the heap's room, far past its 256 MiB.
+        assert!(SELFTEST_PAGE - HEAP_START >= 1 << 30 && SELFTEST_PAGE + (4 << 20) < STACKS_START);
+        // The PC's half is not canonical in Sv39: why RISC-V has its own.
+        assert!(!Mode::Sv39.canonical(0xFFFF_8000_0000_0000));
+    }
+
+    #[test]
+    fn the_probe_takes_the_deepest_mode_that_sticks() {
+        // A hart is a set of modes; a write of one it lacks is ignored
+        // (satp keeps its 0), one it has is kept.
+        let hart = |has: &'static [u64]| {
+            move |value: u64| if has.contains(&(value & satp::MODE_MASK)) { value } else { 0 }
+        };
+        let (r48, r39) = (0x8040_0000, 0x8040_1000);
+        assert_eq!(Mode::probe(r48, r39, hart(&[satp::MODE_SV39, satp::MODE_SV48])), Some(Mode::Sv48), "QEMU's default rv64");
+        assert_eq!(Mode::probe(r48, r39, hart(&[satp::MODE_SV39])), Some(Mode::Sv39), "a U74, a C906: sv48=false");
+        assert_eq!(Mode::probe(r48, r39, hart(&[])), None, "no MMU: say so and stop");
+        // The Sv39 write carries the Sv39 root, not the Sv48 one.
+        let mut written = Vec::new();
+        Mode::probe(r48, r39, |value| {
+            written.push(value);
+            0
+        });
+        assert_eq!(written, [satp::make(satp::MODE_SV48, r48, 0), satp::make(satp::MODE_SV39, r39, 0)]);
+        // A hart that keeps something else (a WARL field changed) is not
+        // taken for one that has the mode.
+        assert_eq!(Mode::probe(r48, r39, |value| value ^ 1), None);
+    }
+
+    #[test]
+    fn modes_and_the_trees_word_for_them() {
+        assert_eq!(Mode::of_satp(satp::make(satp::MODE_SV39, 0x8000_0000, 7)), Some(Mode::Sv39));
+        assert_eq!(Mode::of_satp(satp::sv48(0x8000_0000, 0)), Some(Mode::Sv48));
+        assert_eq!(Mode::of_satp(0), None, "Bare: the MMU off");
+        assert_eq!(Mode::of_satp(10 << 60), None, "Sv57: never written");
+        assert_eq!(Mode::from_mmu_type(b"riscv,sv39"), Some(Mode::Sv39));
+        assert_eq!(Mode::from_mmu_type(b"riscv,sv57"), Some(Mode::Sv48));
+        assert_eq!(Mode::from_mmu_type(b"riscv,none"), None);
+        assert_eq!((Mode::Sv39.levels(), Mode::Sv48.levels()), (3, 4));
+        assert!(Mode::Sv48.canonical(0xFFFF_8000_0000_0000) && !Mode::Sv48.canonical(0x0000_8000_0000_0000));
+        assert!(Mode::Sv39.canonical(0x3F_FFFF_F000) && !Mode::Sv39.canonical(0x40_0000_0000));
+        // The ABI's RISC-V half is Sv39's lower half exactly.
+        assert_eq!(abi::user_space::SV39.end, 1 << (Mode::Sv39.va_bits() - 1));
+    }
+
+    #[test]
     fn entries_and_satp() {
         let entry = pte::entry(0x8020_0000, pte::KERNEL_LEAF);
         assert_eq!(entry, 0x2008_0000 | 0xEF);
         assert_eq!(pte::address(entry), 0x8020_0000);
         assert_eq!(satp::sv48(0x8040_1000, 0), 9 << 60 | 0x80401);
         assert_eq!(satp::sv48(0, 3) >> satp::ASID_SHIFT & 0xFFFF, 3);
+        assert_eq!(satp::make(satp::MODE_SV39, 0x8040_1000, 0), 8 << 60 | 0x80401);
     }
 
     #[test]

@@ -102,6 +102,105 @@ rustflags = [
     "-C", "link-arg=-Tlinker-loongarch64.ld",
 ]
 
+# MIPS64 little-endian (K173): `cargo build --target
+# mips64el-unknown-none-softfloat.json` with build-std (no ready-built
+# bare-metal MIPS target; TheTaaJ's Makefile, `kernel-mips64el`).
+# Static, no abicalls, 32-bit symbols: the kernel is in ckseg0, whose
+# addresses are 32-bit ones sign-extended, so `lui` and `daddiu` reach it.
+[target.mips64el-unknown-none-softfloat]
+rustflags = [
+    "-C", "force-frame-pointers=yes",
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-mips64el.ld",
+]
+
+# SPARC64 (K173): `cargo build --target sparc64-unknown-none.json` with
+# build-std (no ready-built bare-metal SPARC target; TheTaaJ's Makefile,
+# `kernel-sparc64`). Static, the "small" code model (32-bit symbols,
+# `sethi %hi` and `or %lo`): the image is linked below 4 GiB, in the
+# kernel's own context (src/sparc64.rs says why not the top 2 GiB). Not
+# soft-float: Rust's SPARC64 targets have the FPU (the kernel has no FP
+# instructions of its own). No frame pointer to force: SPARC's %fp is
+# the register window's.
+[target.sparc64-unknown-none]
+rustflags = [
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-sparc64.ld",
+]
+
+# i686 (K175, k175-5): `cargo build --target ../../targets/i686-unknown-none.json`
+# (TheTaaJ's own target - Rust has no bare-metal i686 one ready-built -
+# so core and alloc are built from rust-src: the Makefile's kernel-i686).
+# Soft float, as the others. Static: linked at 0x80100000 and loaded by
+# a multiboot loader at the physical addresses the linker script gives,
+# so nothing moves it. Code reaches all of 4 GiB with 32-bit addresses.
+[target.i686-unknown-none]
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "force-frame-pointers=yes",
+    # The linker script, as x86_64's above.
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-i686.ld",
+]
+
+# s390x (K172): `cargo build --target s390x-unknown-none-softfloat`
+# (Rust's own bare-metal target: big-endian, soft float, static, z10),
+# with core and alloc built from rust-src (`make kernel-s390x`: no
+# ready-built library is shipped for it). The default code model finds
+# everything within 4 GiB of the code (`larl`), which works in the top
+# 2 GiB.
+[target.s390x-unknown-none-softfloat]
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "force-frame-pointers=yes",
+    # The linker script, as x86_64's above.
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-s390x.ld",
+]
+
+# PowerPC64 little-endian (K171): `cargo build --target
+# powerpc64le-unknown-none-softfloat.json` with build-std (no ready-built
+# bare-metal PowerPC target; TheTaaJ's Makefile, `kernel-ppc64le`).
+# Static, ELFv2's medium code model: every global through the TOC (r2),
+# which the first instructions and every interrupt's entry load. Not
+# soft-float - Rust's ELFv2 ABI needs the FP registers to exist - but
+# the kernel runs with MSR[FP] off, so an FP instruction of its own
+# would trap (src/ppc64.rs). No frame pointer to force: PowerPC's frames
+# are chained through r1 itself (the back chain).
+[target.powerpc64le-unknown-none-softfloat]
+rustflags = [
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-powerpc64le.ld",
+]
+
+# ARMv7-A (K175, k175-armv7-1): `cargo build --target armv7a-none-eabi`
+# (core and alloc from rust-src: the Makefile's kernel-armv7). Soft float
+# (the "eabi", not "eabihf"), as the others; its VFP registers are
+# programs', saved by the switch. Static: QEMU loads the ELF file at the
+# physical addresses the linker script gives, and nothing moves it.
+[target.armv7a-none-eabi]
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "force-frame-pointers=yes",
+    # The linker script, as x86_64's above.
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-armv7.ld",
+]
+
+# RV32 (K175, k175-rv32-1): `cargo build --target ../../targets/riscv32imac-unknown-none.json`
+# (TheTaaJ's own target: Rust's riscv32imac-unknown-none-elf, but with
+# `max-atomic-width` 64, so that AtomicU64 exists and becomes calls to
+# the kernel's lock-backed __atomic_*_8 - the user's "RV32 with locks").
+# Soft float, as the others. Static: linked where OpenSBI puts it.
+[target.riscv32imac-unknown-none]
+rustflags = [
+    "-C", "relocation-model=static",
+    "-C", "force-frame-pointers=yes",
+    # The linker script, as x86_64's above.
+    "-C", "link-arg=-Lkernel/kernel64",
+    "-C", "link-arg=-Tlinker-riscv32.ld",
+]
+
 # The release and dev profiles: in this crate's Cargo.toml until
 # repro-1, which made it a member of the top workspace (../../Cargo.toml).
 # No unwinding: there is nothing to unwind into. A panic prints and halts.

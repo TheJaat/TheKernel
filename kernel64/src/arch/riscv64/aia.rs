@@ -104,8 +104,8 @@ fn file_write(register: u64, value: u64) {
             "csrw {data}, {value}",
             select = const csr::SISELECT,
             data = const csr::SIREG,
-            register = in(reg) register,
-            value = in(reg) value,
+            register = in(reg) register as usize,
+            value = in(reg) value as usize,
             options(nomem, nostack),
         )
     }
@@ -234,11 +234,11 @@ pub fn rearm(source: u32) {
 pub fn claim_all() -> u64 {
     let mut taken = 0;
     loop {
-        let topei: u64;
+        let topei: usize;
         // SAFETY: reads and claims the highest identity waiting in this
         // hart's own file (a write of anything to stopei claims it).
         unsafe { asm!("csrrw {}, {stopei}, zero", out(reg) topei, stopei = const csr::STOPEI, options(nomem, nostack)) };
-        let identity = imsic::topei_identity(topei) as usize;
+        let identity = imsic::topei_identity(topei as u64) as usize;
         if identity == 0 {
             return taken;
         }

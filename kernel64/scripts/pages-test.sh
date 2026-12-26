@@ -31,7 +31,12 @@ keys() {
 }
 
 rm -f "$DISK"
-"$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
+# 4 MiB of TaajFS on a 16 MiB disk - or all 16 MiB with 64 KiB pages:
+# pages.c writes a file of 64 pages, 4 MiB there, which with the program
+# did not fit (ENOSPC; k161-pagesize-2). (PAGE_KIB: the Makefile's
+# A64_PAGES.)
+case "${PAGE_KIB:-4}" in 64) BLOCKS=4096 ;; *) BLOCKS=1024 ;; esac
+"$TFSTOOL" mkfs "$DISK" $BLOCKS > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
 "$TFSTOOL" put "$DISK" pages "$PAGES" > /dev/null || fail "cannot put pages on the disk"
 
 steps="$(keys 'echo == checks ==') ret ~ $(keys 'with programs pages') ret ~~"

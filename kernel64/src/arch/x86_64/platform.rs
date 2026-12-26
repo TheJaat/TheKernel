@@ -19,9 +19,9 @@
 //! all: see `SERIAL_VECTOR`.
 
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU64, Ordering};
+use core::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
 
-use kernel64::smp::MAX_CPUS;
+use kernel64::smp::{Padded, MAX_CPUS};
 
 use kernel64::acpi::Madt;
 
@@ -58,18 +58,45 @@ pub const TLB_VECTOR: u8 = 0xF1;
 pub const PARK_VECTOR: u8 = 0xF2;
 const DEVICE_VECTOR_BASE: u8 = 0x30;
 
-/// The vector device line `n` (interrupts::allocate_device_line) is
-/// raised by, and the local APIC id of the CPU to send it to - what an
-/// MSI-X message must name.
-/// The boot CPU's local APIC id: where the kernel's own interrupts go.
+/// The boot CPU's local APIC id: where the kernel's own interrupts go,
+/// and every wired line (k256-offline-1: the boot CPU's, CPU 0's, kept
+/// since `smp::start`; before it, the CPU this runs on, which is the
+/// boot CPU then). It was the id of whichever CPU asked - a driver's
+/// wired line, routed from its `device` call on CPU 2, went to CPU 2,
+/// which may go offline; CPU 0 never does.
 pub fn boot_apic_id() -> u8 {
-    apic::local_id() as u8
+    super::smp::apic_id_of(0).map_or_else(apic::local_id, |id| id) as u8
 }
 
+/// The vector device line `n` (interrupts::allocate_device_line) is
+/// raised by, and the boot CPU's local APIC id (a message for another
+/// CPU names that one's: controller.rs).
 pub fn device_vector(n: usize) -> (u8, u8) {
     // An MSI message names 8 bits of id; the boot CPU, which takes the
     // devices' interrupts, is the first listed - 0 on every PC seen.
-    (DEVICE_VECTOR_BASE + n as u8, apic::local_id() as u8)
+    (DEVICE_VECTOR_BASE + n as u8, boot_apic_id())
+}
+
+/// The device line vector `vector` raises, if it is one's.
+pub fn device_line(vector: u8) -> Option<usize> {
+    (DEVICE_VECTOR_BASE..DEVICE_VECTOR_BASE + interrupts::DEVICE_LINES as u8).contains(&vector).then(|| usize::from(vector - DEVICE_VECTOR_BASE))
+}
+
+/// Device interrupts taken, by CPU and by line (k256-offline-1): where
+/// they arrive, for `cpuoff=cycle`'s check that none goes to a CPU
+/// switched off and that its lines go on firing elsewhere.
+pub static DEVICE_TAKEN: [AtomicU64; kernel64::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; kernel64::smp::MAX_CPUS];
+pub static LINE_TAKEN: [AtomicU64; interrupts::DEVICE_LINES] = [const { AtomicU64::new(0) }; interrupts::DEVICE_LINES];
+/// `cpuoff=cycle`'s interrupt left pending on a CPU as it goes off
+/// (`smp::off_here`): its line + 1 while it is waited for, and the CPU
+/// that then took it + 1.
+pub static LEFT_LINE: AtomicUsize = AtomicUsize::new(0);
+pub static LEFT_TAKEN_ON: AtomicUsize = AtomicUsize::new(0);
+
+/// The I/O APICs' entries that would deliver to APIC `apic` (K256): how
+/// many (`kernel64::irqmove::io_apic_entries_naming`).
+pub fn io_apic_entries_naming(apic: u8) -> usize {
+    IO_APICS.lock().iter().map(|io| kernel64::irqmove::io_apic_entries_naming(&io.entries(), apic)).sum()
 }
 
 /// What `init` found and set up, for the boot log.
@@ -221,8 +248,11 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
         }
         // COM1: ISA IRQ 4, for its transmit interrupt (K22). The port
         // asks for it only while programs' output waits (console.rs).
+        // Not on the 32-bit PC (K175, k175-5b-2): there COM1 is the
+        // terminal, its IRQ 4 the serial driver's, as the PL011's
+        // interrupt is on AArch64, and the kernel writes polling.
         let route = madt.isa_route(4);
-        if let Some(io) = io_apics.iter().find(|io| io.handles(route.gsi)) {
+        if let Some(io) = io_apics.iter().find(|io| io.handles(route.gsi)).filter(|_| kernel_isa(4)) {
             io.route(route.gsi, SERIAL_VECTOR, route.polarity, route.trigger, cpu as u8);
             report.serial_gsi = Some(route.gsi);
             crate::console::transmit_by_interrupt();
@@ -259,9 +289,14 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
 static TICK_TSC: AtomicU64 = AtomicU64::new(0);
 /// Per CPU: when its next tick is due, and what its timer is set for
 /// now (that tick, or a sleeper's time before it). Only that CPU writes
-/// them, with interrupts off.
-static NEXT_TICK: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-static ARMED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// them, with interrupts off - on a cache line of their own
+/// (k252-wake-2): in two arrays by CPU, every CPU's tick wrote lines its
+/// neighbours' next switch read (`resume_ticks`).
+struct Timer {
+    next_tick: AtomicU64,
+    armed: AtomicU64,
+}
+static TIMER: [Padded<Timer>; MAX_CPUS] = [const { Padded::new(Timer { next_tick: AtomicU64::new(0), armed: AtomicU64::new(0) }) }; MAX_CPUS];
 
 /// Sets this CPU's timer to interrupt when the time-stamp counter reads
 /// `at` (at once if that is past).
@@ -319,8 +354,8 @@ pub fn rearm_this_cpu() {
 pub fn start_timer_here() {
     let cpu = super::cpu();
     let first = super::tsc() + TICK_TSC.load(Ordering::Relaxed);
-    NEXT_TICK[cpu].store(first, Ordering::Relaxed);
-    ARMED[cpu].store(first, Ordering::Relaxed);
+    TIMER[cpu].next_tick.store(first, Ordering::Relaxed);
+    TIMER[cpu].armed.store(first, Ordering::Relaxed);
     apic::start_timer(TIMER_VECTOR);
     set_timer_at(first);
 }
@@ -330,9 +365,9 @@ pub fn start_timer_here() {
 /// it sooner if one is due before (`timer_wake_by`).
 fn on_timer() {
     let cpu = super::cpu();
-    let (ticks, next) = kernel64::gic::after_interrupt(NEXT_TICK[cpu].load(Ordering::Relaxed), super::tsc(), TICK_TSC.load(Ordering::Relaxed));
-    NEXT_TICK[cpu].store(next, Ordering::Relaxed);
-    ARMED[cpu].store(next, Ordering::Relaxed);
+    let (ticks, next) = kernel64::gic::after_interrupt(TIMER[cpu].next_tick.load(Ordering::Relaxed), super::tsc(), TICK_TSC.load(Ordering::Relaxed));
+    TIMER[cpu].next_tick.store(next, Ordering::Relaxed);
+    TIMER[cpu].armed.store(next, Ordering::Relaxed);
     if next == NO_TICK {
         apic::stop_timer(); // ticks stopped (K72): a sleeper's, no tick
     } else {
@@ -347,7 +382,7 @@ fn on_timer() {
     }
 }
 
-/// No tick is due: a stopped CPU's NEXT_TICK (K72). An interrupt then
+/// No tick is due: a stopped CPU's `next_tick` (K72). An interrupt then
 /// is early - a sleeper's - and counts no tick.
 const NO_TICK: u64 = u64::MAX;
 
@@ -356,8 +391,8 @@ const NO_TICK: u64 = u64::MAX;
 /// A one-shot APIC timer given a count of 0 stops.
 pub fn stop_ticks() {
     let cpu = super::cpu();
-    NEXT_TICK[cpu].store(NO_TICK, Ordering::Relaxed);
-    ARMED[cpu].store(NO_TICK, Ordering::Relaxed);
+    TIMER[cpu].next_tick.store(NO_TICK, Ordering::Relaxed);
+    TIMER[cpu].armed.store(NO_TICK, Ordering::Relaxed);
     apic::stop_timer();
 }
 
@@ -366,7 +401,7 @@ pub fn stop_ticks() {
 /// for; u64::MAX if neither (an idle CPU with no sleeper). For the idle
 /// loop's choice of state (idle-loop-1). With interrupts off.
 pub fn time_to_timer_us() -> u64 {
-    let armed = ARMED[super::cpu()].load(Ordering::Relaxed);
+    let armed = TIMER[super::cpu()].armed.load(Ordering::Relaxed);
     if armed == NO_TICK {
         return u64::MAX;
     }
@@ -379,13 +414,13 @@ pub fn time_to_timer_us() -> u64 {
 /// sooner for a sleeper.
 pub fn resume_ticks() {
     let cpu = super::cpu();
-    if NEXT_TICK[cpu].load(Ordering::Relaxed) != NO_TICK {
+    if TIMER[cpu].next_tick.load(Ordering::Relaxed) != NO_TICK {
         return;
     }
     let next = super::tsc() + TICK_TSC.load(Ordering::Relaxed);
-    NEXT_TICK[cpu].store(next, Ordering::Relaxed);
-    if next < ARMED[cpu].load(Ordering::Relaxed) {
-        ARMED[cpu].store(next, Ordering::Relaxed);
+    TIMER[cpu].next_tick.store(next, Ordering::Relaxed);
+    if next < TIMER[cpu].armed.load(Ordering::Relaxed) {
+        TIMER[cpu].armed.store(next, Ordering::Relaxed);
         set_timer_at(next);
     }
 }
@@ -395,8 +430,8 @@ pub fn resume_ticks() {
 /// interrupts off.
 pub fn timer_wake_by(at: u64) {
     let cpu = super::cpu();
-    if at < ARMED[cpu].load(Ordering::Relaxed) {
-        ARMED[cpu].store(at, Ordering::Relaxed);
+    if at < TIMER[cpu].armed.load(Ordering::Relaxed) {
+        TIMER[cpu].armed.store(at, Ordering::Relaxed);
         set_timer_at(at);
     }
 }
@@ -409,6 +444,10 @@ pub fn handle_interrupt(vector: u8) {
     // timed until just before `interrupt_done`, in every arm - and given
     // to the vector's kind (irq-time-3).
     interrupts::handler_entered_for(source_of(vector));
+    // An idle CPU polling before its halt stops (k252-wake-1): this
+    // interrupt's end may switch it to another thread, which must not
+    // look polling to a CPU asking it to choose.
+    crate::threads::end_poll();
     crate::tracing::point(abi::trace::kind::INTERRUPT, u64::from(vector));
     match vector {
         // EOI before `interrupt_done`, which may switch threads: the
@@ -449,6 +488,11 @@ pub fn handle_interrupt(vector: u8) {
             if source != 0 {
                 set_masked(source - 1, true);
             }
+            DEVICE_TAKEN[super::cpu()].fetch_add(1, Ordering::Relaxed);
+            LINE_TAKEN[n].fetch_add(1, Ordering::Relaxed);
+            if LEFT_LINE.compare_exchange(n + 1, 0, Ordering::AcqRel, Ordering::Relaxed).is_ok() {
+                LEFT_TAKEN_ON.store(super::cpu() + 1, Ordering::Release);
+            }
             interrupts::device_fired(n);
             apic::end_of_interrupt();
             interrupts::handler_left();
@@ -469,6 +513,8 @@ pub fn handle_interrupt(vector: u8) {
         }
         // Returns once the machine is back from S3 and this CPU started
         // again; then the thread it interrupted goes on.
+        // (Not on i686, which has no S3 yet: there unexpected.)
+        #[cfg(target_arch = "x86_64")]
         PARK_VECTOR => {
             apic::end_of_interrupt();
             // Not timed: the machine's sleep is nobody's interrupt time.
@@ -502,6 +548,13 @@ fn source_of(vector: u8) -> kernel64::irqtime::Source {
     }
 }
 
+/// The ISA interrupts the kernel keeps: the keyboard's (1), the mouse's
+/// (12) and COM1's (4, K22) - but COM1's not on the 32-bit PC, where the
+/// serial driver has it (K175, k175-5b-2).
+fn kernel_isa(irq: u8) -> bool {
+    matches!(irq, 1 | 12) || (irq == 4 && cfg!(target_arch = "x86_64"))
+}
+
 /// A line for ISA interrupt `irq`, wherever the MADT says it arrives,
 /// with its polarity and trigger (K15: the SCI, which is level-
 /// triggered and active low on most PCs, high on QEMU's). Switched off
@@ -511,17 +564,24 @@ fn source_of(vector: u8) -> kernel64::irqtime::Source {
 /// line is left.
 pub fn wire_isa(irq: u8) -> Option<&'static interrupts::InterruptLine> {
     // The keyboard's, the mouse's and COM1's (K22) are the kernel's.
-    if matches!(irq, 1 | 4 | 12) {
+    if kernel_isa(irq) {
         return None;
     }
     let route = *ISA_ROUTES.lock().get(usize::from(irq))?;
-    let io_apics = IO_APICS.lock();
-    let io = io_apics.iter().find(|io| io.handles(route.gsi))?;
-    let (n, line) = interrupts::allocate_wired_line(route.gsi + 1)?;
-    let (vector, cpu) = device_vector(n);
-    io.route(route.gsi, vector, route.polarity, route.trigger, cpu);
-    io.set_masked(route.gsi, true);
-    Some(line)
+    // One way to wire a GSI (k165-1): a GSI already wired - a PCI pin's
+    // on the same input - gives the line it has, as `wire_gsi` does.
+    wire_gsi(route.gsi, route.trigger == kernel64::acpi::Trigger::Level, route.polarity == kernel64::acpi::Polarity::ActiveLow)
+}
+
+/// A line for global system interrupt `gsi` asked for by number alone
+/// (`InterruptController::wired`, K165, k165-1): signalled as the MADT
+/// says where an ISA IRQ was overridden to it, else as `edge` says,
+/// with the polarity that goes with it (`acpi::wired_signal`). Then as
+/// `wire_gsi`.
+pub fn wire_described(gsi: u32, edge: bool) -> Option<&'static interrupts::InterruptLine> {
+    use kernel64::acpi::{Polarity, Trigger};
+    let (trigger, polarity) = kernel64::acpi::wired_signal(&ISA_ROUTES.lock(), gsi, edge);
+    wire_gsi(gsi, trigger == Trigger::Level, polarity == Polarity::ActiveLow)
 }
 
 /// Interrupt remapping (K27), at boot: every input routed so far given
@@ -615,7 +675,7 @@ pub fn wire_gsi(gsi: u32, level: bool, active_low: bool) -> Option<&'static inte
         return Some(line);
     }
     // The keyboard's, the mouse's and COM1's GSIs are the kernel's.
-    let kept = ISA_ROUTES.lock().iter().enumerate().any(|(irq, route)| matches!(irq, 1 | 4 | 12) && route.gsi == gsi);
+    let kept = ISA_ROUTES.lock().iter().enumerate().any(|(irq, route)| kernel_isa(irq as u8) && route.gsi == gsi);
     if kept {
         return None;
     }
@@ -723,7 +783,8 @@ pub fn kvmclock_stable() -> bool {
 }
 
 /// The PIT windows the calibration took and kept, and their spread
-/// (tsc-3): (taken of each length, short kept, long kept, spread ppm).
-pub fn pit_windows() -> (u64, u64, u64, u64, bool) {
+/// (tsc-3): (taken of each length, short kept, long kept, spread ppm,
+/// rough, how closely the windows used agreed).
+pub fn pit_windows() -> (u64, u64, u64, u64, bool, Option<u64>) {
     apic::windows_kept()
 }

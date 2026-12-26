@@ -1,7 +1,10 @@
 //! The IOMMU (K27, K221): each PCI function's DMA confined to the
 //! memory the kernel gave it - on a PC with Intel's VT-d (one unit or
 //! several) or AMD-Vi, on an ARM machine with an SMMUv3, and on a
-//! RISC-V machine with its IOMMU (rv-iommu-1).
+//! RISC-V machine with its IOMMU (rv-iommu-1). On pseries (k171-2) the
+//! PCI host bridge's TCE table does it, for all its functions at once
+//! (arch/powerpc64/pci.rs): `map_own` and `enable` go there; `map` (K80)
+//! answers "none", so drivers use their DMA memory.
 //!
 //! Without one, a device can write any byte of memory, and its driver -
 //! a program in ring 3, which the kernel otherwise confines - can make
@@ -154,6 +157,17 @@ mod remap {
         !amd::in_use() && intel::remapping()
     }
 
+    /// Every remapping entry moved where `plan` says (k256-offline-1:
+    /// off a CPU going offline, or home), and the unit told and waited
+    /// for: how many moved, or why not.
+    pub fn retarget(plan: &mut dyn FnMut(&[kernel64::irqmove::Found]) -> alloc::vec::Vec<(usize, u8)>) -> Result<usize, &'static str> {
+        if amd::in_use() {
+            amd::retarget(plan)
+        } else {
+            intel::retarget(plan)
+        }
+    }
+
     /// Whether the I/O APICs' entries are rewritten in a remappable
     /// format (VT-d's) - AMD-Vi's are left as they are: their vector
     /// field is the index.
@@ -161,6 +175,47 @@ mod remap {
         !amd::in_use()
     }
 }
+
+/// i686 (K175, k175-5b-1): no IOMMU driven yet, so no interrupt
+/// remapping - the same calls as the PC's, for x86_64's platform.rs and
+/// controller.rs by path, each answering "none": nothing is remapped, and
+/// a device's message is the ordinary one.
+#[cfg(target_arch = "x86")]
+mod remap {
+    use kernel64::pci::Source;
+
+    pub fn remapping() -> bool {
+        false
+    }
+    pub fn io_apic_source(_id: u8) -> Option<Source> {
+        None
+    }
+    pub fn prepare_remapping(_io_apics: &[u8], _sources: alloc::vec::Vec<(u16, Source)>) -> Result<(), &'static str> {
+        Err("no IOMMU on i686 yet")
+    }
+    pub fn interrupt_entry(_io_apic: Option<u8>, _source: Source, _apic: u8, _vector: u8, _level: bool) -> Option<u16> {
+        None
+    }
+    pub fn abandon_remapping() {}
+    pub fn start_remapping() -> bool {
+        false
+    }
+    pub fn remapped_message(_index: u16, apic: u8, vector: u8) -> (u64, u32) {
+        kernel64::pci::msi_message(apic, vector)
+    }
+    pub fn remapping_confirmed() -> bool {
+        false
+    }
+    pub fn rewrites_io_apics() -> bool {
+        false
+    }
+    /// The source a device's messages carry: not known without a unit.
+    pub fn device_source(_requester: u16) -> Option<Source> {
+        None
+    }
+}
+#[cfg(target_arch = "x86")]
+pub use remap::*;
 
 /// Where programs' memory goes in a device's addresses (K80): from
 /// 16 MiB - above anything an ISA-era limit reaches - up to 4 GiB, so
@@ -363,6 +418,14 @@ pub fn init_tree(iommu: Option<u64>, map: &[(u32, u32, u32)], files: Option<kern
     settle(found, Vec::new())
 }
 
+/// RV32 (K175, k175-rv32-1): no IOMMU driver yet - its 64-bit
+/// registers and tables are RV64's (iommu/riscv.rs); the RV32 `virt` the
+/// port boots has none. Devices use physical addresses, as with none.
+#[cfg(target_arch = "riscv32")]
+pub fn init_tree(_iommu: Option<u64>, _map: &[(u32, u32, u32)], _files: Option<kernel64::riscviommu::Files>, _own: Option<Address>) -> Found {
+    settle(None, Vec::new())
+}
+
 type Units = (Vec<Box<dyn Unit>>, Vec<String>);
 
 fn settle(found: Option<Result<Units, &'static str>>, everyone: Vec<u64>) -> Found {
@@ -450,13 +513,62 @@ pub fn allow_message(address: Address, at: u64) -> bool {
 }
 
 /// Function `address`'s own DMA memory (`Device::dma`): mapped one to
-/// one, for good. True if nothing translates it.
+/// one, until it goes (`unmap_own`). True if nothing translates it.
+///
+/// False, and nothing mapped, if any of its pages is mapped for the
+/// device already (k221-rest-1): a program's memory given out there
+/// (`map`, whose window is in physical memory's addresses) would be
+/// written over, the device then reaching these frames where its driver
+/// lent others - and `unmap_own` would give back addresses still in use.
+/// Nothing does this today (init asks a device's DMA memory before its
+/// driver maps anything), so this is a check, not a path.
 pub fn map_own(address: Address, physical: u64, pages: u64) -> bool {
+    // pseries (k171-2): the PHB's TCE table, which every DMA goes
+    // through - one to one, as here.
+    #[cfg(target_arch = "powerpc64")]
+    {
+        let _ = address;
+        return crate::arch::pci::map_own(physical, pages);
+    }
+    #[allow(unreachable_code)]
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return true };
+    let Some(unit) = state.domain(address).map(|domain| domain.unit) else { return true };
+    let coherent = state.units[unit].coherent();
     let Some(domain) = state.domain(address) else { return true };
+    if domain.tables.any_mapped(&Frames { coherent }, physical, pages) {
+        return false;
+    }
     domain.window.remove(physical, physical + pages * PAGE);
-    state.map_one_to_one(address, physical, pages)
+    if state.map_one_to_one(address, physical, pages) {
+        return true;
+    }
+    // Some of it mapped before the unit's table memory ran out: taken
+    // back whole (none of it was mapped before, checked above), so that
+    // a refusal leaves nothing behind for the memory's grant to miss.
+    take_back_own(state, address, physical, pages);
+    false
+}
+
+/// Takes back what `map_own` gave, as the memory goes (k221-rest-1:
+/// `Device::dma`'s and the screens' grants - only for memory `map_own`
+/// said true for): the device reaches those frames no more once this
+/// returns (flushed as `unmap` is), and the part of them inside the
+/// window is the window's again.
+pub fn unmap_own(address: Address, physical: u64, pages: u64) {
+    let mut held = STATE.lock();
+    let Some(state) = held.as_mut() else { return };
+    take_back_own(state, address, physical, pages);
+}
+
+fn take_back_own(state: &mut State, address: Address, physical: u64, pages: u64) {
+    let Some(domain) = state.domain(address) else { return };
+    let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
+    tables.unmap(&mut Frames { coherent: state.units[unit].coherent() }, physical, pages);
+    state.units[unit].flush(address, id);
+    if let Some(domain) = state.domain(address) {
+        domain.window.give_own(physical, physical + pages * PAGE);
+    }
 }
 
 /// Memory of a program's for function `address` (K80): its `frames`,
@@ -508,6 +620,14 @@ pub fn unmap(address: Address, at: u64, pages: u64) {
 /// Translation on, on every unit: from now on a device reaches only
 /// what is mapped for it. False if there is no unit, or one would not.
 pub fn enable() -> bool {
+    // pseries (k171-2): the TCE table translates from the start; it was
+    // emptied at boot (arch/powerpc64/pci.rs).
+    #[cfg(target_arch = "powerpc64")]
+    {
+        crate::devices::iommu_decided();
+        return crate::arch::pci::translating();
+    }
+    #[allow(unreachable_code)]
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return false };
     let mut all = true;
@@ -527,6 +647,10 @@ pub fn enable() -> bool {
 pub fn faults() {
     intel::faults();
 }
+
+/// No unit on i686 (k175-5b-1): nothing to record.
+#[cfg(target_arch = "x86")]
+pub fn faults() {}
 
 /// From CPU 0's tick: what AMD-Vi's and the SMMU's event queues hold
 /// (and RISC-V's IOMMU's fault queue),

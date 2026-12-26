@@ -12,8 +12,10 @@ mod gic;
 pub mod mmu;
 pub mod pci;
 mod pl011;
+pub mod pnmi;
 pub mod smp;
 pub mod spec;
+pub mod split;
 pub mod energy;
 pub mod thermal;
 pub mod timer;
@@ -165,6 +167,9 @@ pub fn init_cpu() {
     // SAFETY: called once, from kernel_main, on the only CPU running,
     // before any thread exists.
     unsafe {
+        // Separate tables or not (K94): before the vectors, which are
+        // the trampoline's if so, and before the kernel's tables are made.
+        split::decide();
         vectors::init();
         context::enable_fpu();
         // The debugger's registers unlocked, and off (K262).
@@ -193,19 +198,29 @@ pub fn breakpoint() {
 /// Whether this CPU accepts interrupts now. PSTATE has four mask bits,
 /// "DAIF"; the I bit (bit 7 as `mrs` shows it) masks ordinary
 /// interrupts. Set means masked - the opposite sense from x86's IF.
+/// With pseudo-NMIs (k223-arm-1, `pnmi.rs`) the GIC's priority mask must
+/// let them through too.
 pub fn interrupts_enabled() -> bool {
     let daif: u64;
     // SAFETY: reading the mask bits has no side effects.
     unsafe { asm!("mrs {}, daif", out(reg) daif, options(nomem, nostack, preserves_flags)) };
-    daif & (1 << 7) == 0
+    if pnmi::on() {
+        return kernel64::pnmi::irqs_on(daif, pnmi::read_pmr());
+    }
+    daif & kernel64::pnmi::DAIF_I == 0
 }
 
 /// Disables interrupts, returning whether they were enabled - to hand
-/// back to `restore_interrupts`.
+/// back to `restore_interrupts`. With pseudo-NMIs, by priority: the
+/// stop, the dump and the watchdog's timer still come (k223-arm-1).
 pub fn disable_interrupts() -> bool {
     let were_enabled = interrupts_enabled();
-    // SAFETY: only sets the I mask bit.
-    unsafe { asm!("msr daifset, #2", options(nomem, nostack, preserves_flags)) };
+    if pnmi::on() {
+        pnmi::write_pmr(kernel64::pnmi::PMR_OFF);
+    } else {
+        // SAFETY: only sets the I mask bit.
+        unsafe { asm!("msr daifset, #2", options(nomem, nostack, preserves_flags)) };
+    }
     were_enabled
 }
 
@@ -216,6 +231,11 @@ pub fn restore_interrupts(were_enabled: bool) {
 }
 
 pub fn enable_interrupts() {
+    // With pseudo-NMIs both masks open: PMR, and PSTATE.I, which every
+    // exception sets (k223-arm-1).
+    if pnmi::on() {
+        pnmi::write_pmr(kernel64::pnmi::PMR_ON);
+    }
     // SAFETY: only clears the I mask bit; the vectors handle whatever
     // then arrives.
     unsafe { asm!("msr daifclr, #2", options(nomem, nostack, preserves_flags)) };
@@ -278,15 +298,21 @@ pub fn timer_wake_by(at: u64) {
 /// This CPU idles: its ticks stop (K72). With interrupts off.
 pub fn timer_stop_ticks() {
     crate::arch::irq::Timer::stop_ticks(&controller::TIMER);
-    // No ticks, no beats: not watched while idle (K223).
+    // No ticks, no beats: not watched while idle (K223) - and the
+    // watchdog's NMI timer paused, so it does not wake an idle CPU every
+    // couple of seconds (k223-arm-1; x86's counter counts no halted
+    // cycles).
     crate::watchdog::quiet();
+    watchdog::nmi_pause_here();
 }
 
 /// This CPU has work: its ticks start again (K72). With interrupts off.
 pub fn timer_resume_ticks() {
     crate::arch::irq::Timer::resume_ticks(&controller::TIMER);
-    // Watched again, from now (K223).
+    // Watched again, from now (K223); the NMI timer too (a load when it
+    // was never paused).
     crate::watchdog::ticking();
+    watchdog::nmi_resume_here();
 }
 
 /// Whether the CPU has RNDR (FEAT_RNG): ID_AA64ISAR0_EL1's bits 63:60.
@@ -365,6 +391,10 @@ pub mod syscall {
         let top = KERNEL_STACK[super::cpu()].load(Ordering::Relaxed);
         assert!(top != 0, "a program started on a thread without a kernel stack of its own");
         let state = if step { super::vectors::STEP_STATE } else { 0 };
+        // With pseudo-NMIs the program must start with PMR open: the
+        // `eret` clears PSTATE.I but leaves PMR as the kernel had it,
+        // which may be "off" (k223-arm-1).
+        super::pnmi::before_first_entry();
         // SAFETY: the caller's promise; `top` is the top of the stack
         // this very code runs on, which the thread never needs again.
         unsafe { super::vectors::enter_user_frame(top, entry, stack, first, second, state) }
@@ -378,6 +408,12 @@ pub mod syscall {
 /// once, and is taken when the loop lets interrupts in. Not `nomem`:
 /// whatever the idle loop read before it stays before it.
 pub fn halt_masked() {
+    // Masked by priority, a pending interrupt would not end `wfi`: PMR is
+    // opened around it, PSTATE.I set (k223-arm-1).
+    if pnmi::on() {
+        pnmi::halt_masked();
+        return;
+    }
     // SAFETY: wfi changes no register and writes no memory.
     unsafe { asm!("wfi", options(nostack, preserves_flags)) };
 }
@@ -391,6 +427,13 @@ pub fn halt_masked() {
 /// for the next one - and with the ticks stopped (K72) there may be
 /// none (K?-cpu2-idle). The idle loop uses `halt_masked`.
 pub fn wait_for_interrupt() {
+    if pnmi::on() {
+        // Both masks open (k223-arm-1), then the wait.
+        enable_interrupts();
+        // SAFETY: wfi touches no memory and changes no register.
+        unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) };
+        return;
+    }
     // SAFETY: clears the I mask bit, as `enable_interrupts` does; wfi
     // touches no memory and changes no register.
     unsafe { asm!("msr daifclr, #2", "wfi", options(nomem, nostack, preserves_flags)) };
@@ -407,6 +450,9 @@ pub struct Interrupts {
 /// The virtual timer's interrupt on every machine that follows Arm's
 /// recommendation - used only if the device tree does not say.
 const USUAL_TIMER_INTERRUPT: u32 = 27;
+/// The same for the (Non-secure EL1) physical timer: the watchdog's NMI
+/// (k223-arm-1).
+const USUAL_PHYSICAL_TIMER_INTERRUPT: u32 = 30;
 
 /// Sets up the interrupt controller the device tree describes and
 /// starts the timer. Interrupts stay masked: `enable_interrupts` is
@@ -448,13 +494,24 @@ pub unsafe fn init_interrupts(machine: &kernel64::devicetree::Machine) -> Option
     // SAFETY: the caller's promises are these functions' conditions.
     unsafe {
         let info = gic::init(controller);
+        // Pseudo-NMIs (K223, k223-arm-1): decided before any interrupt is
+        // enabled, so that each is given its priority from the start. The
+        // tree's second timer interrupt is the physical timer's: the
+        // watchdog's NMI, as x86's performance counter.
+        let watchdog_timer = machine.timer_interrupts[1].unwrap_or(USUAL_PHYSICAL_TIMER_INTERRUPT);
+        match pnmi::decide(info.version, gic::distributor_control(), watchdog_timer) {
+            Ok(()) => kprintln!(
+                "[irq] pseudo-NMIs: interrupts off by priority (ICC_PMR_EL1); the stop, the dump and the watchdog's timer (interrupt {watchdog_timer}) still arrive"
+            ),
+            Err(refusal) => kprintln!("[irq] no pseudo-NMIs ({}): interrupts off by PSTATE.I", refusal.why()),
+        }
+        watchdog::nmi_timer_is(watchdog_timer);
         // The tree's third timer interrupt is the virtual timer's.
         let timer_interrupt = machine.timer_interrupts[2].unwrap_or(USUAL_TIMER_INTERRUPT);
         let timer_hz = timer::init(timer_interrupt);
-        // The two interrupts other CPUs may send this one. Asked for
+        // The interrupts other CPUs may send this one. Asked for
         // even on a machine with one CPU: nobody sends them there.
-        gic::enable(kernel64::gic::SOFTWARE_RESCHEDULE);
-        gic::enable(kernel64::gic::SOFTWARE_STOP);
+        smp::enable_software_interrupts();
         // The serial port's line, for the log's transmit interrupt (K22).
         take_console_line(machine.serial);
         // Messages from PCI devices (K167), where the GIC has a v2m frame.
@@ -495,10 +552,21 @@ pub fn device_interrupts() -> u64 {
 /// Then, last, let the scheduler take the CPU from the interrupted
 /// thread if its time is up: the switch happens here, inside the
 /// handler, and the interrupt "returns" when the thread next runs.
-fn interrupt() {
+fn interrupt(frame: &vectors::Frame) {
     // The CPU's time, not the interrupted thread's (irq-time-1).
     crate::interrupts::handler_entered_for(kernel64::irqtime::Source::Other);
-    while let Some((id, raw)) = gic::acknowledge() {
+    loop {
+        // With pseudo-NMIs (k223-arm-1): PSTATE.I set and PMR open for the
+        // acknowledgement - the GIC hands over only an interrupt PMR lets
+        // through, so under PMR_OFF it would answer "none" and the
+        // interrupt would be taken again at once, for ever. Once it is
+        // acknowledged the running priority holds back every other
+        // ordinary one; PMR_OFF and PSTATE.I clear then let only an NMI
+        // preempt the handler (`after_acknowledge`). Linux's
+        // `__gic_handle_irq_from_irqson` orders it the same way.
+        pnmi::before_acknowledge();
+        let Some((id, raw)) = gic::acknowledge() else { break };
+        pnmi::after_acknowledge();
         crate::tracing::point(abi::trace::kind::INTERRUPT, u64::from(id));
         // Several interrupts in one entry: each one's time is its kind's
         // (irq-time-3), named after its end of interrupt, below.
@@ -516,6 +584,10 @@ fn interrupt() {
             // The kernel is stopping, on another CPU, and says so there.
             gic::end(raw);
             halt_forever();
+        } else if id == kernel64::gic::SOFTWARE_DUMP || watchdog::is_nmi_timer(id) {
+            // A pseudo-NMI that came while interrupts were on (k223-arm-1):
+            // handled as one, here as in `nmi`.
+            nmi_one(id, raw, frame);
         } else if kernel64::gic::is_lpi(id) && crate::interrupts::source_fired(id) {
             // A device's message, through the ITS (K207). Left on: a
             // message is one event, so it cannot keep interrupting as a
@@ -554,8 +626,42 @@ fn interrupt() {
         gic::end(raw);
         crate::interrupts::handler_served(source);
     }
+    // The rest - the time counted, maybe another thread chosen - with
+    // ordinary interrupts off by priority and NMIs let in, as in a
+    // handler (k223-arm-1). The way out sets the masks back.
+    pnmi::after_acknowledge();
     crate::interrupts::handler_left();
     crate::interrupts::interrupt_done();
+}
+
+/// Pseudo-NMIs taken while ordinary interrupts were masked by priority
+/// (`kernel64::pnmi::Entry::NmiOnly`, k223-arm-1): only NMIs can have
+/// been signalled, PSTATE.I is still set, and the interrupted code may
+/// hold any lock - so nothing here takes one, counts time, or switches
+/// threads. Each is acknowledged, handled and ended until none is left.
+fn nmi(frame: &vectors::Frame) {
+    while let Some((id, raw)) = gic::acknowledge() {
+        nmi_one(id, raw, frame);
+        gic::end(raw);
+    }
+}
+
+/// One pseudo-NMI: the stop (this CPU halts), the dump (where it was,
+/// written down: K222), or the watchdog's timer (this CPU's own beat
+/// judged: `crate::watchdog::on_nmi`). Lock-free until a hang is found.
+/// Anything else cannot be signalled under PMR_OFF; it is only ended.
+fn nmi_one(id: u32, raw: u32, frame: &vectors::Frame) {
+    let cpu = cpu();
+    // EL0 in SPSR's mode bits: a program, "ring 3" as the dump says it.
+    let ring = if frame.spsr & 0xF == 0 { 3 } else { 0 };
+    if id == kernel64::gic::SOFTWARE_STOP {
+        gic::end(raw);
+        halt_forever();
+    } else if id == kernel64::gic::SOFTWARE_DUMP {
+        crate::dump::on_nmi(Some(cpu), frame.elr, frame.sp, frame.x[29], ring);
+    } else if watchdog::is_nmi_timer(id) {
+        crate::watchdog::on_nmi(Some(cpu), frame.elr, ring);
+    }
 }
 
 /// Checks two things about interrupts that the timer test shared
@@ -650,7 +756,7 @@ pub fn cpu_back(cpu: usize) {
 
 /// Whether a CPU taken offline can be switched off (K256): a firmware
 /// (PSCI) to ask.
-pub fn can_power_off() -> bool {
+pub fn can_power_off(_cpu: usize) -> bool {
     smp::can_power_off()
 }
 
@@ -659,6 +765,9 @@ pub fn can_power_off() -> bool {
 /// by `cpu_unquiet` if the firmware refuses.
 pub fn cpu_quiet() {
     timer::off_here();
+    // The watchdog's NMI timer too: a CPU switched off is not watched,
+    // and set again at its first tick when it is back (k223-arm-1).
+    watchdog::nmi_off_here(cpu());
     gic::interface_off();
 }
 
@@ -721,9 +830,31 @@ pub fn stopping() -> bool {
 pub fn halt_forever() -> ! {
     use core::sync::atomic::Ordering;
     disable_interrupts();
+    // PSTATE.I too: with pseudo-NMIs the priority mask still lets the
+    // stop, the dump and the watchdog's timer in (k223-arm-1); a stopped
+    // CPU takes nothing more. (Already set without them.)
+    // SAFETY: sets the I mask bit only.
+    unsafe { asm!("msr daifset, #2", options(nomem, nostack, preserves_flags)) };
     if stopping() && STOPPER.load(Ordering::Acquire) == smp::own_mpidr() {
         crate::logtap::to_firmware();
     }
+    loop {
+        // SAFETY: wfi touches no memory; this CPU simply stops.
+        unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) };
+    }
+}
+
+/// Stops a CPU that is not the kernel's yet (k223-arm-2): one started
+/// that lost the race with the boot CPU's giving up (`secondary_main`).
+/// Its GIC system registers may still be off (ICC_SRE_EL1.SRE) and its
+/// vectors are not the kernel's, so it must not touch ICC_PMR_EL1 -
+/// `halt_forever` would, through `disable_interrupts`, with pseudo-NMIs
+/// on: on a real GICv3 that access is UNDEFINED or traps to EL2, and
+/// the exception would go to whatever VBAR_EL1 held. PSTATE's four masks
+/// and `wfi`, and nothing else: no interrupt is enabled for it anyway.
+pub fn halt_unready() -> ! {
+    // SAFETY: sets PSTATE's masks only.
+    unsafe { asm!("msr daifset, #0xf", options(nomem, nostack, preserves_flags)) };
     loop {
         // SAFETY: wfi touches no memory; this CPU simply stops.
         unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) };

@@ -13,12 +13,13 @@
 //! the CPU forget its guesses, made here at each switch from one program
 //! to another - if the firmware says it has it (SMCCC 1.1 or later, and
 //! ARCH_FEATURES says yes). For Meltdown the only Arm design known to
-//! leak is the Cortex-A75; on it this kernel says so, and does not yet
-//! separate its tables (K94 is x86's so far).
+//! leak is the Cortex-A75; on it, and on any CPU not known to be safe,
+//! the kernel keeps its tables from programs (K94, split.rs).
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
 
+use kernel64::aarch64::Meltdown;
 use kernel64::devicetree::FirmwareCall;
 use kernel64::smp::MAX_CPUS;
 
@@ -43,7 +44,7 @@ pub fn init(call: Option<FirmwareCall>) {
         asm!("mrs {}, id_aa64pfr0_el1", out(reg) pfr0, options(nomem, nostack, preserves_flags));
         asm!("mrs {}, midr_el1", out(reg) midr, options(nomem, nostack, preserves_flags));
     }
-    let (csv2, csv3) = (field(pfr0, 56) != 0, field(pfr0, 60) != 0);
+    let csv2 = field(pfr0, 56) != 0;
     // Arm's own designs: implementer 0x41; the Cortex-A75 is part 0xD0A.
     let a75 = (midr >> 24) & 0xFF == 0x41 && (midr >> 4) & 0xFFF == 0xD0A;
     let mut how = "not needed (CSV2)";
@@ -63,12 +64,16 @@ pub fn init(call: Option<FirmwareCall>) {
     }
     kprintln!(
         "[cpu] speculation: guesses dropped between programs: {how}; kernel memory read ahead of a check (Meltdown): {}",
-        if csv3 {
-            "no (CSV3)"
-        } else if a75 {
-            "YES - a Cortex-A75; this kernel does not yet keep its tables from programs on AArch64"
-        } else {
-            "not known to (no Cortex-A75)"
+        // The same decision as split.rs's line (k94-a64-2: this said
+        // "not known to" while separate tables were on for a CPU not
+        // known to be safe).
+        match (kernel64::aarch64::meltdown(midr, pfr0), super::split::decided()) {
+            (Meltdown::SafeBySaying, _) => "no (CSV3)",
+            (Meltdown::SafeByDesign, _) => "no (a design known not to)",
+            (Meltdown::Leaks, true) if a75 => "YES - a Cortex-A75: the kernel's tables kept from programs (K94)",
+            (Meltdown::Leaks, true) => "possibly - not known to be safe: the kernel's tables kept from programs (K94)",
+            (Meltdown::Leaks, false) => "possibly - not known to be safe, and the kernel's tables NOT kept from programs",
+            (Meltdown::CannotSeparate, _) => "possibly - a ThunderX with erratum 27456, where the kernel's tables cannot be kept apart",
         }
     );
 }

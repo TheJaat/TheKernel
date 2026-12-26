@@ -85,12 +85,25 @@ if [ "$ARCH" = pc ]; then
     # while test64 built beside it). A ruler that disagrees with itself
     # by half cannot say that a rate is a quarter off.
     within=1000
-    # j95-flaky-2: and with only one or two clean windows of a length
-    # nothing confirms them: +1275 ppm with 5+1 kept of 8+8 and +1803
-    # with 3+1, of a rate that was right; every boot of that round with
-    # more was within 1000. 5000 then.
+    # small-libc-clock-1: the rate is taken from windows another of their
+    # length agrees with (to 250 ppm each, so 500 for the two), the kernel
+    # measuring again, up to 16 of each, until two do. That 1000 holds
+    # then: 3+3 kept but 9640 ppm apart gave +1673 at a host load of 16,
+    # from the shortest alone. When none agreed even so, the host stopped
+    # the vCPU in nearly every window: 3000 - still under a rate 0.5% off.
+    # j95-flaky-2: and with only one or two clean windows of a length,
+    # not agreeing, nothing confirms them: +1275 ppm with 5+1 kept of 8+8
+    # and +1803 with 3+1, of a rate that was right; every boot of that
+    # round with more was within 1000. 5000 then. (Two that agree are
+    # what confirms them now: 1000 for those.)
     kept=$(printf '%s' "$rate" | sed -n 's/.*PIT windows kept \([0-9]*\)+\([0-9]*\) of .*/\1 \2/p')
-    for n in $kept; do [ "$n" -lt 3 ] && within=5000; done
+    if printf '%s' "$rate" | grep -q ", none agreeing"; then
+        within=3000
+        for n in $kept; do [ "$n" -lt 3 ] && within=5000; done
+    elif [ -n "$kept" ]; then
+        agreed=$(printf '%s' "$rate" | sed -n 's/.*, agreeing to \([0-9]*\) ppm.*/\1/p')
+        [ -n "$agreed" ] && [ "$agreed" -le 500 ] || fail "the PIT's windows do not say how closely they agreed (at most 500 ppm): $rate"
+    fi
     printf '%s' "$rate" | grep -q "none clean: the PIT's rate is rough" && {
         within=200000
         spread=$(printf '%s' "$rate" | sed -n 's/.*, spread \([0-9]*\) ppm.*/\1/p')
@@ -167,6 +180,12 @@ else
     # K256: the last CPU taken offline while threads spin, and back.
     grep -q "\[selftest\] CPU $((CPUS - 1)) taken offline and back (K256)" "$LOG" \
         || fail "a CPU taken offline and back"
+    # On the PC, switched off (INIT) and started again (k256-offline-1).
+    if [ "$ARCH" = pc ]; then
+        grep -q "\[selftest\] CPU $((CPUS - 1)) taken offline and back (K256): switched off (INIT: waiting for a SIPI)" "$LOG" \
+            || fail "the offline CPU was not switched off (INIT) and started again"
+        grep -q "\[smp\] CPU $((CPUS - 1)) awake again (K256)" "$LOG" || fail "the CPU switched off did not start again"
+    fi
     # A thread woken by a busy CPU must start on an idle one because
     # that CPU was interrupted, not because its timer happened to tick.
     grep -q "\[selftest\] wake-ups: a thread woken by a busy CPU ran on an idle one" "$LOG" \
@@ -438,101 +457,18 @@ if [ -n "${EXPECT:-}" ]; then
     # IRQ_SOURCES_ASK): the timer always named, first.
     [ "$(grep -cE "^interrupt handlers by kind: timer [0-9]+\.[0-9]{3} s" "$LOG")" -ge 2 ] \
         || fail "ps did not say the interrupt time by kind (irq-time-3)"
-    # One difference is no leak: a log write on its way at one `ps` and
-    # not at the other. logd writes the system log every fifth of a
-    # second when there is something new (K136), and typing `ps` is
-    # something new - so either `ps` may find a write passing through
-    # logd, fs and the disk's driver, each holding its part of the
-    # request: logd one handle, fs and the driver two each, two channels
-    # in all (K?-ps-channels: the two tables showed exactly this, once
-    # at the first `ps` and once at the last). The driver holds one, not
-    # two, while it flushes: a flush lends it no memory, so it has only
-    # the channel to answer on (night-c2, intremap64-test's first `ps`:
-    # logd +1, fs +2, blk +1, two channels). That difference, and only
-    # it - the same processes and threads, nobody else's handles changed
-    # - is let through, and said.
-    in_flight=$(tr -d '\r' < "$LOG" | awk '
-        /PID  NAME +STATE +CPU +HANDLES/ { inside = 1; n++; next }
-        inside && /^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels/ {
-            sum[n] = $1 " " $3; channels[n] = $5; inside = 0; next }
-        inside && NF >= 6 && $1 ~ /^[0-9]+$/ && $NF ~ /^[0-9]+$/ { handles[n, $2] += $NF; names[$2] = 1 }
-        END {
-            if (n < 2 || sum[1] != sum[n]) exit
-            d = channels[n] - channels[1]
-            if (d != 2 && d != -2) exit
-            s = d / 2; driver = ""
-            for (name in names) {
-                c = handles[n, name] - handles[1, name]
-                if (c == 0) continue
-                if (name == "logd" && c == s) { logd = 1; continue }
-                if (name == "fs" && c == 2 * s) { fs = 1; continue }
-                if (name ~ /^(blk|ahci|nvme|usb)$/ && (c == 2 * s || c == s) && driver == "") { driver = name; continue }
-                exit
-            }
-            if (logd && fs && driver != "") print (s > 0 ? "the last" : "the first") " ps, through logd, fs and " driver
-        }')
-    # And one more (full-1220's night run, boot64-uefi): power's watch
-    # of its settings made late. When settingsd does not answer power's
-    # watch in time at the start, power keeps its defaults and asks again
-    # 2 s later ("looking again"); if the first `ps` falls in between, the
-    # watch's channel - one end in power, one in settingsd - is made
-    # after it. That is let through only as exactly that: the same
-    # processes and threads, one channel more, power and settingsd one
-    # handle more each, nobody else's handles changed but the shell's
-    # (which holds no more channels for it: what it gains is its kept
-    # program images, images-1), and power's "watched again" line
-    # logged between the two `ps`.
-    late_watch=$(tr -d '\r' < "$LOG" | awk '
-        /PID  NAME +STATE +CPU +HANDLES/ { inside = 1; n++; next }
-        inside && /^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels/ {
-            sum[n] = $1 " " $3; channels[n] = $5; inside = 0; next }
-        inside && NF >= 6 && $1 ~ /^[0-9]+$/ && $NF ~ /^[0-9]+$/ { handles[n, $2] += $NF; names[$2] = 1 }
-        n == 1 && !inside && /^\[power\] settingsd is back: power\.\* watched again/ { again = 1 }
-        END {
-            if (n < 2 || sum[1] != sum[n] || channels[n] - channels[1] != 1 || !again) exit
-            for (name in names) {
-                c = handles[n, name] - handles[1, name]
-                if (c == 0 || name == "shell") continue
-                if ((name == "power" || name == "settingsd") && c == 1) { seen[name] = 1; continue }
-                exit
-            }
-            if (seen["power"] && seen["settingsd"]) print "yes"
-        }')
-    # And writes in flight at the first `ps` only (m4-all-1's full test,
-    # 2026-12-23, boot64-test: logd -1, fs -5, blk -4, 168 -> 164
-    # channels, the services restarted between). Since J78 the file
-    # service keeps up to four disk requests in flight (`IN_FLIGHT`),
-    # each one channel - its answer end in fs, the request's two handles
-    # in the driver once taken, in neither while still queued - so
-    # several in flight give no one fixed difference to match, as the
-    # one-write rule above does. But a leak is something left behind:
-    # MORE at the end. This is let through only when the last `ps` holds
-    # fewer channels than the first, the same processes and threads, and
-    # the only handles that differ are fewer at the end, in logd, fs and
-    # a disk's driver - the write path. More at the end keeps the strict
-    # rule above.
-    drained=$(tr -d '\r' < "$LOG" | awk '
-        /PID  NAME +STATE +CPU +HANDLES/ { inside = 1; n++; next }
-        inside && /^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels/ {
-            sum[n] = $1 " " $3; channels[n] = $5; inside = 0; next }
-        inside && NF >= 6 && $1 ~ /^[0-9]+$/ && $NF ~ /^[0-9]+$/ { handles[n, $2] += $NF; names[$2] = 1 }
-        END {
-            if (n < 2 || sum[1] != sum[n] || channels[n] >= channels[1]) exit
-            for (name in names) {
-                c = handles[n, name] - handles[1, name]
-                if (c == 0 || name == "shell") continue
-                if (c < 0 && name ~ /^(logd|fs|blk|ahci|nvme|usb|usbstorage)$/) { fewer = fewer " " name; continue }
-                exit
-            }
-            if (fewer != "") print channels[1] - channels[n] " channel(s) fewer at the end, in" fewer
-        }')
-    if [ -n "$in_flight" ]; then
-        echo "check-boot: the channels differ by a log write on its way at $in_flight - not a leak"
-    elif [ -n "$drained" ]; then
-        echo "check-boot: writes in flight at the first ps, done by the last - $drained - not a leak"
-    elif [ -n "$late_watch" ]; then
-        echo "check-boot: one channel more - power's watch of its settings, made after the first ps (settingsd answered late) - not a leak"
-    elif [ "$(grep -E "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" "$LOG" | sort -u | wc -l)" -ne 1 ]; then
+    # Then the two tables compared (ps-leftovers.awk, beside this
+    # script): the same processes, threads and channels, but for the
+    # differences known to be no leak - power's watch of its settings
+    # made late (full-1220-fix-2), a log write on its way at one `ps`
+    # (K?-ps-channels, night-c2), writes in flight at the first
+    # (m4-all-1), and the restarted fs's program images
+    # (checkboot-leftovers-1) - each recognised and taken away on its
+    # own, so that two in one boot pass as each would alone. Each one
+    # used is said.
+    leftovers=$(tr -d '\r' < "$LOG" | awk -f "$(dirname "$0")/ps-leftovers.awk")
+    printf '%s\n' "$leftovers" | sed -n 's/^excused: \(.*\)/check-boot: \1 - not a leak/p; s/^leak: /check-boot: left over: /p'
+    if [ "$(printf '%s\n' "$leftovers" | tail -1)" != pass ]; then
         # Both tables, so that the log says whose handles changed: the
         # first `ps` and the last, each process with what it holds
         # (K?-ps-channels, TheTaaJ entry 173).

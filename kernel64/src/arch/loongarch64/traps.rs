@@ -18,7 +18,9 @@
 //! it is. From a program, SAVE1 - this CPU's block (`CpuBlock`), set
 //! once by `init` and never changed - gives the thread's kernel stack
 //! and the CPU's number for tp. No program runs yet on LoongArch (the
-//! port contract's step 6): that half is written, not yet run.
+//! port contract's step 6): that half is written and wired
+//! (`syscall::enter_user`, the FP registers kept), not yet run - no
+//! program is built for LoongArch.
 //!
 //! # A stack that has run out
 //!
@@ -419,7 +421,7 @@ extern "C" fn trap(frame: &mut Frame) {
 }
 
 /// A program's exception, as RISC-V's (traps.rs there), case by case.
-/// Not run yet: no program runs on LoongArch before step 6.
+/// Not run yet: no program is built for LoongArch (step 6's other half).
 fn from_program(frame: &mut Frame) {
     let which = estat::code(frame.estat);
     // `syscall 0`: the number in a7, the arguments in a0 to a5, the
@@ -432,9 +434,13 @@ fn from_program(frame: &mut Frame) {
             crate::signals::on_return(frame);
             return;
         }
-        let args = [frame.r[4], frame.r[5], frame.r[6], frame.r[7], frame.r[8], frame.r[9]];
+        let mut args = [frame.r[4], frame.r[5], frame.r[6], frame.r[7], frame.r[8], frame.r[9]];
         let number = frame.r[11];
-        frame.r[4] = crate::syscall::dispatch(number, args);
+        frame.r[4] = crate::syscall::dispatch_returning_args(number, &mut args);
+        // A register message's answer (K251, abi::regs): back in a1 to a5.
+        if crate::syscall::returns_args(number) {
+            frame.r[5..10].copy_from_slice(&args[1..6]);
+        }
         // THREAD_POINTER: the program's own tp, restored from this frame.
         if number == abi::call::THREAD_POINTER && frame.r[4] == 0 {
             frame.r[2] = args[0];
@@ -442,19 +448,34 @@ fn from_program(frame: &mut Frame) {
         crate::signals::deliver_pending(frame);
         return;
     }
+    // Its first floating-point instruction, with the FPU off: the FP
+    // registers cleared and turned on, and the instruction run again
+    // (context.rs). With the FPU on, it is not ours to answer: SIGILL
+    // below.
+    if which == code::FPU_DISABLED && super::context::fp_first_use() {
+        crate::signals::on_return(frame);
+        return;
+    }
     if which == code::BREAK && crate::debug::breakpoint(frame.era) {
         crate::signals::on_return(frame);
         return;
     }
     // No page, or a write to a page not writable (yet): filled or
-    // copied, and run again. Not for fetching instructions.
-    if matches!(which, code::PAGE_INVALID_LOAD | code::PAGE_INVALID_STORE | code::PAGE_MODIFIED) {
-        match crate::process::fault_in(frame.badv, code::is_write(which)) {
+    // copied, and run again. A fetch only for a program's code not read
+    // from its file yet (J29 part 2, `fetch_in`).
+    if matches!(which, code::PAGE_INVALID_LOAD | code::PAGE_INVALID_STORE | code::PAGE_MODIFIED | code::PAGE_INVALID_FETCH) {
+        let fault = if which == code::PAGE_INVALID_FETCH { crate::process::fetch_in(frame.badv) } else { crate::process::fault_in(frame.badv, code::is_write(which)) };
+        match fault {
             crate::process::Fault::Filled => {
                 crate::signals::on_return(frame);
                 return;
             }
             crate::process::Fault::NotOurs => {}
+            // Its pager gone, none attached in time (k88-restart-1).
+            crate::process::Fault::PagerGone => {
+                crate::signals::bus_error(frame);
+                return;
+            }
             fault => {
                 kprintln!("[process] {} at {:#x}, for {:#x}", code::name(which), frame.era, frame.badv);
                 crate::process::out_of_memory(fault);

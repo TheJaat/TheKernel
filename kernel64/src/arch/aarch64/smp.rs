@@ -23,7 +23,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use kernel64::devicetree::{FirmwareCall, Machine};
-use kernel64::gic::{SOFTWARE_RESCHEDULE, SOFTWARE_STOP};
+use kernel64::gic::{SOFTWARE_DUMP, SOFTWARE_RESCHEDULE, SOFTWARE_STOP};
 use kernel64::psci;
 use kernel64::smp::MAX_CPUS;
 use kernel64::sync::SpinLock;
@@ -39,11 +39,36 @@ pub fn mpidr_of(cpu: usize) -> Option<u64> {
     (cpu < started()).then(|| MPIDRS[cpu].load(Ordering::Relaxed))
 }
 
-/// Each CPU's kind, by the kernel's number for it (K255): an efficiency
-/// core of a big.LITTLE machine, by the device tree's capacities. Set by
+/// Each CPU's tier, by the kernel's number for it (K255,
+/// `topology::Tier` as a number): prime, mid or little, by the device
+/// tree's capacities or else ACPI's GICC efficiency classes. Set by
 /// `start`, which has the tree; told to the scheduler by `release`,
 /// after `threads::init`, which is when the scheduler is there to tell.
-static EFFICIENT: [AtomicBool; MAX_CPUS] = [const { AtomicBool::new(false) }; MAX_CPUS];
+static TIERS: [AtomicU8; MAX_CPUS] = [const { AtomicU8::new(0) }; MAX_CPUS];
+/// Where the tiers came from, for `kinds`' line.
+static TIERS_FROM: SpinLock<&'static str> = SpinLock::new("");
+
+/// The CPUs ACPI's MADT lists (K255): each usable GICC entry's MPIDR and
+/// efficiency class as a rank (`topology::gicc_ranks`). Given by
+/// `main.rs` before `start`, from QEMU's fw_cfg or the firmware; used
+/// only when the device tree gives no capacities.
+static GICC: SpinLock<Option<(alloc::vec::Vec<u64>, alloc::vec::Vec<Option<u32>>)>> = SpinLock::new(None);
+
+/// Gives `start` ACPI's MADT (the whole table) for the CPUs' tiers, and
+/// says what it found: how many GICC entries, and their classes.
+pub fn set_acpi_madt(madt: &[u8], from: &str) {
+    let entries = kernel64::topology::gicc_entries(madt);
+    let (listed, ranks) = kernel64::topology::gicc_ranks(&entries);
+    let mut classes: alloc::vec::Vec<u32> = ranks.iter().flatten().copied().collect();
+    classes.sort_unstable();
+    classes.dedup();
+    kprintln!(
+        "[smp] ACPI's MADT ({from}): {} GICC entries, {} usable, efficiency classes {classes:?}",
+        entries.len(),
+        listed.len()
+    );
+    *GICC.lock() = Some((listed, ranks));
+}
 
 /// How many CPUs the kernel started, the boot CPU among them.
 pub fn started() -> usize {
@@ -122,11 +147,13 @@ const STARTING: usize = 0;
 const AWAKE: usize = 1;
 const ABANDONED: usize = 2;
 const ARRIVED: usize = 3;
+const REFUSED: usize = 4;
 /// Where the CPU being started has got to: STARTING until it says
 /// ARRIVED (its first act, before it touches anything shared) or the
 /// boot CPU, tired of waiting, says ABANDONED; then ARRIVED until it
-/// says AWAKE, set up, or the boot CPU says ABANDONED. Whoever changes
-/// it first wins, so a CPU that comes too late does nothing at all.
+/// says AWAKE, set up, or REFUSED, not fit to run (K94, `split::refused`:
+/// it halts), or the boot CPU says ABANDONED. Whoever changes it first
+/// wins, so a CPU that comes too late does nothing at all.
 static STATE: AtomicUsize = AtomicUsize::new(STARTING);
 
 /// How long a CPU is given to arrive, and again to set itself up. On
@@ -268,7 +295,10 @@ pub unsafe fn start(machine: &Machine) {
             options(nomem, nostack, preserves_flags),
         );
     }
-    START.tables.store(tables, Ordering::Relaxed);
+    // The tree only: the ASID is TTBR1's (TCR_EL1.A1, K94), and a CPU
+    // starts under ASID 0, as the boot CPU did, whichever ASID this one
+    // has now.
+    START.tables.store(tables & 0x0000_FFFF_FFFF_FFFF, Ordering::Relaxed);
     // The boot CPU has its low half off (bit 7) unless a program is
     // running; the starting CPU needs it, for a moment.
     START.translation.store(translation & !(1 << 7), Ordering::Relaxed);
@@ -283,7 +313,9 @@ pub unsafe fn start(machine: &Machine) {
     let mut awake = 1;
     let mut others = String::new();
     for (n, &name) in plan.start.iter().enumerate() {
-        let Some(stack) = mm::allocate_stack() else {
+        // From its own NUMA node (K256), where the tree says one.
+        let node = node_of_mpidr(machine, name);
+        let Some(stack) = mm::allocate_stack_on(node) else {
             kprintln!("[smp] no memory for CPU {awake}'s stack: not started");
             continue;
         };
@@ -309,7 +341,12 @@ pub unsafe fn start(machine: &Machine) {
         // Awake or only slow, the CPU has its stack for as long as the
         // machine is on.
         core::mem::forget(stack);
-        if answered {
+        if answered && STATE.load(Ordering::Acquire) == REFUSED {
+            // It halted on its own, having read all of START it reads:
+            // the next CPU may be started, with the number it did not
+            // take.
+            say_refused(name);
+        } else if answered {
             if !others.is_empty() {
                 others.push_str(", ");
             }
@@ -334,16 +371,43 @@ pub unsafe fn start(machine: &Machine) {
         return;
     }
     kprintln!("[smp] {awake} CPUs awake: CPU {others} started by the firmware (PSCI {major}.{minor}, asked by {by})");
-    // Which of the CPUs that woke are efficiency cores (K255): matched
-    // by MPIDR, since CPU n is the nth to answer, not the tree's nth.
+    // Each woken CPU's tier (K255): matched by MPIDR, since CPU n is
+    // the nth to answer, not the firmware's nth. The device tree's
+    // capacities first; without them, ACPI's GICC efficiency classes.
     let names: alloc::vec::Vec<u64> = MPIDRS[..awake].iter().map(|mpidr| mpidr.load(Ordering::Relaxed)).collect();
-    if let Some(kinds) = kernel64::topology::efficiency_by_capacity(machine.cpus(), machine.capacities(), &names) {
-        for (cpu, efficient) in kinds.into_iter().enumerate() {
-            EFFICIENT[cpu].store(efficient, Ordering::Relaxed);
+    let by_tree = kernel64::topology::tiers_of_started(machine.cpus(), machine.capacities(), &names).map(|tiers| (tiers, "the device tree's capacity-dmips-mhz"));
+    let by_acpi = || {
+        let gicc = GICC.lock();
+        let (listed, ranks) = gicc.as_ref()?;
+        kernel64::topology::tiers_of_started(listed, ranks, &names).map(|tiers| (tiers, "ACPI's GICC efficiency classes"))
+    };
+    if let Some((tiers, from)) = by_tree.or_else(by_acpi) {
+        for (cpu, tier) in tiers.into_iter().enumerate() {
+            TIERS[cpu].store(tier as u8, Ordering::Relaxed);
         }
+        *TIERS_FROM.lock() = from;
     }
     count_together(awake);
 }
+
+/// What the boot CPU says of a CPU that refused itself (K94): it may
+/// leak kernel memory (Meltdown) while the kernel's tables are not kept
+/// from programs - decided on the boot CPU, which does not - or cannot
+/// run with them kept apart (a ThunderX with erratum 27456). Linux
+/// leaves such a CPU out when it comes late, and so does TheTaaJ.
+fn say_refused(name: u64) {
+    let midr = REFUSED_MIDR.load(Ordering::Acquire);
+    let why = if super::split::decided() {
+        "it cannot run with the kernel's tables kept from programs (a ThunderX with erratum 27456), and they are"
+    } else {
+        "it may leak kernel memory (Meltdown), and the boot CPU does not, so the kernel's tables are not kept from programs"
+    };
+    kprintln!("[smp] the CPU named {name:#x} (MIDR {midr:#010x}) left out (K94): {why}");
+}
+
+/// The MIDR_EL1 of the CPU that last refused itself, for the boot CPU's
+/// line: the refusing CPU writes nothing else that is shared.
+static REFUSED_MIDR: AtomicU64 = AtomicU64::new(0);
 
 /// Waits, up to START_TIMEOUT_US, for the CPU being started to leave
 /// state `from`; then gives up on it if it has not. True if it moved
@@ -378,21 +442,28 @@ fn topology(cpus: usize) {
     kprintln!("[smp] topology: {cpus} CPUs on {} cores (MPIDR_EL1's MT bit); an idle core is chosen before an idle sibling", cores.len());
 }
 
-/// The CPUs' kinds on a big.LITTLE machine (K255), told to the
-/// scheduler as x86 tells it CPUID 0x1A's: a woken thread goes to an
-/// idle core of its kind first. Only when both kinds are among the
-/// CPUs that started - if every big core failed to start, there is no
-/// choice to make and nothing is said.
+/// The CPUs' tiers on a big.LITTLE machine (K255), told to the
+/// scheduler as x86 tells it CPUID 0x1A's kinds: a woken thread goes to
+/// an idle core of its tier first. Only when more than one tier is
+/// among the CPUs that started - if every big core failed to start,
+/// there is no choice to make and nothing is said.
 fn kinds(cpus: usize) {
-    let efficient: alloc::vec::Vec<bool> = EFFICIENT[..cpus].iter().map(|flag| flag.load(Ordering::Relaxed)).collect();
-    let efficiency = efficient.iter().filter(|&&flag| flag).count();
-    if efficiency == 0 || efficiency == cpus {
+    use kernel64::topology::Tier;
+    let tiers: alloc::vec::Vec<Tier> = TIERS[..cpus].iter().map(|tier| Tier::from_u8(tier.load(Ordering::Relaxed))).collect();
+    let count = |wanted: Tier| tiers.iter().filter(|&&tier| tier == wanted).count();
+    let (prime, mid, little) = (count(Tier::Prime), count(Tier::Mid), count(Tier::Little));
+    if [prime, mid, little].iter().filter(|&&n| n > 0).count() < 2 {
         return;
     }
-    for (cpu, &flag) in efficient.iter().enumerate() {
-        crate::threads::set_efficiency(cpu, flag);
+    for (cpu, &tier) in tiers.iter().enumerate() {
+        crate::threads::set_tier(cpu, tier);
     }
-    kprintln!("[smp] hybrid CPU: {} performance and {efficiency} efficiency cores (the device tree's capacity-dmips-mhz); background threads go to efficiency cores first, the rest to performance cores", cpus - efficiency);
+    let from = *TIERS_FROM.lock();
+    if mid == 0 {
+        kprintln!("[smp] hybrid CPU: {prime} performance and {little} efficiency cores ({from}); background threads go to efficiency cores first, the rest to performance cores");
+    } else {
+        kprintln!("[smp] hybrid CPU: {prime} prime, {mid} mid and {little} little cores ({from}); background threads go to little cores first, the rest to prime cores, then mid ones");
+    }
 }
 
 /// Lets the started CPUs into the scheduler: gives it an idle thread
@@ -400,6 +471,92 @@ fn kinds(cpus: usize) {
 /// running. Before this they wait; after it, any thread may run on any
 /// of them.
 ///
+/// The NUMA node of the CPU the tree names `mpidr` (K256): its node's
+/// `numa-node-id`.
+fn node_of_mpidr(machine: &Machine, mpidr: u64) -> Option<usize> {
+    // The affinity fields only: a CPU's own register has bit 31 (RES1)
+    // and the MT and U bits beside them; the tree's `reg` has neither.
+    const AFFINITY: u64 = 0xFF_00FF_FFFF;
+    let place = machine.cpus().iter().position(|&listed| listed & AFFINITY == mpidr & AFFINITY)?;
+    machine.cpu_nodes().get(place).copied().flatten().map(|node| node as usize)
+}
+
+/// The distances the tree's map gave (`numa_memory`), for the
+/// scheduler's lists once the CPUs are known (`numa`).
+static DISTANCES: SpinLock<Option<kernel64::topology::Slit>> = SpinLock::new(None);
+
+/// Where memory is, by NUMA node (K256), from the device tree: each
+/// memory node's `numa-node-id`, and the `numa-distance-map-v1` node's
+/// `distance-matrix` - Linux's binding, what QEMU's `-numa` writes.
+/// Told to the frame allocator and the frame lists before the other
+/// CPUs start, so that their stacks come from their nodes. Nothing
+/// unless memory is on two nodes or more.
+pub fn numa_memory(machine: &Machine, tree: Option<&kernel64::devicetree::Tree>) {
+    use alloc::vec::Vec;
+    let ranges: Vec<(u64, u64, u32)> = machine
+        .memory()
+        .iter()
+        .zip(machine.memory_nodes())
+        .filter_map(|(range, node)| Some((range.start, range.start.saturating_add(range.size), (*node)?)))
+        .collect();
+    let mut nodes: Vec<u32> = ranges.iter().map(|&(_, _, node)| node).chain(machine.cpu_nodes().iter().filter_map(|&node| node)).collect();
+    nodes.sort_unstable();
+    nodes.dedup();
+    if nodes.len() < 2 || ranges.is_empty() {
+        return;
+    }
+    let triples: Option<Vec<(u32, u32, u32)>> = tree.and_then(|tree| tree.compatible("numa-distance-map-v1")).map(|map| {
+        let mut cells = map.numbers("distance-matrix");
+        let mut triples = Vec::new();
+        while let (Some(from), Some(to), Some(distance)) = (cells.next(), cells.next(), cells.next()) {
+            triples.push((from, to, distance));
+        }
+        triples
+    });
+    let slit = triples.as_deref().and_then(kernel64::topology::Slit::from_tree);
+    if triples.is_some() && slit.is_none() {
+        kprintln!("[numa] the device tree's distance map refused (a node past 63, or distances the binding forbids)");
+    }
+    mm::numa_tell_memory(&ranges, &nodes, slit.as_ref(), "device tree", "distance map");
+    if let Some(node) = node_of_mpidr(machine, own_mpidr()) {
+        mm::NODE_LISTS.set_cpu(0, node as u32);
+    }
+    *DISTANCES.lock() = slit;
+}
+
+/// Each started CPU's NUMA node (K256), from the tree, told to the
+/// scheduler (a woken thread prefers its node, then the nearest by
+/// the distance map) and to the frame lists. After `release`.
+pub fn numa(machine: &Machine) {
+    use alloc::vec::Vec;
+    if !mm::NODE_LISTS.is_on() {
+        return;
+    }
+    let cpus = OTHERS.load(Ordering::Acquire) + 1;
+    let mut cpu_nodes = Vec::new();
+    for cpu in 0..cpus {
+        let mpidr = MPIDRS[cpu].load(Ordering::Relaxed);
+        if let Some(node) = node_of_mpidr(machine, mpidr) {
+            crate::threads::set_node(cpu, node);
+            mm::NODE_LISTS.set_cpu(cpu, node as u32);
+            cpu_nodes.push(node as u32);
+        }
+    }
+    mm::numa_tell_cpus(cpus);
+    cpu_nodes.sort_unstable();
+    cpu_nodes.dedup();
+    // As x86-64's SLIT (slit-1): lists only with three CPU nodes or more.
+    if cpu_nodes.len() >= 3 {
+        if let Some(slit) = DISTANCES.lock().as_ref() {
+            for &node in &cpu_nodes {
+                let nearer: Vec<usize> = slit.nearest_first(node, &cpu_nodes).into_iter().map(|n| n as usize).collect();
+                crate::threads::set_nearer(node as usize, &nearer);
+            }
+            kprintln!("[smp] NUMA: distance map of {0}x{0} distances used; a woken thread tries the nearest other nodes first", slit.localities());
+        }
+    }
+}
+
 /// Called once by the boot CPU, after `threads::init`.
 pub fn release() {
     let others = OTHERS.load(Ordering::Acquire);
@@ -435,11 +592,39 @@ pub fn poke(cpus: kernel64::smp::CpuSet) {
     }
 }
 
-/// The state dump (K222): AArch64 has no NMI to ask the other CPUs
-/// with (pseudo-NMIs through the GIC's priorities are a project of
-/// their own); they are not asked, and the dump says so.
+/// The state dump (K222): the other CPUs asked by a pseudo-NMI
+/// (k223-arm-1) - the "dump" software interrupt, at a priority the
+/// kernel's "interrupts off" lets through - so one stuck with its
+/// interrupts off still answers, as x86's NMI does. Without pseudo-NMIs
+/// (a GICv2, `pseudo_nmi=0`) they are not asked, and the dump says so.
+///
+/// Not a CPU switched off (K256, k223-arm-2): it cannot answer, and the
+/// request would stay pending in its redistributor until it came back
+/// (`wake_v3` clears it there, for one sent as it was going off).
 pub fn nmi_others_for_dump() -> bool {
-    false
+    if !super::pnmi::on() {
+        return false;
+    }
+    let this = super::cpu();
+    let running = OTHERS.load(Ordering::Acquire) + 1;
+    let asked = crate::threads::to_ask(kernel64::smp::CpuSet::first(running), this);
+    for (cpu, mpidr) in MPIDRS.iter().enumerate().take(running) {
+        if asked.contains(cpu) {
+            gic::send(cpu, mpidr.load(Ordering::Relaxed), SOFTWARE_DUMP);
+        }
+    }
+    true
+}
+
+/// The software interrupts this CPU takes from the others: enabled at
+/// each start (a CPU switched off loses them). The dump's only with
+/// pseudo-NMIs, the only way it is sent.
+pub fn enable_software_interrupts() {
+    gic::enable(SOFTWARE_RESCHEDULE);
+    gic::enable(SOFTWARE_STOP);
+    if super::pnmi::on() {
+        gic::enable(SOFTWARE_DUMP);
+    }
 }
 
 /// Tells every other CPU to stop, for good. Does not wait for them.
@@ -463,9 +648,34 @@ pub fn stop_others() {
 extern "C" fn secondary_main(index: u64) -> ! {
     // First, before anything shared is touched (the console, the
     // interrupt controller, memory): is this CPU still wanted? One the
-    // boot CPU gave up on stops here, silently.
+    // boot CPU gave up on stops here, silently - by `halt_unready`, not
+    // `halt_forever`: with pseudo-NMIs on, that one masks by ICC_PMR_EL1,
+    // which this CPU may not be able to reach yet (k223-arm-2).
     if STATE.compare_exchange(STARTING, ARRIVED, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        super::halt_forever();
+        super::halt_unready();
+    }
+    // Wanted: the GIC's system registers on, before anything here can
+    // mask interrupts by priority - a panic's console lock, a fault's
+    // report, `halt_forever` (k223-arm-2: on a real GICv3 an access to
+    // ICC_PMR_EL1 before SRE is set is UNDEFINED; QEMU's and KVM's CPUs
+    // have SRE set from the start). A CPU switched on again (K256)
+    // comes this way too, its registers reset by the firmware.
+    super::pnmi::system_registers_here();
+    // Then, still touching nothing shared: may this CPU run with the
+    // kernel's tables as the boot CPU decided them (K94, k94-a64-2)?
+    // On a big.LITTLE part (an SDM845's silver cores safe, its gold
+    // ones not) the boot CPU may have decided for a core unlike this
+    // one. Asked again when it is brought back (K256): this is that
+    // path too. The boot CPU says why; this one halts, as one too late.
+    if let Some(midr) = super::split::refused() {
+        REFUSED_MIDR.store(midr, Ordering::Relaxed);
+        // Release: the boot CPU, seeing REFUSED, sees the MIDR too.
+        // (If it was given up on meanwhile, this fails, and the boot
+        // CPU has already said it did not answer.)
+        let _ = STATE.compare_exchange(ARRIVED, REFUSED, Ordering::AcqRel, Ordering::Acquire);
+        // k223-arm-2's halt for a CPU that is not the kernel's: its
+        // vectors are not set yet (stack-night-1, where the two met).
+        super::halt_unready();
     }
     // SAFETY: this CPU is being set up for the first time, with
     // interrupts off; the low half was needed only to get here.
@@ -506,9 +716,8 @@ extern "C" fn secondary_main(index: u64) -> ! {
     // SAFETY: once, here, interrupts off, the controller's part for
     // this CPU set up above.
     unsafe { timer::start_here() };
-    // The two interrupts other CPUs send this one.
-    gic::enable(SOFTWARE_RESCHEDULE);
-    gic::enable(SOFTWARE_STOP);
+    // The interrupts other CPUs send this one.
+    enable_software_interrupts();
     IDLING.fetch_add(1, Ordering::Release);
     // Interrupts are still off; the idle loop turns them on as it
     // waits, and the first timer tick may already bring a thread.
@@ -600,6 +809,13 @@ pub fn power_on(cpu: usize) -> Result<(), psci::Refusal> {
         // Late, it halts where it is (`secondary_main`): not started.
         return Err(psci::Refusal::InternalFailure);
     }
+    if STATE.load(Ordering::Acquire) == REFUSED {
+        // The same CPU as before cannot have changed its mind; but
+        // should the firmware have put another core behind the name,
+        // it is checked as at the first start (K94).
+        say_refused(name);
+        return Err(psci::Refusal::Denied);
+    }
     let mut waited = 0;
     while !BACK[cpu].load(Ordering::Acquire) && waited < START_TIMEOUT_US {
         delay_us(50);
@@ -617,8 +833,7 @@ fn come_back(cpu: usize) -> ! {
     // SAFETY: as at the first start: interrupts off, the controller's
     // part for this CPU set up again by `init_here`.
     unsafe { timer::start_here() };
-    gic::enable(SOFTWARE_RESCHEDULE);
-    gic::enable(SOFTWARE_STOP);
+    enable_software_interrupts();
     BACK[cpu].store(true, Ordering::Release);
     crate::threads::run_idle()
 }

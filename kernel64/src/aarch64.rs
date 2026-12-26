@@ -125,13 +125,19 @@ pub const CONTROL_MMU_ON: u64 = CONTROL_MMU_OFF | 1 | 1 << 2 | 1 << 3 | 1 << 4 |
 /// is what the CPU reports it can address (`ID_AA64MMFR0_EL1`, bits 0-3:
 /// 0 is 32 bits, 5 is 48); the kernel passes it straight back, and never
 /// more than 5, since 48 bits is all these tables can express.
+///
+/// The ASID is TTBR1's (A1, bit 22; K94, arch/aarch64/split.rs): with
+/// separate tables the kernel's tree and its ASID then change in one
+/// write, and no ASID ever sees two trees. Set for every kernel, so that
+/// there is one way of switching tags, K94 on or off. 8-bit ASIDs (AS,
+/// bit 36, clear).
 pub const fn translation_control(physical_range: u64) -> u64 {
     let range = if physical_range > 5 { 5 } else { physical_range };
     let size = 16; // 64 - 48
     let (low_granule, high_granule) = granule_codes(crate::memory::addr::PAGE_SIZE);
     let low = size | 1 << 8 | 1 << 10 | 0b11 << 12 | low_granule << 14; // TTBR0: size, cached, shared, granule
     let high = size << 16 | 1 << 24 | 1 << 26 | 0b11 << 28 | high_granule << 30; // TTBR1 likewise
-    low | high | range << 32
+    low | high | 1 << 22 | range << 32
 }
 
 /// The granule's codes in `TCR_EL1`, for TTBR0 (TG0) and TTBR1 (TG1):
@@ -347,6 +353,106 @@ pub const fn cpu_name(midr: u64) -> &'static str {
     }
 }
 
+/// Whether this CPU reads kernel memory for a program ahead of the
+/// check that refuses it (Meltdown), and so whether the kernel keeps
+/// its tables from programs (K94's AArch64 half, arch/aarch64/split.rs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Meltdown {
+    /// ID_AA64PFR0_EL1.CSV3 is 1: the CPU says it does not.
+    SafeBySaying,
+    /// A design known not to (Linux's `kpti_safe_list`).
+    SafeByDesign,
+    /// Not known to be safe: tables kept apart, as Linux keeps them.
+    /// The Cortex-A75 is the one Arm design known to leak; any other
+    /// CPU that neither says CSV3 nor is on the list is treated alike.
+    Leaks,
+    /// A Cavium ThunderX with erratum 27456: separate tables corrupt
+    /// its instruction cache (Linux refuses them there too), so they
+    /// stay off even when asked for.
+    CannotSeparate,
+}
+
+/// The designs known not to leak, as (implementer, part) from MIDR_EL1:
+/// Linux's `kpti_safe_list` (arch/arm64/kernel/cpufeature.c, v6.6).
+/// Older CPUs say nothing in CSV3 whatever they are.
+pub const MELTDOWN_SAFE: [(u64, u64); 15] = [
+    (0x43, 0x0AF), // Cavium ThunderX2
+    (0x42, 0x516), // Broadcom Vulcan
+    (0x42, 0x100), // Broadcom Brahma-B53
+    (0x41, 0xD04), // Cortex-A35
+    (0x41, 0xD03), // Cortex-A53
+    (0x41, 0xD05), // Cortex-A55
+    (0x41, 0xD07), // Cortex-A57
+    (0x41, 0xD08), // Cortex-A72
+    (0x41, 0xD09), // Cortex-A73
+    (0x48, 0xD01), // HiSilicon TSV110
+    (0x4E, 0x004), // NVIDIA Carmel
+    (0x51, 0x800), // Qualcomm Kryo 2xx gold
+    (0x51, 0x801), // Qualcomm Kryo 2xx silver
+    (0x51, 0x803), // Qualcomm Kryo 3xx silver
+    (0x51, 0x805), // Qualcomm Kryo 4xx silver
+];
+
+/// K94's decision from MIDR_EL1 and ID_AA64PFR0_EL1, as Linux makes it
+/// (`unmap_kernel_at_el0`).
+pub const fn meltdown(midr: u64, pfr0: u64) -> Meltdown {
+    let implementer = (midr >> 24) & 0xFF;
+    let part = (midr >> 4) & 0xFFF;
+    let variant = (midr >> 20) & 0xF;
+    let revision = midr & 0xF;
+    // Erratum 27456 (Linux's cpu_errata.c): ThunderX T88 pass 1.x to
+    // 2.1, `MIDR_RANGE(.., 0, 0, 1, 1)` - variant and revision compared
+    // as one number, r0p0 to r1p1, so r0p2-r0p15 are in it too
+    // (k94-a64-2: the first version took variant <= 1 and revision <= 1,
+    // and left them out) - and T81 pass 1.0 (r0p0 only).
+    let pass = variant << 4 | revision;
+    if implementer == 0x43 && ((part == 0x0A1 && pass <= 0x11) || (part == 0x0A2 && pass == 0)) {
+        return Meltdown::CannotSeparate;
+    }
+    if (pfr0 >> 60) & 0xF != 0 {
+        return Meltdown::SafeBySaying;
+    }
+    let mut n = 0;
+    while n < MELTDOWN_SAFE.len() {
+        if MELTDOWN_SAFE[n].0 == implementer && MELTDOWN_SAFE[n].1 == part {
+            return Meltdown::SafeByDesign;
+        }
+        n += 1;
+    }
+    Meltdown::Leaks
+}
+
+/// Qualcomm's erratum 1003 (Falkor v1 and the first Kryo; Linux's
+/// `qcom_erratum_1003_list`, cpu_errata.c, v6.6): after an ASID change
+/// the CPU may use a walk-cache entry made under the old one, tagged as
+/// the new. Falkor v1 is r0p0 of part 0x800; Kryo is every part 0x2XX
+/// (`is_kryo_midr`: implementer, architecture and the part's top four
+/// bits, variant and revision ignored). (Part 0x800 in other variants is
+/// the Kryo 2XX gold, on the safe list above.) With separate tables such
+/// a CPU forgets the new ASID's entries after each switch (K94,
+/// arch/aarch64/split.rs, k94-a64-2).
+pub const fn falkor_e1003(midr: u64) -> bool {
+    let midr = midr & 0xFFFF_FFFF;
+    let falkor_v1 = 0x51 << 24 | 0xF << 16 | 0x800 << 4;
+    let kryo = 0x51 << 24 | 0xF << 16 | 0x200 << 4;
+    midr == falkor_v1 || midr & (0xFF << 24 | 0xF00 << 4 | 0xF << 16) == kryo
+}
+
+/// Whether a CPU found `found` must be left out, the kernel's tables
+/// being kept apart (`separated`) or not - decided on the boot CPU, before
+/// the others run (k94-a64-2). Another CPU's MIDR_EL1 and ID registers
+/// can only be read on it, and the decision cannot change once the
+/// kernel's tables are made: so, as Linux does with a CPU that comes
+/// late, one that would leak into tables that are not kept apart is
+/// refused - and so is one that cannot run with them kept apart.
+pub const fn refuse_cpu(found: Meltdown, separated: bool) -> bool {
+    match found {
+        Meltdown::Leaks => !separated,
+        Meltdown::CannotSeparate => separated,
+        Meltdown::SafeBySaying | Meltdown::SafeByDesign => false,
+    }
+}
+
 /// A program's read of the CPU's ID registers (K181's AArch64 half):
 /// what the kernel shows it, as Linux does.
 ///
@@ -514,6 +620,83 @@ mod tests {
     use super::*;
 
     #[test]
+    fn falkor_erratum_1003_is_matched_as_linux_matches_it() {
+        let midr = |imp: u64, var: u64, arch: u64, part: u64, rev: u64| imp << 24 | var << 20 | arch << 16 | part << 4 | rev;
+        // Falkor v1: r0p0 only. Its part number in other variants is
+        // the Kryo 2XX gold, not affected.
+        assert!(falkor_e1003(midr(0x51, 0, 0xF, 0x800, 0)));
+        assert!(!falkor_e1003(midr(0x51, 0, 0xF, 0x800, 1)));
+        assert!(!falkor_e1003(midr(0x51, 0xA, 0xF, 0x800, 2)));
+        assert!(!falkor_e1003(midr(0x51, 1, 0xF, 0x800, 0)));
+        // Kryo: any 0x2XX part, any variant and revision.
+        assert!(falkor_e1003(midr(0x51, 0, 0xF, 0x201, 0)));
+        assert!(falkor_e1003(midr(0x51, 2, 0xF, 0x205, 1)));
+        assert!(falkor_e1003(midr(0x51, 1, 0xF, 0x211, 3)));
+        // Not: the later Falkor, the Kryo 3XX/4XX, another implementer
+        // with the same part, an architecture field other than 0xF.
+        assert!(!falkor_e1003(midr(0x51, 0, 0xF, 0xC00, 0)));
+        assert!(!falkor_e1003(midr(0x51, 7, 0xF, 0x803, 0)));
+        assert!(!falkor_e1003(midr(0x51, 0xD, 0xF, 0x805, 0xE)));
+        assert!(!falkor_e1003(midr(0x41, 0, 0xF, 0x201, 0)));
+        assert!(!falkor_e1003(midr(0x51, 0, 0xE, 0x201, 0)));
+        // The upper half of the register is not part of it.
+        assert!(falkor_e1003(1 << 40 | midr(0x51, 0, 0xF, 0x800, 0)));
+    }
+
+    #[test]
+    fn a_cpu_is_refused_when_it_does_not_fit_the_boot_cpus_decision() {
+        // SDM845 (k94-a64-2's review): booted on a Kryo 3xx silver core
+        // (safe), tables not kept apart; a gold core (0x802, not on the
+        // list, no CSV3) must not run.
+        let midr = |imp: u64, part: u64| imp << 24 | 0xF << 16 | part << 4;
+        let silver = meltdown(midr(0x51, 0x803), 0x11);
+        let gold = meltdown(midr(0x51, 0x802), 0x11);
+        assert_eq!((silver, gold), (Meltdown::SafeByDesign, Meltdown::Leaks));
+        assert!(!refuse_cpu(silver, false));
+        assert!(refuse_cpu(gold, false));
+        // Booted on the gold core: tables apart, every core may run.
+        assert!(!refuse_cpu(gold, true) && !refuse_cpu(silver, true));
+        // Saying CSV3 never refuses; erratum 27456 refuses only apart.
+        assert!(!refuse_cpu(Meltdown::SafeBySaying, false) && !refuse_cpu(Meltdown::SafeBySaying, true));
+        assert!(refuse_cpu(Meltdown::CannotSeparate, true) && !refuse_cpu(Meltdown::CannotSeparate, false));
+    }
+
+    #[test]
+    fn meltdown_is_decided_as_linux_decides_it() {
+        // MIDR: implementer 31-24, variant 23-20, part 15-4, revision 3-0.
+        let midr = |imp: u64, var: u64, part: u64, rev: u64| imp << 24 | var << 20 | 0xF << 16 | part << 4 | rev;
+        let csv3 = 1u64 << 60;
+        // The Cortex-A75: leaks, unless it says CSV3 (it does not).
+        assert_eq!(meltdown(midr(0x41, 0, 0xD0A, 0), 0x11), Meltdown::Leaks);
+        // QEMU's cortex-a72 and a53: safe by design, CSV3 0.
+        assert_eq!(meltdown(midr(0x41, 0, 0xD08, 3), 0x11), Meltdown::SafeByDesign);
+        assert_eq!(meltdown(midr(0x41, 0, 0xD03, 4), 0x11), Meltdown::SafeByDesign);
+        // Every entry of the list, and only by implementer and part.
+        for (imp, part) in MELTDOWN_SAFE {
+            assert_eq!(meltdown(midr(imp, 3, part, 7), 0), Meltdown::SafeByDesign);
+            assert_eq!(meltdown(midr(imp ^ 1, 3, part, 7), 0), Meltdown::Leaks);
+        }
+        // QEMU's max (implementer 0) says CSV3; without it, unknown leaks.
+        assert_eq!(meltdown(midr(0, 0, 0x051, 0), csv3 | 0x11), Meltdown::SafeBySaying);
+        assert_eq!(meltdown(midr(0, 0, 0x051, 0), 0x11), Meltdown::Leaks);
+        // CSV3 only from bits 60-63: CSV2 (56-59) says nothing of it.
+        assert_eq!(meltdown(midr(0x41, 0, 0xD0A, 0), 1 << 56), Meltdown::Leaks);
+        assert_eq!(meltdown(midr(0x41, 0, 0xD0A, 0), csv3), Meltdown::SafeBySaying);
+        // ThunderX erratum 27456: T88 r0p0 to r1p1 as one number (r0p2
+        // to r0p15 in it), T81 r0p0 only - before CSV3 is looked at.
+        assert_eq!(meltdown(midr(0x43, 0, 0x0A1, 0), 0), Meltdown::CannotSeparate);
+        assert_eq!(meltdown(midr(0x43, 0, 0x0A1, 2), 0), Meltdown::CannotSeparate);
+        assert_eq!(meltdown(midr(0x43, 0, 0x0A1, 0xF), 0), Meltdown::CannotSeparate);
+        assert_eq!(meltdown(midr(0x43, 1, 0x0A1, 0), 0), Meltdown::CannotSeparate);
+        assert_eq!(meltdown(midr(0x43, 1, 0x0A1, 1), csv3), Meltdown::CannotSeparate);
+        assert_eq!(meltdown(midr(0x43, 1, 0x0A1, 2), 0), Meltdown::Leaks);
+        assert_eq!(meltdown(midr(0x43, 2, 0x0A1, 0), 0), Meltdown::Leaks);
+        assert_eq!(meltdown(midr(0x43, 0, 0x0A2, 0), 0), Meltdown::CannotSeparate);
+        assert_eq!(meltdown(midr(0x43, 0, 0x0A2, 1), 0), Meltdown::Leaks);
+        assert_eq!(meltdown(midr(0x43, 0, 0x0A3, 0), 0), Meltdown::Leaks);
+    }
+
+    #[test]
     fn hwcaps_follow_the_shown_fields_and_linuxs_bit_numbers() {
         use super::id_registers::{hwcaps, shown, ISAR0, ISAR1, PFR0};
         // QEMU's cortex-a72: FP and AdvSIMD (0), AES 2 (PMULL too), SHA1,
@@ -592,7 +775,9 @@ mod tests {
         assert_eq!((tcr >> 14) & 0b11, 0b00, "4 KiB pages below");
         assert_eq!((tcr >> 30) & 0b11, 0b10, "4 KiB pages above (a different code)");
         assert_eq!((tcr >> 32) & 0b111, 4);
-        assert_eq!(tcr, 0x4_B510_3510);
+        assert_eq!((tcr >> 22) & 1, 1, "the ASID is TTBR1's (K94)");
+        assert_eq!((tcr >> 36) & 1, 0, "8-bit ASIDs");
+        assert_eq!(tcr, 0x4_B550_3510);
     }
 
     #[test]

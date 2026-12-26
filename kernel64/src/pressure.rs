@@ -42,8 +42,14 @@ static PRETEND_TAKEN: AtomicUsize = AtomicUsize::new(0);
 /// swap-stall-1: with reclaim at 3 x reserve since swap-restart-1, fs's
 /// cache grew under reclaim by the very pages it sent to swap, and
 /// swapping crawled. One level: caches give back where programs swap.
-pub fn low(free: usize, reserve: usize) -> bool {
-    kernel64::memory::reclaim_level::short(free, reserve)
+///
+/// k175-9: `free_low` is low memory's (memory::frame's
+/// `free_low_frames`): on a 32-bit kernel with high memory the kernel's
+/// own memory - the heap, page tables, memory objects, DMA - can run out
+/// while most free memory is high memory, and that is pressure too
+/// (`reclaim_level::memory_short`). On 64 bits the two counts are one.
+pub fn low(free: usize, free_low: usize, reserve: usize) -> bool {
+    kernel64::memory::reclaim_level::memory_short(free, free_low, reserve)
 }
 
 /// Whether a pressure handle is ready.
@@ -60,7 +66,8 @@ pub fn ready() -> bool {
 static LOOKING: IrqLock<()> = IrqLock::new(());
 
 /// The frame allocator was just used (its lock still held): `free`
-/// frames are left. Turns the signal on if that is low. Only on - the
+/// frames are left, `free_low` of them low memory (k175-9). Turns the
+/// signal on if that is low. Only on - the
 /// tick clears it - and wakes nobody: the caller may hold a process's
 /// tables or the scheduler's lock, so the waiters are the tick's.
 ///
@@ -68,8 +75,9 @@ static LOOKING: IrqLock<()> = IrqLock::new(());
 /// let a program on another CPU take everything from the level to the
 /// reserve between two looks. It was ended for want of memory without
 /// having been told that memory was low (bigmem64-test, 1 run of 30).
-pub fn note(free: usize, reserve: usize) {
-    if !LOW.load(Ordering::Relaxed) && low(free.saturating_sub(PRETEND_TAKEN.load(Ordering::Relaxed)), reserve) {
+pub fn note(free: usize, free_low: usize, reserve: usize) {
+    let taken = PRETEND_TAKEN.load(Ordering::Relaxed);
+    if !LOW.load(Ordering::Relaxed) && low(free.saturating_sub(taken), free_low.saturating_sub(taken), reserve) {
         LOW.store(true, Ordering::Relaxed);
     }
 }
@@ -81,22 +89,25 @@ pub fn pretend_taken_unseen(frames: usize) {
 }
 
 /// Looks again; wakes the waiters if memory has just turned low. The
-/// timer tick's (boot CPU), and the self-test's.
-pub fn check() {
-    let turned_low = {
+/// timer tick's (boot CPU), and the self-test's. Says what the look
+/// found (k175-9's self-test asks: LOW alone would not show a wrong
+/// look, since `with_frames`'s own `note` turns it on again).
+pub fn check() -> bool {
+    let (now, turned_low) = {
         let _looking = LOOKING.lock();
         let taken = PRETEND_TAKEN.load(Ordering::Relaxed);
         let now = crate::mm::with_frames(|frames| {
-            let now = low(frames.free_frames().saturating_sub(taken), frames.reserve());
+            let now = low(frames.free_frames().saturating_sub(taken), frames.free_low_frames().saturating_sub(taken), frames.reserve());
             LOW.store(now, Ordering::Relaxed);
             now
         });
-        TOLD.swap(now, Ordering::Relaxed) != now && now
+        (now, TOLD.swap(now, Ordering::Relaxed) != now && now)
     };
     // Woken outside the lock: the waiters' queue has a lock of its own.
     if turned_low {
         WAITERS.wake_all();
     }
+    now
 }
 
 /// The self-test's: pretends `frames` more are gone (0: none).

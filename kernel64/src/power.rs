@@ -32,23 +32,37 @@ use crate::ipc::{self, Object};
 /// The PC's reset control register: writing 0x06 to it resets the
 /// whole machine ("hard reset", CPU and chipset). Every PC chipset
 /// since the 1990s has it.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 const RESET_CONTROL: (u16, u8) = (0xCF9, 0x06);
 
 /// Reads the FADT and the DSDT, and sends init a "power" message with
 /// their ports and memory. Says why not, if it cannot.
 #[cfg(target_arch = "x86_64")]
 pub fn offer(to_init: &Object, rsdp: u64) {
+    offer_acpi(to_init, rsdp, &crate::mm::DirectMap);
+}
+
+/// The same on the 32-bit PC (k175-7), the firmware's tables read
+/// through `memory`: boot_i686.rs's reader, the direct map where it
+/// reaches and mappings of their own above low memory (with more than
+/// 1.25 GiB the tables are above it). S3 is x86_64's only, so no
+/// "sleep" message.
+#[cfg(target_arch = "x86")]
+pub fn offer(to_init: &Object, rsdp: u64, memory: &impl kernel64::acpi::PhysicalMemory) {
+    offer_acpi(to_init, rsdp, memory);
+}
+
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+fn offer_acpi(to_init: &Object, rsdp: u64, memory: &impl kernel64::acpi::PhysicalMemory) {
     use alloc::sync::Arc;
     use kernel64::acpi::{read_table, Acpi, Fadt};
 
     use crate::memory_object::MemoryObject;
 
-    let memory = crate::mm::DirectMap;
-    let found = Acpi::new(&memory, rsdp)
-        .and_then(|acpi| acpi.find(&memory, b"FACP"))
+    let found = Acpi::new(memory, rsdp)
+        .and_then(|acpi| acpi.find(memory, b"FACP"))
         .and_then(|table| Fadt::parse(&table))
-        .and_then(|fadt| Ok((fadt, read_table(&memory, fadt.dsdt)?)));
+        .and_then(|fadt| Ok((fadt, read_table(memory, fadt.dsdt)?)));
     let (fadt, dsdt) = match found {
         Ok((fadt, dsdt)) if &dsdt.signature() == b"DSDT" => (fadt, dsdt),
         Ok(_) => return kprintln!("[acpi] power: the FADT's DSDT is not a DSDT - no power control"),
@@ -56,6 +70,7 @@ pub fn offer(to_init: &Object, rsdp: u64) {
     };
     let (reset_port, reset_value) = fadt.reset.unwrap_or(RESET_CONTROL);
     // For SUSPEND (suspend-1): the PM1 control ports and the FACS.
+    #[cfg(target_arch = "x86_64")]
     {
         use core::sync::atomic::Ordering;
         SLEEP_PM1A.store(fadt.pm1a_control, Ordering::Relaxed);
@@ -101,7 +116,7 @@ pub fn offer(to_init: &Object, rsdp: u64) {
     // overflowed it on any laptop (5 to 15 SSDTs). The handle carries
     // READ and not WRITE (init's copy for `power` keeps no more).
     let read = Rights(abi::rights::READ | abi::rights::DUPLICATE | abi::rights::TRANSFER);
-    let ssdts: alloc::vec::Vec<_> = Acpi::new(&memory, rsdp).map(|acpi| acpi.find_all(&memory, b"SSDT")).unwrap_or_default();
+    let ssdts: alloc::vec::Vec<_> = Acpi::new(memory, rsdp).map(|acpi| acpi.find_all(memory, b"SSDT")).unwrap_or_default();
     let ssdts = &ssdts[..ssdts.len().min(PowerInfo::SSDTS_MAX)];
     let total: usize = dsdt.bytes.len() + ssdts.iter().map(|t| t.bytes.len()).sum::<usize>();
     let page = kernel64::memory::addr::PAGE_SIZE as usize;
@@ -132,7 +147,7 @@ pub fn offer(to_init: &Object, rsdp: u64) {
     // blocks (gpe-1: the EC's and the firmware's events, by the SCI;
     // without them, polled). A typical laptop has room for all (8).
     let fits = |i: &PowerInfo| i.handles() <= abi::MESSAGE_HANDLES_MAX as usize;
-    let (ec_data, ec_command, ec_from) = embedded_controller(&memory, rsdp, &dsdt.bytes, ssdts);
+    let (ec_data, ec_command, ec_from) = embedded_controller(memory, rsdp, &dsdt.bytes, ssdts);
     let info = match ec_from {
         Some(_) if fits(&PowerInfo { ec_data, ec_command, ..info }) => PowerInfo { ec_data, ec_command, ..info },
         Some(_) => {
@@ -202,7 +217,9 @@ pub fn offer(to_init: &Object, rsdp: u64) {
     }
     // S3 (suspend-1): a power handle, for SUSPEND, in a message of its
     // own - the description's 8 handles are full on a laptop (gpe-1).
-    // Only with a FACS: without one there is no waking vector.
+    // Only with a FACS: without one there is no waking vector. Not on
+    // the 32-bit PC (k175-7): its SUSPEND is not written.
+    #[cfg(target_arch = "x86_64")]
     if fadt.facs != 0 {
         match ipc::kernel_send(to_init, b"sleep", alloc::vec![(Object::Power, Rights::ALL)]) {
             Ok(()) => kprintln!("[acpi] power: S3 through the FACS at {:#x} - handed to init", fadt.facs),
@@ -217,8 +234,8 @@ pub fn offer(to_init: &Object, rsdp: u64) {
 /// no ECDT - the PC's 0x62 and 0x66, which `power` checks against the
 /// device's `_CRS` before it uses them (the kernel runs no AML).
 /// `(0, 0, None)` if there is no EC.
-#[cfg(target_arch = "x86_64")]
-fn embedded_controller(memory: &crate::mm::DirectMap, rsdp: u64, dsdt: &[u8], ssdts: &[kernel64::acpi::Table]) -> (u16, u16, Option<&'static str>) {
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
+fn embedded_controller(memory: &impl kernel64::acpi::PhysicalMemory, rsdp: u64, dsdt: &[u8], ssdts: &[kernel64::acpi::Table]) -> (u16, u16, Option<&'static str>) {
     use kernel64::acpi::Acpi;
     if let Ok(ecdt) = Acpi::new(memory, rsdp).and_then(|acpi| acpi.find(memory, b"ECDT")) {
         // EC_CONTROL and EC_DATA: generic addresses at 36 and 48; space
@@ -267,6 +284,31 @@ pub fn offer(to_init: &Object, call: Option<kernel64::devicetree::FirmwareCall>)
     }
 }
 
+/// ARMv7-A (K175, k175-armv7-1): AArch64's power handle - PSCI's
+/// SYSTEM_OFF and SYSTEM_RESET, by the conduit the tree names (kept by
+/// arch/arm/smp.rs) - if the tree names one.
+#[cfg(target_arch = "arm")]
+pub fn offer(to_init: &Object, call: Option<kernel64::devicetree::FirmwareCall>) {
+    if call.is_none() {
+        return kprintln!("[psci] power: the device tree names no firmware calls - no power control");
+    }
+    let info = PowerInfo { kind: power::PSCI, ..PowerInfo::default() };
+    let mut message = b"power".to_vec();
+    message.extend_from_slice(&info.to_bytes());
+    match ipc::kernel_send(to_init, &message, alloc::vec![(Object::Power, Rights::ALL)]) {
+        Ok(()) => kprintln!("[psci] power: SYSTEM_OFF and SYSTEM_RESET - handed to init"),
+        Err(error) => kprintln!("[psci] power: could not hand it to init: {error:?}"),
+    }
+}
+
+/// Only returns if PSCI is not there: `system_power` halts then.
+#[cfg(target_arch = "arm")]
+fn firmware_power(reset: bool) -> Result<u64, abi::Error> {
+    kprintln!("[psci] {}", if reset { "SYSTEM_RESET" } else { "SYSTEM_OFF" });
+    crate::console::drain();
+    crate::arch::smp::system_power(reset)
+}
+
 /// What S3 needs from the FADT (suspend-1), kept by `offer`.
 #[cfg(target_arch = "x86_64")]
 static SLEEP_PM1A: core::sync::atomic::AtomicU16 = core::sync::atomic::AtomicU16::new(0);
@@ -310,7 +352,7 @@ pub fn suspend(handle: kernel64::cap::Handle, types: u64, out: u64) -> Result<u6
         match result {
             Ok(slept) => {
                 kprintln!("[acpi] suspend: awake after {slept} s; interrupts, timer and PCI put back");
-                crate::process::copy_to_user(out, &slept.to_le_bytes())?;
+                crate::process::copy_to_user(out, &slept.to_ne_bytes())?;
                 Ok(abi::hibernate::RESUMED)
             }
             Err(why) => {
@@ -361,7 +403,7 @@ fn firmware_power(reset: bool) -> Result<u64, abi::Error> {
 }
 
 /// A PC has no power handles: its power is ACPI's ports, in user space.
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "x86"))]
 fn firmware_power(_reset: bool) -> Result<u64, abi::Error> {
     Err(abi::Error::InvalidArgument)
 }
@@ -369,7 +411,7 @@ fn firmware_power(_reset: bool) -> Result<u64, abi::Error> {
 /// RISC-V (K169, rv-screen-1): init gets a power handle, kind SBI - the
 /// machine's own switch (SiFive's test device on QEMU's `virt`), else
 /// the SBI's SRST call (arch/riscv64/smp.rs, `system_power`).
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 pub fn offer(to_init: &Object) {
     let info = PowerInfo { kind: power::SBI, ..PowerInfo::default() };
     let mut message = b"power".to_vec();
@@ -383,7 +425,7 @@ pub fn offer(to_init: &Object) {
 /// Only returns if nothing switched the machine off: `system_power`
 /// halts this hart then. LoongArch (K170) the same, though nothing
 /// hands out a power handle there yet.
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "s390x", target_arch = "powerpc64"))]
 fn firmware_power(reset: bool) -> Result<u64, abi::Error> {
     kprintln!("[sbi] {}", if reset { "reset" } else { "off" });
     crate::console::drain(); // as above

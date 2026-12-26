@@ -129,12 +129,21 @@ pub fn init_cpu(boot: bool) {
 /// it from the kernel's own threads needs no IBPB.
 static LAST: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
+/// A CPU switched off and started again (K256): whose tables it last
+/// ran is forgotten, so the first program it runs gets an IBPB.
+pub fn cpu_started_again(cpu: usize) {
+    LAST[cpu].store(0, Ordering::Relaxed);
+}
+
 /// IBPBs done, for the report.
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
 
 /// This CPU is about to run the process whose tables are at `root`.
 pub fn entering(cpu: usize, root: u64) {
-    if LAST[cpu].swap(root, Ordering::Relaxed) != root && IBPB_ON.load(Ordering::Relaxed) {
+    // The flag first (k252-wake-2): set once at boot, and without IBPB
+    // `LAST` is never needed - its swap was a write, at every switch, to a
+    // line eight CPUs' words share.
+    if IBPB_ON.load(Ordering::Relaxed) && LAST[cpu].swap(root, Ordering::Relaxed) != root {
         // SAFETY: the CPU has IBPB; the write only drops its guesses.
         unsafe { write_msr(PRED_CMD, 1) };
         DROPPED.fetch_add(1, Ordering::Relaxed);

@@ -9,13 +9,15 @@
 //!
 //! Both CPUs can tag what they remember with a number for the address
 //! space - a PCID on x86 (12 bits of CR3), an ASID on AArch64 (bits
-//! 48-55 of TTBR0) - and keep the entries of several tags at once. A
+//! 48-55 of TTBR1: TCR_EL1.A1 is 1, K94) - and keep the entries of several tags at once. A
 //! switch then loads the new tables with their tag and forgets nothing.
 //!
 //! Each process gets a tag from a pool of 255 (1 to 255) while it lives,
-//! and gives it back when it ends. Tag 0 is the kernel's tables, and any
-//! process's past the 255th: those are forgotten at every switch, as
-//! before.
+//! and gives it back when it ends - 127 (1 to 127) on AArch64 with
+//! separate tables (K94): each process's user side has the tag with bit
+//! 7 set, and tags 128 to 255 are kept back (`keep_back_from`). Tag 0 is
+//! the kernel's tables, and any process's past the last: those are
+//! forgotten at every switch, as before.
 //!
 //! What must still be forgotten:
 //!
@@ -131,6 +133,21 @@ impl Drop for Space {
     }
 }
 
+/// Tags from `first` up are never given (K94, AArch64): with separate
+/// tables each process has two ASIDs, its tag for the kernel's side and
+/// the tag with bit 7 set for the user side (arch/aarch64/split.rs), so
+/// only tags 1 to 127 are processes'. Once, at boot, before the first
+/// space: the bits are taken out of the pool as if given for good, so
+/// `free_tags` counts the same before and after any processes.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn keep_back_from(first: u16) {
+    let mut free = FREE.lock();
+    for tag in usize::from(first)..=TAGS {
+        let n = tag - 1;
+        free[n / 64] &= !(1 << (n % 64));
+    }
+}
+
 /// A tag given back: forgotten (on AArch64 by every CPU now; on x86 by
 /// each CPU when its record says another space had the tag), and free.
 fn free_tag(tag: u16) {
@@ -156,9 +173,34 @@ pub fn enter(cpu: usize, space: &Space) -> (u16, bool) {
 }
 
 /// Counts for the boot's report: switches that kept the TLB, and those
-/// that forgot.
-pub static KEPT: AtomicU64 = AtomicU64::new(0);
-pub static FORGOT: AtomicU64 = AtomicU64::new(0);
+/// that forgot - each CPU's own, on a line of its own (k252-wake-2): two
+/// counts for all, every CPU's switch to another process took their
+/// line from the CPU that switched last.
+struct Counts {
+    kept: AtomicU64,
+    forgot: AtomicU64,
+}
+static COUNTS: [kernel64::smp::Padded<Counts>; MAX_CPUS] =
+    [const { kernel64::smp::Padded::new(Counts { kept: AtomicU64::new(0), forgot: AtomicU64::new(0) }) }; MAX_CPUS];
+
+/// A switch on `cpu` to a process's tables, which kept the TLB's
+/// entries under its tag or forgot them.
+pub fn count_switch(cpu: usize, forgot: bool) {
+    if let Some(counts) = COUNTS.get(cpu) {
+        let counter = if forgot { &counts.forgot } else { &counts.kept };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Switches that kept the TLB, on every CPU.
+pub fn kept() -> u64 {
+    COUNTS.iter().map(|counts| counts.kept.load(Ordering::Relaxed)).sum()
+}
+
+/// Switches that forgot it, on every CPU.
+pub fn forgot() -> u64 {
+    COUNTS.iter().map(|counts| counts.forgot.load(Ordering::Relaxed)).sum()
+}
 
 /// Tags not given to a space now: for the selftest's "nothing leaked".
 pub fn free_tags() -> u32 {

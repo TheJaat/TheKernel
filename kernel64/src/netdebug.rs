@@ -22,6 +22,8 @@
 
 use alloc::boxed::Box;
 
+pub mod early;
+
 /// The log's source port, and the host's port if the option names none.
 pub const LOG_PORT: u16 = 6666;
 /// Where gdb's datagrams come in.
@@ -121,6 +123,9 @@ pub struct Link {
     /// Where the kept log starts in `backlog`, and how long it is.
     kept_at: usize,
     kept: usize,
+    /// The boot's first lines (`early`), said before the card was up:
+    /// sent first once the host is known, before the backlog.
+    late: Option<Box<early::Boot>>,
     /// Where gdb's last datagram came from: (MAC, port).
     gdb_peer: Option<([u8; 6], u16)>,
     /// Log bytes lost: the backlog full, or the card's ring.
@@ -140,9 +145,19 @@ impl Link {
             backlog: alloc::vec![0; BACKLOG].into_boxed_slice(),
             kept_at: 0,
             kept: 0,
+            late: None,
             gdb_peer: None,
             dropped: 0,
             sent: 0,
+        }
+    }
+
+    /// The boot's first lines, closed, to go before everything else:
+    /// given before the host is known (the kernel does so as it makes
+    /// the link), they are sent when it answers, ahead of the backlog.
+    pub fn late(&mut self, early: Box<early::Boot>) {
+        if !early.is_empty() {
+            self.late = Some(early);
         }
     }
 
@@ -264,8 +279,29 @@ impl Link {
         }
     }
 
-    /// The kept log, sent now that the host is known.
+    /// The kept log, sent now that the host is known: the boot's first
+    /// lines (taken, so sent once), then the backlog, oldest first.
     fn flush(&mut self, send: &mut impl FnMut(&[u8]) -> bool) {
+        if let Some(late) = self.late.take() {
+            // Datagrams filled to PAYLOAD_MAX, as the backlog's are.
+            let mut piece = [0u8; PAYLOAD_MAX];
+            let mut n = 0;
+            late.render(&mut |mut bytes: &[u8]| {
+                while !bytes.is_empty() {
+                    let take = (PAYLOAD_MAX - n).min(bytes.len());
+                    piece[n..n + take].copy_from_slice(&bytes[..take]);
+                    n += take;
+                    bytes = &bytes[take..];
+                    if n == PAYLOAD_MAX {
+                        self.send_log(&piece, send);
+                        n = 0;
+                    }
+                }
+            });
+            if n > 0 {
+                self.send_log(&piece[..n], send);
+            }
+        }
         while self.kept > 0 {
             let mut piece = [0u8; PAYLOAD_MAX];
             let n = self.kept.min(PAYLOAD_MAX);

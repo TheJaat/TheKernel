@@ -28,6 +28,9 @@
 #                                  block still as written, and the heap
 #                                  grows again from the swapd started
 #                                  again, in a new session
+#   with programs heapswap two     the same object shared with a second
+#                                  process: each one's count exact
+#                                  (K92, k92-two-1)
 #   heapswap pressure 160          160 MiB of heap - more than the machine
 #                                  has free - written and read back: the
 #                                  kernel sends heap pages to swapd, which
@@ -85,6 +88,12 @@ KEYS="$KEYS $(keys 'heapswap deaf') ret see~~:heapswap:,deaf:"
 # A swap object made with ZERO (k208-zero-1): the kernel's zeros at a
 # first touch, never asked of the pager; MEMORY_DISCARD gives them back.
 KEYS="$KEYS $(keys 'heapswap zero') ret see~~:heapswap:,zero:"
+# The same with two processes (K92, k92-two-1): a ZERO object shared
+# with a second heapswap, which it starts (so `with programs`): read
+# first by each, written by each, privately by the second, discarded by
+# each, and by the kernel - both processes' memory counted exactly at
+# every step.
+KEYS="$KEYS $(keys 'with programs heapswap two') ret see~~:heapswap:,two:"
 # A swap object's page touched past the program's limit (supply-limit-1):
 # the pager's answer refused, the toucher ended "out of memory" - not
 # left waiting (1136's hang). In the background: a kernel that hangs it
@@ -112,14 +121,20 @@ has '^== end ==$' "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
 has '\[swapd\] ready: memory swapped to /var/swap' "swapd did not start"
 grep -aE '^heapswapc?: .*WRONG' "$LOG.text" && fail "a heap's pages or blocks came back wrong"
+# The pages counted are the machine's (PAGE_KIB, given by the Makefile's
+# A64_PAGES; k161-pagesize-2): 32 MiB is 8192 of 4 KiB, 2048 of 16, 512
+# of 64; 160 MiB five times that.
+PAGE_KIB=${PAGE_KIB:-4}
+TOUCH_PAGES=$((32 * 1024 / PAGE_KIB))
+PRESSURE_PAGES=$((160 * 1024 / PAGE_KIB))
 # A `reserve` run's heap may hold one swap piece: swap is on by default
 # (swap-default-1), and the program's start grows its heap before
 # heapswap turns it off. Its block, made after, is reserved memory.
-[ "$(grep -acE '^heapswap: touch \(reserve\): 8192 pages, [0-9]+ ns a page; .* [01] swap pieces, [1-9][0-9]* reserved regions; every page as written$' "$LOG.text")" -eq 2 ] \
+[ "$(grep -acE "^heapswap: touch \(reserve\): $TOUCH_PAGES pages, [0-9]+ ns a page; .* [01] swap pieces, [1-9][0-9]* reserved regions; every page as written\$" "$LOG.text")" -eq 2 ] \
     || fail "reserved memory was not touched twice as asked"
 # The swapped heap's pages are counted against the program (its own swap
 # objects), not swapd: 32 MiB touched, 32 MiB more.
-[ "$(grep -acE '^heapswap: touch \(swap\): 8192 pages, [0-9]+ ns a page; 3[2-9] MiB more counted against heapswap; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written$' "$LOG.text")" -eq 2 ] \
+[ "$(grep -acE "^heapswap: touch \(swap\): $TOUCH_PAGES pages, [0-9]+ ns a page; 3[2-9] MiB more counted against heapswap; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written\$" "$LOG.text")" -eq 2 ] \
     || fail "the heap was not made of swap pieces counted against its program"
 [ "$(grep -acE '^heapswap: malloc \(reserve\): 200000 blocks made and given back, [0-9]+ ns each; [01] swap pieces, [1-9][0-9]* reserved regions; every block as written$' "$LOG.text")" -eq 2 ] \
     || fail "the malloc runs on reserved memory did not end well"
@@ -148,11 +163,19 @@ has '^heapswap: hostile: [0-9]+ more sessions then FULL, LiveMemory refused; swa
 has "\[swapd\] refused: a pager message for an offset off a page's start" "swapd did not refuse a STORE off a page's start"
 has '^heapswap: zero: 256 pages touched, 0 asked of the pager, [0-8] counted when read first, (25[6-9]|26[0-4]) once written; 128 of 128 discarded given back; ZERO alone refused; every page zeros at its first touch, as written, and zeros again once discarded; a second mapping read first saw every write$' \
     "a ZERO object's pages were asked of the pager, counted when only read (K92), not counted once written, not given back by a discard, not zeros, or a mapping read first kept the zero page after a write (k92-objects-1)"
+# Exact counts but for the page tables of each process's first reads
+# (0-8, as zero's): the shared zero page costs neither process a frame;
+# a shared write one frame, the maker's (A), whoever writes; a private
+# write a copy of B's own; the kernel's write (a message received into
+# the mapping) as a shared write; a discard gives the maker's frames back,
+# whoever discards, and leaves B's copies.
+has '^heapswap: two: 64 pages of a ZERO object shared with a second process; read first by A: A \+[0-8], B \+0; by B: A \+0, B \+[0-8]; A wrote one: A \+1, B \+0; B wrote one: A \+1, B \+0; B wrote two privately: A \+0, B \+2; A wrote one B holds privately: A \+1, B \+0; the kernel wrote one, a message B received: A \+1, B \+0; A discarded all: A -4, B \+0; B wrote one again: A \+1, B \+0; B discarded it: A -1, B \+0; B unmapped and ended: A \+0, B -2; 0 asked of the pager; every word as each mapping should see it$' \
+    "two processes sharing a ZERO object did not see each other's writes, the zero page cost a frame, or a write or discard was counted against the wrong process (K92, k92-two-1)"
 has '(^|> )heapswap: limit: [0-9]+ KiB, [0-9]+ KiB used; touching 256 pages of a swap object$' "heapswap limit did not start"
 has '"heapswap" killed: out of memory - [0-9]+ MiB used, its limit is [0-9]+ MiB' \
     "a swap object's page touched past the limit did not end its toucher (supply-limit-1; 1136's hang)"
 grep -aqE '(^|> )heapswap: limit: WRONG' "$LOG.text" && fail "a swap object's pages were touched past the limit"
-has '^heapswap: pressure: 160 MiB of heap: 40960 pages written and read back in [0-9]+ ticks; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written$' \
+has "^heapswap: pressure: 160 MiB of heap: $PRESSURE_PAGES pages written and read back in [0-9]+ ticks; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written\$" \
     "160 MiB of heap was not read back as written from swap pieces"
 has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1-9][0-9]* sent to their pagers first' \
     "no heap page was sent to swapd"
@@ -160,8 +183,8 @@ has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 "$TFSTOOL" get "$DISK" var/swap > "$LOG.swap" 2>/dev/null || fail "no /var/swap on the disk after the boot"
-pages=$(($(wc -c < "$LOG.swap") / 4096))
+pages=$(($(wc -c < "$LOG.swap") / (PAGE_KIB * 1024)))
 rm -f "$LOG.swap"
 [ "$pages" -gt 0 ] || fail "/var/swap is empty: no heap page was written to it"
-grep -a '^heapswap: \|\[memory\] memory short' "$LOG.text" | tail -9
+grep -a '^heapswap: \|\[memory\] memory short' "$LOG.text" | tail -10
 echo "$ARCH: a heap made of swap pieces counted against its program; 160 MiB of heap on a 192 MiB machine pushed out to /var/swap ($pages pages there) and read back"

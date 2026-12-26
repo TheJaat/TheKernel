@@ -71,6 +71,10 @@ has '^energy: no energy counters: (a virtual machine|not read on this architectu
 # No idle-state table here (QEMU's firmware has no _CST), so halt only -
 # but said, which an older kernel's reply could not.
 has '^idle: halt only - no idle-state table from the power service$' "energy did not read the idle states' counters"
+# K247 (m7-power-1): what each item saves, power's answer to SAVINGS
+# through power.watch - with no idle-state table nothing is saved by
+# one, said; AArch64's power has no ACPI to work it out from.
+has '^(  idle states: none taken by the kernel \(halt only\) - nothing to save by them|savings: the power service has no firmware to work them out from \(no ACPI\))$' "energy did not say what the idle states save"
 has '^profile: balanced - the CPU.s own choice, the screen off after 10 minutes; no CPU speed control here' "profile did not show the profile"
 has '^profile: saver - the CPU kept slow, the screen off after 2 minutes; no CPU speed control here' "profile saver was not set"
 has '^profile: balanced \(auto: no AC adapter or battery found, so balanced\)' "profile auto was not balanced"

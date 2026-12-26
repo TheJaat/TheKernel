@@ -157,6 +157,21 @@ pub enum Fill {
     NotFresh,
 }
 
+/// What `Pages::begin_discard` did with a page (K208, K291).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Discard {
+    /// It was there: now Evicting with this frame, to be taken out of
+    /// every mapping, freed, and made Fresh (`end_discard`).
+    Frame(PhysAddr),
+    /// It was not there (Missing, Refused, Lost, or Asked - then `asked`,
+    /// its toucher to be woken to zero-fill it): Fresh now.
+    Dropped { asked: bool },
+    /// Left as it was: Fresh already, or on its way out or in (Evicting,
+    /// Filling) - an eviction or a fill that began after the discard
+    /// waited them out, the page touched again meanwhile.
+    Passed,
+}
+
 /// A paged object's pages, and whether the zero page was ever shown for
 /// one of them. A slice of pages to everything else (`Deref`).
 pub struct Pages {
@@ -169,6 +184,11 @@ pub struct Pages {
     /// pays nothing for K92. Set and read under the pages lock; never
     /// cleared (a zero entry may outlive any count of them).
     shown: bool,
+    /// A ZERO object's (K291): for each page, the pager's answers still
+    /// to come to FILLs whose page a discard made Fresh meanwhile - each
+    /// stale, passed over when it comes (`stale_answer`). Empty for any
+    /// other object.
+    owed: Vec<u8>,
 }
 
 impl Pages {
@@ -178,7 +198,12 @@ impl Pages {
         let mut list = Vec::new();
         list.try_reserve_exact(count as usize).ok()?;
         list.resize(count as usize, if zero { Page::Fresh } else { Page::Missing });
-        Some(Pages { list, zero, shown: false })
+        let mut owed = Vec::new();
+        if zero {
+            owed.try_reserve_exact(count as usize).ok()?;
+            owed.resize(count as usize, 0);
+        }
+        Some(Pages { list, zero, shown: false, owed })
     }
 
     /// Whether the zero page was ever mapped for one of its pages.
@@ -233,6 +258,20 @@ impl Pages {
         }
     }
 
+    /// Its pager gone (K88, k88-restart-1): every page asked of it
+    /// Missing again - asked of the next pager, attached in its place, or
+    /// found unanswerable once none comes (`orphan_deadline`). A page
+    /// asked of a pager that is gone would otherwise be waited for for
+    /// ever: nobody is left to answer it. How many were asked.
+    pub fn forget_asked(&mut self) -> usize {
+        let mut asked = 0;
+        for page in self.list.iter_mut().filter(|page| **page == Page::Asked) {
+            *page = Page::Missing;
+            asked += 1;
+        }
+        asked
+    }
+
     /// Ends a fill (step 3): page `n` Present, if it was Filling. Only
     /// its filler calls this, once every mapping has lost the zero page.
     pub fn end_fill(&mut self, n: u64) -> bool {
@@ -246,6 +285,138 @@ impl Pages {
             },
             None => false,
         }
+    }
+}
+
+impl Pages {
+    /// MEMORY_DISCARD's change to page `n` of a ZERO object (K208),
+    /// under the pages' lock: see `Discard`. A page the pager was asked
+    /// for is dropped too (K291): its answer, if it comes, is stale and
+    /// passed over.
+    pub fn begin_discard(&mut self, n: u64) -> Discard {
+        let Some(slot) = crate::nospec::get_mut(&mut self.list, n as usize) else { return Discard::Passed };
+        match *slot {
+            Page::Present(frame) => {
+                *slot = Page::Evicting(frame);
+                Discard::Frame(frame)
+            }
+            Page::Missing | Page::Refused | Page::Lost => {
+                *slot = Page::Fresh;
+                Discard::Dropped { asked: false }
+            }
+            Page::Asked => {
+                *slot = Page::Fresh;
+                // Its FILL's answer is still to come, and is stale: noted,
+                // so that it is passed over whatever the page is by then.
+                if let Some(owed) = self.owed.get_mut(n as usize) {
+                    *owed = owed.saturating_add(1);
+                }
+                Discard::Dropped { asked: true }
+            }
+            Page::Fresh | Page::Evicting(_) | Page::Filling(_) => Discard::Passed,
+        }
+    }
+}
+
+impl Pages {
+    /// The pager answers page `n` (MEMORY_SUPPLY of a page, or of none):
+    /// true if the answer is stale, to be passed over - one to a FILL
+    /// sent before a discard made the page Fresh (K291). Called first,
+    /// whatever the page is now, so that each stale answer is counted
+    /// off once.
+    ///
+    /// Without it (k291-1 as reviewed: an Asked page made Fresh, not
+    /// waited for) the answer was passed over only while the page was
+    /// still Fresh. But the page may be touched, written and evicted
+    /// before the pager reads that FILL - its new STORE behind the FILL
+    /// on the channel - and be Missing, or Asked again, by the time the
+    /// answer comes: the pager's old copy then became the page, the
+    /// program's later write lost (swapkeep's model, 20000 seeds: "page
+    /// 1 is older than its program wrote"). A pager answers a page's
+    /// FILLs in the order they were sent, each once (swapd does), so the
+    /// first answers after such a discard are the stale ones. 255 owed
+    /// at most: a page discarded more often than that while its pager
+    /// answers none is past counting (the pager is not answering).
+    pub fn stale_answer(&mut self, n: u64) -> bool {
+        match self.owed.get_mut(n as usize) {
+            Some(owed) if *owed > 0 => {
+                *owed -= 1;
+                true
+            }
+            _ => false,
+        }
+    }
+}
+
+/// The pages one MEMORY_DISCARD dropped, gathered into the pager's
+/// FORGETs (K291, `abi::pager::FORGET`): runs of pages side by side,
+/// each with its STORE count as it was when the page was dropped, at
+/// most FORGET_PAGES_MAX a run. A page passed over ends a run. A run
+/// none of whose pages was ever stored (every count 0) is not sent:
+/// the pager holds nothing of it, and a heap that never swapped sends
+/// nothing at all.
+///
+/// The counts are what make a FORGET right whenever it arrives. It is
+/// sent after the pages were dropped, not under the lock that dropped
+/// them, so a page may have been touched, written and stored again in
+/// between - its STORE then ahead of the FORGET on the channel. The
+/// pager has read one STORE more than the FORGET says, and keeps that
+/// copy: the page's latest bytes. Without the counts it would drop them,
+/// and the page would come back as zeros.
+pub struct Forgets {
+    first: u64,
+    /// Pages in the run so far.
+    pages: u64,
+    /// Their counts - empty while all are 0, so that a heap that never
+    /// swapped allocates nothing at its discards.
+    counts: Vec<u16>,
+}
+
+impl Forgets {
+    pub const fn new() -> Forgets {
+        Forgets { first: 0, pages: 0, counts: Vec::new() }
+    }
+
+    /// Page `n` dropped, `stores` its STORE count then. `send(first,
+    /// counts)` is called for a run that is done.
+    pub fn dropped(&mut self, n: u64, stores: u16, send: &mut impl FnMut(u64, &[u16])) {
+        if self.pages > 0 && (self.first + self.pages != n || self.pages >= abi::pager::FORGET_PAGES_MAX as u64) {
+            self.end_run(send);
+        }
+        if self.pages == 0 {
+            self.first = n;
+        }
+        if stores != 0 && self.counts.is_empty() {
+            // The run's first page ever stored: room for a whole run,
+            // once, and the zeros before it. None to be had: the run is
+            // not told - its copies wait for their object's end, as for
+            // a full channel.
+            if self.counts.try_reserve_exact(abi::pager::FORGET_PAGES_MAX).is_err() {
+                self.pages = 0;
+                return;
+            }
+            self.counts.resize(self.pages as usize, 0);
+        }
+        if !self.counts.is_empty() || stores != 0 {
+            self.counts.push(stores);
+        }
+        self.pages += 1;
+    }
+
+    /// A page not dropped (`Discard::Passed`), or the discard's end: the
+    /// run so far sent, if any page of it was ever stored.
+    pub fn end_run(&mut self, send: &mut impl FnMut(u64, &[u16])) {
+        if !self.counts.is_empty() {
+            send(self.first, &self.counts);
+        }
+        self.counts.clear();
+        self.pages = 0;
+    }
+}
+
+impl Default for Forgets {
+    fn default() -> Forgets {
+        Forgets::new()
     }
 }
 
@@ -268,6 +439,70 @@ impl DerefMut for Pages {
 /// page's frame after the fill, or it is a private copy.
 pub fn takes_out(found: PhysAddr, owned: bool, zero: PhysAddr) -> bool {
     found == zero && !owned
+}
+
+/// A paged object's pager is there (k88-restart-1): `Paged::orphaned`'s
+/// value then.
+pub const HAS_PAGER: u64 = 0;
+/// Its pager gone and no other to come (MEMORY_ATTACH with no channel):
+/// `Paged::orphaned`'s value then. The deadline below is then long past.
+pub const NO_PAGER_TO_COME: u64 = u64::MAX;
+
+/// `Paged::orphaned`'s value for a pager found gone at `now`: never one
+/// of the two above (a clock read 0 at boot, say).
+pub fn orphaned_at(now: u64) -> u64 {
+    now.clamp(HAS_PAGER + 1, NO_PAGER_TO_COME - 1)
+}
+
+/// Until when a toucher of a paged object waits for a new pager, its
+/// pager gone since `orphaned` (nanoseconds of the clock; HAS_PAGER: it
+/// has one), the wait `patience` long (abi::pager::ORPHAN_WAIT_NS). None
+/// while it has a pager. Past the deadline, a touch of a page not there
+/// fails at once (SIGBUS; EFAULT for a system call).
+pub fn orphan_deadline(orphaned: u64, patience: u64) -> Option<u64> {
+    match orphaned {
+        HAS_PAGER => None,
+        NO_PAGER_TO_COME => Some(0),
+        since => Some(since.saturating_add(patience)),
+    }
+}
+
+#[cfg(test)]
+mod orphan_tests {
+    use super::*;
+
+    #[test]
+    fn a_pager_gone_makes_every_page_asked_of_it_missing_again() {
+        let mut pages = Pages::new(6, false).unwrap();
+        pages[1] = Page::Asked;
+        pages[2] = Page::Present(PhysAddr::new(0x5000));
+        pages[3] = Page::Asked;
+        pages[4] = Page::Lost;
+        pages[5] = Page::Evicting(PhysAddr::new(0x6000));
+        assert_eq!(pages.forget_asked(), 2);
+        assert_eq!(
+            &pages[..],
+            &[Page::Missing, Page::Missing, Page::Present(PhysAddr::new(0x5000)), Page::Missing, Page::Lost, Page::Evicting(PhysAddr::new(0x6000))],
+            "only Asked pages change: what is there stays there"
+        );
+        assert_eq!(pages.forget_asked(), 0, "twice is nothing more");
+        assert!(!pages.iter().any(|page| page.waited() && *page == Page::Asked));
+    }
+
+    #[test]
+    fn a_toucher_waits_for_a_new_pager_only_so_long() {
+        assert_eq!(orphan_deadline(HAS_PAGER, 20), None, "a pager there: no deadline");
+        assert_eq!(orphan_deadline(1000, 20), Some(1020));
+        assert_eq!(orphan_deadline(u64::MAX - 5, 20), Some(u64::MAX), "never wraps to the past");
+        // Given up (MEMORY_ATTACH of no channel): past at any time - the
+        // wait is over at once.
+        assert_eq!(orphan_deadline(NO_PAGER_TO_COME, 20), Some(0));
+        // A pager found gone at the clock's first moments is gone, not
+        // there; and never "none to come" by its time alone.
+        assert_eq!(orphan_deadline(orphaned_at(0), 20), Some(21));
+        assert_eq!(orphaned_at(5), 5);
+        assert_eq!(orphan_deadline(orphaned_at(u64::MAX), 20), Some(u64::MAX));
+    }
 }
 
 #[cfg(test)]
@@ -527,9 +762,14 @@ mod tests {
         /// MEMORY_DISCARD of page `n` (`begin_discard`, `end_discard`):
         /// false if it would wait (Evicting or Filling).
         fn discard(&mut self, n: u64) -> bool {
-            match self.pages[n as usize] {
-                Page::Present(frame) => {
-                    self.pages[n as usize] = Page::Evicting(frame);
+            // The waits first, as `discard_paged` does; then the
+            // library's own decision (K291).
+            if matches!(self.pages[n as usize], Page::Evicting(_) | Page::Filling(_)) {
+                return false;
+            }
+            match self.pages.begin_discard(n) {
+                Discard::Frame(frame) => {
+                    assert_eq!(self.pages[n as usize], Page::Evicting(frame));
                     for mapping in &mut self.maps {
                         if mapping.entries.get(&n).is_some_and(|pte| pte.frame == frame && !pte.owned) {
                             mapping.entries.remove(&n);
@@ -539,10 +779,9 @@ mod tests {
                     self.free(frame);
                     self.charged -= 1;
                 }
-                Page::Missing | Page::Asked | Page::Refused | Page::Lost => self.pages[n as usize] = Page::Fresh,
-                Page::Fresh => {}
-                Page::Evicting(_) | Page::Filling(_) => return false,
+                Discard::Dropped { .. } | Discard::Passed => {}
             }
+            assert_eq!(self.pages[n as usize], Page::Fresh);
             self.swap.remove(&n);
             self.truth[n as usize] = 0;
             true
@@ -831,5 +1070,215 @@ mod tests {
             }
             assert_eq!(machine.replaced, 0, "seed {seed}: a mapping kept the zero page for a page there");
         }
+    }
+
+    #[test]
+    fn a_discard_drops_what_is_not_on_its_way_and_says_so() {
+        let frame = PhysAddr::new(0x5000);
+        let mut pages = Pages::new(8, true).unwrap();
+        pages[0] = Page::Present(frame);
+        pages[1] = Page::Missing;
+        pages[2] = Page::Asked;
+        pages[3] = Page::Refused;
+        pages[4] = Page::Lost;
+        pages[5] = Page::Evicting(frame);
+        pages[6] = Page::Filling(frame);
+        assert_eq!(pages.begin_discard(0), Discard::Frame(frame));
+        assert_eq!(pages[0], Page::Evicting(frame), "taken out of the mappings before it is Fresh");
+        assert_eq!(pages.begin_discard(1), Discard::Dropped { asked: false });
+        assert_eq!(pages.begin_discard(2), Discard::Dropped { asked: true }, "its toucher woken");
+        assert_eq!(pages.begin_discard(3), Discard::Dropped { asked: false });
+        assert_eq!(pages.begin_discard(4), Discard::Dropped { asked: false });
+        assert!(pages[1..5].iter().all(|&page| page == Page::Fresh));
+        assert_eq!(pages.begin_discard(5), Discard::Passed);
+        assert_eq!(pages.begin_discard(6), Discard::Passed);
+        assert_eq!(pages.begin_discard(7), Discard::Passed, "Fresh already");
+        assert_eq!(pages.begin_discard(8), Discard::Passed, "past the end");
+        assert_eq!(pages[5], Page::Evicting(frame));
+        assert_eq!(pages[6], Page::Filling(frame));
+    }
+
+    #[test]
+    fn an_answer_to_a_fill_from_before_a_discard_is_passed_over_whatever_the_page_is() {
+        let mut pages = Pages::new(3, true).unwrap();
+        pages[0] = Page::Asked;
+        pages[1] = Page::Missing;
+        // Asked, discarded: one answer owed, stale.
+        assert_eq!(pages.begin_discard(0), Discard::Dropped { asked: true });
+        // Touched, written, evicted, asked again - twice discarded.
+        pages[0] = Page::Asked;
+        assert_eq!(pages.begin_discard(0), Discard::Dropped { asked: true });
+        // Missing, not asked: nothing owed.
+        assert_eq!(pages.begin_discard(1), Discard::Dropped { asked: false });
+        // The page asked for a third time; the answers come in order:
+        // the two stale ones passed over, the third is the page's.
+        pages[0] = Page::Asked;
+        assert!(pages.stale_answer(0));
+        assert!(pages.stale_answer(0));
+        assert!(!pages.stale_answer(0), "the page's own answer");
+        assert!(!pages.stale_answer(1));
+        assert!(!pages.stale_answer(3), "past the end");
+        // Not a ZERO object: no discard, nothing owed, nothing kept.
+        let mut other = Pages::new(2, false).unwrap();
+        other[0] = Page::Asked;
+        assert!(!other.stale_answer(0));
+    }
+
+    /// The FORGETs (K291) one discard's pages make: (first, counts).
+    fn forgets(steps: &[(u64, Option<u16>)]) -> Vec<(u64, Vec<u16>)> {
+        let mut sent = Vec::new();
+        let mut send = |first: u64, counts: &[u16]| sent.push((first, counts.to_vec()));
+        let mut forgets = Forgets::new();
+        for &(n, stores) in steps {
+            match stores {
+                Some(stores) => forgets.dropped(n, stores, &mut send),
+                None => forgets.end_run(&mut send),
+            }
+        }
+        forgets.end_run(&mut send);
+        sent
+    }
+
+    #[test]
+    fn a_discard_tells_the_pager_in_runs_of_pages_once_stored() {
+        // Side by side: one run, its counts in order, zeros among them.
+        assert_eq!(forgets(&[(4, Some(1)), (5, Some(0)), (6, Some(7))]), [(4, vec![1, 0, 7])]);
+        // A page passed over, or a gap, ends a run.
+        assert_eq!(forgets(&[(4, Some(1)), (5, None), (6, Some(2)), (9, Some(3))]), [(4, vec![1]), (6, vec![2]), (9, vec![3])]);
+        // Never stored: nothing sent - a heap that never swapped tells
+        // swapd nothing.
+        assert!(forgets(&[(0, Some(0)), (1, Some(0)), (2, None), (3, Some(0))]).is_empty());
+        assert_eq!(forgets(&[(0, Some(0)), (1, None), (2, Some(0)), (3, Some(5))]), [(2, vec![0, 5])]);
+        // A long run in pieces of FORGET_PAGES_MAX.
+        let max = abi::pager::FORGET_PAGES_MAX as u64;
+        let long: Vec<(u64, Option<u16>)> = (10..10 + 2 * max + 3).map(|n| (n, Some(n as u16))).collect();
+        let sent = forgets(&long);
+        assert_eq!(sent.iter().map(|(first, counts)| (*first, counts.len())).collect::<Vec<_>>(), [(10, max as usize), (10 + max, max as usize), (10 + 2 * max, 3)]);
+        assert!(sent.iter().all(|(first, counts)| counts.iter().enumerate().all(|(i, &c)| c == (first + i as u64) as u16)));
+    }
+
+    /// One page of a swap object, its STOREs and a discard's FORGET on
+    /// one channel, in every order the kernel allows: the discard drops
+    /// the page under the lock, but sends its FORGET later, so a touch,
+    /// a write and a whole eviction (its STORE sent, its count raised)
+    /// may come in between. The pager drops its copy only if it has read
+    /// as many STOREs as the FORGET says. Checked: the page's latest
+    /// bytes are always somewhere - there, or the pager's copy - and the
+    /// pager's copy of a page discarded and not stored since is gone
+    /// once it has read everything.
+    #[test]
+    fn a_forget_late_never_drops_a_later_store() {
+        #[derive(Clone, Copy, PartialEq, Debug)]
+        enum Msg {
+            Store(u32),
+            Forget(u16),
+        }
+        // The pager reads one message: a STORE's bytes kept and counted;
+        // a FORGET drops the copy only if the counts agree.
+        fn read(message: Msg, copy: &mut Option<u32>, pager_count: &mut u16, forgot: &mut u32, later: &mut u32) {
+            match message {
+                Msg::Store(bytes) => {
+                    *copy = Some(bytes);
+                    *pager_count = pager_count.wrapping_add(1);
+                }
+                Msg::Forget(count) if count == *pager_count => {
+                    *forgot += u32::from(copy.is_some());
+                    *copy = None;
+                }
+                Msg::Forget(_) => *later += 1,
+            }
+        }
+        let mut total = (0, 0);
+        for seed in 1..=300u64 {
+            let mut steps = Steps(seed.wrapping_mul(0x9E37_79B9_7F4A_7C15) | 1);
+            // The kernel: the page (None: Fresh or missing, as `there`
+            // says), what the program last wrote (0: zeros), the count.
+            let (mut there, mut missing, mut latest, mut kernel_count, mut version) = (Some(0u32), false, 0u32, 0u16, 1u32);
+            // Whether the last thing done to the page was a discard: no
+            // STORE since, so the pager is to hold nothing at the end.
+            let mut discarded_last = false;
+            let (mut forgot, mut later) = (0, 0);
+            // A discard dropped the page and has not sent its FORGET yet.
+            let mut unsent: Option<u16> = None;
+            let mut channel: std::collections::VecDeque<Msg> = Default::default();
+            // The pager: its copy and its count.
+            let (mut copy, mut pager_count): (Option<u32>, u16) = (None, 0);
+            for _ in 0..400 {
+                match steps.next(6) {
+                    // A write (the page fetched back first if missing).
+                    0 => {
+                        if missing {
+                            // Its FILL goes behind what is on the
+                            // channel: the pager reads all that first.
+                            while let Some(message) = channel.pop_front() {
+                                read(message, &mut copy, &mut pager_count, &mut forgot, &mut later);
+                            }
+                            there = copy;
+                            assert_eq!(there, Some(latest), "seed {seed}: the page came back old or lost");
+                            missing = false;
+                        }
+                        there = Some(version);
+                        latest = version;
+                        version += 1;
+                    }
+                    // An eviction, whole: STORE sent, then counted.
+                    1 => {
+                        if let Some(bytes) = there.take() {
+                            channel.push_back(Msg::Store(bytes));
+                            kernel_count = kernel_count.wrapping_add(1);
+                            missing = true;
+                            discarded_last = false;
+                        }
+                    }
+                    // A discard's drop, under the lock: the count then.
+                    2 if unsent.is_none() => {
+                        if there.is_some() || missing {
+                            // Waited out the pager's bytes on their way
+                            // in: none here, the page simply missing.
+                            there = None;
+                            missing = false;
+                            latest = 0;
+                            unsent = Some(kernel_count);
+                            discarded_last = true;
+                        }
+                    }
+                    // Its FORGET sent, later.
+                    3 => {
+                        if let Some(count) = unsent.take() {
+                            channel.push_back(Msg::Forget(count));
+                        }
+                    }
+                    // The pager reads.
+                    _ => {
+                        if let Some(message) = channel.pop_front() {
+                            read(message, &mut copy, &mut pager_count, &mut forgot, &mut later);
+                        }
+                    }
+                }
+                if missing {
+                    let sent = channel.iter().any(|&m| m == Msg::Store(latest));
+                    assert!(sent || copy == Some(latest), "seed {seed}: the page's latest bytes are nowhere");
+                }
+            }
+            // Everything sent and read: a page discarded and not stored
+            // since leaves the pager nothing.
+            if let Some(count) = unsent.take() {
+                channel.push_back(Msg::Forget(count));
+            }
+            while let Some(message) = channel.pop_front() {
+                read(message, &mut copy, &mut pager_count, &mut forgot, &mut later);
+            }
+            if discarded_last {
+                assert_eq!(copy, None, "seed {seed}: a discarded page's copy kept");
+            }
+            if missing {
+                assert_eq!(copy, Some(latest), "seed {seed}: the page's latest bytes are lost");
+            }
+            total.0 += forgot;
+            total.1 += later;
+        }
+        // Not a test of nothing: copies forgotten, and FORGETs that came
+        // after a later STORE (the race the counts are for), many times.
+        assert!(total.0 > 1000 && total.1 > 100, "{total:?}");
     }
 }
