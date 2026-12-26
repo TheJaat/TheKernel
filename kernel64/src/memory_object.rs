@@ -66,7 +66,7 @@ use crate::threads::WaitQueue;
 // A paged object's pages, and the decisions made under their lock: in
 // the library, host-tested (k92-objects-1).
 pub use kernel64::memory::paged::{Clean, Fill, Page};
-use kernel64::memory::paged::Pages;
+use kernel64::memory::paged::{Pages, Room};
 
 /// Why a Fresh page could not be filled (K208).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -113,6 +113,11 @@ pub struct Paged {
     mapped_count: AtomicU64,
     /// Where the next eviction looks first.
     pub hand: AtomicU64,
+    /// Who pays for its lists' kernel memory (`Pages::cost` of their
+    /// length, the fourth review): its maker, charged before they were
+    /// made or grown, given back when it goes. None for an object made
+    /// by the kernel itself.
+    lists_account: Option<Arc<Account>>,
 }
 
 /// What `give_back` did (K288).
@@ -131,6 +136,12 @@ impl Paged {
         self.size() / PAGE_SIZE
     }
 
+    /// What lists of `pages` pages cost its maker (`Pages::cost`): a
+    /// FILE object's have dirty bits, a swap object's STORE counts.
+    pub fn lists_cost(pages: u64, file: bool, swap: bool) -> u64 {
+        Pages::cost(pages, file, swap)
+    }
+
     /// Its size in bytes: only ever larger (`grow`). Stored under the
     /// pages' lock after the lists grew, so a number below it is a page of
     /// every list by the time the lock is taken to look at it.
@@ -144,19 +155,34 @@ impl Paged {
     /// their lengths - each was as long as the object then - and lose no
     /// page; a mapping made after maps the whole object. OutOfMemory if
     /// the lists have no room.
+    /// The longer lists are made before the pages' lock is taken (the
+    /// fourth review: no allocation with interrupts off), and their cost
+    /// charged to the maker under it - OutOfMemory past its limit.
     pub fn grow(&self, pages: u64) -> Result<(), abi::Error> {
         if !self.file || pages.checked_mul(PAGE_SIZE).is_none_or(|size| size > abi::MEMORY_MAX) {
             return Err(abi::Error::InvalidArgument);
         }
-        let mut list = self.pages.lock();
         if pages <= self.pages() {
             return Ok(());
         }
-        if !list.grow(pages) {
-            return Err(abi::Error::OutOfMemory);
-        }
-        self.size.store(pages * PAGE_SIZE, Ordering::Release);
-        Ok(())
+        let room = Room::new(pages, self.file, self.swap).ok_or(abi::Error::OutOfMemory)?;
+        let (freed, result) = {
+            let mut list = self.pages.lock();
+            let now = self.pages();
+            let more = Paged::lists_cost(pages, self.file, self.swap).saturating_sub(Paged::lists_cost(now, self.file, self.swap));
+            if pages <= now {
+                (room, Ok(()))
+            } else if self.lists_account.as_ref().is_some_and(|account| !account.charge(more)) {
+                (room, Err(abi::Error::OutOfMemory))
+            } else {
+                let old = list.grow_with(pages, room);
+                self.size.store(pages * PAGE_SIZE, Ordering::Release);
+                (old, Ok(()))
+            }
+        };
+        // The old lists (or the room unused) freed with the lock let go.
+        drop(freed);
+        result
     }
 
     /// Page `n`'s state.
@@ -924,6 +950,7 @@ impl MemoryObject {
             mapped: IrqLock::new(Vec::new()),
             mapped_count: AtomicU64::new(0),
             hand: AtomicU64::new(0),
+            lists_account: None,
         };
         Some(MemoryObject {
             frames: Vec::new(),
@@ -1207,6 +1234,16 @@ impl MemoryObject {
         self.account = Some(account);
     }
 
+    /// A paged object's lists counted against `account` from now on
+    /// (`Pages::cost` of their length, charged to it already: see
+    /// `Paged::lists_cost`), and their growth charged to it too, until
+    /// it is dropped (the fourth review).
+    pub fn lists_charged_to(&mut self, account: Arc<Account>) {
+        if let Some(paged) = self.paged.as_mut() {
+            paged.lists_account = Some(account);
+        }
+    }
+
     /// Records its maker's priority, for a program started from it.
     pub fn made_at(&mut self, priority: i64) {
         self.maker_priority = Some(priority);
@@ -1378,6 +1415,9 @@ impl Drop for MemoryObject {
             let frames: Vec<PhysAddr> = paged.pages.lock().iter().filter_map(|page| page.frame()).collect();
             if let Some(account) = &self.account {
                 account.uncharge(frames.len() as u64);
+            }
+            if let Some(account) = &paged.lists_account {
+                account.uncharge(Paged::lists_cost(paged.pages(), paged.file, paged.swap));
             }
             mm::with_frames(|allocator| frames.iter().for_each(|&frame| allocator.free(frame)));
             return;

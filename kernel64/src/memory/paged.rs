@@ -47,7 +47,7 @@
 use alloc::vec::Vec;
 use core::ops::{Deref, DerefMut};
 
-use super::addr::PhysAddr;
+use super::addr::{PhysAddr, PAGE_SIZE};
 
 /// A page of a paged object (K88).
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
@@ -184,6 +184,30 @@ pub enum Clean {
     NotDirty,
 }
 
+/// Lists for `Pages::grow_with`, made ready before its lock is taken:
+/// room for `count` pages (and their dirty bits and STORE counts if
+/// kept), empty. None if there is no memory for them.
+pub struct Room {
+    list: Vec<Page>,
+    dirty: Vec<u64>,
+    stores: Vec<u16>,
+}
+
+impl Room {
+    pub fn new(count: u64, tracked: bool, stores: bool) -> Option<Room> {
+        let count = count as usize;
+        let mut room = Room { list: Vec::new(), dirty: Vec::new(), stores: Vec::new() };
+        room.list.try_reserve_exact(count).ok()?;
+        if tracked {
+            room.dirty.try_reserve_exact(count.div_ceil(64)).ok()?;
+        }
+        if stores {
+            room.stores.try_reserve_exact(count).ok()?;
+        }
+        Some(room)
+    }
+}
+
 /// A paged object's pages, and whether the zero page was ever shown for
 /// one of them. A slice of pages to everything else (`Deref`).
 pub struct Pages {
@@ -263,28 +287,59 @@ impl Pages {
         }
     }
 
+    /// What the lists of `count` pages cost, in whole pages of kernel
+    /// memory (the fourth review): an entry a page, and if `tracked` a
+    /// dirty bit, and if `stores` a STORE count - charged to the object's
+    /// maker, so that no program can fill the kernel's heap with them.
+    pub fn cost(count: u64, tracked: bool, stores: bool) -> u64 {
+        let entries = count.saturating_mul(core::mem::size_of::<Page>() as u64);
+        let marks = if tracked { count.div_ceil(64).saturating_mul(8) } else { 0 };
+        let counts = if stores { count.saturating_mul(2) } else { 0 };
+        entries.saturating_add(marks).saturating_add(counts).div_ceil(PAGE_SIZE)
+    }
+
     /// Longer, to `count` pages (a FILE object grown by its pager, the
     /// third review: one object per file, as long as its longest
-    /// mapping): the new pages Missing, clean, never sent. Never shorter -
-    /// a mapping made before keeps every page it maps. False, and nothing
-    /// changed, if there is no room.
-    pub fn grow(&mut self, count: u64) -> bool {
+    /// mapping): the new pages Missing, clean, never sent, in the lists
+    /// `room` made ready outside any lock (`Room::new` for `count`). Never
+    /// shorter - a mapping made before keeps every page it maps. Gives
+    /// back the lists to free once the lock is let go: the old ones, or
+    /// `room` itself if it is not longer.
+    pub fn grow_with(&mut self, count: u64, mut room: Room) -> Room {
         let count = count as usize;
-        if count <= self.list.len() {
-            return true;
+        let short = room.list.capacity() < count
+            || (self.tracked && room.dirty.capacity() < count.div_ceil(64))
+            || (!self.stores.is_empty() && room.stores.capacity() < count);
+        if count <= self.list.len() || short {
+            return room;
         }
-        let more = count - self.list.len();
-        let words = if self.tracked { count.div_ceil(64) } else { 0 };
-        let stores = if self.stores.is_empty() { 0 } else { more };
-        if self.list.try_reserve_exact(more).is_err() || self.dirty.try_reserve_exact(words.saturating_sub(self.dirty.len())).is_err() || self.stores.try_reserve_exact(stores).is_err() {
-            return false;
+        // Within the room made: nothing is allocated here.
+        room.list.extend_from_slice(&self.list);
+        room.list.resize(count, if self.zero { Page::Fresh } else { Page::Missing });
+        core::mem::swap(&mut self.list, &mut room.list);
+        if self.tracked {
+            room.dirty.extend_from_slice(&self.dirty);
+            room.dirty.resize(count.div_ceil(64), 0);
+            core::mem::swap(&mut self.dirty, &mut room.dirty);
         }
-        self.list.resize(count, if self.zero { Page::Fresh } else { Page::Missing });
-        self.dirty.resize(words, 0);
-        if stores > 0 {
-            self.stores.resize(count, 0);
+        if !self.stores.is_empty() {
+            room.stores.extend_from_slice(&self.stores);
+            room.stores.resize(count, 0);
+            core::mem::swap(&mut self.stores, &mut room.stores);
         }
-        true
+        room
+    }
+
+    /// The pages a new mapping of `count` pages maps at once (premap):
+    /// each one there, with whether it may be writable now
+    /// (`writable_now`). Never one past `count`, however long the object
+    /// has grown since the mapping's length was read (the fourth review:
+    /// a page past it would be an entry outside the mapping).
+    pub fn premapped(&self, count: u64) -> impl Iterator<Item = (u64, PhysAddr, bool)> + '_ {
+        self.list.iter().take(count as usize).enumerate().filter_map(|(n, page)| match *page {
+            Page::Present(frame) => Some((n as u64, frame, self.writable_now(n as u64))),
+            _ => None,
+        })
     }
 
     /// Whether its pages' writes are tracked (a FILE object's).
@@ -802,7 +857,8 @@ mod dirty_tests {
         pages[3] = Page::Present(FRAME);
         assert!(matches!(pages.touch(3, true, Entry::Empty), Touch::Map(_)));
         pages.store_sent(69);
-        assert!(pages.grow(200));
+        let old = pages.grow_with(200, Room::new(200, true, true).unwrap());
+        assert_eq!(old.list.len(), 70, "the old lists given back, to free outside the lock");
         assert_eq!(pages.len(), 200);
         assert_eq!((pages[3], pages.is_dirty(3), pages.stores(69)), (Page::Present(FRAME), true, 1));
         assert!((70..200).all(|n| pages[n as usize] == Page::Missing && !pages.is_dirty(n) && pages.stores(n) == 0));
@@ -812,14 +868,41 @@ mod dirty_tests {
         assert!(matches!(pages.touch(150, true, Entry::Empty), Touch::Map(_)));
         pages.store_sent(199);
         assert_eq!((pages.next_dirty(4), pages.stores(199)), (Some(150), 1));
-        // Never shorter.
-        assert!(pages.grow(10));
-        assert_eq!(pages.len(), 200);
+        // Never shorter; and a room too small for the lists is not used
+        // (it would allocate under the lock).
+        let unused = pages.grow_with(10, Room::new(10, true, true).unwrap());
+        assert_eq!((pages.len(), unused.list.capacity()), (200, 10));
+        let unused = pages.grow_with(300, Room::new(300, true, false).unwrap());
+        assert_eq!((pages.len(), unused.list.capacity()), (200, 300), "no room for the STORE counts");
         // An object without counts gets none.
         let mut plain = Pages::new_tracked(1, false, true).unwrap();
-        assert!(plain.grow(65));
+        plain.grow_with(65, Room::new(65, true, false).unwrap());
         plain.store_sent(64);
         assert_eq!((plain.len(), plain.stores(64)), (65, 0));
+    }
+
+    #[test]
+    fn a_new_mapping_maps_at_once_only_its_own_pages_however_the_object_grew() {
+        // The fourth review: a mapping as long as the object was when it
+        // was made (3 pages); the object grows to 8 before the premap.
+        let mut pages = Pages::new_tracked(3, false, true).unwrap();
+        pages.grow_with(8, Room::new(8, true, false).unwrap());
+        for n in [0, 2, 5, 7] {
+            pages[n] = Page::Present(FRAME);
+        }
+        assert!(matches!(pages.touch(2, true, Entry::Empty), Touch::Map(_)));
+        let mapped: Vec<(u64, bool)> = pages.premapped(3).map(|(n, _, writable)| (n, writable)).collect();
+        assert_eq!(mapped, [(0, false), (2, true)], "page 5 and 7 are past the mapping; a clean page read-only");
+    }
+
+    #[test]
+    fn lists_cost_whole_pages_of_their_bytes() {
+        let entry = core::mem::size_of::<Page>() as u64;
+        assert_eq!(Pages::cost(0, true, true), 0);
+        assert_eq!(Pages::cost(1, false, false), 1);
+        assert_eq!(Pages::cost(1 << 20, true, true), ((1 << 20) * entry + (1 << 20) / 8 + (2 << 20)).div_ceil(PAGE_SIZE));
+        assert!(Pages::cost(1 << 20, true, true) > Pages::cost(1 << 20, false, false));
+        assert_eq!(Pages::cost(u64::MAX, true, true), u64::MAX.div_ceil(PAGE_SIZE), "never wraps");
     }
 
     #[test]

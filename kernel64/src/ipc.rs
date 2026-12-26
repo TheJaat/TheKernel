@@ -2150,7 +2150,19 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
         return Err(Error::TooManyHandles);
     }
     let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
-    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0, flags & abi::pager::ZERO != 0, clean, file).ok_or(Error::OutOfMemory)?;
+    let swap = flags & abi::pager::SWAP != 0;
+    // Its lists' kernel memory (the fourth review): charged to its maker
+    // before they are made, so that no program fills the kernel's heap
+    // with paged objects - however big, none costs it nothing.
+    let lists = crate::memory_object::Paged::lists_cost(pages, file, swap);
+    if !process.account.charge(lists) {
+        return Err(Error::OutOfMemory);
+    }
+    let Some(mut object) = MemoryObject::paged(pages, pager, key, swap, flags & abi::pager::ZERO != 0, clean, file) else {
+        process.account.uncharge(lists);
+        return Err(Error::OutOfMemory);
+    };
+    object.lists_charged_to(Arc::clone(&process.account));
     // Its pages are counted against its maker as they arrive - but a
     // clean object's against nobody (J29 part 2): sealed, every page is
     // as its pager gave it, and reclaim gives those back first (K89),

@@ -837,8 +837,12 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> 
     let mut mappings = process.mappings.lock();
     // On a 2 MiB boundary if it is that big, so its runs of 512 frames
     // can be big pages (K93).
-    let align = if object.size() >= BIG { BIG } else { PAGE_SIZE };
-    let start = mappings.allocate_aligned(object.size(), align, mapping).ok_or(Error::OutOfMemory)?;
+    // Its size read once (the fourth review): a FILE object may grow on
+    // another CPU meanwhile (SUPPLY_GROW), and this mapping is as long
+    // as it was here - nothing past it is mapped below.
+    let size = object.size();
+    let align = if size >= BIG { BIG } else { PAGE_SIZE };
+    let start = mappings.allocate_aligned(size, align, mapping).ok_or(Error::OutOfMemory)?;
 
     // Never executable: shared memory is data. A page another process
     // can write must not be one this process can run (W^X across
@@ -860,22 +864,21 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> 
     if let Some(paged) = object.pager() {
         let flags = if private { flags.without(Flags::WRITABLE) } else { flags };
         paged.mapped_at(&process, start);
-        let mapped: Result<(), usize> = paged.with_pages(|pages| {
+        let mapped: Result<(), u64> = paged.with_pages(|pages| {
             mm::with_frames(|frames| {
-                for (n, page) in pages.iter().enumerate() {
-                    if let crate::memory_object::Page::Present(frame) = *page {
-                        let at = VirtAddr::new(start + n as u64 * PAGE_SIZE);
-                        // A FILE object's clean page read-only (j79-shared-1):
-                        // its first write must fault, to mark it dirty.
-                        let flags = if pages.writable_now(n as u64) { flags } else { flags.without(Flags::WRITABLE) };
-                        tables.map(at, frame, PageSize::Size4K, flags, frames).map_err(|_| n)?;
-                    }
+                // Only this mapping's pages: the object may be longer now.
+                for (n, frame, writable) in pages.premapped(size / PAGE_SIZE) {
+                    let at = VirtAddr::new(start + n * PAGE_SIZE);
+                    // A FILE object's clean page read-only (j79-shared-1):
+                    // its first write must fault, to mark it dirty.
+                    let flags = if writable { flags } else { flags.without(Flags::WRITABLE) };
+                    tables.map(at, frame, PageSize::Size4K, flags, frames).map_err(|_| n)?;
                 }
                 Ok(())
             })
         });
         if let Err(done) = mapped {
-            unmap_range(tables, start..start + (done as u64 + 1) * PAGE_SIZE);
+            unmap_range(tables, start..start + (done + 1) * PAGE_SIZE);
             mappings.remove(start);
             return Err(Error::OutOfMemory);
         }
