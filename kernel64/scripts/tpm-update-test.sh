@@ -76,7 +76,23 @@
 #               another system on the machine could): the ring's file
 #               records the epoch, so keyd tries no copy and says why;
 #               the passphrase unlocks the ring, and keyd seals again
-#   redefined   the copy sealed then unlocks the ring by the TPM
+#   redefined   the copy sealed then unlocks the ring by the TPM; and
+#               `tpmcheck pcrs` says PCRs 0 and 7, for the upgrade's copies
+#
+# Then an upgrade (fourth review), on a disk and a TPM of its own: the
+# host (tools/tpm-legacy, through swtpm's TCP port) makes a version 2 ring
+# with a kept key, as the older keyring left one, and the
+# copies j102-reseal-1's keyd left - no epoch, PCRs 0, 7, 9: the first
+# for A, the next for kernel2.elf in B's slot, B being tried - as that
+# keyd's `kernels try` would have:
+#
+#   upgrade     B starts with this keyd: unlocked by the old next copy;
+#               `kernels good b`, and KernelSettle seals the first copy
+#               anew - with the TPM's epoch - and the old next copy goes
+#               (the fourth review's bug: the old first copy was removed
+#               at the unlock, KernelSettle found none, and every start
+#               asked for the passphrase)
+#   upgraded    B again: unlocked by the TPM, by the copy sealed then
 #
 # Then, from the host: the passphrase is in no log. Without swtpm it says
 # so and passes.
@@ -86,7 +102,7 @@
 # DISK is a test disk (make-test-disk, put-boot: /boot has the kernel).
 # In the environment: OVMF (the firmware's code, built with TPM 2.0
 # support), OVMF_VARS (its variables, copied), LOADER (BOOTX64.EFI),
-# KERNEL (kernel.elf), MKFS_FAT, TFSTOOL.
+# KERNEL (kernel.elf), MKFS_FAT, TFSTOOL, TPM_LEGACY (tools/tpm-legacy).
 
 set -u
 DISK=$1
@@ -98,10 +114,14 @@ LOADER=${LOADER:?the UEFI loader}
 KERNEL=${KERNEL:?the kernel}
 MKFS_FAT=${MKFS_FAT:-mkfs.fat}
 TFSTOOL=${TFSTOOL:?tfstool}
+TPM_LEGACY=${TPM_LEGACY:?tpm-legacy}
 PASSPHRASE=tpm-update-passphrase
 WORK="$LOG.work"
 DRIVE=$WORK/drive
 ESP="$DRIVE@@1M"
+# The TPM's state and the firmware's variables (the upgrade's own later).
+TPMSTATE=$WORK/state
+VARS=$WORK/vars
 export MTOOLS_SKIP_CHECK=1
 swtpm=
 
@@ -149,12 +169,12 @@ mcopy -i "$WORK/esp" "$LOADER" ::/EFI/BOOT/BOOTX64.EFI && mcopy -i "$WORK/esp" "
 printf 'good=a try=- left=0            \n' > "$WORK/state.txt"
 mcopy -i "$WORK/esp" "$WORK/state.txt" ::/kernel/boot.state || fail "mcopy boot.state"
 "$TFSTOOL" gpt "$DRIVE" "$DISK" "$WORK/esp" || fail "tfstool could not make the disk"
-cp "$OVMF_VARS" "$WORK/vars" || fail "cannot copy the firmware's variables"
+cp "$OVMF_VARS" "$VARS" || fail "cannot copy the firmware's variables"
 
 # boot LOG STEPS: one boot of the disk with the TPM - the same state
 # directory each time, so the TPM is the same machine's.
 boot() {
-    swtpm socket --tpm2 --tpmstate "dir=$WORK/state" --ctrl "type=unixio,path=$WORK/swtpm.sock" --terminate --log "file=$WORK/swtpm.log" &
+    swtpm socket --tpm2 --tpmstate "dir=$TPMSTATE" --ctrl "type=unixio,path=$WORK/swtpm.sock" --terminate --log "file=$WORK/swtpm.log" &
     swtpm=$!
     ticks=0
     until [ -S "$WORK/swtpm.sock" ] || [ $ticks -ge 50 ]; do
@@ -162,7 +182,7 @@ boot() {
         ticks=$((ticks + 1))
     done
     [ -S "$WORK/swtpm.sock" ] || fail "swtpm did not start"
-    machine="-machine q35 -drive if=pflash,format=raw,unit=0,readonly=on,file=$OVMF -drive if=pflash,format=raw,unit=1,file=$WORK/vars"
+    machine="-machine q35 -drive if=pflash,format=raw,unit=0,readonly=on,file=$OVMF -drive if=pflash,format=raw,unit=1,file=$VARS"
     machine="$machine -drive file=$DRIVE,format=raw,if=none,id=d0 -device nvme,serial=taajtpm,drive=d0"
     machine="$machine -chardev socket,id=chrtpm,path=$WORK/swtpm.sock -tpmdev emulator,id=tpm0,chardev=chrtpm -device tpm-tis,tpmdev=tpm0"
     KEYS="$2" QEMU_ARGS="$machine" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" none "$1" 240 > /dev/null 2> "$1.err"
@@ -217,6 +237,16 @@ fsget() { # fsget NAME OUT: a file of the drive's TaajFS
     dd if="$DRIVE" of="$WORK/fs" bs=1M iflag=skip_bytes,count_bytes skip="$FS_AT" count="$FS_BYTES" status=none || fail "cannot read the TaajFS partition"
     "$TFSTOOL" get "$WORK/fs" "$1" > "$2" || fail "cannot get $1"
     rm -f "$WORK/fs"
+}
+fsthere() { # fsthere NAME: whether the drive's TaajFS has the file (its
+    # directory listed: a listing that fails is a failure, not "absent")
+    dd if="$DRIVE" of="$WORK/fs" bs=1M iflag=skip_bytes,count_bytes skip="$FS_AT" count="$FS_BYTES" status=none || fail "cannot read the TaajFS partition"
+    "$TFSTOOL" ls "$WORK/fs" "${1%/*}" > "$WORK/fs.ls" || fail "cannot list ${1%/*}"
+    rm -f "$WORK/fs"
+    awk -v name="${1##*/}" '$1 == name { found = 1 } END { exit !found }' "$WORK/fs.ls"
+    there=$?
+    rm -f "$WORK/fs.ls"
+    return $there
 }
 fsput() { # fsput NAME FILE: a file of the drive's TaajFS replaced
     dd if="$DRIVE" of="$WORK/fs" bs=1M iflag=skip_bytes,count_bytes skip="$FS_AT" count="$FS_BYTES" status=none || fail "cannot read the TaajFS partition"
@@ -520,13 +550,84 @@ echo "  no copy tried with the counter gone; sealed again after the passphrase"
 
 echo "tpm-update-test: the counter defined again by keyd's seal (log: $LOG.redefined)..."
 boot "$LOG.redefined" "see:[shell],ready see~~:[keyd],unlocked ~ \
-$(keys 'keyring state') ret ~ $(keys 'echo == end ==') ret ~"
+$(keys 'keyring state') ret ~ $(keys 'tpmcheck pcrs') ret see~~:tpmcheck:,PCR,16 $(keys 'echo == end ==') ret ~"
 stopped "$LOG.redefined"
 has "$LOG.redefined" '^== end ==$' "the redefined boot's steps did not all run"
 has "$LOG.redefined" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs as when it was sealed\)$' "redefined: the copy sealed after the passphrase did not unseal"
 echo "  unlocked by the TPM again"
 
-for f in "$LOG.seal.err" "$LOG.hang.err" "$LOG.hangback.err" "$LOG.next.err" "$LOG.old.err" "$LOG.back.err" "$LOG.cut.err" "$LOG.fallback.err" "$LOG.unforeseen.err" "$LOG.attack.err" "$LOG.evil.err" "$LOG.loader.err" "$LOG.control.err" "$LOG.undefined.err" "$LOG.redefined.err"; do
+# The upgrade (fourth review): a disk of its own - the test disk as it
+# came, with no ring - and a TPM of its own, with no counter of keyd's.
+pcr() { grep -a "^tpmcheck: PCR $2 " "$1.text" | head -1 | grep -oE '[0-9a-f]{64}$'; }
+PCR0=$(pcr "$LOG.redefined" 0)
+PCR7=$(pcr "$LOG.redefined" 7)
+[ -n "$PCR0" ] && [ -n "$PCR7" ] || fail "redefined: tpmcheck pcrs did not say PCRs 0 and 7"
+echo "tpm-update-test: an older keyd's ring and copies, made from the host (tools/tpm-legacy)..."
+TPMSTATE=$WORK/upgrade-state
+VARS=$WORK/upgrade-vars
+mkdir -p "$TPMSTATE" "$WORK/upgrade-files" || fail "cannot make the upgrade's directories"
+cp "$OVMF_VARS" "$VARS" || fail "cannot copy the firmware's variables"
+PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+swtpm socket --tpm2 --tpmstate "dir=$TPMSTATE" --server "type=tcp,port=$PORT,bindaddr=127.0.0.1" \
+    --ctrl "type=tcp,port=$((PORT + 1)),bindaddr=127.0.0.1" --flags not-need-init,startup-clear --log "file=$WORK/swtpm.log" &
+swtpm=$!
+printf '%s\n' "$PASSPHRASE" > "$WORK/pass"
+"$TPM_LEGACY" "$PORT" "$WORK/pass" "$PCR0" "$PCR7" "$A" "$B" "$WORK/upgrade-files" || { rm -f "$WORK/pass"; fail "tpm-legacy could not make the older keyd's copies"; }
+rm -f "$WORK/pass"
+kill -TERM "$swtpm" 2>/dev/null
+wait "$swtpm" 2>/dev/null
+swtpm=
+cp "$DISK" "$WORK/upgrade-disk" || fail "cannot copy the test disk"
+"$TFSTOOL" mkdir "$WORK/upgrade-disk" var > /dev/null 2>&1
+"$TFSTOOL" mkdir "$WORK/upgrade-disk" var/keys > /dev/null 2>&1
+for f in ring disk.key ring.tpm ring.tpm.next; do
+    "$TFSTOOL" put "$WORK/upgrade-disk" "var/keys/$f" "$WORK/upgrade-files/var/keys/$f" > /dev/null || fail "cannot put var/keys/$f on the upgrade's disk"
+done
+grep -aq TPMS "$WORK/upgrade-files/var/keys/ring.tpm" && ! grep -aq TPME "$WORK/upgrade-files/var/keys/ring.tpm" || fail "tpm-legacy: the first copy is not sealed with no epoch"
+# B being tried, as the older keyd's `kernels try boot/kernel2.elf` left it.
+"$MKFS_FAT" -C -n TAAJESP "$WORK/upgrade-esp" 32768 > /dev/null || fail "cannot make the upgrade's EFI system partition"
+mmd -i "$WORK/upgrade-esp" ::/EFI ::/EFI/BOOT ::/kernel || fail "mmd"
+mcopy -i "$WORK/upgrade-esp" "$LOADER" ::/EFI/BOOT/BOOTX64.EFI && mcopy -i "$WORK/upgrade-esp" "$KERNEL" ::/kernel/kernel.elf \
+    && mcopy -i "$WORK/upgrade-esp" "$WORK/kernel2.elf" ::/kernel/kernel-b.elf || fail "mcopy"
+printf 'good=a try=b left=1            \n' > "$WORK/state.txt"
+printf 'b\n' > "$WORK/tried.txt"
+mcopy -i "$WORK/upgrade-esp" "$WORK/state.txt" ::/kernel/boot.state && mcopy -i "$WORK/upgrade-esp" "$WORK/tried.txt" ::/kernel/tried || fail "mcopy boot.state"
+DRIVE=$WORK/upgrade-drive
+ESP="$DRIVE@@1M"
+"$TFSTOOL" gpt "$DRIVE" "$WORK/upgrade-disk" "$WORK/upgrade-esp" || fail "tfstool could not make the upgrade's disk"
+rm -f "$WORK/upgrade-disk" "$WORK/upgrade-esp"
+
+echo "tpm-update-test: the upgrade - B with this keyd, unlocked by the older keyd's next copy (log: $LOG.upgrade)..."
+boot "$LOG.upgrade" "see:[shell],ready see~~:[kernels],kernel,B,came,up \
+$(keys 'keyring state') ret ~ $(keys 'echo == end ==') ret ~"
+stopped "$LOG.upgrade"
+has "$LOG.upgrade" '^== end ==$' "the upgrade boot's steps did not all run"
+has "$LOG.upgrade" 'trying kernel B ' "upgrade: the loader did not try kernel B"
+[ "$(pcr9 "$LOG.upgrade")" = "$B" ] || fail "upgrade: the loader's PCR 9 is \"$(pcr9 "$LOG.upgrade")\", not B's ($B)"
+has "$LOG.upgrade" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(the copy sealed for this start: PCRs as predicted\)$' \
+    "upgrade: keyd did not unlock by the older keyd's next copy: $(grep -a '\[keyd\]' "$LOG.upgrade.text" | grep -a TPM | head -2 | tr '\n' ' ')"
+has "$LOG.upgrade" '^\[kernels\] kernel B came up: it is the good one now$' "upgrade: kernel B was not marked good"
+has "$LOG.upgrade" '^'"$PROMPT"'\[keyd\] the TPM.s copy sealed again for this start \(kernel B came up\)' \
+    "upgrade: KernelSettle did not seal the first copy anew (fourth review): $(grep -a '\[keyd\] .*TPM.s copy\|\[keyd\] .*no epoch' "$LOG.upgrade.text" | head -3 | tr '\n' ' ')"
+has "$LOG.upgrade" '^keyring: unlocked$' "upgrade: keyring state did not say unlocked"
+[ "$(state)" = "good=b try=- left=0" ] || fail "upgrade: boot.state is \"$(state)\", not good=b try=- left=0"
+fsget var/keys/ring.tpm "$WORK/upgraded.tpm"
+[ "$(head -c 8 "$WORK/upgraded.tpm")" = TAAJTPM1 ] || fail "upgrade: no TPM copy in /var/keys/ring.tpm"
+grep -aq TPME "$WORK/upgraded.tpm" || fail "upgrade: the first copy is not bound to the TPM's epoch (no TPME object in it)"
+fsthere var/keys/ring.tpm.next && fail "upgrade: the older keyd's next copy is still there"
+rm -f "$WORK/upgraded.tpm"
+echo "  unlocked by the older keyd's next copy; KernelSettle sealed the first copy with the TPM's epoch, the old copies gone"
+
+echo "tpm-update-test: B again, unlocked by the copy the upgrade sealed (log: $LOG.upgraded)..."
+boot "$LOG.upgraded" "see:[shell],ready see~~:[keyd],unlocked ~ \
+$(keys 'keyring state') ret ~ $(keys 'echo == end ==') ret ~"
+stopped "$LOG.upgraded"
+has "$LOG.upgraded" '^== end ==$' "the upgraded boot's steps did not all run"
+has "$LOG.upgraded" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs as when it was sealed\)$' "upgraded: the copy KernelSettle sealed did not unseal"
+has "$LOG.upgraded" '^keyring: unlocked$' "upgraded: keyring state did not say unlocked"
+echo "  unlocked by the TPM: no passphrase after the upgrade"
+
+for f in "$LOG.seal.err" "$LOG.hang.err" "$LOG.hangback.err" "$LOG.next.err" "$LOG.old.err" "$LOG.back.err" "$LOG.cut.err" "$LOG.fallback.err" "$LOG.unforeseen.err" "$LOG.attack.err" "$LOG.evil.err" "$LOG.loader.err" "$LOG.control.err" "$LOG.undefined.err" "$LOG.redefined.err" "$LOG.upgrade.err" "$LOG.upgraded.err"; do
     grep -aq "$PASSPHRASE" "$f" && fail "the passphrase is in $f"
 done
 rm -rf "$WORK"
