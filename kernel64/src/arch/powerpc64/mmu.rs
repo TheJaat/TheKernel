@@ -271,20 +271,18 @@ pub fn flush_pages(pages: &[u64]) {
 /// small as any POWER's line), then `isync`.
 pub fn code_written(start: *const u8, length: usize) {
     const LINE: u64 = 32;
-    let start = start as u64 & !(LINE - 1);
-    let end = start + length as u64;
+    // The lines from the start's to the end's (kernel64::cachelines: the
+    // end from the unrounded start - rounded first, an unaligned
+    // breakpoint's last line was left out).
+    let lines = || kernel64::cachelines::lines(start as u64, length as u64, LINE);
     // SAFETY: cache operations on lines the caller wrote, and barriers.
     unsafe {
-        let mut line = start;
-        while line < end {
+        for line in lines() {
             asm!("dcbst 0, {}", in(reg) line, options(nostack, preserves_flags));
-            line += LINE;
         }
         asm!("sync", options(nostack, preserves_flags));
-        let mut line = start;
-        while line < end {
+        for line in lines() {
             asm!("icbi 0, {}", in(reg) line, options(nostack, preserves_flags));
-            line += LINE;
         }
         asm!("sync", "isync", options(nostack, preserves_flags));
     }

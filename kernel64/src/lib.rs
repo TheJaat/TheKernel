@@ -24,6 +24,7 @@ pub mod account;
 pub mod acpi;
 pub mod bootinfo;
 pub mod bootseed;
+pub mod cachelines;
 pub mod chacha;
 pub mod crashrecord;
 pub mod crashvar;

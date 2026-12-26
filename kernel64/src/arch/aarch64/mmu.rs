@@ -354,14 +354,11 @@ pub fn code_written(start: *const u8, length: usize) {
     // SAFETY: reading the register that describes the caches.
     unsafe { asm!("mrs {}, ctr_el0", out(reg) kind, options(nomem, nostack, preserves_flags)) };
     // Bits 16-19: the data cache's line, as log2 of its size in words.
-    let line = 4usize << ((kind >> 16) & 0xF);
-    let end = start as usize + length;
-    let mut address = start as usize & !(line - 1);
-    while address < end {
+    let line = 4u64 << ((kind >> 16) & 0xF);
+    for address in kernel64::cachelines::lines(start as u64, length as u64, line) {
         // SAFETY: only moves cached bytes to memory; the address is
         // inside what the caller wrote, so it is mapped.
         unsafe { asm!("dc cvau, {}", in(reg) address, options(nostack, preserves_flags)) };
-        address += line;
     }
     // SAFETY: only discards cached instructions.
     unsafe { asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack, preserves_flags)) };

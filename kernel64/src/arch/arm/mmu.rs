@@ -260,13 +260,10 @@ pub fn code_written(start: *const u8, length: usize) {
     // SAFETY: reading the register that describes the caches (CTR).
     unsafe { asm!("mrc p15, 0, {}, c0, c0, 1", out(reg) kind, options(nomem, nostack, preserves_flags)) };
     // Bits 16-19: the smallest data cache line, as log2 of its words.
-    let stride = 4usize << ((kind >> 16) & 0xF);
-    let mut line = start as usize & !(stride - 1);
-    let end = start as usize + length;
-    while line < end {
+    let stride = 4u64 << ((kind >> 16) & 0xF);
+    for line in kernel64::cachelines::lines(start as u32 as u64, length as u64, stride) {
         // SAFETY: a cache clean by address changes no data.
-        unsafe { asm!("mcr p15, 0, {}, c7, c11, 1", in(reg) line, options(nostack, preserves_flags)) };
-        line += stride;
+        unsafe { asm!("mcr p15, 0, {}, c7, c11, 1", in(reg) line as u32, options(nostack, preserves_flags)) };
     }
     // SAFETY: as above, then invalidations of the instruction side.
     unsafe { asm!("dsb ish", "mcr p15, 0, {0}, c7, c1, 0", "mcr p15, 0, {0}, c7, c1, 6", "dsb ish", "isb", in(reg) 0u32, options(nostack, preserves_flags)) };

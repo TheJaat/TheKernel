@@ -328,16 +328,12 @@ pub fn code_written(start: *const u8, length: usize) {
     let step: u64;
     // SAFETY: reading a hardware register, allowed in kernel mode.
     unsafe { asm!(".set push", ".set noat", ".set push", ".set mips64r2", "rdhwr {}, $1", ".set pop", ".set pop", out(reg) step, options(nomem, nostack, preserves_flags)) };
-    let start = start as u64;
-    let end = start + length as u64;
     // SAFETY: barriers, and cache operations on lines the caller wrote.
     unsafe {
         asm!("sync", options(nostack, preserves_flags));
-        if step != 0 {
-            let mut line = start & !(step - 1);
-            while line < end {
+        if step.is_power_of_two() {
+            for line in kernel64::cachelines::lines(start as u64, length as u64, step) {
                 asm!(".set push", ".set noat", "synci 0({})", ".set pop", in(reg) line, options(nostack, preserves_flags));
-                line += step;
             }
         }
         asm!("sync", options(nostack, preserves_flags));

@@ -355,13 +355,11 @@ pub fn flush_pages(pages: &[u64]) {
 /// doubleword; ports-64-jit-1: it stepped by 32, three doublewords of
 /// four left out).
 pub fn code_written(start: *const u8, length: usize) {
-    let start = start as u64 & !(FLUSH_STRIDE - 1);
-    let end = start + length as u64;
-    let mut at = start;
-    while at < end {
+    // The end from the unrounded start (kernel64::cachelines; rounded
+    // first, an unaligned breakpoint's last doubleword was left out).
+    for at in kernel64::cachelines::lines(start as u64, length as u64, FLUSH_STRIDE) {
         // SAFETY: an instruction-cache synchronisation; touches nothing.
         unsafe { asm!("flush {}", in(reg) at, options(nostack, preserves_flags)) };
-        at += FLUSH_STRIDE;
     }
 }
 
