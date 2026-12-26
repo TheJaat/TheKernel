@@ -494,6 +494,20 @@ impl Device {
         if self.dma_pages.load(Ordering::Acquire) != before {
             return Err("a stuck mapping's page was still counted");
         }
+        // A client's memory DMA_MAP refused part way, unconfirmed
+        // (k221-rest-2's fourth review): not mapped, and its frames
+        // never freed when the client lets it go.
+        let client = Arc::new(MemoryObject::new(1).ok_or("a page could not be had")?);
+        let lent = client.frames()[0];
+        if dma_map_with(self, Arc::clone(&client), 0, true, |_, _, _, _| Err(crate::iommu::Unmapped::Stuck)).is_ok() {
+            return Err("a client's memory was mapped though its mapping was refused");
+        }
+        drop(client);
+        if crate::mm::with_frames(|frames| frames.is_free(lent)) {
+            return Err("a client's memory its unit may still reach was freed");
+        }
+        // (The test's own page, which nothing reaches: freed by hand.)
+        crate::mm::with_frames(|frames| frames.free(lent));
         self.held_selftest(address)?;
         Ok(true)
     }
@@ -716,6 +730,18 @@ impl Drop for DmaMapping {
 /// `write` (the handle held WRITE), else only to read (K221: a client's
 /// memory lent read-only, a disk write's data).
 fn dma_map(device: &Device, memory: Arc<MemoryObject>, bits: u64, write: bool) -> Result<DmaMapping, Error> {
+    dma_map_with(device, memory, bits, write, crate::iommu::map)
+}
+
+/// `dma_map`, mapped by `map` (`iommu::map`; the selftest's refuses,
+/// k221-rest-2's fourth review).
+fn dma_map_with(
+    device: &Device,
+    memory: Arc<MemoryObject>,
+    bits: u64,
+    write: bool,
+    map: impl FnOnce(kernel64::pci::Address, &[kernel64::memory::addr::PhysAddr], u64, bool) -> Result<u64, crate::iommu::Unmapped>,
+) -> Result<DmaMapping, Error> {
     let limit = match bits {
         0 | 64 => u64::MAX,
         // A device that cannot reach a page's worth of addresses is none.
@@ -735,10 +761,16 @@ fn dma_map(device: &Device, memory: Arc<MemoryObject>, bits: u64, write: bool) -
     if write && !memory.writable_mapped() {
         return Err(Error::AccessDenied); // sealed
     }
-    let at = crate::iommu::map(address, memory.frames(), limit, write);
+    let at = map(address, memory.frames(), limit, write);
     match at {
-        Some(at) => Ok(DmaMapping { address, memory, at, write }),
-        None => {
+        Ok(at) => Ok(DmaMapping { address, memory, at, write }),
+        Err(unmapped) => {
+            // Refused part way, its unit not confirming that it forgot
+            // what was mapped (k221-rest-2's fourth review): the device
+            // may still reach some of the client's frames - never freed.
+            if unmapped == crate::iommu::Unmapped::Stuck {
+                memory.keep_frames();
+            }
             if write {
                 memory.writable_unmapped();
             }

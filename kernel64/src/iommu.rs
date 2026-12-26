@@ -661,17 +661,21 @@ fn flush(state: &mut State, unit: usize, address: Address, id: u16) -> bool {
 /// Memory of a program's for function `address` (K80): its `frames`,
 /// in order, at an address of the device's own below `limit`, taken
 /// from its window; the device may write them if `write`, else only
-/// read. None without a unit (nothing to confine with), or with no room.
-pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Option<u64> {
+/// read. `Unmapped::Refused` without a unit (nothing to confine with),
+/// with no room, or refused with nothing left behind; `Unmapped::Stuck`
+/// if refused part way and its unit did not confirm forgetting what was
+/// mapped: the device may still reach some of `frames`, which must then
+/// never be freed (k221-rest-2's fourth review).
+pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Result<u64, Unmapped> {
     let mut held = STATE.lock();
-    let state = held.as_mut()?;
-    let unit = state.domain(address)?.unit;
+    let state = held.as_mut().ok_or(Unmapped::Refused)?;
+    let unit = state.domain(address).ok_or(Unmapped::Refused)?.unit;
     if state.broken[unit] {
-        return None;
+        return Err(Unmapped::Refused);
     }
-    let domain = state.domain(address)?;
+    let domain = state.domain(address).ok_or(Unmapped::Refused)?;
     let pages = frames.len() as u64;
-    let at = domain.space.window.take(pages, limit.min(domain.tables.reach()))?;
+    let at = domain.space.window.take(pages, limit.min(domain.tables.reach())).ok_or(Unmapped::Refused)?;
     let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
     let mut memory = Frames { coherent: state.units[unit].coherent() };
     // Refused part way, what was mapped is taken out and flushed, as
@@ -688,10 +692,12 @@ pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Op
     if !tables.map_frames(&mut memory, at, frames.iter().map(|frame| frame.as_u64()), write, flush) {
         if !flushed {
             broke(&mut state.broken, unit);
-        } else if let Some(domain) = state.domain(address) {
+            return Err(Unmapped::Stuck);
+        }
+        if let Some(domain) = state.domain(address) {
             domain.space.window.give(at, pages);
         }
-        return None;
+        return Err(Unmapped::Refused);
     }
     // A unit that may cache "not there" (VT-d's caching mode) is told of
     // new pages too; one that does not needs only to see them (`added`,
@@ -699,7 +705,17 @@ pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Op
     if !state.units[unit].added(address, id) {
         broke(&mut state.broken, unit);
     }
-    Some(at)
+    Ok(at)
+}
+
+/// Why `map` gave no address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unmapped {
+    /// Nothing of the frames is in the device's tables, or ever was.
+    Refused,
+    /// Refused part way, and the unit did not confirm that it forgot
+    /// what was mapped: the frames must never be freed.
+    Stuck,
 }
 
 /// Takes back what `map` gave: the device reaches those pages no more
