@@ -247,6 +247,11 @@ grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$WORK/log" && fai
 grep -aq 'panicked at' "$WORK/log" && fail "a program panicked: $(grep -a -A1 'panicked at' "$WORK/log" | tail -1)"
 has version '^cargo 1\.100\.0' "cargo -V did not say 1.100.0"
 has version '^rustc 1\.100\.0' "rustc -V did not say 1.100.0"
+# k261-cargo-2, second review: this rustc is the static one (libc.a from
+# before posix_spawn withheld build-code from a holder's children), run
+# by name and signed - the shell gives build-code only to a dynamic image.
+part version | grep -a '\[registry\] shell gave rustc:' | grep -q . || fail "the shell gave rustc no names of its own (its manifest's)"
+part version | grep -a '\[registry\] shell gave rustc:' | grep -aq 'build-code' && fail "the static rustc was given build-code: $(part version | grep -a 'shell gave rustc' | head -1)"
 has build 'Compiling itoa v1\.' "cargo did not compile itoa from vendor/"
 has build 'Compiling hello v0\.1\.0 \(/hello\)' "cargo did not compile hello"
 has build 'Finished `dev` profile' "cargo build did not finish"
