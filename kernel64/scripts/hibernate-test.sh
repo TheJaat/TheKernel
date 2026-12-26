@@ -12,8 +12,11 @@
 # with a key from the passphrase, written to /var/hibernate - then
 # `hibernate check` and `poweroff`. Boot 2 (two CPUs, the same disk):
 # the image checked again after the power was off; a wrong passphrase
-# refused; the one-CPU image not resumed with two. Boot 3 (one CPU)
-# resumes it. Boot 4 (two CPUs, k245-smp-1): the image used once, and
+# refused; the one-CPU image not resumed with two - and, since it never
+# can be, put aside (42d13e65c), so not tried again. Boot 2b (one CPU)
+# makes the image again, as boot 1 did; boot 3 (one CPU) resumes it.
+# Before each snapshot and each restore the file service gives back its
+# caches (DropCache, fs-cache-2), said with how much. Boot 4 (two CPUs, k245-smp-1): the image used once, and
 # a new one made with two CPUs, the other parked for the copy; boot 5
 # (two CPUs) resumes it - the image's kernel starts its second CPU
 # again - and, with the mark gone, the disk is left alone.
@@ -25,7 +28,7 @@ LOG=$3
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1 to $LOG.5)"
+    echo "FAIL: $1 (logs: $LOG.1 to $LOG.5, and $LOG.2b)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -43,19 +46,35 @@ printf 'this disk is a test disk: hibernate may write var/hibernate\n' > "$LOG.m
 echo "Booting x86_64 to write an image of memory (log: $LOG.1)..."
 # The shell's variable is the state that must survive: set before the
 # image, echoed after the resume (boot 3) by the same shell process.
-STEPS="$(keys 'KEPT=tea-and-cake') ret ~ $(keys 'hibernate image tea-for-two') ret ~~ $(keys 'hibernate check tea-for-two') ret ~~ $(keys 'poweroff') ret ~~"
-DISK=$DISK SMP=1 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.1" 240 > /dev/null 2> "$LOG.1.err"
+STEPS1="$(keys 'KEPT=tea-and-cake') ret ~ $(keys 'hibernate image tea-for-two') ret ~~ $(keys 'hibernate check tea-for-two') ret ~~ $(keys 'poweroff') ret ~~"
+DISK=$DISK SMP=1 MEMORY=256M KEYS="$STEPS1" "$HERE/qemu-boot.sh" "$ISO" "$LOG.1" 240 > /dev/null 2> "$LOG.1.err"
 has "$LOG.1" '^hibernate: [0-9]+ pages \([0-9]+ MiB\) of a 25[0-9] MiB machine copied in [0-9]+ ms with nothing else running, sealed and written to /var/hibernate' "hibernate image did not write an image"
 has "$LOG.1" '^hibernate: /var/hibernate holds a whole image - [0-9]+ pages of a 25[0-9] MiB machine, every page.s seal checked$' "the image did not check on the boot that wrote it"
+has "$LOG.1" '^hibernate: the file service gave back [0-9]+ MiB of its caches before the snapshot$' "the file service was not asked to give back its caches before the snapshot"
 WRITTEN=$(text "$LOG.1" | grep -aoE '^hibernate: [0-9]+ pages' | head -n 1 | grep -aoE '[0-9]+')
 
 echo "Booting again to check it (log: $LOG.2)..."
-STEPS="$(keys 'hibernate check tea-for-two') ret ~~ $(keys 'hibernate check tea-for-three') ret ~~ $(keys 'hibernate resume tea-for-two') ret ~~"
+STEPS="$(keys 'hibernate check tea-for-two') ret ~~ $(keys 'hibernate check tea-for-three') ret ~~ $(keys 'hibernate resume tea-for-two') ret ~~ $(keys 'hibernate check tea-for-two') ret ~~ $(keys 'rm /var/hibernate.failed') ret ~"
 DISK=$DISK SMP=2 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.2" 180 > /dev/null 2> "$LOG.2.err"
 has "$LOG.2" "^hibernate: /var/hibernate holds a whole image - $WRITTEN pages of a 25[0-9] MiB machine, every page.s seal checked\$" "the image did not check after the power was off"
 has "$LOG.2" '^hibernate: /var/hibernate: the key is not the image.s \(a wrong passphrase, or another ring\), or its header was changed$' "a wrong passphrase was not refused"
 # k245-smp-1: an image goes on only with the CPUs it was made with.
 has "$LOG.2" '^hibernate: the image was made with 1 CPU and this boot runs 2 - it is resumed only with as many: nothing done$' "a one-CPU image was not refused on two CPUs"
+# 42d13e65c: an image that can never be resumed here is put aside, not
+# left to hold every later hibernation off - and not tried again.
+has "$LOG.2" '^hibernate: /var/hibernate can never be resumed: put aside as /var/hibernate.failed - another session may hibernate now$' "the refused two-CPU resume did not put the image aside"
+has "$LOG.2" '^hibernate: no image in /var/hibernate$' "the image put aside was still in /var/hibernate"
+# Its owner's to look at; removed here, or the 256 MiB test disk would
+# not hold it, the image used in boot 3 and boot 4's (95 MiB each).
+has "$LOG.2" '"rm" exited with code 0' "the image put aside could not be removed"
+
+# Boot 2b: the image made again with one CPU, as in boot 1, for boot 3.
+echo "Booting again to make the image again (log: $LOG.2b)..."
+DISK=$DISK SMP=1 MEMORY=256M KEYS="$STEPS1" "$HERE/qemu-boot.sh" "$ISO" "$LOG.2b" 240 > /dev/null 2> "$LOG.2b.err"
+has "$LOG.2b" '^hibernate: the file service gave back [0-9]+ MiB of its caches before the snapshot$' "the file service was not asked to give back its caches before the second snapshot"
+has "$LOG.2b" '^hibernate: [0-9]+ pages \([0-9]+ MiB\) of a 25[0-9] MiB machine copied in [0-9]+ ms with nothing else running, sealed and written to /var/hibernate' "hibernate image did not write the image again after one was put aside"
+has "$LOG.2b" '^hibernate: /var/hibernate holds a whole image - [0-9]+ pages of a 25[0-9] MiB machine, every page.s seal checked$' "the second image did not check on the boot that wrote it"
+WRITTEN=$(text "$LOG.2b" | grep -aoE '^hibernate: [0-9]+ pages' | head -n 1 | grep -aoE '[0-9]+')
 
 # Boot 3 (power-4): resumed. A wrong passphrase first (nothing done),
 # then the right one: the kernel restores the image and the first
@@ -66,6 +85,7 @@ STEPS="$(keys 'hibernate resume tea-for-three') ret ~~ $(keys 'hibernate resume 
 DISK=$DISK SMP=1 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 300 > /dev/null 2> "$LOG.3.err"
 has "$LOG.3" '^hibernate: /var/hibernate: the key is not the image.s \(a wrong passphrase, or another ring\), or its header was changed$' "a wrong passphrase was not refused at resume"
 has "$LOG.3" "^hibernate: $WRITTEN pages opened and checked; /var/hibernate put aside" "the image was not opened for the resume"
+has "$LOG.3" '^hibernate: the file service gave back [0-9]+ MiB of its caches before the restore$' "the file service was not asked to give back its caches before the restore"
 has "$LOG.3" '^\[hibernate\] restoring [0-9]+ pages: this boot ends here' "the kernel did not restore the image"
 has "$LOG.3" '^\[hibernate\] resumed: the snapshot made at [0-9]+ ms of uptime goes on' "the image's kernel did not go on"
 has "$LOG.3" '^hibernate: resumed - this machine is back where it was when the image was made$' "the program that made the image did not go on"
@@ -105,7 +125,7 @@ has "$LOG.5" '^hibernate: restarted after the resume: .*(blk|ahci|nvme).* fs' "i
 has "$LOG.5" '^written-on-two-cpus$' "a file could not be written and read after the two-CPU resume"
 has "$LOG.5" '^hibernate: this is not a test disk' "a disk without the mark was not left alone"
 text "$LOG.5" | grep -aq 'did not come back' && fail "a CPU did not come back after the two-CPU resume ($LOG.5)"
-for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5"; do
+for l in "$LOG.1" "$LOG.2" "$LOG.2b" "$LOG.3" "$LOG.4" "$LOG.5"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
     # K280: the console never taken back from logd - after a resume the
     # virtio console is set up again (vconsole is restarted with the DMA
@@ -113,16 +133,16 @@ for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5"; do
     text "$l" | grep -aq '\[log\] the log service carried nothing for a second' && fail "the console was taken back from logd ($l): the virtio console stopped writing"
 done
 # UEFI=1 (hibernate64-uefi-test, K135): the loader moved each boot's
-# kernel to a random 2 MiB step, so the boot that hibernated (1) and the
-# one that resumed (3) ran it at two addresses - the resume jumped into
+# kernel to a random 2 MiB step, so the boot that hibernated (2b) and
+# the one that resumed (3) ran it at two addresses - the resume jumped into
 # the image's kernel at its own. (The same step twice, about one boot in
 # 500, is said, not failed: the resume is then the old case.)
 if [ "${UEFI:-}" = 1 ]; then
     virtual() { text "$1" | sed -n 's/^  kernel  *0x[0-9a-f]* bytes at physical 0x[0-9a-f]*, virtual \(0x[0-9a-f]*\).*/\1/p' | head -1; }
-    for l in "$LOG.1" "$LOG.3"; do
+    for l in "$LOG.2b" "$LOG.3"; do
         has "$l" 'running [0-9]+ MiB up from its linked addresses \(K135\)' "the UEFI loader did not move the kernel ($l)"
     done
-    v1=$(virtual "$LOG.1"); v3=$(virtual "$LOG.3")
+    v1=$(virtual "$LOG.2b"); v3=$(virtual "$LOG.3")
     if [ "$v1" = "$v3" ]; then
         echo "hibernate-test: both boots' kernels at $v1 by chance - the resume across two addresses was not tried this time"
     else
