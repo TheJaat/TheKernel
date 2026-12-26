@@ -351,16 +351,26 @@ pub fn amd_encryption(leaf: Option<(u32, u32)>, syscfg: Option<u64>, sev_status:
     (sme || sev).then_some(((ebx & 0x3F) as u8, ((ebx >> 6) & 0x3F) as u8))
 }
 
-/// Where a PC's platform devices may be (the fifth review of
-/// platform-dev-1: an allowlist, not 0xFEC00000 to 4 GiB less what is
-/// refused): the windows of the controllers a driver here drives -
-/// AMD's FCH I2C controllers 0 to 4, a page each from 0xFEDC2000.
+/// Where an AMD (or Hygon) PC's platform devices may be (the fifth
+/// review of platform-dev-1: an allowlist, not 0xFEC00000 to 4 GiB less
+/// what is refused; the sixth: on an AMD host only, see `amd_host` -
+/// an Intel PC has none): the windows of the controllers a driver here
+/// drives - AMD's FCH I2C controllers, a page each from 0xFEDC2000. The
+/// last page, 0xFEDC6000, is I2C or UART0, depending on the family.
 /// Not AMD's GPIO: its banks (0xFED81500) are not page-aligned and
 /// share AcpiMmio's page (PM, SMI, the watchdog), which no grant may
 /// give. Not Intel's GPIO communities (P2SB's SBREG, unknown here), nor
 /// AMD's UARTs (no driver here), nor Intel's LPSS controllers, which are
 /// PCI functions handed out as such.
 pub const PC_PLACES: [Range<u64>; 1] = [0xFEDC_2000..0xFEDC_7000];
+
+/// Whether a PC is AMD's (or Hygon's), whose FCH's windows `PC_PLACES`
+/// names (the sixth review of platform-dev-1): its host bridge's (00:00.0)
+/// PCI vendor, or its CPU's CPUID vendor string. An Intel PC gives no
+/// platform device: what lies at AMD's addresses there is not known.
+pub fn amd_host(bridge_vendor: u32, cpu_vendor: &[u8; 12]) -> bool {
+    matches!(bridge_vendor & 0xFFFF, 0x1022 | 0x1D94) || cpu_vendor == b"AuthenticAMD" || cpu_vendor == b"HygonGenuine"
+}
 
 /// A PC's chipset registers no platform device may have, named as a
 /// backstop to `PC_PLACES` (the fifth review of platform-dev-1): AMD's
@@ -933,6 +943,17 @@ mod tests {
     /// The fifth review: Intel's chipset says where its MCHBAR, DMIBAR,
     /// EPBAR and RCBA are, each only where enabled, and only an Intel
     /// function's are read.
+    #[test]
+    fn only_an_amd_or_hygon_host_has_the_fchs_windows() {
+        assert!(amd_host(0x1022, b"GenuineIntel"), "AMD's host bridge");
+        assert!(amd_host(0x1450_1D94, b"GenuineIntel"), "Hygon's host bridge, the device id above");
+        assert!(amd_host(0x8086, b"AuthenticAMD"), "AMD's CPU (QEMU's q35 has Intel's bridge)");
+        assert!(amd_host(0xFFFF_FFFF, b"HygonGenuine"), "Hygon's CPU, no bridge");
+        assert!(!amd_host(0x8086, b"GenuineIntel"), "Intel's");
+        assert!(!amd_host(0x1022_8086, b"GenuineIntel"), "the device id is not the vendor");
+        assert!(!amd_host(0xFFFF_FFFF, b"CentaurHauls"), "neither");
+    }
+
     #[test]
     fn intels_chipset_says_where_its_own_registers_are() {
         let config = |vendor: u32, words: &'static [(u8, u8, u32)]| move |device: u8, offset: u8| {

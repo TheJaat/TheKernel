@@ -80,6 +80,10 @@ struct Kept {
     /// review of platform-dev-1: MCHBAR, DMIBAR, EPBAR, RCBA).
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     chipset: Vec<Range<u64>>,
+    /// Whether the PC is AMD's or Hygon's: `PC_PLACES` only there (the
+    /// sixth review).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    amd_host: bool,
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     sci: Option<u32>,
     tpm: Vec<Range<u64>>,
@@ -94,7 +98,7 @@ struct Kept {
     #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
     sources: u32,
 }
-static KEPT: SpinLock<Kept> = SpinLock::new(Kept { firmware: Vec::new(), acpi_tables: Vec::new(), srat_memory: Vec::new(), chipset: Vec::new(), sci: None, tpm: Vec::new(), controllers: Vec::new(), kernel_devices: Vec::new(), windows: Vec::new(), lines: Vec::new(), sources: 0 });
+static KEPT: SpinLock<Kept> = SpinLock::new(Kept { firmware: Vec::new(), acpi_tables: Vec::new(), srat_memory: Vec::new(), chipset: Vec::new(), amd_host: false, sci: None, tpm: Vec::new(), controllers: Vec::new(), kernel_devices: Vec::new(), windows: Vec::new(), lines: Vec::new(), sources: 0 });
 
 /// The tree's nodes, as sent to init: PLATFORM's node numbers index it.
 static NODES: SpinLock<Vec<PlatformNode>> = SpinLock::new(Vec::new());
@@ -190,6 +194,7 @@ pub fn note_pc(rsdp: u64, framebuffer: Option<Range<u64>>) {
             kept.acpi_tables.extend(facts.acpi_tables);
             kept.srat_memory.extend(facts.srat_memory);
             kept.chipset.extend(facts.chipset);
+            kept.amd_host = facts.amd_host;
             kept.sci = facts.sci;
         }
         Err(why) => note_cut(why),
@@ -204,6 +209,7 @@ struct PcFacts {
     acpi_tables: Vec<Range<u64>>,
     srat_memory: Vec<Range<u64>>,
     chipset: Vec<Range<u64>>,
+    amd_host: bool,
     sci: Option<u32>,
 }
 
@@ -266,11 +272,19 @@ fn read_pc(rsdp: u64, framebuffer: Option<Range<u64>>) -> Result<PcFacts, &'stat
         if irq < 16 { crate::arch::platform::isa_gsi(irq as u8).unwrap_or(irq) } else { irq }
     });
     // An Intel chipset's own registers, wherever firmware put them.
-    let chipset = rules::intel_chipset(|device, offset| {
+    let read = |device, offset| {
         use kernel64::pci::ConfigSpace;
         crate::arch::pci::Config.read32(kernel64::pci::Address { bus: 0, device, function: 0 }, offset)
-    });
-    Ok(PcFacts { devices, tpm, acpi_tables, srat_memory, chipset, sci })
+    };
+    let chipset = rules::intel_chipset(read);
+    // AMD's or Hygon's: its host bridge's vendor, or its CPU's.
+    let cpu = core::arch::x86_64::__cpuid(0); // CPUID exists on every x86_64 CPU
+    let mut vendor = [0u8; 12];
+    vendor[..4].copy_from_slice(&cpu.ebx.to_le_bytes());
+    vendor[4..8].copy_from_slice(&cpu.edx.to_le_bytes());
+    vendor[8..].copy_from_slice(&cpu.ecx.to_le_bytes());
+    let amd_host = rules::amd_host(read(0, 0), &vendor);
+    Ok(PcFacts { devices, tpm, acpi_tables, srat_memory, chipset, amd_host, sci })
 }
 
 /// A CRB TPM's control area's first bytes, read as the device registers
@@ -453,7 +467,7 @@ fn gather(grants: &[Grant]) -> Gathered {
     usable.extend(kept.srat_memory.iter().cloned());
     Gathered {
         address_limit: address_limit(),
-        place: MAP_ALLOWS.then(|| rules::PC_PLACES.to_vec()),
+        place: MAP_ALLOWS.then(|| if kept.amd_host { rules::PC_PLACES.to_vec() } else { Vec::new() }),
         chipset: if MAP_ALLOWS { rules::PC_CHIPSET.iter().chain(&kept.chipset).cloned().collect() } else { Vec::new() },
         map,
         firmware: kept.firmware.clone(),
