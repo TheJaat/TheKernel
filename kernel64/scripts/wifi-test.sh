@@ -117,6 +117,16 @@
 #     /eap-chain.der wifi.eap.ann          joined: EAP-TLS, the PMK from
 #                                          its MSK, the 4-way handshake;
 #                                          DHCP 192.168.53.20, ping
+#   wifi enterprise ... /eap-ec-chain.pem wifi.eap.ann
+#                                          (k218-eap-2) a P-256
+#                                          certificate with the Ed25519
+#                                          key: wlan refuses to use it,
+#                                          said as the key's fault
+#   keyring import sign-p256 wifi.eap.ec /eap-ec.key
+#   wifi enterprise ... /eap-ec-chain.pem wifi.eap.ec
+#                                          joined with a P-256 client
+#                                          certificate, its ECDSA key
+#                                          signing in keyd; ping
 #
 #   niccheck stall nic.wlan                wlan made to hang: init's
 #                                          watchdog stops it, another
@@ -189,6 +199,12 @@ openssl x509 -inform der -in "$CERTS/intermediate.der" >> "$WORK/eap-chain.pem" 
 "$TFSTOOL" put "$DISK" eap.key "$CERTS/ed-client.seed" > /dev/null || fail "cannot put the client key on the disk"
 rm -f "$WORK/eap-chain.pem"
 EAP_KEY=$(od -An -tx1 "$CERTS/ed-client.seed" | tr -d ' \n')
+# k218-eap-2: a P-256 client certificate (under the ECDSA intermediate,
+# the access point's server trusting the ECDSA root for clients too) and
+# its scalar.
+"$TFSTOOL" put "$DISK" eap-ec-chain.pem "$CERTS/ec-client-chain.pem" > /dev/null || fail "cannot put the P-256 client chain on the disk"
+"$TFSTOOL" put "$DISK" eap-ec.key "$CERTS/ec-client.scalar" > /dev/null || fail "cannot put the P-256 client key on the disk"
+EAP_EC_KEY=$(od -An -tx1 "$CERTS/ec-client.scalar" | tr -d ' \n')
 
 KEYS="see~~:this,machine,is see~~:a,simulated,Wi-Fi,card $(keys 'cd bin') ret ~ \
 $(step 'wifi status')\
@@ -246,12 +262,16 @@ $(step 'keyring import sign wifi.eap.ann /eap.key')$(step 'rm /eap.key')\
 $(keys "$EAP taaj.test /eap-ca.der /eap-chain.pem wifi.eap.ann") ret ~~ next~~:is,192.168.53.20 \
 $(step 'ping 192.168.53.1 2')\
 $(step 'wifi status')\
+$(keys "$EAP taaj.test /eap-ca.der /eap-ec-chain.pem wifi.eap.ann") ret ~~ \
+$(step 'keyring import sign-p256 wifi.eap.ec /eap-ec.key')$(step 'rm /eap-ec.key')\
+$(keys "$EAP taaj.test /eap-ca.der /eap-ec-chain.pem wifi.eap.ec") ret ~~ next~~:is,192.168.53.20 \
+$(step 'ping 192.168.53.1 2')\
 $(keys 'niccheck stall nic.wlan') ret next~~:another,answers ~ \
 $(step 'rm /right.psk')$(step 'rm /wrong.psk')"
 
 echo "Booting with wifisim (log: $LOG)..."
 rm -f "$LOG" "$LOG.text"
-DISK="$DISK" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$WORK/wifi.iso" "$LOG" 420
+DISK="$DISK" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$WORK/wifi.iso" "$LOG" 480
 tr -d '\r' < "$LOG" > "$LOG.text"
 
 said "^\[wlan\] a simulated Wi-Fi card $CARD \(wifisim\): its access points \"TheTaaJ-sim\" 02:54:61:61:4a:a0 on channel 6, WPA2-Personal, and \"TheTaaJ-sim3\" 02:54:61:61:4a:a3 on channel 11, WPA3-Personal, 802\.11w required; and \"TheTaaJ-open\" 02:54:61:61:4a:a1 on channel 1, open \(not encrypted\)" "wlan did not say its simulated card and access points"
@@ -369,7 +389,13 @@ said '^connected: TheTaaJ-eap ' "the Enterprise network was not joined with the 
 said '^\[wlan\] joined TheTaaJ-eap \(02:54:61:61:4a:a5\) on channel 9, WPA2-Enterprise: the link is up' "wlan did not say it joined the Enterprise network"
 said "^\[net\] the Wi-Fi station $CARD is 192\.168\.53\.20/24" "DHCP over the Enterprise network gave no address"
 said '^2 sent to 192\.168\.53\.1, 2 answered' "pings through the Enterprise network were not answered"
-[ "$(grep -ac '^\[wlan\] joined TheTaaJ-eap ' "$LOG.text")" -eq 1 ] || fail "an Enterprise join that should have been refused connected"
+# k218-eap-2: a P-256 certificate with the Ed25519 key refused, as the
+# key's fault; then joined with its own P-256 key, imported as sign-p256.
+said "^\[wlan\] the client certificate's key wifi\.eap\.ann could not be used: a sign key, and the certificate's is sign-p256" "an Ed25519 key was used for a P-256 certificate"
+said "^wifi: the client certificate's key could not be used" "a key of the wrong kind was not said as the key's fault"
+said '^keyring: imported wifi\.eap\.ec, a sign-p256 key, from /eap-ec\.key' "the P-256 client key was not imported"
+[ "$(grep -ac '^2 sent to 192\.168\.53\.1, 2 answered' "$LOG.text")" -eq 2 ] || fail "pings through the Enterprise network joined with the P-256 key were not answered"
+[ "$(grep -ac '^\[wlan\] joined TheTaaJ-eap ' "$LOG.text")" -eq 2 ] || fail "an Enterprise join that should have been refused connected, or the P-256 join did not"
 # The key is opened only to sign, once the server is the one pinned:
 # never for the server of another CA or name.
 [ "$(grep -ac "^\[wlan\] the client certificate's key wifi\.eap\.ann could not be used: no key by that name" "$LOG.text")" -eq 0 ] || fail "the client certificate's key was asked for a server not pinned"
@@ -384,7 +410,8 @@ said '^\[net\] this machine is 10\.0\.2\.15/24' "the wired card lost its address
 grep -aq -e "$RIGHT" -e "$WRONG" -e "$RING" "$LOG.text" && fail "a passphrase is in the serial log"
 "$TFSTOOL" get "$DISK" var/log/system.log > "$WORK/system.log" 2>/dev/null || fail "no system log on the disk"
 grep -aq -e "$RIGHT" -e "$WRONG" -e "$RING" "$WORK/system.log" && fail "a passphrase is in the system log"
-grep -aiq -e "$EAP_KEY" "$LOG.text" "$WORK/system.log" && fail "the client certificate's key is in a log"
+grep -aiq -e "$EAP_KEY" -e "$EAP_EC_KEY" "$LOG.text" "$WORK/system.log" && fail "a client certificate's key is in a log"
+"$TFSTOOL" get "$DISK" eap-ec.key > /dev/null 2>&1 && fail "the P-256 client key's file was not removed"
 "$TFSTOOL" get "$DISK" eap.key > /dev/null 2>&1 && fail "the client key's file was not removed"
 "$TFSTOOL" get "$DISK" right.psk > /dev/null 2>&1 && fail "the passphrase's file was not removed"
 "$TFSTOOL" get "$DISK" pass > /dev/null 2>&1 && fail "the ring's passphrase's file was not removed"
@@ -397,4 +424,4 @@ grep -aq -e "$RIGHT" -e "TWN" -e "TheTaaJ-sim3" "$WORK/networks" && fail "/var/w
 rm -rf "$WORK"
 
 grep -a '^\[wlan\]\|^\[net\] .*Wi-Fi\|^wifi: \|^connected: \|^kept\|^keyring: imported\|^[23] sent\|^tcpsend: |\|^management\|^\[niccheck\]' "$LOG.text"
-echo "wifi-test: scanned four networks; WPA2 and WPA3 (SAE): wrong passphrases refused, joined, DHCP, pings and TCP through CCMP; a network kept sealed, read back and joined by a restarted wlan, then forgotten; 802.11w: a forged deauthentication checked by an SA Query and ignored on WPA3, obeyed on WPA2 and joined again; the link dropped and joined again with DHCP; an open network only as open, said unencrypted; scanned while connected and roamed between two access points of one network (SAE, then the PMKSA cached), the link kept; a forged beacon ignored under beacon protection; counters per connection; a failed hand join back to the network left; an Enterprise network (EAP-TLS) refused for the wrong CA, the wrong server name and no client certificate, joined with the certificate, its key signing in keyd, DHCP and pings through it; a hung wlan replaced by init's watchdog; no passphrase in any log or in the clear on the disk"
+echo "wifi-test: scanned four networks; WPA2 and WPA3 (SAE): wrong passphrases refused, joined, DHCP, pings and TCP through CCMP; a network kept sealed, read back and joined by a restarted wlan, then forgotten; 802.11w: a forged deauthentication checked by an SA Query and ignored on WPA3, obeyed on WPA2 and joined again; the link dropped and joined again with DHCP; an open network only as open, said unencrypted; scanned while connected and roamed between two access points of one network (SAE, then the PMKSA cached), the link kept; a forged beacon ignored under beacon protection; counters per connection; a failed hand join back to the network left; an Enterprise network (EAP-TLS) refused for the wrong CA, the wrong server name and no client certificate, joined with the certificate, its key signing in keyd, DHCP and pings through it, and again with a P-256 certificate and key (a key of the wrong kind refused); a hung wlan replaced by init's watchdog; no passphrase in any log or in the clear on the disk"
