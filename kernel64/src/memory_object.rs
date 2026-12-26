@@ -1570,8 +1570,11 @@ impl MemoryObject {
     /// sealed. Marking twice is not an error.
     pub fn mark_linked(&self) -> Result<(), abi::Error> {
         // Not a paged object, nor an alias (J29 part 2): a late image is
-        // mapped from its frames (`process::map_image`).
-        if self.pager().is_some() || self.is_mixed() {
+        // mapped from its frames (`process::map_image`). A mixed object
+        // may be (k261-rest-1): imaged's image of a library's file pages,
+        // which MEMORY_READ then reads; PROCESS_MAP_IMAGE never maps one
+        // (`abi::may_map_late`).
+        if self.pager().is_some() {
             return Err(abi::Error::InvalidArgument);
         }
         self.writers
