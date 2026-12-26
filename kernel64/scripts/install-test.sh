@@ -5,7 +5,7 @@
 #
 #   live       QEMU's default PC booted from the ISO: its system disk
 #              (virtio) the test disk, /boot on it holding the loader
-#              and kernel; and two empty NVMe disks, of 64 and 48 MiB,
+#              and kernel; and two empty NVMe disks, of 128 and 48 MiB,
 #              which init hands on as "install.disk" and
 #              "install.disk.2" (K76: several disks). `install --list`
 #              shows both; `install` alone writes nothing, as there are
@@ -62,9 +62,10 @@ step() { # step NAME COMMAND...
 "$TFSTOOL" get "$DISK" boot/BOOTX64.EFI > "$LOG.BOOTX64.EFI" 2>/dev/null || fail "no /boot/BOOTX64.EFI on the test disk"
 # 96 MiB (full-1222-fix-1): install copies every file, /boot/kernel.elf
 # (12.3 MB) with them, into the target's TaajFS, and in 64 MiB (TaajFS
-# 30 MiB) they no longer fitted - "no free blocks". TaajFS is then 62 MiB,
-# by install's Layout::of: (96 MiB - the GPT - the ESP) in whole blocks.
-rm -f "$TARGET" "$OTHER" && truncate -s 96M "$TARGET" && truncate -s 48M "$OTHER" || fail "cannot make the target disks"
+# 30 MiB) they no longer fitted - "no free blocks". 128 MiB since the ESP
+# became 64 MiB (j102-kernel-1), for the same TaajFS: 62 MiB, by
+# install's Layout::of: (128 MiB - the GPT - the ESP) in whole blocks.
+rm -f "$TARGET" "$OTHER" && truncate -s 128M "$TARGET" && truncate -s 48M "$OTHER" || fail "cannot make the target disks"
 
 # --- 1. The live system installs. -------------------------------------
 live="$(step list 'install --list')"
@@ -95,14 +96,14 @@ grep -aq '^== end ==$' "$LOG.live.text" || fail "live: the steps did not all run
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.live.text" && fail "live: the kernel stopped"
 logged live '\[init\] the second disk \(nvme, [0-9a-f:.]+\): for the installer, as "install.disk"' "init did not start a driver for the second disk"
 logged live '\[init\] the third disk \(nvme, [0-9a-f:.]+\): for the installer, as "install.disk.2"' "init did not start a driver for the third disk (K76)"
-has live list '^install: disk 1: 96 MiB$' "install --list did not show disk 1"
+has live list '^install: disk 1: 128 MiB$' "install --list did not show disk 1"
 has live list '^install: disk 2: 48 MiB$' "install --list did not show disk 2"
 has live choose '^install: 2 disks to install on - say which: install --disk N .*nothing written$' "install with two disks and none chosen did not refuse"
 logged live '\[fs\] ready: TaajFS on the disk' "fs did not use the system disk (virtio) - did it take the second?"
-has live dry '^install: disk 1, 96 MiB: an EFI system partition of 32 MiB \(the loader, the kernel\) and TaajFS of 62 MiB \(every file\)$' \
+has live dry '^install: disk 1, 128 MiB: an EFI system partition of 64 MiB \(the loader, the kernel\) and TaajFS of 62 MiB \(every file\)$' \
     "install did not size the second disk's partitions"
 has live dry '^install: nothing written' "install without --erase-target did not stop before writing"
-has live erase '^install: the partition table: EFI system partition 32 MiB, TaajFS 62 MiB$' "install did not write the partition table"
+has live erase '^install: the partition table: EFI system partition 64 MiB, TaajFS 62 MiB$' "install did not write the partition table"
 has live erase '^install: the EFI system partition \(Fat16\): EFI/BOOT/BOOTX64\.EFI, kernel/kernel\.elf, kernel/kernel\.elf\.sig$' "install did not fill the EFI system partition"
 has live erase '^install: TaajFS: [0-9]+ files in [0-9]+ directories, [0-9]+ KiB$' "install did not copy the files"
 has live erase '^install: the BIOS loader, before the first partition$' "install did not write the BIOS loader"
@@ -117,8 +118,8 @@ if command -v sgdisk > /dev/null 2>&1; then
     sgdisk -v "$TARGET" > "$LOG.sgdisk" 2>&1 || fail "sgdisk finds the partition table damaged (in $LOG.sgdisk)"
     grep -q 'No problems found' "$LOG.sgdisk" || fail "sgdisk finds problems with the partition table (in $LOG.sgdisk)"
     sgdisk -p "$TARGET" > "$LOG.sgdisk" 2>&1
-    grep -Eq '^ +1 +2048 +67583 .* EF00 +EFI system partition$' "$LOG.sgdisk" || fail "the first partition is not the EFI system partition, 32 MiB at 1 MiB (in $LOG.sgdisk)"
-    grep -Eq '^ +2 +67584 .* TaajFS$' "$LOG.sgdisk" || fail "the second partition is not TaajFS, after it (in $LOG.sgdisk)"
+    grep -Eq '^ +1 +2048 +133119 .* EF00 +EFI system partition$' "$LOG.sgdisk" || fail "the first partition is not the EFI system partition, 64 MiB at 1 MiB (in $LOG.sgdisk)"
+    grep -Eq '^ +2 +133120 .* TaajFS$' "$LOG.sgdisk" || fail "the second partition is not TaajFS, after it (in $LOG.sgdisk)"
 fi
 # The EFI system partition, read by mtools at its offset: the files
 # byte for byte.
@@ -154,7 +155,7 @@ KEYS="$installed" QEMU_ARGS="-machine q35 -bios $OVMF -drive file=$TARGET,format
 tr -d '\r' < "$LOG.installed" > "$LOG.installed.text"
 grep -aq '^== end ==$' "$LOG.installed.text" || fail "installed: the steps did not all run - did it boot?"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.installed.text" && fail "installed: the kernel stopped"
-logged installed '^\[fs\] TaajFS partition: sectors 67584 to ' "fs did not find TaajFS in the installed disk's second partition"
+logged installed '^\[fs\] TaajFS partition: sectors 133120 to ' "fs did not find TaajFS in the installed disk's second partition"
 logged installed '\[fs\] ready: TaajFS on the disk' "fs did not use the installed TaajFS"
 has installed files '^Hello from the host$' "a file copied by the installer could not be read"
 has installed files '^long: 300 lines, 1200 words, 4692 bytes$' "wc, copied by the installer, did not count the long file"
