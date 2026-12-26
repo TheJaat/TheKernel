@@ -582,12 +582,18 @@ pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Op
     let at = domain.window.take(pages, limit.min(domain.tables.reach()))?;
     let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
     let mut memory = Frames { coherent: state.units[unit].coherent() };
-    let mut mapped = true;
-    for (n, frame) in frames.iter().enumerate() {
-        mapped &= tables.map(&mut memory, at + n as u64 * PAGE, frame.as_u64(), 1, write);
-    }
-    if !mapped {
-        tables.unmap(&mut memory, at, pages);
+    // Refused part way, what was mapped is taken out and flushed with
+    // translation on, as `unmap` is (k221-rest-2: the flush had gone
+    // with the one after every mapping, and a unit could keep the pages
+    // it cached meanwhile).
+    let on = state.on;
+    let units = &mut state.units;
+    let flush = || {
+        if on {
+            units[unit].flush(address, id);
+        }
+    };
+    if !tables.map_frames(&mut memory, at, frames.iter().map(|frame| frame.as_u64()), write, flush) {
         if let Some(domain) = state.domain(address) {
             domain.window.give(at, pages);
         }

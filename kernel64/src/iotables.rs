@@ -172,6 +172,26 @@ impl Tables {
         true
     }
 
+    /// A program's `frames`, in order, at `at` on (`iommu::map`, DMA_MAP).
+    /// True if every one is mapped; else none of them is left, and
+    /// `flush` was called once they were taken out (k221-rest-2: the
+    /// ones mapped before a table could not be made were in the tables a
+    /// while, and a unit may have cached them - a refused DMA_MAP's
+    /// addresses then still reached the frames until the next flush).
+    pub fn map_frames(&self, memory: &mut impl Memory, at: u64, frames: impl Iterator<Item = u64>, write: bool, flush: impl FnOnce()) -> bool {
+        let mut pages = 0;
+        let mut mapped = true;
+        for frame in frames {
+            mapped &= self.map(memory, at + pages * PAGE, frame, 1, write);
+            pages += 1;
+        }
+        if !mapped {
+            self.unmap(memory, at, pages);
+            flush();
+        }
+        mapped
+    }
+
     /// Takes `pages` pages at `at` out. (The tables left empty stay,
     /// for the next mapping there.)
     pub fn unmap(&self, memory: &mut impl Memory, at: u64, pages: u64) {
@@ -281,6 +301,30 @@ mod tests {
             assert_eq!(tables.translate(&memory, 0x100_0000), Some((0x7654_3000, true)), "{format:?}");
             // Unmapping where nothing ever was is nothing.
             tables.unmap(&mut memory, 0x7F00_0000_0000, 2);
+        }
+    }
+
+    #[test]
+    fn a_refused_program_mapping_is_taken_out_and_flushed() {
+        for format in ALL {
+            // Room for one more table: the first frames fit under it, the
+            // ones past the 2 MiB line need another, and that fails.
+            let mut memory = Pages::new(3);
+            let tables = Tables { format, top: 0x10_0000, levels: 4 };
+            let at = 0x100_0000 + 0x20_0000 - 2 * PAGE;
+            let frames = [0x7000_0000, 0x7000_5000, 0x7000_9000, 0x7001_0000];
+            let mut flushes = 0;
+            assert!(!tables.map_frames(&mut memory, at, frames.iter().copied(), true, || flushes += 1), "{format:?}: refused");
+            assert_eq!(flushes, 1, "{format:?}: what was mapped a while is flushed");
+            assert!(!tables.any_mapped(&memory, at, 4), "{format:?}: none of it left");
+            // Mapped whole: nothing to flush here (new pages are `added`).
+            let mut memory = Pages::new(16);
+            let mut flushes = 0;
+            assert!(tables.map_frames(&mut memory, at, frames.iter().copied(), false, || flushes += 1), "{format:?}");
+            assert_eq!(flushes, 0, "{format:?}");
+            for (n, frame) in frames.iter().enumerate() {
+                assert_eq!(tables.translate(&memory, at + n as u64 * PAGE), Some((*frame, false)), "{format:?}: in order");
+            }
         }
     }
 
