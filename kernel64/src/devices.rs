@@ -87,6 +87,9 @@ static GATE: kernel64::sync::SpinLock<pci::Gate> = kernel64::sync::SpinLock::new
 pub fn keep_iommu(device: &pci::Device, size: u64) -> Option<u64> {
     GATE.lock().keep_iommu(device.address);
     let mut config = Config;
+    // Its ROM (and a bridge's windows) among the ranges no platform
+    // device is given, as a function handed out has (the fifth review).
+    note_other_ranges(&mut config, device);
     let bars = size_bars(&mut config, device);
     BARS.lock().push((device.address, bars));
     let registers = match bars[kernel64::riscviommu::PCI_REGISTERS_BAR] {
@@ -106,6 +109,7 @@ pub fn keep_iommu(device: &pci::Device, size: u64) -> Option<u64> {
 pub fn keep(device: &pci::Device) -> Option<(u64, u64)> {
     GATE.lock().keep(device.address);
     let mut config = Config;
+    note_other_ranges(&mut config, device);
     let bars = size_bars(&mut config, device);
     BARS.lock().push((device.address, bars));
     let registers = match bars[0] {

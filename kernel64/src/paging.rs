@@ -268,17 +268,37 @@ mod la {
 /// leaf is made for a page that reaches it. The arch sets it at boot
 /// (a PC's MAXPHYADDR less encryption's bits); until then, and on a
 /// machine that does not say, only what each format's entries hold.
+#[cfg_attr(test, allow(dead_code))]
 static PHYSICAL_LIMIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
+// A host test's limit is its own thread's: one test lowering it never
+// changes what another, running beside it, maps (the fifth review).
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LIMIT: core::cell::Cell<u64> = const { core::cell::Cell::new(u64::MAX) };
+}
 
 /// Sets `PHYSICAL_LIMIT`, once at boot, before any device is mapped.
 pub fn set_physical_limit(limit: u64) {
+    #[cfg(test)]
+    TEST_LIMIT.with(|l| l.set(limit));
+    #[cfg(not(test))]
     PHYSICAL_LIMIT.store(limit, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn physical_limit() -> u64 {
+    #[cfg(test)]
+    return TEST_LIMIT.with(|l| l.get());
+    #[cfg(not(test))]
+    PHYSICAL_LIMIT.load(core::sync::atomic::Ordering::Relaxed)
 }
 
 /// Whether `size` bytes at `phys` are this machine's addresses: below
 /// `PHYSICAL_LIMIT`.
 fn within_limit(phys: u64, size: u64) -> bool {
-    phys.checked_add(size).is_some_and(|end| end <= PHYSICAL_LIMIT.load(core::sync::atomic::Ordering::Relaxed))
+    phys.checked_add(size).is_some_and(|end| end <= physical_limit())
 }
 
 /// Whether `Format::native()` is five levels (K205).

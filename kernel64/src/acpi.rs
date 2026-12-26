@@ -406,6 +406,18 @@ pub struct Fadt {
     pub facs: u64,
 }
 
+/// Every table a FADT's bytes point to, each 0 if absent: DSDT (40),
+/// X_DSDT (140), FIRMWARE_CTRL (36, the FACS) and X_FIRMWARE_CTRL (132),
+/// whichever its length holds - both of each pair, where they differ
+/// (platform-dev-1's fifth review: `Fadt` uses one, firmware may put a
+/// table at either, and neither is a platform device's).
+pub fn fadt_tables(fadt: &[u8]) -> [u64; 4] {
+    let length = fadt.len();
+    let at32 = |at: usize| if length >= at + 4 { u64::from(u32_at(fadt, at)) } else { 0 };
+    let at64 = |at: usize| if length >= at + 8 { u64_at(fadt, at) } else { 0 };
+    [at32(40), at64(140), at32(36), at64(132)]
+}
+
 /// The FACS (ACPI 6.5, 5.2.10): what firmware reads on the way back
 /// from S3. `firmware_waking_vector` (32 bits at 12) is where it jumps,
 /// in real mode, to `vector >> 4 : vector & 0xF`; `x_firmware_waking_vector`
@@ -690,6 +702,14 @@ mod tests {
             assert_eq!(acpi.find_each(&memory, b"APIC").len(), 1);
             assert!(acpi.find_each(&memory, b"FACP").is_empty(), "none: no error");
         }
+        // A FADT's DSDT and FACS, both of each pair (the fifth review).
+        let mut fadt = vec![0u8; 148];
+        fadt[40..44].copy_from_slice(&0x7FE0_0000u32.to_le_bytes());
+        fadt[140..148].copy_from_slice(&0x7FD0_0000u64.to_le_bytes());
+        fadt[36..40].copy_from_slice(&0x7FC0_0000u32.to_le_bytes());
+        fadt[132..140].copy_from_slice(&0x7FB0_0000u64.to_le_bytes());
+        assert_eq!(fadt_tables(&fadt), [0x7FE0_0000, 0x7FD0_0000, 0x7FC0_0000, 0x7FB0_0000]);
+        assert_eq!(fadt_tables(&fadt[..116]), [0x7FE0_0000, 0, 0x7FC0_0000, 0], "an ACPI 1 FADT: no X_ fields");
         let mut memory = machine(2);
         memory.0[0x300 + 40] ^= 0xFF;
         let acpi = Acpi::new(&memory, 0).unwrap();
