@@ -15,7 +15,9 @@
 #      refused by the display; a suggested name with a path is never
 #      sent; Escape in the chooser cancels the first.
 #   5. `choosecheck abandon picture.png`: given the file, it writes
-#      "partial" and ends without saying it is done, as a crashed program
+#      "partial", finds a READ and a MAP on its channel refused (a save's
+#      file is written only, k275-chooser-1), and ends without saying it
+#      is done, as a crashed program
 #      would - the chooser removes picture.png.saving, and picture.png is
 #      the picture saved in step 2.
 #   6. `edit` with no FILE (chooser-edit-1, K279's rest: no files of its
@@ -179,6 +181,7 @@ logged '\[choosecheck\] a path is not sent' "a suggested name with a path was se
 logged '\[choosecheck\] second: refused' "choosecheck was not told its second request was refused"
 logged '\[choosecheck\] first: cancelled' "choosecheck was not told the first was cancelled"
 logged '\[choosecheck\] given a file, wrote to it \(true\)' "choosecheck was not given a file to write"
+logged '\[choosecheck\] the save.s file read through its channel: refused \(true\), mapped: refused \(true\)' "a save's file was read or mapped through its channel (k275-chooser-1: written only)"
 logged '\[display\] window [0-9]+: its file choice given up' "the display did not give up the ended program's save"
 logged '\[chooser\] choice 6: /picture\.png not saved: /picture\.png\.saving removed' "the chooser did not remove the given-up save"
 
