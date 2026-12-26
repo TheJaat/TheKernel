@@ -149,12 +149,12 @@ pub unsafe fn start(cpus: u16) {
         ARRIVED.store(0, Ordering::Release);
         let mut status = [0u32; 1];
         let started = rtas::call(Token::StartCpu, &inputs, &mut status);
-        if started != Some(0) {
-            kprintln!("[smp] RTAS's start-cpu for CPU id {id} answered {started:?}: not started");
-            continue; // the stack goes back: nobody is on it
-        }
+        // An error may still have started it (the second review of
+        // ports-64-jit-1): whatever start-cpu answered, the CPU may be
+        // on this stack, with this number - so the stack is kept, and an
+        // error is a timeout at once.
         let mut waited = 0;
-        while ARRIVED.load(Ordering::Acquire) != cpu && waited < START_TIMEOUT_US {
+        while started == Some(0) && ARRIVED.load(Ordering::Acquire) != cpu && waited < START_TIMEOUT_US {
             delay_us(50);
             waited += 50;
         }
@@ -166,9 +166,14 @@ pub unsafe fn start(cpus: u16) {
         // after this finds GAVE_UP and halts, never counted, never in the
         // scheduler, its PID never used.
         if ARRIVED.compare_exchange(0, GAVE_UP, Ordering::AcqRel, Ordering::Acquire).is_ok() {
-            kprintln!("[smp] CPU id {id} was started and did not answer: left out");
+            if started == Some(0) {
+                kprintln!("[smp] CPU id {id} was started and did not answer: left out");
+            } else {
+                kprintln!("[smp] RTAS's start-cpu for CPU id {id} answered {started:?}: not started, and no more");
+            }
             // It may still come, late, as CPU `cpu`: so no other is
-            // started (RISC-V's reasoning, smp.rs there).
+            // started - its number and the ARRIVED word stay its own
+            // (RISC-V's reasoning, smp.rs there).
             break;
         }
         if !others.is_empty() {

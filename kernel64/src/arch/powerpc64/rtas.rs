@@ -64,8 +64,9 @@ pub fn unix_seconds() -> Option<u64> {
 }
 
 /// The run-time calls' lock, for a call made outside `call` (smp.rs's
-/// power-off): held, no other CPU is in RTAS or can enter it. Waited for
-/// up to a second, with interrupts off; None if it stayed held.
+/// power-off): held, no other CPU is in RTAS or can enter it. Tried for
+/// a little over a second (a million tries a microsecond apart); None if
+/// it stayed held. The caller has interrupts off already.
 pub fn quiet() -> Option<impl Sized> {
     for _ in 0..1_000_000 {
         if let Some(guard) = PLACE.try_lock() {

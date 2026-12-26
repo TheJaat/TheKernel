@@ -187,9 +187,11 @@ fn jit() {
         // (jitrun twice): the asking CPU's own cache first, then each
         // other's (ports-64-jit-1, from review: the asker may not be
         // the CPU that ran the `synci`s).
+        // At least these: another program loaded meanwhile (a service,
+        // with init) asks too, and its answers count with them.
         let asked = if others > 0 { 4 } else { 0 };
-        assert_eq!(here, asked, "code was made without the asking CPU's own instruction cache dropped");
-        assert_eq!(synced, asked * others, "code was made without every other CPU's instruction cache dropped");
+        assert!(here >= asked, "code was made without the asking CPU's own instruction cache dropped ({here} of {asked})");
+        assert!(synced >= here * others, "code was made without every other CPU's instruction cache dropped ({synced} of {})", here * others);
         others
     };
     threads::yield_now();
