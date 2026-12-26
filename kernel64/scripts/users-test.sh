@@ -22,6 +22,9 @@
 #           next; ann's session never sees it; ann's `passwd bob` while
 #           he is out sets his ring aside - typed `passwd b` and Tab:
 #           an administrator's Tab completes users' names (K267).
+#           And a volume per user (K237, small-audio-1): bob sets 30,
+#           which is his again at his next log-in; the machine's comes
+#           back each time he logs out.
 #   third   the list and its previous version damaged: no log-in, and
 #           no shell with everything.
 
@@ -89,7 +92,7 @@ $(keys 'nobody') ret $(pw [login],asking,for,the,password $ANN) next~~:Wrong,nam
 $(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,another,terminal \
 $(line 'pwd') $(line 'cat /var/session') $(line 'ls /home') $(line 'ls /home/ann') $(line 'cat /etc/users') $(line 'cat /welcome') \
 $(line 'cat /system/share/probe') $(line 'echo x > /system/share/probe') $(line 'cat /system/share/probe') \
-$(line 'setting set power.lid nothing') $(line 'setting set ssh.admins yes') \
+$(line 'setting set power.lid nothing') $(line 'setting set ssh.admins yes') $(line 'setting set audio.volume 30') \
 $(line 'echo x > /etc/mine') $(line 'echo mine > note') $(line 'cat /home/bob/note') \
 $(line 'echo t > /tmp/t') $(line 'cat /tmp/t') $(line 'useradd eve') \
 $(line 'with files cfile cat /home/ann/mine') $(line 'with files cfile cat ../ann/mine') $(line 'mv note /home/ann/note') $(line 'ls /home/bob') \
@@ -132,6 +135,16 @@ echo "$BOBS" | grep -aEq '^setting: power.lid=nothing$' || fail "$LOG.second: bo
 has "$LOG.second" '^\[settings\] power.lid=nothing$' "settingsd did not keep bob's power.lid"
 echo "$BOBS" | grep -aEq "^setting: ssh.admins can be changed only in an administrator's session$" || fail "$LOG.second: bob was not refused ssh.admins"
 hasnt "$LOG.second" '^\[settings\] ssh.admins=yes$' "bob turned administrators' SSH log-ins on"
+# A volume per user (K237, small-audio-1): the machine's (never set: the
+# mixer's 100) kept at bob's log-in; his 30 kept as his when he logs out
+# and the machine's put back; his 30 on again at his next log-in, the
+# machine's back after it. settingsd says a setting only when it changes.
+has "$LOG.second" '^\[settings\] audio.machine-volume=100$' "the log-in did not keep the machine's volume"
+has "$LOG.second" '^\[settings\] user.1001.volume=30$' "bob's volume was not kept as his"
+volumes=$(text "$LOG.second" | grep -aE '^\[settings\] audio.volume=' | sed 's/.*=//' | tr '\n' ' ')
+[ "$volumes" = "30 100 30 100 " ] || fail "$LOG.second: the volume went $volumes- not bob's 30, the machine's 100, his 30 again, the machine's 100"
+has "$LOG.second" '^\[settings\] user.1000.volume=100$' "ann's volume was not kept as hers"
+hasnt "$LOG.second" "^\[login\] user [0-9]+'s volume" "the log-in could not write a volume"
 # A C program's open, through the view (libc's own path, J62's mounts)
 # and with ".." worked out by the client; a rename into another home.
 echo "$BOBS" | grep -aEq '^cfile: /home/ann/mine: no such file or directory' || fail "$LOG.second: a C program of bob's reached ann's file"
