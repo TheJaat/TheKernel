@@ -940,7 +940,8 @@ pub(crate) fn start_init(
     }
     kprintln!("[virtio] {handed} of {found} devices handed to init, each with a handle to ask for its registers, interrupt and DMA memory");
     if machine.pci.is_some() {
-        devices::offer(&to_init);
+        // The screen here is ramfb's, in memory: no function shows it.
+        devices::offer(&to_init, None);
         // Every function has its domain: translation on (K221).
         if iommu::enable() {
             kprintln!("[iommu] translation on: each device reaches only the memory given to it");
@@ -1566,7 +1567,7 @@ fn start_init(info: &BootInfo) {
         message.extend_from_slice(&record);
         ipc::kernel_send(&to_init, &message, alloc::vec![]).expect("a new channel has room");
     }
-    devices::offer(&to_init);
+    devices::offer(&to_init, info.framebuffer().map(|fb| fb.address));
     // Every function has its domain: translation on (K27). From here a
     // device reaches its own DMA memory, as init asks for it, and what
     // its driver maps for it (K80) - nothing else.

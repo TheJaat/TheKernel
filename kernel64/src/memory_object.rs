@@ -51,7 +51,7 @@
 
 use alloc::boxed::Box;
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use alloc::sync::{Arc, Weak};
 
@@ -965,7 +965,11 @@ pub struct MemoryObject {
     /// budget for them and its IOMMU mappings (`device::ScreensGrant`).
     /// Without this a restarted GPU driver's new screens counted against
     /// a budget never given back.
-    on_free: Option<Box<dyn Send + Sync>>,
+    on_free: Option<Box<dyn OnFree>>,
+    /// Its frames are never freed (k221-rest-2's third review): a device
+    /// may still reach them - its IOMMU unit did not confirm that it
+    /// forgot their mapping (`keep_frames`, or `OnFree::free` false).
+    kept: AtomicBool,
     /// A composed object's (spawn-5): the objects its frames are, held so
     /// that they are not freed while it lives. Its frames are theirs:
     /// it frees none, and is charged none.
@@ -991,6 +995,14 @@ pub enum PiecePage<'a> {
     Frame(PhysAddr),
     /// Page `n` of the clean paged object.
     Clean(&'a Arc<MemoryObject>, u64),
+}
+
+/// What a memory object holds of something else (`hold_until_freed`):
+/// given back as it goes, before its frames are freed.
+pub trait OnFree: Send + Sync {
+    /// Gives it back. False if a device may still reach the object's
+    /// frames (its IOMMU unit did not confirm): they are then never freed.
+    fn free(&mut self) -> bool;
 }
 
 /// Frames in a big page: 512, a 2 MiB page (fewer bigger ones with
@@ -1024,6 +1036,7 @@ impl MemoryObject {
             sealable: true,
             paged: None,
             on_free: None,
+            kept: AtomicBool::new(false),
             parts: Vec::new(),
             mixed: Vec::new(),
         };
@@ -1083,6 +1096,7 @@ impl MemoryObject {
             sealable: false,
             paged: None,
             on_free: None,
+            kept: AtomicBool::new(false),
             parts: Vec::new(),
             mixed: Vec::new(),
         };
@@ -1098,8 +1112,20 @@ impl MemoryObject {
     /// `runs_max` runs (what it took is given back as it is dropped).
     /// Gives `grant` back when this object goes (dropped before its
     /// frames are freed).
-    pub fn hold_until_freed(&mut self, grant: Box<dyn Send + Sync>) {
+    pub fn hold_until_freed(&mut self, grant: Box<dyn OnFree>) {
         self.on_free = Some(grant);
+    }
+
+    /// Its frames never freed (k221-rest-2's third review): a device may
+    /// still reach them through a mapping its IOMMU unit did not confirm
+    /// forgetting (`device::DmaMapping`). Freed, they would be another
+    /// program's, or the kernel's, under the device's stale translation.
+    /// A composed object's frames are its parts': kept there.
+    pub fn keep_frames(&self) {
+        self.kept.store(true, Ordering::Release);
+        for part in &self.parts {
+            part.keep_frames();
+        }
     }
 
     pub fn pieces(pages: u64, run_max: u64, runs_max: usize) -> Option<(MemoryObject, Vec<(u64, u64)>)> {
@@ -1116,6 +1142,7 @@ impl MemoryObject {
             sealable: false,
             paged: None,
             on_free: None,
+            kept: AtomicBool::new(false),
             // spawn-shlib.md C: merged without a conflict, but needed.
             parts: Vec::new(),
             mixed: Vec::new(),
@@ -1146,7 +1173,7 @@ impl MemoryObject {
         let first = physical & !(PAGE_SIZE - 1);
         let end = (physical + bytes + PAGE_SIZE - 1) & !(PAGE_SIZE - 1);
         let frames = (first..end).step_by(PAGE_SIZE as usize).map(PhysAddr::new).collect();
-        MemoryObject { frames, owned: false, cache, account: None, maker_priority: None, writers: AtomicU64::new(0), sealable: false, paged: None, on_free: None, parts: Vec::new(), mixed: Vec::new() }
+        MemoryObject { frames, owned: false, cache, account: None, maker_priority: None, writers: AtomicU64::new(0), sealable: false, paged: None, on_free: None, kept: AtomicBool::new(false), parts: Vec::new(), mixed: Vec::new() }
     }
 
     /// A paged object of `pages` pages, none there yet (K88): asked of
@@ -1206,6 +1233,7 @@ impl MemoryObject {
             sealable: clean,
             paged: Some(Box::new(paged)),
             on_free: None,
+            kept: AtomicBool::new(false),
             parts: Vec::new(),
             mixed: Vec::new(),
         })
@@ -1248,6 +1276,7 @@ impl MemoryObject {
                     parts,
                     mixed: Vec::new(),
                     on_free: None,
+                    kept: AtomicBool::new(false),
                 });
             }
         }
@@ -1294,6 +1323,7 @@ impl MemoryObject {
             parts,
             mixed: Vec::new(),
             on_free: None,
+            kept: AtomicBool::new(false),
         })
     }
 
@@ -1349,6 +1379,7 @@ impl MemoryObject {
             parts,
             mixed: list,
             on_free: None,
+            kept: AtomicBool::new(false),
         })
     }
 
@@ -1646,8 +1677,13 @@ impl kernel64::elf::Source for MemoryObject {
 impl Drop for MemoryObject {
     fn drop(&mut self) {
         // First what it holds of others (its device's mappings of it),
-        // so that nothing reaches its frames once they are free.
-        drop(self.on_free.take());
+        // so that nothing reaches its frames once they are free - unless
+        // that could not be made sure of: then they are never freed.
+        if let Some(mut grant) = self.on_free.take() {
+            if !grant.free() {
+                self.keep_frames();
+            }
+        }
         // A composed object's frames are its parts', and nothing was
         // charged for them here: the parts give them back, when the last
         // of their holders - this among them - goes (spawn-5).
@@ -1658,6 +1694,9 @@ impl Drop for MemoryObject {
         // one as they came. Never the zero page (K92): a page showing it
         // is Fresh, and holds no frame.
         if let Some(paged) = &self.paged {
+            // Never kept: DMA_MAP and DMA memory refuse a pager's object
+            // (k221-rest-2's fourth review).
+            debug_assert!(!self.kept.load(Ordering::Acquire), "a paged object's frames kept");
             let frames: Vec<PhysAddr> = paged.pages.lock().iter().filter_map(|page| page.frame()).collect();
             if let Some(account) = &self.account {
                 account.uncharge(frames.len() as u64);
@@ -1671,12 +1710,35 @@ impl Drop for MemoryObject {
         if let Some(account) = &self.account {
             account.uncharge(self.frames.len() as u64);
         }
-        if self.owned {
-            mm::with_frames(|frames| {
-                for &frame in &self.frames {
-                    frames.free(frame);
-                }
-            });
+        if !self.owned {
+            return;
         }
+        // Kept (a device may still reach them): out of the program's
+        // account, which goes with it, and counted where they stay -
+        // in the log and in `KEPT_FRAMES` (k221-rest-2's fourth review:
+        // not given back without a trace).
+        if self.kept.load(Ordering::Acquire) {
+            let pages = self.frames.len() as u64;
+            let all = KEPT_FRAMES.fetch_add(pages, Ordering::AcqRel) + pages;
+            if QUIET_KEEPS.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1)).is_err() {
+                kprintln!("[memory] {pages} page(s) never freed: a device may still reach them, its IOMMU unit not having confirmed forgetting them ({all} kept in all)");
+            }
+            return;
+        }
+        mm::with_frames(|frames| {
+            for &frame in &self.frames {
+                frames.free(frame);
+            }
+        });
     }
 }
+
+/// Frames never freed because a device may still reach them through an
+/// IOMMU unit that did not confirm forgetting their mapping (`keep_frames`,
+/// k221-rest-2's fourth review): lost until the machine restarts.
+pub static KEPT_FRAMES: AtomicU64 = AtomicU64::new(0);
+
+/// Kept objects whose drop is not logged: the IOMMU selftest's own,
+/// kept on purpose and freed by hand (`device::dma_selftest`), which
+/// would otherwise say "never freed" on every boot.
+pub static QUIET_KEEPS: AtomicU64 = AtomicU64::new(0);

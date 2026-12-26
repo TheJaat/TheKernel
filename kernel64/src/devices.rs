@@ -162,12 +162,22 @@ pub fn iommu_decided() {
 }
 
 /// Whether a driver may turn `address`'s bus mastering on: never for a
-/// function the kernel keeps; and, while the IOMMU it keeps is being
+/// function the kernel keeps, nor one behind an IOMMU unit that does
+/// not translate (`iommu::may_master`); and, while the IOMMU it keeps is being
 /// set up, not yet - the driver waits (the boot's next steps are that
 /// setup, on the boot CPU), rather than reach memory untranslated.
 pub fn may_master(address: Address) -> Result<(), Error> {
     loop {
-        match GATE.lock().may_master(address) {
+        // The gate's lock let go before the IOMMU's is taken.
+        let gate = GATE.lock().may_master(address);
+        match gate {
+            // And never behind a unit that does not translate
+            // (k221-rest-2's sixth review: one whose `enable` failed
+            // left its devices' DMA untranslated).
+            Ok(()) if !crate::iommu::may_master(address) => {
+                kprintln!("[pci] {address}: bus mastering refused - the IOMMU unit that claims it does not translate, and its DMA would reach all of memory");
+                return Err(Error::AccessDenied);
+            }
             Ok(()) => return Ok(()),
             Err(pci::Refusal::Kept) => return Err(Error::AccessDenied),
             Err(pci::Refusal::IommuNotReady) => {}
@@ -178,11 +188,13 @@ pub fn may_master(address: Address) -> Result<(), Error> {
 
 /// Scans the bus and hands every function to init - but one the kernel
 /// keeps (its IOMMU), which is not sized again either.
-pub fn offer(to_init: &Object) {
+pub fn offer(to_init: &Object, framebuffer: Option<u64>) {
     let mut config = Config;
     let devices = bus::scan(&mut config);
-    *BRIDGES.lock() = pci::bridges(&devices);
+    let bridges = pci::bridges(&devices);
+    *BRIDGES.lock() = bridges.clone();
     let mut handed = 0;
+    let mut checked = 0;
     for d in &devices {
         kprintln!(
             "[pci] {} {:04x}:{:04x} class {:02x}.{:02x}.{:02x}",
@@ -192,10 +204,51 @@ pub fn offer(to_init: &Object) {
             kprintln!("[pci] {}: kept by the kernel (its IOMMU, or its card for debugging), not handed to init", d.address);
             continue;
         }
+        // Bus mastering the firmware left on (a USB controller's legacy
+        // emulation, a network card's PXE, a disk controller) off until
+        // a driver asks for it (`BusMaster`; k221-rest-2's seventh and
+        // ninth reviews): every endpoint's, whatever the IOMMU - a
+        // function whose `attach` failed for want of a domain id or
+        // memory is behind no context entry, and would DMA untranslated
+        // all boot. Before its BARs are sized and moved, so its DMA does
+        // not run meanwhile - but a display controller's, which is
+        // decided once its BARs are known, below (the one showing the
+        // boot framebuffer keeps it; it is sized with the firmware's bit
+        // still on). Not a bridge's: it carries its devices' DMA.
+        let endpoint = d.header_type & 0x7F == 0 && d.class != 0x06;
+        if endpoint && d.class != 0x03 {
+            firmware_master_off(d.address);
+        }
         note_other_ranges(&mut config, d);
         let bars = size_bars(&mut config, d);
         if d.class == 0x03 {
             say_display(&mut config, d, &bars);
+            if endpoint {
+                let shows = framebuffer.filter(|&at| pci::shows_framebuffer(&mut config, &bridges, d.address, &bars, at));
+                // The first that shows it is the one (k221-rest-2's tenth
+                // review: the last won); a second is a firmware's mistake,
+                // said, and gets no exemption.
+                let first = shows.is_some() && {
+                    let mut display = BOOT_DISPLAY.lock();
+                    let first = display.is_none();
+                    if first {
+                        *display = Some(d.address);
+                    }
+                    first
+                };
+                match shows {
+                    Some(at) if first => {
+                        if pci::command(&mut config, d.address) & pci::COMMAND_BUS_MASTER != 0 {
+                            kprintln!("[pci] {}: shows the boot framebuffer (at {at:#x}) - the bus mastering the firmware left on is kept, for its screen", d.address);
+                        }
+                    }
+                    Some(at) => {
+                        kprintln!("[pci] {}: also claims the boot framebuffer (at {at:#x}), which another function shows - not kept", d.address);
+                        firmware_master_off(d.address);
+                    }
+                    None => firmware_master_off(d.address),
+                }
+            }
         }
         BARS.lock().push((d.address, bars));
         let info = PciDeviceInfo {
@@ -214,7 +267,7 @@ pub fn offer(to_init: &Object) {
         // Its own domain in the IOMMU, empty until memory is given to it
         // (K27, K221); nothing to do without one.
         if !crate::iommu::attach(d.address) {
-            kprintln!("[iommu] {}: no domain left - it will reach nothing", d.address);
+            kprintln!("[iommu] {}: no domain (none left, or its unit is not working) - it will reach nothing", d.address);
         }
         let device = Arc::new(Device::new(Bus::Pci(d.address), bus::coherent()));
         // A bus with no firmware tables to say where a pin arrives
@@ -229,9 +282,21 @@ pub fn offer(to_init: &Object) {
         // memory is freed (K232): checked here, before its driver asks.
         if d.class == 3 {
             match device.screens_selftest() {
-                Ok(times) => kprintln!("[selftest] {}: its screens' memory, a quarter of the budget {times} times, each given back when freed", d.address),
+                Ok(times) => kprintln!(
+                    "[selftest] {}: its screens' memory, a quarter of the budget {times} times, each given back when freed; an ask with a run's mapping refused given nothing",
+                    d.address
+                ),
                 Err(why) => kprintln!("[selftest] {}: FAILED: its screens' memory: {why}", d.address),
             }
+        }
+        // Its DMA memory in its IOMMU domain while it lives, out of it
+        // once freed, and none given when its mapping is refused
+        // (k221-rest-2): checked here, before its driver asks. Said once
+        // for all (below), and for each that fails.
+        match device.dma_selftest() {
+            Ok(true) => checked += 1,
+            Ok(false) => {}
+            Err(why) => kprintln!("[selftest] {}: FAILED: its DMA memory in the IOMMU: {why}", d.address),
         }
         OFFERED.lock().push((info, Arc::clone(&device)));
         let handle = Object::Device(device);
@@ -239,6 +304,10 @@ pub fn offer(to_init: &Object) {
             Ok(()) => handed += 1,
             Err(error) => kprintln!("[pci] {}: could not hand it to init: {error:?}", d.address),
         }
+    }
+    if checked > 0 {
+        let kept = crate::memory_object::KEPT_FRAMES.load(core::sync::atomic::Ordering::Acquire);
+        kprintln!("[selftest] DMA memory of {checked} function(s) mapped in each one's IOMMU domain, taken out when freed, none given when refused, kept when not confirmed ({kept} page(s) kept now)");
     }
     kprintln!("[pci] {handed} of {} functions handed to init, each with a handle to ask for its BARs, interrupt and DMA memory", devices.len());
 }
@@ -462,7 +531,18 @@ fn power(address: Address, state: u8) -> Result<u8, Error> {
             at.map(|n| asleep.swap_remove(n).1)
         };
         if let (Some(saved), false) = (saved, pm.no_soft_reset) {
-            pci::restore_config(&mut config, address, &saved);
+            // Bus mastering back only for a driver that holds it, and
+            // may (k221-rest-2's seventh review) - decided and written
+            // under the device's master lock (the eighth review: a
+            // driver's last handle closing in between switched it off,
+            // and this on again).
+            match offered(address) {
+                Some(device) => device.with_mastering(|held| {
+                    let master = held && crate::iommu::may_master(address);
+                    pci::restore_config(&mut config, address, &saved, master);
+                }),
+                None => pci::restore_config(&mut config, address, &saved, false),
+            }
         }
     }
     kprintln!("[pci] {address}: D{from} -> D{state}, for its driver");
@@ -632,6 +712,45 @@ fn decode(device: &Device, config: &mut Config, address: Address) {
         let command = pci::command(config, address);
         pci::set_command(config, address, command | pci::COMMAND_IO | pci::COMMAND_MEMORY | pci::COMMAND_INTX_DISABLE);
     });
+}
+
+/// The function's bus mastering off, if it was on: whether it was.
+pub fn clear_bus_master(address: Address) -> bool {
+    let mut config = Config;
+    let command = pci::command(&mut config, address);
+    if command & pci::COMMAND_BUS_MASTER == 0 {
+        return false;
+    }
+    pci::set_command(&mut config, address, command & !pci::COMMAND_BUS_MASTER);
+    true
+}
+
+/// The bus mastering the firmware left on switched off, and said
+/// (k221-rest-2's seventh review).
+fn firmware_master_off(address: Address) {
+    if clear_bus_master(address) {
+        kprintln!("[pci] {address}: bus mastering left on by the firmware - off until its driver asks");
+    }
+}
+
+/// The function showing the boot framebuffer, found by `offer`: its
+/// bus mastering is the only one the firmware's is kept for.
+static BOOT_DISPLAY: kernel64::sync::SpinLock<Option<Address>> = kernel64::sync::SpinLock::new(None);
+
+/// Whether `address` shows the boot framebuffer (`offer`'s finding).
+pub fn boot_display(address: Address) -> bool {
+    *BOOT_DISPLAY.lock() == Some(address)
+}
+
+/// Whether the kernel keeps `address` (its IOMMU, its card for
+/// debugging).
+pub fn kept(address: Address) -> bool {
+    GATE.lock().kept(address)
+}
+
+/// The device offered to init at `address`, if any.
+fn offered(address: Address) -> Option<Arc<Device>> {
+    OFFERED.lock().iter().find(|(_, device)| matches!(device.bus, Bus::Pci(at) if at == address)).map(|(_, device)| Arc::clone(device))
 }
 
 /// Switches the function's bus mastering - whether it may read and

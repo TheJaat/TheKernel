@@ -183,19 +183,28 @@ impl Unit for Riscv {
         };
         let Some(context) = self.context(id) else { return false };
         write_entry(context, &riscviommu::context(top, self.mode, domain, msi), COHERENT);
+        // The context, as the IOMMU may have read it (invalid) before.
+        if !self.send(&[command::device(id)]) {
+            // Not confirmed (k221-rest-2's second review): the context
+            // invalid again - the function's DMA faults, Blocked - and
+            // told, if the queue will still take it. Its GSCID is never
+            // given again (`iommu::attach`).
+            super::clear_entry(context, (riscviommu::CONTEXT_BYTES / 8) as usize, COHERENT);
+            self.send(&[command::device(id)]);
+            return false;
+        }
         if let Some(msi) = msi {
             self.tables.push((address, msi.table));
         }
-        // The context, as the IOMMU may have read it (invalid) before.
-        self.send(&[command::device(id)])
+        true
     }
 
     fn reserved(&self, _address: Address) -> Vec<(u64, u64)> {
         Vec::new()
     }
 
-    fn flush(&mut self, _address: Address, domain: u16) {
-        self.send(&[command::domain(domain)]);
+    fn flush(&mut self, _address: Address, domain: u16) -> bool {
+        self.send(&[command::domain(domain)])
     }
 
     fn enable(&mut self) -> bool {
@@ -205,8 +214,14 @@ impl Unit for Riscv {
         }
         write64(base, reg::DDTP, reg::ddtp(self.top, reg::MODE_TWO_LEVELS));
         let taken = until(|| read64(base, reg::DDTP) & reg::DDTP_BUSY == 0) && reg::ddtp_mode(read64(base, reg::DDTP)) == reg::MODE_TWO_LEVELS;
-        // Whatever it read while it passed DMA through, forgotten.
+        // Whatever it read while it passed DMA through, forgotten:
+        // translating only once that is confirmed (k221-rest-2's seventh
+        // review: before, it may still pass a device's DMA through).
         self.on = taken && self.send(&[command::ALL_DEVICES, command::ALL_DOMAINS]);
+        self.on
+    }
+
+    fn translating(&self) -> bool {
         self.on
     }
 
@@ -343,7 +358,7 @@ pub(super) fn poll() {
         let address = Address::from_requester(riscviommu::requester(&map, fault.device));
         if fault.has_address() {
             super::say_refused(address, fault.write(), fault.address & !(super::PAGE - 1), fault.why());
-        } else {
+        } else if super::may_say() {
             kprintln!("[iommu] refused: {address} - {} (cause {})", fault.why(), fault.cause);
         }
         head = riscviommu::next_index(head, FAULTS_LOG2);

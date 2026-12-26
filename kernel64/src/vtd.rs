@@ -291,6 +291,13 @@ pub mod reg {
     /// IOTLB register (at the extended capability's offset + 8):
     /// invalidate every translation, waiting for writes to drain.
     pub const IOTLB_INVALIDATE_ALL: u64 = 1 << 63 | 1 << 60 | 1 << 49 | 1 << 48;
+    /// IOTLB register: invalidate domain `domain`'s translations only
+    /// (IIRG 10, DID in bits 47:32), waiting for writes to drain
+    /// (k221-rest-2: what a page table change needs - the context
+    /// entries are unchanged, and other domains' translations stay).
+    pub const fn iotlb_invalidate_domain(domain: u16) -> u64 {
+        1 << 63 | 2 << 60 | 1 << 49 | 1 << 48 | (domain as u64) << 32
+    }
     pub const IOTLB_BUSY: u64 = 1 << 63;
 
     /// FSTS: a fault is recorded (primary pending), the fault log
@@ -306,6 +313,12 @@ pub mod reg {
     /// addresses; bit 2: 4 levels, 48-bit).
     pub const fn walks(cap: u64, levels: u32) -> bool {
         (cap >> 8) & (1 << (levels - 2)) != 0
+    }
+    /// It may cache entries it found not present (CM, caching mode):
+    /// then a page made present must be invalidated too, as one taken
+    /// away is. Without it, nothing absent is remembered (VT-d 6.1).
+    pub const fn caching_mode(cap: u64) -> bool {
+        cap & (1 << 7) != 0
     }
     /// It must be told to flush its write buffers (RWBF).
     pub const fn needs_write_buffer_flush(cap: u64) -> bool {
@@ -409,6 +422,11 @@ pub mod queue {
     pub const fn iotlb_all() -> [u64; 2] {
         [0x2 | 1 << 4 | 1 << 6 | 1 << 7, 0]
     }
+    /// Domain `domain`'s translations only (G = 10, DID in bits 31:16),
+    /// writes and reads drained (k221-rest-2).
+    pub const fn iotlb_domain(domain: u16) -> [u64; 2] {
+        [0x2 | 2 << 4 | 1 << 6 | 1 << 7 | (domain as u64) << 16, 0]
+    }
     /// Every cached interrupt entry (global: G 0).
     pub const fn interrupt_entries() -> [u64; 2] {
         [0x4, 0]
@@ -423,6 +441,16 @@ pub mod queue {
     /// IQT: where the next descriptor goes, in bytes.
     pub const fn tail(index: u32) -> u64 {
         ((index % ENTRIES) as u64) << 4
+    }
+    /// IQH as read: the index of the next descriptor the unit fetches.
+    pub const fn head(register: u64) -> u32 {
+        ((register >> 4) as u32) % ENTRIES
+    }
+    /// How many descriptors may go in at `tail` without reaching `head`
+    /// (k221-rest-2's fourth review): one slot always stays empty, as
+    /// head == tail is an empty queue.
+    pub const fn room(head: u32, tail: u32) -> u32 {
+        (head % ENTRIES + ENTRIES - tail % ENTRIES - 1) % ENTRIES
     }
 }
 
@@ -489,6 +517,268 @@ impl Fault {
     }
 }
 
+/// A device's own DMA memory, freed, kept out of its window for a while
+/// (k221-rest-2): [start, end) runs, each with the count of its driver
+/// ends (bus mastering switched off) at which it may go back.
+///
+/// Why: the memory was mapped one to one, so its device addresses are
+/// its physical ones, and the window is in the same addresses. The
+/// device itself may still hold them - an old ring's place - until a
+/// driver resets it. Bus mastering is off between drivers, but the next
+/// driver switches it on before it resets the device; had the window
+/// handed those addresses out meanwhile (a client's page, DMA_MAP), the
+/// device's stale writes would land in that page. Kept out until a whole
+/// driver has run after the free (it reset the device, and ended), the
+/// addresses can reach no client's page while the device remembers them.
+pub struct Held {
+    /// Out of the window: (start, end, until).
+    runs: Vec<(u64, u64, u64)>,
+    /// Held memory mapped one to one again (in use: not in the window),
+    /// with the time it had - kept for when it is freed again
+    /// (k221-rest-2's second review: dropped, memory freed again with no
+    /// driver running went back to the window before its old time).
+    used: Vec<(u64, u64, u64)>,
+    /// Records it may keep: HELD_RUNS_MAX; smaller in the tests.
+    runs_max: usize,
+    /// A record was dropped (past `runs_max`, or no memory): from
+    /// then on memory freed with no driver running is never given back
+    /// - it may be on a dropped record's addresses.
+    lost: bool,
+}
+
+/// Records a domain keeps at most, held and mapped again together
+/// (k221-rest-2 review: unbounded, a driver freeing DMA memory again and
+/// again grew the list - and the kernel's heap - for as long as its
+/// device's bus mastering stayed on).
+///
+/// The list grows as it needs (try_reserve), as the window's does
+/// (k221-rest-2's fourth review: 64 were soon lost, and from then on the
+/// domain's freed memory with no driver running never came back to its
+/// window). Unlike the window's it keeps a bound: the window's runs are
+/// at most one more than the mappings alive, which the device's budget
+/// bounds, while held runs come from frees, which nothing bounds while
+/// a driver runs. 4096 records are at most about 192 KiB of heap a
+/// domain: `runs` and `used` may each grow to 4096 entries of 24 bytes.
+pub const HELD_RUNS_MAX: usize = 4096;
+
+impl Held {
+    pub const fn new() -> Held {
+        Held { runs: Vec::new(), used: Vec::new(), runs_max: HELD_RUNS_MAX, lost: false }
+    }
+
+    fn records(&self) -> usize {
+        self.runs.len() + self.used.len()
+    }
+
+    /// Room for one more record in `runs` (`used` false) or `used`,
+    /// none dropped for it: false, and `lost`, if there is none.
+    fn room(&mut self, used: bool) -> bool {
+        let records = self.records();
+        let list = if used { &mut self.used } else { &mut self.runs };
+        let room = records < self.runs_max && list.try_reserve(1).is_ok();
+        self.lost |= !room;
+        room
+    }
+
+    /// Keeps [start, end) out until the driver-end count is `until`.
+    /// Joined to the runs it touches, the whole kept until the latest
+    /// of their times. Past `runs_max` records the oldest run is
+    /// dropped, and with no memory for one more the new one: either
+    /// stays out of the window for good - addresses DMA_MAP no longer
+    /// lends (its frames are the system's again either way), never one
+    /// lent while the device may remember it (`lost`).
+    pub fn hold(&mut self, mut start: u64, mut end: u64, mut until: u64) {
+        if start >= end {
+            return;
+        }
+        while let Some(n) = self.runs.iter().position(|&(s, e, _)| s == end || e == start) {
+            let (s, e, u) = self.runs.remove(n);
+            (start, end, until) = (start.min(s), end.max(e), until.max(u));
+        }
+        if self.records() >= self.runs_max {
+            self.lost = true;
+            if self.runs.is_empty() {
+                self.used.remove(0);
+            } else {
+                self.runs.remove(0);
+            }
+        }
+        if self.room(false) {
+            self.runs.push((start, end, until));
+        }
+    }
+
+    /// [start, end) mapped one to one again (new DMA memory on the same
+    /// frames): no longer held, whatever part of it was - given back
+    /// later, it would put addresses in use into the window. That part's
+    /// time is kept (`used`), for `freed`.
+    ///
+    /// In place (k221-rest-2 review: it built a new list each time). A
+    /// record that has no room (a run split in two, a part mapped again)
+    /// is dropped, and `lost` set: the part past `end` then stays out of
+    /// the window for good.
+    pub fn take_out(&mut self, start: u64, end: u64) {
+        let mut n = 0;
+        while n < self.runs.len() {
+            let (s, e, until) = self.runs[n];
+            if e <= start || s >= end {
+                n += 1;
+                continue;
+            }
+            match (s < start, e > end) {
+                (false, false) => {
+                    self.runs.remove(n);
+                }
+                (true, false) => {
+                    self.runs[n].1 = start;
+                    n += 1;
+                }
+                (false, true) => {
+                    self.runs[n].0 = end;
+                    n += 1;
+                }
+                (true, true) => {
+                    self.runs[n].1 = start;
+                    n += 1;
+                    if self.room(false) {
+                        self.runs.push((end, e, until));
+                    }
+                }
+            }
+            if self.room(true) {
+                self.used.push((s.max(start), e.min(end), until));
+            }
+        }
+    }
+
+    /// Memory mapped one to one, freed: true if its addresses may go
+    /// back to the window now - `until` None (no driver could reach it
+    /// through this mapping), none of it held when it was mapped
+    /// (`used`), and no record ever dropped (`lost`). Else it is held
+    /// until the latest of `until` and the times it had.
+    pub fn freed(&mut self, start: u64, end: u64, mut until: Option<u64>) -> bool {
+        let mut n = 0;
+        while n < self.used.len() {
+            let (s, e, u) = self.used[n];
+            if e <= start || s >= end {
+                n += 1;
+                continue;
+            }
+            until = Some(until.map_or(u, |t| t.max(u)));
+            match (s < start, e > end) {
+                (false, false) => {
+                    self.used.remove(n);
+                }
+                (true, false) => {
+                    self.used[n].1 = start;
+                    n += 1;
+                }
+                (false, true) => {
+                    self.used[n].0 = end;
+                    n += 1;
+                }
+                (true, true) => {
+                    self.used[n].1 = start;
+                    n += 1;
+                    if self.room(true) {
+                        self.used.push((end, e, u));
+                    }
+                }
+            }
+        }
+        match until {
+            Some(until) => {
+                self.hold(start, end, until);
+                false
+            }
+            None => !self.lost,
+        }
+    }
+
+    /// The runs whose time has come at driver-end count `ends`, no
+    /// longer held: for the window. Memory mapped again whose time has
+    /// come needs its old time no more.
+    pub fn release(&mut self, ends: u64, mut give: impl FnMut(u64, u64)) {
+        self.runs.retain(|&(start, end, until)| {
+            if until <= ends {
+                give(start, end);
+            }
+            until > ends
+        });
+        self.used.retain(|&(_, _, until)| until > ends);
+    }
+
+    pub fn held_bytes(&self) -> u64 {
+        self.runs.iter().map(|&(s, e, _)| e - s).sum()
+    }
+
+    /// Freed memory kept out of the window for good, unrecorded (its
+    /// unit did not confirm a flush): as a dropped record, memory freed
+    /// with no driver running is never given back from then on.
+    pub fn lose(&mut self) {
+        self.lost = true;
+    }
+}
+
+impl Default for Held {
+    fn default() -> Held {
+        Held::new()
+    }
+}
+
+/// A domain's own addresses (k221-rest-2): its window, where programs'
+/// memory is lent (DMA_MAP), and its freed DMA memory held out of it -
+/// the steps of `iommu::map_own` and `unmap_own` on both, kept together
+/// so that neither is changed without the other.
+pub struct Space {
+    pub window: Window,
+    pub held: Held,
+}
+
+impl Space {
+    /// None with no memory for its window's list.
+    pub fn new(start: u64, end: u64) -> Option<Space> {
+        Some(Space { window: Window::new(start, end)?, held: Held::new() })
+    }
+
+    /// [start, end) mapped one to one by `map` (true if it did; refused,
+    /// it leaves nothing of it in the tables): out of the window, and
+    /// whatever part of it was held in use again. Refused, neither is
+    /// changed (k221-rest-2's second review: the range was taken out of
+    /// the window first and a refusal gave it all back but the runs
+    /// still held - a run kept out for good, past `Held::runs_max`, came
+    /// back to the window while the device might remember it). Nothing
+    /// else reads the window meanwhile: `iommu`'s state lock is held
+    /// throughout.
+    pub fn own(&mut self, start: u64, end: u64, map: impl FnOnce() -> bool) -> bool {
+        if !map() {
+            return false;
+        }
+        self.window.remove(start, end);
+        self.held.take_out(start, end);
+        true
+    }
+
+    /// Memory mapped one to one, freed and taken out of the tables: back
+    /// in the window now if the device never could reach it (`until`
+    /// None, `Held::freed`), else held until the driver-end count is
+    /// `until` - or later, if it was held when mapped.
+    pub fn own_freed(&mut self, start: u64, end: u64, until: Option<u64>) {
+        if self.held.freed(start, end, until) {
+            self.window.give_own(start, end);
+        }
+    }
+
+    /// The driver-end count is `ends`: the held memory whose time has
+    /// come goes back to the window.
+    pub fn release(&mut self, ends: u64) {
+        let window = &mut self.window;
+        self.held.release(ends, |start, end| {
+            window.give_own(start, end);
+        });
+    }
+}
+
 /// Where a device's own addresses for programs' memory go (K80): free
 /// runs, of pages, in a window. Taken first-fit, below the limit the
 /// device can reach; given back and merged.
@@ -497,11 +787,35 @@ pub struct Window {
     free: Vec<(u64, u64)>,
     /// Where it starts and ends, for `give_own`.
     bounds: (u64, u64),
+    /// Runs it may keep: no bound but memory (usize::MAX); smaller in the
+    /// tests, which stand it in for memory running out.
+    runs_max: usize,
 }
 
+/// Free runs a window has room for from the start (k221-rest-2's second
+/// review): its list grows past this only as it needs to, and fallibly
+/// (`room`) - never a panic under `iommu`'s lock.
+///
+/// Not a bound (the third review: a fixed cap of 256 runs drained a
+/// window for good under ordinary DMA_MAP churn - each run cut in two
+/// with no room lost a part). The runs are at most one more than the
+/// pieces out of it - live mappings, held and reserved memory - which
+/// memory itself bounds.
+pub const WINDOW_RUNS_RESERVED: usize = 256;
+
 impl Window {
-    pub fn new(start: u64, end: u64) -> Window {
-        Window { free: alloc::vec![(start, end)], bounds: (start, end) }
+    /// None with no memory for its list.
+    pub fn new(start: u64, end: u64) -> Option<Window> {
+        let mut free = Vec::new();
+        free.try_reserve_exact(WINDOW_RUNS_RESERVED).ok()?;
+        free.push((start, end));
+        Some(Window { free, bounds: (start, end), runs_max: usize::MAX })
+    }
+
+    /// Room for one more run: false only if memory ran out (or, in the
+    /// tests, `runs_max`).
+    fn room(&mut self) -> bool {
+        self.free.len() < self.runs_max && self.free.try_reserve(1).is_ok()
     }
 
     /// `pages` pages at an address whose end is at most `limit`; None
@@ -518,39 +832,67 @@ impl Window {
         Some(start)
     }
 
-    /// Gives back what `take` gave.
-    pub fn give(&mut self, start: u64, pages: u64) {
+    /// Gives back what `take` gave. False if it touches no free run and
+    /// there is no memory for one more: then it stays out for good
+    /// (addresses DMA_MAP no longer lends - never one lent twice).
+    pub fn give(&mut self, start: u64, pages: u64) -> bool {
         let end = start + pages * 4096;
         let n = self.free.partition_point(|&(s, _)| s < start);
-        self.free.insert(n, (start, end));
-        if n + 1 < self.free.len() && self.free[n + 1].0 == end {
-            self.free[n].1 = self.free[n + 1].1;
-            self.free.remove(n + 1);
+        let after = n < self.free.len() && self.free[n].0 == end;
+        let before = n > 0 && self.free[n - 1].1 == start;
+        match (before, after) {
+            (true, true) => {
+                self.free[n - 1].1 = self.free[n].1;
+                self.free.remove(n);
+            }
+            (true, false) => self.free[n - 1].1 = end,
+            (false, true) => self.free[n].0 = start,
+            (false, false) => {
+                if !self.room() {
+                    return false;
+                }
+                self.free.insert(n, (start, end));
+            }
         }
-        if n > 0 && self.free[n - 1].1 == start {
-            self.free[n - 1].1 = self.free[n].1;
-            self.free.remove(n);
-        }
+        true
     }
 
     /// Takes [start, end) out of the free runs, whatever part of it is
     /// in them: memory mapped one to one (a device's own DMA memory) is
-    /// never given out again.
-    pub fn remove(&mut self, start: u64, end: u64) {
-        let mut kept = Vec::with_capacity(self.free.len() + 1);
-        for &(s, e) in &self.free {
-            if e <= start || s >= end {
-                kept.push((s, e));
-                continue;
-            }
-            if s < start {
-                kept.push((s, start));
-            }
-            if e > end {
-                kept.push((end, e));
+    /// never given out again. In place (k221-rest-2's second review: a
+    /// new list each time). False if a run cut in two had no room for
+    /// both parts (no memory): the smaller then stays out for good.
+    pub fn remove(&mut self, start: u64, end: u64) -> bool {
+        let mut n = self.free.partition_point(|&(_, e)| e <= start);
+        while n < self.free.len() && self.free[n].0 < end {
+            let (s, e) = self.free[n];
+            match (s < start, e > end) {
+                (false, false) => {
+                    self.free.remove(n);
+                }
+                (true, false) => {
+                    self.free[n].1 = start;
+                    n += 1;
+                }
+                (false, true) => {
+                    self.free[n].0 = end;
+                    n += 1;
+                }
+                (true, true) => {
+                    // Nothing past it reaches [start, end): runs are
+                    // sorted, apart. With no room for both parts, the
+                    // bigger is kept.
+                    if !self.room() {
+                        self.free[n] = if e - end > start - s { (end, e) } else { (s, start) };
+                        return false;
+                    }
+                    self.free[n].1 = start;
+                    self.free.insert(n + 1, (end, e));
+                    return true;
+                }
             }
         }
-        self.free = kept;
+        true
     }
 
     /// Gives back memory mapped one to one as it goes (k221-rest-1: a
@@ -560,11 +902,20 @@ impl Window {
     /// which is mapped, and a page given out is mapped). The rest was
     /// never the window's: given back, it would hand out addresses past
     /// its ends, or below 16 MiB.
-    pub fn give_own(&mut self, start: u64, end: u64) {
+    ///
+    /// Any part already free is not given twice (k221-rest-2): a run
+    /// inserted over a free one made two runs that overlap, and `take`
+    /// then handed the same addresses out twice. Nothing does that now
+    /// (`iommu::map_own` says whether it mapped for real, and only that
+    /// is given back), so this is a guard, not a path.
+    ///
+    /// False if some of it stays out for good (`give`, `remove`).
+    pub fn give_own(&mut self, start: u64, end: u64) -> bool {
         let (start, end) = (start.max(self.bounds.0), end.min(self.bounds.1));
-        if start < end {
-            self.give(start, (end - start) / 4096);
+        if start >= end {
+            return true;
         }
+        self.remove(start, end) & self.give(start, (end - start) / 4096)
     }
 
     pub fn free_bytes(&self) -> u64 {
@@ -627,11 +978,20 @@ pub mod remap {
     }
 
     /// The unit a device's messages pass through: the one that
-    /// translates the function they say they come from.
+    /// translates the function they say they come from - the first of
+    /// the strongest claims, as `Dmar::unit_for` and the kernel's DMA
+    /// side take it (k221-rest-2's eighth review: `max_by_key` took the
+    /// last on a tie).
     pub fn unit_of_device(units: &[Unit], source: Source) -> Option<usize> {
         let at = function_of(source);
-        let best = (0..units.len()).max_by_key(|&n| claim(units[n].all, units[n].scope, units[n].below, at))?;
-        (claim(units[best].all, units[best].scope, units[best].below, at) != Claim::No).then_some(best)
+        let mut best: Option<(usize, Claim)> = None;
+        for (n, unit) in units.iter().enumerate() {
+            let claim = claim(unit.all, unit.scope, unit.below, at);
+            if claim != Claim::No && best.is_none_or(|(_, b)| claim > b) {
+                best = Some((n, claim));
+            }
+        }
+        best.map(|(n, _)| n)
     }
 
     /// Why remapping is not used: then it is off on every unit.
@@ -889,10 +1249,23 @@ mod tests {
     fn queued_invalidation_descriptors() {
         assert_eq!(queue::context_all(), [0x11, 0]);
         assert_eq!(queue::iotlb_all(), [0xD2, 0]);
+        // Type 2, G 10 (domain), DW and DR, DID 0x1234 at bits 31:16.
+        assert_eq!(queue::iotlb_domain(0x1234), [0x2 | 0x20 | 0xC0 | 0x1234 << 16, 0]);
+        assert_eq!(queue::iotlb_domain(1)[0] & 0x30, 0x20, "domain-selective, not global");
+        // IVT, IIRG 10, DR, DW, DID 7 at 47:32.
+        assert_eq!(reg::iotlb_invalidate_domain(7), 1 << 63 | 1 << 61 | 1 << 49 | 1 << 48 | 7 << 32);
         assert_eq!(queue::interrupt_entries(), [0x4, 0]);
         assert_eq!(queue::wait(0x2000_0040, 7), [0x25 | 7 << 32, 0x2000_0040]);
         assert_eq!(queue::tail(1), 0x10);
         assert_eq!(queue::tail(256), 0, "the queue wraps");
+        assert_eq!(queue::head(0x10), 1);
+        assert_eq!(queue::head(0xFF0), 255);
+        assert_eq!(queue::head(0x1_0000_0FF0), 255, "IQH's other bits are not the index");
+        assert_eq!(queue::room(5, 5), 255, "empty: every slot but one");
+        assert_eq!(queue::room(6, 5), 0, "full: the tail just behind the head");
+        assert_eq!(queue::room(5, 6), 254);
+        assert_eq!(queue::room(0, 255), 0, "full across the wrap");
+        assert_eq!(queue::room(2, 255), 2, "the free run wraps past the page's end");
         assert!(reg::queued(1 << 1) && reg::remaps_interrupts(1 << 3));
         assert!(!reg::remaps_interrupts(1 << 1));
     }
@@ -942,6 +1315,9 @@ mod tests {
         assert!(reg::walks(cap, 4) && reg::walks(cap, 3));
         assert_eq!(reg::fault_records(cap), (0x220, 1));
         assert!(!reg::needs_write_buffer_flush(cap));
+        // QEMU's default (caching-mode=off): nothing absent cached.
+        assert!(!reg::caching_mode(cap));
+        assert!(reg::caching_mode(cap | 1 << 7));
         assert_eq!(reg::iotlb(0xF0 << 8), 0xF00);
     }
 
@@ -960,7 +1336,7 @@ mod tests {
 
     #[test]
     fn a_window_takes_below_a_limit_gives_back_and_merges() {
-        let mut window = Window::new(0x10_0000, 0x1000_0000);
+        let mut window = Window::new(0x10_0000, 0x1000_0000).unwrap();
         assert_eq!(window.take(2, u64::MAX), Some(0x10_0000));
         assert_eq!(window.take(1, u64::MAX), Some(0x10_2000));
         assert_eq!(window.take(0x1_0000, u64::MAX), None, "more than the window");
@@ -975,7 +1351,7 @@ mod tests {
 
     #[test]
     fn memory_mapped_one_to_one_is_never_given_out() {
-        let mut window = Window::new(0x10_0000, 0x20_0000);
+        let mut window = Window::new(0x10_0000, 0x20_0000).unwrap();
         window.remove(0x10_0000, 0x18_0000);
         window.remove(0x1A_0000, 0x1B_0000);
         assert_eq!(window.take(1, u64::MAX), Some(0x18_0000));
@@ -993,7 +1369,7 @@ mod tests {
         let (start, end) = (0x100_0000, 0x1_0000_0000);
         let all = end - start;
         for (from, to) in [(0x200_0000, 0x280_0000), (0xFFF0_0000, 0x1_0010_0000), (0x80_0000, 0x110_0000), (0x2_0000_0000, 0x2_0080_0000), (0, 0x2_0000_0000)] {
-            let mut window = Window::new(start, end);
+            let mut window = Window::new(start, end).unwrap();
             window.remove(from, to);
             window.give_own(from, to);
             assert_eq!(window.free_bytes(), all, "{from:#x}..{to:#x}: all of the window, and no more");
@@ -1001,12 +1377,393 @@ mod tests {
             assert_eq!(window.free, [(start + 0x1000, end)], "{from:#x}..{to:#x}: one run, its ends where they were");
         }
         // Beside memory still taken out: merged with neither's part.
-        let mut window = Window::new(start, end);
+        let mut window = Window::new(start, end).unwrap();
         window.remove(0x200_0000, 0x210_0000);
         window.remove(0x210_0000, 0x220_0000);
         window.give_own(0x200_0000, 0x210_0000);
         assert_eq!(window.free_bytes(), all - 0x10_0000);
         assert_eq!(window.free, [(start, 0x210_0000), (0x220_0000, end)]);
+    }
+
+    #[test]
+    fn memory_given_back_twice_is_free_once() {
+        // k221-rest-2: given back over runs already free (memory never
+        // taken out, as a function with no domain then had), the window
+        // still hands each address out once.
+        let (start, end) = (0x100_0000, 0x200_0000);
+        let mut window = Window::new(start, end).unwrap();
+        window.give_own(0x140_0000, 0x180_0000);
+        assert_eq!(window.free, [(start, end)], "nothing taken out: nothing added");
+        window.remove(0x140_0000, 0x150_0000);
+        window.give_own(0x140_0000, 0x180_0000);
+        assert_eq!(window.free, [(start, end)], "half taken out: that half back, once");
+        assert_eq!(window.free_bytes(), end - start);
+        let mut seen = alloc::vec::Vec::new();
+        while let Some(at) = window.take(1, u64::MAX) {
+            seen.push(at);
+        }
+        let count = seen.len();
+        seen.dedup();
+        assert_eq!(seen.len(), count, "no address handed out twice");
+        assert_eq!(count as u64, (end - start) / 4096);
+    }
+
+    #[test]
+    fn freed_memory_is_held_until_a_whole_driver_has_run() {
+        let mut held = Held::new();
+        // Freed during driver 1 (no end yet): back at the second end.
+        let released = |held: &mut Held, ends| {
+            let mut back = alloc::vec::Vec::new();
+            held.release(ends, |start, end| back.push((start, end)));
+            back
+        };
+        held.hold(0x200_0000, 0x201_0000, 2);
+        held.hold(0x300_0000, 0x300_0000, 2);
+        assert_eq!(held.held_bytes(), 0x1_0000, "an empty run is not kept");
+        assert!(released(&mut held, 0).is_empty());
+        assert!(released(&mut held, 1).is_empty(), "the next driver has not ended yet");
+        assert_eq!(released(&mut held, 2), [(0x200_0000, 0x201_0000)]);
+        assert!(released(&mut held, 3).is_empty(), "released once");
+        // Mapped one to one again, in part: that part never comes back.
+        held.hold(0x400_0000, 0x404_0000, 5);
+        held.take_out(0x401_0000, 0x402_0000);
+        assert_eq!(released(&mut held, 5), [(0x400_0000, 0x401_0000), (0x402_0000, 0x404_0000)]);
+        held.hold(0x500_0000, 0x501_0000, 7);
+        held.take_out(0x4FF_0000, 0x502_0000);
+        assert_eq!(held.held_bytes(), 0);
+        assert!(released(&mut held, u64::MAX).is_empty());
+        // Each its own time.
+        held.hold(0x600_0000, 0x601_0000, 8);
+        held.hold(0x700_0000, 0x701_0000, 9);
+        assert_eq!(released(&mut held, 8), [(0x600_0000, 0x601_0000)]);
+        assert_eq!(released(&mut held, 9), [(0x700_0000, 0x701_0000)]);
+    }
+
+    #[test]
+    fn held_memory_is_bounded() {
+        let mut held = Held::new();
+        // Freed page by page, each next to the last: one run, kept until
+        // the later time of the two each time.
+        for n in 0..1000u64 {
+            held.hold(0x100_0000 + n * 4096, 0x100_1000 + n * 4096, 5 + n % 3);
+        }
+        assert_eq!(held.runs, [(0x100_0000, 0x100_0000 + 1000 * 4096, 7)]);
+        // A run that touches two, between them: one.
+        let mut held = Held::new();
+        held.hold(0x100_0000, 0x100_1000, 3);
+        held.hold(0x100_2000, 0x100_3000, 4);
+        held.hold(0x100_1000, 0x100_2000, 2);
+        assert_eq!(held.runs, [(0x100_0000, 0x100_3000, 4)]);
+        // Runs apart: never more than its bound; past it the oldest
+        // stays out of the window for good, no longer counted.
+        let mut held = Held::new();
+        held.runs_max = SMALL;
+        for n in 0..1000u64 {
+            held.hold(0x100_0000 + n * 0x8000, 0x100_4000 + n * 0x8000, 9);
+        }
+        assert_eq!(held.runs.len(), SMALL);
+        assert_eq!(held.held_bytes(), SMALL as u64 * 0x4000);
+        let newest = (1000 - SMALL as u64..1000).map(|n| 0x100_0000 + n * 0x8000);
+        assert!(newest.zip(&held.runs).all(|(at, r)| r.0 == at), "the newest kept");
+        // Split by a mapping in its middle when full: the part past it
+        // stays out for good, the count still bounded.
+        let s = held.runs[3].0;
+        held.take_out(s + 0x1000, s + 0x2000);
+        assert_eq!(held.runs.len(), SMALL);
+        assert!(held.runs.iter().all(|&(a, b, _)| b <= s + 0x1000 || a >= s + 0x2000), "nothing of the mapped part held");
+        assert!(held.runs.contains(&(s, s + 0x1000, 9)), "the part before it still held");
+        // Room again: split, both parts held.
+        held.runs.truncate(10);
+        let s = held.runs[5].0;
+        held.take_out(s + 0x1000, s + 0x2000);
+        assert!(held.runs.contains(&(s, s + 0x1000, 9)) && held.runs.contains(&(s + 0x2000, s + 0x4000, 9)));
+        let mut back = alloc::vec::Vec::new();
+        held.release(9, |a, b| back.push((a, b)));
+        assert!(held.runs.is_empty());
+        assert!(back.len() <= SMALL);
+    }
+
+    /// A held list's bound in the tests: small, so that past it is
+    /// reached quickly.
+    const SMALL: usize = 64;
+
+    #[test]
+    fn a_held_list_grows_as_it_needs_up_to_its_bound() {
+        // Runs apart, more than the 64 it once kept: all held, none lost.
+        let mut held = Held::new();
+        for n in 0..1000u64 {
+            held.hold(0x100_0000 + n * 0x8000, 0x100_4000 + n * 0x8000, 9);
+        }
+        assert_eq!(held.runs.len(), 1000);
+        assert!(!held.lost);
+        assert!(held.freed(0x900_0000, 0x900_1000, None), "nothing lost: memory no driver reached goes back");
+        // Its bound still holds.
+        for n in 1000..HELD_RUNS_MAX as u64 + 10 {
+            held.hold(0x100_0000 + n * 0x8000, 0x100_4000 + n * 0x8000, 9);
+        }
+        assert_eq!(held.records(), HELD_RUNS_MAX);
+        assert!(held.lost);
+    }
+
+    #[test]
+    fn a_refused_own_mapping_leaves_held_memory_held() {
+        let (start, end) = (0x100_0000u64, 0x200_0000u64);
+        let mut space = Space::new(start, end).unwrap();
+        // Memory a driver's device could reach, freed: held.
+        assert!(space.own(0x140_0000, 0x144_0000, || true));
+        space.own_freed(0x140_0000, 0x144_0000, Some(3));
+        let free = space.window.free_bytes();
+        // New memory over half of it and a page past it, refused.
+        assert!(!space.own(0x142_0000, 0x145_0000, || false));
+        assert_eq!(space.held.held_bytes(), 0x4_0000, "still held, all of it");
+        assert_eq!(space.window.free_bytes(), free, "the window as before: only the page that was free");
+        let mut seen = alloc::vec::Vec::new();
+        while let Some(at) = space.window.take(1, u64::MAX) {
+            seen.push(at);
+        }
+        assert!(seen.iter().all(|&at| !(0x140_0000..0x144_0000).contains(&at)), "none of the held addresses lent");
+        // Its time comes: back, once.
+        space.release(3);
+        assert_eq!(space.held.held_bytes(), 0);
+        assert_eq!(space.window.free_bytes(), 0x4_0000);
+        // Mapped for real over held memory: in use, never given back.
+        let mut space = Space::new(start, end).unwrap();
+        assert!(space.own(0x140_0000, 0x144_0000, || true));
+        space.own_freed(0x140_0000, 0x144_0000, Some(3));
+        assert!(space.own(0x142_0000, 0x143_0000, || true));
+        space.release(3);
+        assert_eq!(space.window.free_bytes(), end - start - 0x1_0000);
+        // Freed where no driver could reach it: back at once.
+        space.own_freed(0x142_0000, 0x143_0000, None);
+        assert_eq!(space.window.free_bytes(), end - start);
+    }
+
+    #[test]
+    fn a_refused_own_mapping_gives_back_nothing_it_did_not_take() {
+        let (start, end) = (0x100_0000u64, 0x200_0000u64);
+        let mut space = Space::new(start, end).unwrap();
+        space.held.runs_max = SMALL;
+        // One run more than are held: the first stays out for good.
+        for n in 0..=SMALL as u64 {
+            let at = start + n * 0x2000;
+            assert!(space.own(at, at + 0x1000, || true));
+            space.own_freed(at, at + 0x1000, Some(5));
+        }
+        let free = space.window.free_bytes();
+        assert_eq!(free, end - start - (SMALL as u64 + 1) * 0x1000);
+        // New memory there and on the free page after, refused.
+        assert!(!space.own(start, start + 0x2000, || false));
+        assert_eq!(space.window.free_bytes(), free, "the page out for good stays out");
+        assert!(space.window.take(1, start + 0x1000).is_none());
+    }
+
+    #[test]
+    fn held_memory_mapped_again_keeps_its_time() {
+        let (start, end) = (0x100_0000u64, 0x200_0000u64);
+        let mut space = Space::new(start, end).unwrap();
+        let all = end - start;
+        // Freed during driver N (its device may remember it): until the
+        // driver-end count is 7.
+        assert!(space.own(0x140_0000, 0x141_0000, || true));
+        space.own_freed(0x140_0000, 0x141_0000, Some(7));
+        // The same frames mapped again, and freed with no driver running
+        // since: its old time still holds.
+        assert!(space.own(0x140_0000, 0x141_0000, || true));
+        space.own_freed(0x140_0000, 0x141_0000, None);
+        assert_eq!(space.window.free_bytes(), all - 0x1_0000, "not back before its time");
+        space.release(6);
+        assert_eq!(space.window.free_bytes(), all - 0x1_0000);
+        space.release(7);
+        assert_eq!(space.window.free_bytes(), all, "back at its time");
+        // Mapped again and freed with a later time: the later one.
+        assert!(space.own(0x150_0000, 0x151_0000, || true));
+        space.own_freed(0x150_0000, 0x151_0000, Some(8));
+        assert!(space.own(0x150_0000, 0x151_0000, || true));
+        space.own_freed(0x150_0000, 0x151_0000, Some(10));
+        space.release(9);
+        assert_eq!(space.window.free_bytes(), all - 0x1_0000);
+        space.release(10);
+        assert_eq!(space.window.free_bytes(), all);
+        // Freed again with an earlier time than it had: the one it had.
+        assert!(space.own(0x170_0000, 0x171_0000, || true));
+        space.own_freed(0x170_0000, 0x171_0000, Some(13));
+        assert!(space.own(0x170_0000, 0x171_0000, || true));
+        space.own_freed(0x170_0000, 0x171_0000, Some(12));
+        space.release(12);
+        assert_eq!(space.window.free_bytes(), all - 0x1_0000, "the later of the two");
+        space.release(13);
+        assert_eq!(space.window.free_bytes(), all);
+        // Its time passed while mapped: freed with no driver, back at once.
+        assert!(space.own(0x160_0000, 0x161_0000, || true));
+        space.own_freed(0x160_0000, 0x161_0000, Some(11));
+        assert!(space.own(0x160_0000, 0x161_0000, || true));
+        space.release(11);
+        space.own_freed(0x160_0000, 0x161_0000, None);
+        assert_eq!(space.window.free_bytes(), all);
+        // A record lost (more runs than are kept): from then on memory
+        // freed with no driver running is never given back - it may be
+        // the lost run's.
+        space.held.runs_max = SMALL;
+        for n in 0..=SMALL as u64 {
+            let at = 0x180_0000 + n * 0x2000;
+            assert!(space.own(at, at + 0x1000, || true));
+            space.own_freed(at, at + 0x1000, Some(20));
+        }
+        let free = space.window.free_bytes();
+        assert!(space.own(0x180_0000, 0x180_1000, || true));
+        space.own_freed(0x180_0000, 0x180_1000, None);
+        assert_eq!(space.window.free_bytes(), free, "the lost run stays out");
+    }
+
+    #[test]
+    fn a_window_with_no_room_for_a_run_never_lends_an_address_twice() {
+        let (start, end) = (0x100_0000u64, 0x1100_0000u64);
+        let mut window = Window::new(start, end).unwrap();
+        // Memory for 256 runs only (as if allocation failed past them).
+        const MAX: usize = 256;
+        window.runs_max = MAX;
+        // Every other page taken out: far more runs than there is room for.
+        for n in 0..1000u64 {
+            let at = start + 0x1000 + n * 0x2000;
+            window.remove(at, at + 0x1000);
+            assert!(window.free.len() <= MAX);
+        }
+        assert!(window.free_bytes() > (end - start) / 2, "the bigger part kept with no room");
+        // Pages given back apart from every run: kept only while there is room.
+        let mut seen = alloc::vec::Vec::new();
+        for n in 0..1000u64 {
+            let at = start + 0x1000 + n * 0x2000;
+            window.give(at, 1);
+            assert!(window.free.len() <= MAX);
+        }
+        assert!(window.free.windows(2).all(|w| w[0].1 < w[1].0), "sorted, apart");
+        while let Some(at) = window.take(1, u64::MAX) {
+            seen.push(at);
+        }
+        let count = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), count, "no address handed out twice");
+        assert!(seen.iter().all(|&at| (start..end).contains(&at)));
+    }
+
+    #[test]
+    fn a_window_grows_its_list_as_it_needs() {
+        let (start, end) = (0x100_0000u64, 0x1100_0000u64);
+        let mut window = Window::new(start, end).unwrap();
+        for n in 0..1000u64 {
+            let at = start + 0x1000 + n * 0x2000;
+            assert!(window.remove(at, at + 0x1000));
+        }
+        assert_eq!(window.free.len(), 1001, "every part kept");
+        for n in 0..1000u64 {
+            assert!(window.give(start + 0x1000 + n * 0x2000, 1));
+        }
+        assert_eq!(window.free, [(start, end)], "whole again");
+    }
+
+    #[test]
+    fn a_window_under_dma_map_churn_comes_back_whole() {
+        // The third review's churn: a thousand mappings live at once,
+        // of 1 to 8 pages, freed and made again at random for many
+        // rounds; every one given back at the end, the window is whole.
+        let (start, end) = (0x100_0000u64, 0x1_0000_0000u64);
+        let mut window = Window::new(start, end).unwrap();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut live: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+        for _ in 0..1000 {
+            let pages = 1 + next() % 8;
+            live.push((window.take(pages, u64::MAX).unwrap(), pages));
+        }
+        for _ in 0..400_000 {
+            let n = (next() % live.len() as u64) as usize;
+            let (at, pages) = live[n];
+            assert!(window.give(at, pages), "given back whole");
+            let pages = 1 + next() % 8;
+            live[n] = (window.take(pages, u64::MAX).expect("room: a thousand small mappings"), pages);
+        }
+        for (at, pages) in live {
+            assert!(window.give(at, pages), "given back whole");
+        }
+        assert_eq!(window.free, [(start, end)], "whole again");
+    }
+
+    #[test]
+    fn a_window_under_mixed_churn_never_lends_twice_and_finds_its_room() {
+        // The fourth review's churn: small and large mappings (1 page,
+        // or 32 to 256), a device that reaches below 1 GiB only (bits
+        // 30) among ones that reach everything; no two live mappings
+        // overlap, a limited one ends below its limit, and a take as
+        // long as the longest gap the live mappings leave succeeds
+        // (the free list fragments no more than they do).
+        let (start, end) = (0x100_0000u64, 0x10_0000_0000u64);
+        let low = 1u64 << 30;
+        let mut window = Window::new(start, end).unwrap();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let choose = |next: &mut dyn FnMut() -> u64| {
+            let pages = if next() % 10 < 7 { 1 } else { 32 + next() % 225 };
+            let limit = if next() % 4 == 0 { low } else { u64::MAX };
+            (pages, limit)
+        };
+        let mut live: alloc::collections::BTreeMap<u64, u64> = alloc::collections::BTreeMap::new();
+        let put = |live: &mut alloc::collections::BTreeMap<u64, u64>, at: u64, pages: u64, limit: u64| {
+            let bytes = pages * 4096;
+            assert!(at >= start && at + bytes <= end.min(limit), "inside the window, below its limit");
+            if let Some((&s, &p)) = live.range(..=at).next_back() {
+                assert!(s + p * 4096 <= at, "never lent twice");
+            }
+            if let Some((&s, _)) = live.range(at..).next() {
+                assert!(s >= at + bytes, "never lent twice");
+            }
+            live.insert(at, pages);
+        };
+        for _ in 0..500 {
+            let (pages, limit) = choose(&mut next);
+            let at = window.take(pages, limit).expect("room");
+            put(&mut live, at, pages, limit);
+        }
+        let mut order: alloc::vec::Vec<u64> = live.keys().copied().collect();
+        for round in 0..200_000u32 {
+            let n = (next() % order.len() as u64) as usize;
+            let at = order[n];
+            let pages = live.remove(&at).unwrap();
+            assert!(window.give(at, pages), "given back whole");
+            let (pages, limit) = choose(&mut next);
+            let at = window.take(pages, limit).expect("room: mappings far smaller than the window");
+            put(&mut live, at, pages, limit);
+            order[n] = at;
+            if round % 10_000 == 0 {
+                // The longest gap below the limit, from the live
+                // mappings alone, and a take that long.
+                let mut longest = 0;
+                let mut from = start;
+                for (&s, &p) in &live {
+                    longest = longest.max(s.min(low).saturating_sub(from));
+                    from = from.max(s + p * 4096);
+                }
+                longest = longest.max(low.saturating_sub(from));
+                let pages = longest / 4096;
+                let at = window.take(pages, low).expect("a take as long as the longest gap");
+                assert!(window.give(at, pages));
+                assert!(window.take(pages + 1, low).is_none(), "no gap longer than the live mappings leave");
+            }
+        }
+        for (at, pages) in live {
+            assert!(window.give(at, pages), "given back whole");
+        }
+        assert_eq!(window.free, [(start, end)], "whole again");
     }
 
     #[test]
@@ -1025,6 +1782,16 @@ mod tests {
         assert_eq!(unit_of_device(&units, Source::Exact(0x0010)), Some(1), "all the rest");
         assert_eq!(unit_of_device(&units, Source::Buses { first: 5, last: 6 }), Some(0), "an alias below a named bridge");
         assert_eq!(unit_of_device(&units, Source::Exact(0x0608)), Some(0), "a bus below a named bridge");
+        // A function two units name (firmware's mistake): the first, as
+        // `Dmar::unit_for` and the DMA side take it.
+        let twice = [
+            Unit { ecap: both, all: true, scope: &[], below: &[], io_apics: &[] },
+            Unit { ecap: both, all: false, scope: &[(3, 0, 0)], below: &[], io_apics: &[] },
+            Unit { ecap: both, all: false, scope: &[(3, 0, 0)], below: &[], io_apics: &[] },
+            Unit { ecap: both, all: true, scope: &[], below: &[], io_apics: &[] },
+        ];
+        assert_eq!(unit_of_device(&twice, Source::Exact(0x0300)), Some(1), "named twice: the first");
+        assert_eq!(unit_of_device(&twice, Source::Exact(0x0010)), Some(0), "two take all the rest: the first");
         assert_eq!(unit_of_io_apic(&units, 0), Some(1));
         assert_eq!(unit_of_io_apic(&units, 1), Some(2));
         let sources = [(0x0300, Source::Exact(0x0300)), (0x0010, Source::Exact(0x0010)), (0x0600, Source::Buses { first: 5, last: 6 })];

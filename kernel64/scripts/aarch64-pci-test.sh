@@ -38,7 +38,8 @@
 # and the kernel says so, from the event queue (at CPU 0's next tick).
 # And a virtio GPU on the NVMe machine (k221-rest-1), its DMA translated
 # too: its screens must be in its domain, or every read of them is
-# refused. With GICv2's v2m frame the kernel also says that a device's messages
+# refused; and a virtio console on PCI beside it (k221-rest-2), which
+# logd hands the log to. With GICv2's v2m frame the kernel also says that a device's messages
 # are not isolated (any of the frame's interrupts); with an ITS it does
 # not.
 #
@@ -128,6 +129,10 @@ if [ "${SMMU:-0}" = 1 ]; then
     # (DMA_PIECES) mapped for it - before k221-rest-1, on the PC only, so
     # the SMMU refused the GPU's every read of its screen.
     GPU="-device virtio-gpu-pci,disable-legacy=on,iommu_platform=on"
+    # And a virtio console on PCI beside it (k221-rest-2), its DMA
+    # through the SMMU too: logd hands it the log, which it writes into
+    # the machine's log as aarch64-boot.sh's (TAAJ_VCONSOLE=1) does.
+    GPU="$GPU -chardev file,id=vcon,path=$LOG.nvme,append=on -device virtio-serial-pci,id=vserial,disable-legacy=on,iommu_platform=on -device virtconsole,chardev=vcon,bus=vserial.0,id=vconsole0"
     HOW="$HOW, behind an SMMUv3 (each device's DMA translated)"
 fi
 
@@ -231,7 +236,14 @@ for machine in ahci nvme usb legacy; do
         if [ $machine = nvme ]; then
             logged $machine '\[gpu\] virtio GPU at [0-9a-f:.]+: ' "the virtio GPU (iommu_platform=on) did not start behind the SMMU"
             tr -d '\r' < "$LOG.$machine" | grep -aq '\[gpu\] the device will show nothing more' && fail "$machine: the GPU stopped: it found an error in a command"
+            # The virtio console behind the SMMU (k221-rest-2): started,
+            # given the log by logd, and kept it.
+            logged $machine '\[vconsole\] ready: ' "vconsole (iommu_platform=on) did not start behind the SMMU"
+            logged $machine '\[logd\] the console is the virtio console.s from here' "logd did not hand the log to the virtio console behind the SMMU"
+            tr -d '\r' < "$LOG.$machine" | grep -aEq '\[vconsole\] the device would not start|\[logd\] the virtio console is gone|\[logd\] the kernel took the console back' && fail "$machine: the virtio console stopped behind the SMMU"
         fi
+        tr -d '\r' < "$LOG.$machine" | grep -aq '\[selftest\] .*FAILED' && fail "$machine: a kernel selftest failed"
+        logged $machine '^\[selftest\] DMA memory of [1-9][0-9]* function\(s\) mapped in each one.s IOMMU domain, taken out when freed, none given when refused, kept when not confirmed \(0 page\(s\) kept now\)$' "the kernel's DMA memory selftest did not run"
         refusals=$(tr -d '\r' < "$LOG.$machine" | grep -ac '\[iommu\] refused')
         if [ $machine = ahci ]; then
             # edu, beside the AHCI controller: what it may reach, and

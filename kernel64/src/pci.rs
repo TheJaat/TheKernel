@@ -457,6 +457,59 @@ impl Item {
     }
 }
 
+/// A bridge's control register (type 1 header, 16 bits at 0x3E).
+pub const BRIDGE_CONTROL: u8 = 0x3E;
+/// Its VGA enable: the bridge forwards the legacy VGA ranges (memory
+/// 0xA0000-0xBFFFF, the VGA ports) to its secondary side.
+pub const BRIDGE_VGA_ENABLE: u16 = 1 << 3;
+/// The legacy VGA memory window.
+pub const LEGACY_VGA: core::ops::Range<u64> = 0xA_0000..0xC_0000;
+
+/// Whether function `address` is the device that shows the boot
+/// framebuffer at `framebuffer` (a CPU physical address): it decodes
+/// memory, and one of its memory BARs, `bars` (CPU addresses, as sized),
+/// holds it - or, for the legacy VGA window, it is a VGA-compatible
+/// controller (class 03, subclass 00) with every bridge above it, at
+/// most `BRIDGES_MAX`, forwarding VGA (the tenth review: as the pin
+/// swizzle's walk; `bridges`, the boot scan's, as `bridge_above` takes
+/// them since boot-12). Its bus mastering is the one the firmware's is kept for
+/// (k221-rest-2's ninth review): an integrated GPU may scan its screen
+/// out of memory.
+pub fn shows_framebuffer(config: &mut impl ConfigSpace, bridges: &[Address], address: Address, bars: &[Option<Bar>; 6], framebuffer: u64) -> bool {
+    // A function not decoding memory shows nothing (k221-rest-2's tenth
+    // review: its BAR may still say an address the screen is at).
+    if command(config, address) & COMMAND_MEMORY == 0 {
+        return false;
+    }
+    let in_bar = bars.iter().any(|bar| match *bar {
+        Some(Bar::Memory { base, size, .. }) => (base..base.saturating_add(size)).contains(&framebuffer),
+        _ => false,
+    });
+    if in_bar {
+        return true;
+    }
+    if !LEGACY_VGA.contains(&framebuffer) {
+        return false;
+    }
+    let class = config.read32(address, 0x08) >> 16;
+    if class != 0x0300 {
+        return false;
+    }
+    let mut bus = address.bus;
+    for _ in 0..=BRIDGES_MAX {
+        match bridge_above(config, bridges, bus) {
+            None => return true,
+            Some(bridge) => {
+                if config.read16(bridge, BRIDGE_CONTROL) & BRIDGE_VGA_ENABLE == 0 {
+                    return false;
+                }
+                bus = bridge.bus;
+            }
+        }
+    }
+    false
+}
+
 /// The PCI-to-PCI bridges (header type 1) among `devices` - a `scan`'s:
 /// the candidates `bridge_above` looks at.
 pub fn bridges(devices: &[Device]) -> Vec<Address> {
@@ -997,8 +1050,10 @@ pub fn save_config(config: &mut impl ConfigSpace, address: Address) -> [u32; 64]
 /// change the state - then the header from the end down, the BARs before
 /// the command register, which is last: a function decodes only once
 /// its addresses are right. Its ids and status (words 0 and 2, and the
-/// status half of 1) are not written.
-pub fn restore_config(config: &mut impl ConfigSpace, address: Address, saved: &[u32; 64]) {
+/// status half of 1) are not written. Bus mastering only if `master`
+/// (k221-rest-2's seventh review: written back as saved, it went on
+/// again with no driver holding it - the caller says whether one does).
+pub fn restore_config(config: &mut impl ConfigSpace, address: Address, saved: &[u32; 64], master: bool) {
     let pmcsr = power_management(config, address).map(|pm| usize::from(pm.capability) / 4 + 1);
     for i in (16..64).rev().filter(|&i| Some(i) != pmcsr) {
         config.write32(address, (i * 4) as u8, saved[i]);
@@ -1007,7 +1062,9 @@ pub fn restore_config(config: &mut impl ConfigSpace, address: Address, saved: &[
         config.write32(address, (i * 4) as u8, saved[i]);
     }
     config.write32(address, 0x0C, saved[3]);
-    config.write32(address, 0x04, saved[1] & 0xFFFF);
+    let command = saved[1] & 0xFFFF;
+    let command = if master { command } else { command & !u32::from(COMMAND_BUS_MASTER) };
+    config.write32(address, 0x04, command);
 }
 
 /// A function's MSI-X capability: where its table of messages is.
@@ -1456,6 +1513,65 @@ mod tests {
         Address { bus, device, function }
     }
 
+    /// `shows_framebuffer` with the fake bus's bridges as the boot scan
+    /// lists them (`bridges`; stack-night-2: boot-12's list beside
+    /// k221-rest-2's walk).
+    fn shows(bus: &mut Bus, address: Address, bars: &[Option<Bar>; 6], at: u64) -> bool {
+        let bridges: Vec<Address> = bus.0.iter().filter(|(_, f)| (f.words[3] >> 16) & 0x7F == 1).map(|(a, _)| *a).collect();
+        shows_framebuffer(bus, &bridges, address, bars, at)
+    }
+
+    #[test]
+    fn the_boot_framebuffer_s_device_is_the_one_whose_bar_or_vga_window_holds_it() {
+        let mut bus = Bus::default();
+        let gpu = at(0, 2, 0);
+        bus.0.insert(gpu, function(0x1234, 0x1111, 0x03_00_00, false));
+        let bars = [Some(Bar::Memory { base: 0x8000_0000, size: 0x100_0000, prefetchable: true }), None, None, None, None, None];
+        assert!(!shows(&mut bus, gpu, &bars, 0x8000_0000), "not decoding memory");
+        bus.write16(gpu, COMMAND, COMMAND_MEMORY);
+        assert!(shows(&mut bus, gpu, &bars, 0x8000_0000), "at its BAR's start");
+        assert!(shows(&mut bus, gpu, &bars, 0x80FF_FFFF), "at its last byte");
+        assert!(!shows(&mut bus, gpu, &bars, 0x8100_0000), "just past it");
+        assert!(!shows(&mut bus, gpu, &bars, 0x7FFF_FFFF), "just before it");
+        // The legacy window: a VGA controller decoding memory, on the
+        // root bus.
+        let none = [None; 6];
+        bus.write16(gpu, COMMAND, 0);
+        assert!(!shows(&mut bus, gpu, &none, 0xB8000), "memory decoding off");
+        bus.write16(gpu, COMMAND, COMMAND_MEMORY);
+        assert!(shows(&mut bus, gpu, &none, 0xB8000), "VGA on the root bus");
+        assert!(!shows(&mut bus, gpu, &none, 0xC0000), "past the VGA window");
+        let other = at(0, 3, 0);
+        bus.0.insert(other, function(0x1234, 0x2222, 0x03_80_00, false));
+        bus.write16(other, COMMAND, COMMAND_MEMORY);
+        assert!(!shows(&mut bus, other, &none, 0xB8000), "a display controller that is not VGA-compatible");
+        // Behind a bridge: only if it forwards VGA.
+        let port = at(0, 4, 0);
+        let mut b = bridge();
+        b.words[6] = 1 << 16 | 1 << 8; // secondary and subordinate 1
+        bus.0.insert(port, b);
+        let behind = at(1, 0, 0);
+        bus.0.insert(behind, function(0x1234, 0x3333, 0x03_00_00, false));
+        bus.write16(behind, COMMAND, COMMAND_MEMORY);
+        assert!(!shows(&mut bus, behind, &none, 0xA0000), "its bridge does not forward VGA");
+        bus.write16(port, BRIDGE_CONTROL, BRIDGE_VGA_ENABLE);
+        assert!(shows(&mut bus, behind, &none, 0xA0000), "its bridge forwards VGA");
+        // Bridges that loop (each one's secondary bus the next one's
+        // own): the walk ends after BRIDGES_MAX, and says no.
+        let mut looping = Bus::default();
+        for n in 0..4u8 {
+            let mut b = bridge();
+            let below = (n + 1) % 4;
+            b.words[6] = u32::from(below) << 16 | u32::from(below) << 8 | u32::from(n);
+            b.words[0x3C / 4] |= u32::from(BRIDGE_VGA_ENABLE) << 16;
+            looping.0.insert(at(n, 0, 0), b);
+        }
+        let vga = at(2, 5, 0);
+        looping.0.insert(vga, function(0x1234, 0x4444, 0x03_00_00, false));
+        looping.write16(vga, COMMAND, COMMAND_MEMORY);
+        assert!(!shows(&mut looping, vga, &none, 0xA0000), "bridges that loop");
+    }
+
     /// A PCI-to-PCI bridge, as QEMU's pcie-root-port: header type 1,
     /// its buses all 0 until numbered.
     fn bridge() -> Function {
@@ -1820,7 +1936,11 @@ mod tests {
             f.words[0x54 / 4] = 0;
             f.words[0x5C / 4] = 0;
         }
-        restore_config(&mut bus, a, &saved);
+        let reset = bus.0.get(&a).unwrap().words;
+        restore_config(&mut bus, a, &saved, false);
+        assert_eq!(bus.read32(a, 0x04) & 0xFFFF, 0x0003, "decoding back, bus mastering not: no driver holds it");
+        bus.0.get_mut(&a).unwrap().words = reset;
+        restore_config(&mut bus, a, &saved, true);
         assert_eq!(bus.read32(a, 0x04) & 0xFFFF, 0x0007, "decoding and bus mastering back");
         assert_eq!(bus.read32(a, 0x10), 0xFEB0_0000, "BAR 0 back");
         assert_eq!((bus.read32(a, 0x50) >> 16 & 1, bus.read32(a, 0x54), bus.read32(a, 0x5C)), (1, 0xFEE0_0000, 0x31), "MSI back");

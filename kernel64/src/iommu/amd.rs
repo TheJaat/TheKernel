@@ -75,6 +75,12 @@ struct Ring {
     /// The unit reads its commands (from `enable`): before, nothing
     /// sent would be done, and waiting for it would time out.
     running: bool,
+    /// It did not do what it was given (k221-rest-2's fifth review): a
+    /// ring that never had room, or a completion wait that never came.
+    /// Nothing more is put on its ring - commands behind ones it never
+    /// read could lap them - and the shared code's DMA calls refuse it
+    /// too (`Amd::flush` false, then `iommu::broke`).
+    broken: bool,
 }
 
 static RINGS: [IrqLock<Option<Ring>>; MOST] = [const { IrqLock::new(None) }; MOST];
@@ -110,45 +116,80 @@ struct Amd {
     /// translation goes on.
     attached: Vec<u16>,
     on: bool,
+    /// `enable`'s commands confirmed done: until then the unit may still
+    /// act on what it read before (k221-rest-2's seventh review: devices
+    /// it was never told of may DMA untranslated) - not `translating`.
+    confirmed: bool,
 }
 
 impl Amd {
-    fn send(&mut self, command: [u64; 2]) {
-        if let Some(ring) = RINGS[self.slot].lock().as_mut() {
-            ring.send(command);
-        }
+    /// False if it was not put on the ring (`Ring::send`).
+    fn send(&mut self, command: [u64; 2]) -> bool {
+        RINGS[self.slot].lock().as_mut().is_some_and(|ring| ring.send(&[command]))
     }
 
     fn wait(&mut self) -> bool {
         RINGS[self.slot].lock().as_mut().is_some_and(Ring::wait)
     }
+
+    /// Whether its ring is broken (`Ring::broken`).
+    fn is_broken(&self) -> bool {
+        RINGS[self.slot].lock().as_ref().is_some_and(|ring| ring.broken)
+    }
 }
 
 impl Ring {
-    /// One command into the ring. Waits for room: the unit reads from
-    /// the head, and a full ring is one entry short of it.
-    fn send(&mut self, command: [u64; 2]) {
-        let next = (self.tail + 16) % RING_BYTES;
-        until(|| read64(self.base, reg::COMMAND_HEAD) != next);
-        let at = self.commands + self.tail;
-        // SAFETY: an entry of the unit's command ring, through the direct map.
-        unsafe {
-            words(at).write_volatile(command[0]);
-            words(at).add(1).write_volatile(command[1]);
+    /// `commands` into the ring, once it has room for them all: the
+    /// unit reads from the head, and the tail never passes it
+    /// (`amdvi::ring::room`, k221-rest-2's fifth review: the wait for
+    /// room was not checked, and a full ring then looked empty). False,
+    /// nothing written, on a broken unit or one that never made room -
+    /// which is broken from then on.
+    fn send(&mut self, commands: &[[u64; 2]]) -> bool {
+        if self.broken {
+            return false;
         }
-        self.tail = next;
+        let (base, tail, needed) = (self.base, self.tail, commands.len() as u64);
+        if !until(|| amdvi::ring::room(read64(base, reg::COMMAND_HEAD), tail, RING_BYTES) >= needed) {
+            self.broke();
+            return false;
+        }
+        for command in commands {
+            let at = self.commands + self.tail;
+            // SAFETY: an entry of the unit's command ring, through the direct map.
+            unsafe {
+                words(at).write_volatile(command[0]);
+                words(at).add(1).write_volatile(command[1]);
+            }
+            self.tail = (self.tail + 16) % RING_BYTES;
+        }
         write64(self.base, reg::COMMAND_TAIL, self.tail);
+        true
     }
 
     /// Everything sent before is done: COMPLETION_WAIT, its word
     /// waited for. False if the unit never wrote it (it is off, or
-    /// broken).
+    /// broken) - broken from then on.
     fn wait(&mut self) -> bool {
         self.sequence += 1;
         let (done, sequence) = (self.done, self.sequence);
-        self.send(command::completion_wait(done, sequence));
+        if !self.send(&[command::completion_wait(done, sequence)]) {
+            return false;
+        }
         // SAFETY: the kernel's own word, which the unit writes.
-        until(|| unsafe { words(done).read_volatile() } == sequence)
+        let done = until(|| unsafe { words(done).read_volatile() } == sequence);
+        if !done {
+            self.broke();
+        }
+        done
+    }
+
+    /// Broken from now on, said once.
+    fn broke(&mut self) {
+        if !self.broken {
+            self.broken = true;
+            kprintln!("[iommu] the AMD-Vi unit at {:#x} did not do what it was given: nothing more is put on its ring", self.base);
+        }
     }
 }
 
@@ -197,15 +238,23 @@ impl Unit for Amd {
         // its table or "aborted"); `REMAP` held, so that a table given
         // to it meanwhile is not lost.
         let _remap = REMAP.lock();
+        // A broken unit is given nothing more (k221-rest-2's fifth
+        // review): an entry it is not told of may stay cached as it was.
+        if self.is_broken() {
+            return false;
+        }
         if PREPARED.load(Ordering::Relaxed) {
             // SAFETY: the third word of the ID's entry, through the direct map.
             entry[2] = unsafe { words(self.table + 32 * u64::from(id)).add(2).read_volatile() };
         }
         super::write_entry(self.table + 32 * u64::from(id), &entry, true);
         self.attached.push(id);
+        // Not confirmed (k221-rest-2's fifth review: the wait's answer
+        // was dropped): false, and the shared code forgets the domain.
+        // Its tables are never freed, so the entry the unit may hold
+        // still points at tables, which map only the reserved memory.
         if self.on {
-            self.send(command::device(id));
-            self.wait();
+            return self.send(command::device(id)) && self.wait();
         }
         true
     }
@@ -215,11 +264,11 @@ impl Unit for Amd {
         self.reserved.iter().filter(|r| (r.0..=r.1).contains(&id)).map(|r| (r.2, r.3)).collect()
     }
 
-    fn flush(&mut self, _address: Address, domain: u16) {
-        if self.on {
-            self.send(command::pages(domain));
-            self.wait();
+    fn flush(&mut self, _address: Address, domain: u16) -> bool {
+        if !self.on {
+            return true;
         }
+        self.send(command::pages(domain)) && self.wait()
     }
 
     fn enable(&mut self) -> bool {
@@ -253,8 +302,21 @@ impl Unit for Amd {
             self.send(command::device(id));
             self.send(command::interrupt_table(id));
         }
-        self.on = self.wait();
-        self.on
+        // `on` stays true whatever the wait says (k221-rest-2's sixth
+        // review): ENABLE is written, the unit translates, and its
+        // devices reach only their tables. Not confirmed, the ring is
+        // broken - every later command refused - and the shared code
+        // marks the unit broken from this false (`iommu::enable`).
+        self.confirmed = self.wait();
+        self.confirmed
+    }
+
+    fn translating(&self) -> bool {
+        self.on && self.confirmed
+    }
+
+    fn broken(&self) -> bool {
+        self.is_broken()
     }
 }
 
@@ -268,26 +330,41 @@ pub(super) fn find(rsdp: u64) -> Option<Result<super::Units, &'static str>> {
     };
     let mut units: Vec<Box<dyn Unit>> = Vec::new();
     let mut lines = Vec::new();
+    // Units that could not be started, after the others (their slots
+    // are the started ones'): their devices are refused, not let
+    // through (`iommu::Dead`, k221-rest-2's seventh review).
+    let mut dead: Vec<Box<dyn Unit>> = Vec::new();
+    let dead_unit = |ranges: Vec<(u16, u16)>| -> Box<dyn Unit> {
+        Box::new(super::Dead {
+            format: Format::Amd,
+            claims: Box::new(move |address| if ranges.iter().any(|&(first, last)| (first..=last).contains(&id(address))) { Claim::All } else { Claim::No }),
+        })
+    };
     for unit in &ivrs.units {
         if unit.segment != 0 {
             kprintln!("[iommu] the AMD-Vi unit at {:#x} is not for segment 0: its devices reach all of memory", unit.registers);
             continue;
         }
         if units.len() == MOST {
-            kprintln!("[iommu] more than {MOST} AMD-Vi units: the one at {:#x} and those after are not used", unit.registers);
-            break;
+            kprintln!("[iommu] more than {MOST} AMD-Vi units: the one at {:#x} is not used - its devices may not master the bus", unit.registers);
+            dead.push(dead_unit(unit.ranges.clone()));
+            continue;
         }
         match start(unit, &ivrs, units.len()) {
             Ok((amd, line)) => {
                 units.push(Box::new(amd));
                 lines.push(line);
             }
-            Err(why) => kprintln!("[iommu] the AMD-Vi unit at {:#x} is not used - {why}: its devices reach all of memory", unit.registers),
+            Err(why) => {
+                kprintln!("[iommu] the AMD-Vi unit at {:#x} is not used - {why}: its devices may not master the bus", unit.registers);
+                dead.push(dead_unit(unit.ranges.clone()));
+            }
         }
     }
-    if units.is_empty() {
+    if units.is_empty() && dead.is_empty() {
         return Some(Err("no AMD-Vi unit it can use"));
     }
+    units.extend(dead);
     Some(Ok((units, lines)))
 }
 
@@ -314,7 +391,7 @@ fn start(unit: &amdvi::Unit, ivrs: &Ivrs, slot: usize) -> Result<(Amd, String), 
     write64(base, reg::STATUS, reg::EVENT_OVERFLOW);
     REGISTERS[slot].store(base, Ordering::Relaxed);
     EVENTS[slot].store(events, Ordering::Release);
-    *RINGS[slot].lock() = Some(Ring { base, commands, tail: 0, done, sequence: 0, running: false });
+    *RINGS[slot].lock() = Some(Ring { base, commands, tail: 0, done, sequence: 0, running: false, broken: false });
     {
         let mut remaps = REMAP.lock();
         remaps.truncate(slot);
@@ -329,6 +406,7 @@ fn start(unit: &amdvi::Unit, ivrs: &Ivrs, slot: usize) -> Result<(Amd, String), 
         reserved: ivrs.reserved.clone(),
         attached: Vec::new(),
         on: false,
+        confirmed: false,
     };
     let line = alloc::format!("AMD-Vi at {:#x}: 4-level tables, 65536 domains, device {}", unit.registers, Address::from_requester(unit.id));
     Ok((amd, line))
@@ -349,7 +427,9 @@ pub(super) fn poll() {
             let (low, high) = unsafe { (words(ring + head).read_volatile(), words(ring + head).add(1).read_volatile()) };
             let event = Event::from_words(low, high);
             if event.interrupt() {
-                kprintln!("[iommu] refused: {} an interrupt ({:#x}) - {}", Address::from_requester(event.id), event.address, event.why());
+                if super::may_say() {
+                    kprintln!("[iommu] refused: {} an interrupt ({:#x}) - {}", Address::from_requester(event.id), event.address, event.why());
+                }
                 head = (head + 16) % RING_BYTES;
                 continue;
             }
@@ -471,12 +551,17 @@ pub(super) fn interrupt_entry(io_apic: Option<u8>, source: Source, apic: u8, vec
         unsafe { words(remap.table + 32 * u64::from(id)).add(2).write_volatile(amdvi::interrupt_word(table)) };
     }
     if let Some(ring) = RINGS[unit].lock().as_mut().filter(|ring| ring.running) {
-        if new {
-            ring.send(command::device(id));
-        }
-        ring.send(command::interrupt_table(id));
-        if !ring.wait() {
-            kprintln!("[iommu] the AMD-Vi unit did not confirm a new interrupt entry");
+        // Told, and confirmed, or the entry is not given (k221-rest-2's
+        // fifth review: a broken unit was given more, and an entry it
+        // never confirmed was handed out as if it had). The entry is
+        // cleared again, so that asking again does not find it there
+        // and take it for confirmed.
+        let sent = if new { ring.send(&[command::device(id), command::interrupt_table(id)]) } else { ring.send(&[command::interrupt_table(id)]) };
+        if !(sent && ring.wait()) {
+            // SAFETY: as above.
+            unsafe { slot.write_volatile(0) };
+            kprintln!("[iommu] the AMD-Vi unit did not confirm a new interrupt entry: not given");
+            return None;
         }
     }
     Some(u16::from(vector))
@@ -519,7 +604,11 @@ pub(super) fn retarget(plan: &mut dyn FnMut(&[kernel64::irqmove::Found]) -> Vec<
             return Err("an AMD-Vi unit's commands are not running");
         };
         for id in changed {
-            ring.send(command::interrupt_table(id));
+            // k221-rest-2's `send`: a slice, and false on a broken unit
+            // or a ring that never made room (stack-night-2).
+            if !ring.send(&[command::interrupt_table(id)]) {
+                return Err("an AMD-Vi unit's command ring took no more commands");
+            }
         }
         if !ring.wait() {
             kprintln!("[iommu] the AMD-Vi unit did not confirm its interrupt entries moved");

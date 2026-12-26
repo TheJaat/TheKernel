@@ -52,7 +52,7 @@ use alloc::vec::Vec;
 use kernel64::iotables::{self, Format, Tables};
 use kernel64::memory::addr::{phys_to_virt, PhysAddr};
 use kernel64::pci::Address;
-use kernel64::vtd::Window;
+use kernel64::vtd::Space;
 
 use crate::irqlock::IrqLock;
 use crate::mm;
@@ -118,11 +118,14 @@ mod remap {
 
     /// After `prepare_remapping`, if it is not to go on: AMD-Vi's device
     /// table back to passing interrupts as they are (it aborted every
-    /// ID's until given a table). VT-d's needs nothing: its switch was
-    /// never thrown.
+    /// ID's until given a table). VT-d's switch was never thrown, but
+    /// its entries are cleared and its tables forgotten, so that none is
+    /// given after (k221-rest-2's seventh review).
     pub fn abandon_remapping() {
         if amd::in_use() {
             amd::abandon_remapping();
+        } else {
+            intel::abandon_remapping();
         }
     }
 
@@ -253,10 +256,36 @@ pub(crate) trait Unit: Send {
     /// mapped one to one: [start, end) runs.
     fn reserved(&self, address: Address) -> Vec<(u64, u64)>;
     /// After `address`'s tables changed, with translation on: forgets
-    /// what it cached of them, and waits for that to be done.
-    fn flush(&mut self, address: Address, domain: u16);
-    /// Translation on.
+    /// what it cached of them, and waits for that to be done. False if
+    /// the unit did not confirm it (k221-rest-2's second review: what it
+    /// may still translate is then never handed out again - `broke`).
+    /// True, asking nothing, while it does not translate.
+    fn flush(&mut self, address: Address, domain: u16) -> bool;
+    /// After pages were added to `address`'s tables (none taken away),
+    /// with translation on: whatever the unit needs to see them
+    /// (k221-rest-2). A flush unless the unit says less will do: one that
+    /// never caches an absent entry needs at most the new entries pushed
+    /// to memory - and a flush is most of a mapping's cost (a trap to
+    /// QEMU; a wait for a real unit).
+    fn added(&mut self, address: Address, domain: u16) -> bool {
+        self.flush(address, domain)
+    }
+    /// Translation on. False if it did not turn on, or its unit did not
+    /// confirm what it was told (`translating` says which).
     fn enable(&mut self) -> bool;
+    /// Whether it translates now: its devices reach only their tables.
+    /// False before `enable`, and after one that did not turn
+    /// translation on (k221-rest-2's sixth review: `may_master`).
+    fn translating(&self) -> bool;
+    /// Whether it stopped doing what it is given (VT-d's and AMD-Vi's
+    /// own flag: a wait that never came, a queue that never had room).
+    fn broken(&self) -> bool {
+        false
+    }
+    /// Whether it was started at all (false for a `Dead` unit).
+    fn started(&self) -> bool {
+        true
+    }
     /// Pages of the top table, aligned to their size: RISC-V's second
     /// stage has four (16 KiB).
     fn top_pages(&self) -> u64 {
@@ -272,13 +301,93 @@ pub(crate) trait Unit: Send {
     }
 }
 
+/// The unit that claims function `address`: the one with the strongest
+/// claim (one naming it over one taking "all the rest"), the first of
+/// those on a tie (k221-rest-2's eighth review: `max_by_key` took the
+/// last - a `Dead` unit, appended after the started ones, over a
+/// started one - where `amdvi::unit_for`, `Dmar::unit_for` and the
+/// interrupt side's `unit_of` and `vtd::remap::unit_of_device` take the
+/// first). None if none claims it.
+fn claimer(units: &[Box<dyn Unit>], address: Address) -> Option<usize> {
+    let mut best: Option<(usize, Claim)> = None;
+    for (n, unit) in units.iter().enumerate() {
+        let claim = unit.claims(address);
+        if claim != Claim::No && best.is_none_or(|(_, b)| claim > b) {
+            best = Some((n, claim));
+        }
+    }
+    best.map(|(n, _)| n)
+}
+
+/// Whether any unit translates now: S3 is then refused (k221-rest-2's
+/// eighth review, `arch::suspend::sleep`) - the firmware resets the
+/// units on the wake, and nothing here sets them up again yet, so the
+/// devices' bus mastering, put back with their configuration, would
+/// reach all of memory.
+pub fn translating_any() -> bool {
+    STATE.lock().as_ref().is_some_and(|state| state.units.iter().any(|unit| unit.translating()))
+}
+
+/// A unit the firmware names that could not be started (k221-rest-2's
+/// seventh review), or one past the most used: kept among the units for
+/// what it claims, so that its functions are treated as a unit's that
+/// does not translate - no domain, no DMA memory, no bus mastering
+/// (`may_master`) - and not as functions no unit claims, whose DMA is
+/// allowed (a unit that failed to start no more lenient than one that
+/// failed to turn translation on).
+pub(crate) struct Dead {
+    pub format: Format,
+    pub claims: Box<dyn Fn(Address) -> Claim + Send>,
+}
+
+impl Unit for Dead {
+    fn format(&self) -> Format {
+        self.format
+    }
+    fn levels(&self) -> u32 {
+        4
+    }
+    fn coherent(&self) -> bool {
+        true
+    }
+    fn claims(&self, address: Address) -> Claim {
+        (self.claims)(address)
+    }
+    fn domains(&self) -> u32 {
+        0
+    }
+    fn attach(&mut self, _address: Address, _domain: u16, _top: u64) -> bool {
+        false
+    }
+    fn reserved(&self, _address: Address) -> Vec<(u64, u64)> {
+        Vec::new()
+    }
+    fn flush(&mut self, _address: Address, _domain: u16) -> bool {
+        false
+    }
+    fn enable(&mut self) -> bool {
+        false
+    }
+    fn translating(&self) -> bool {
+        false
+    }
+    fn broken(&self) -> bool {
+        true
+    }
+    fn started(&self) -> bool {
+        false
+    }
+}
+
 /// One function's domain.
 struct Domain {
     address: Address,
     unit: usize,
     id: u16,
     tables: Tables,
-    window: Window,
+    /// Its window, and its own DMA memory freed, kept out of the window
+    /// until a whole driver has run after (k221-rest-2, `Space`).
+    space: Space,
 }
 
 struct State {
@@ -289,12 +398,28 @@ struct State {
     /// Pages every domain gets, one to one and writable (ARM's
     /// interrupt doorbells).
     everyone: Vec<u64>,
-    on: bool,
+    /// Units that did not confirm a flush (k221-rest-2's second review):
+    /// nothing more is mapped through them (`broke`).
+    broken: Vec<bool>,
     /// Functions no unit claims, said once each (`attach`).
     unclaimed: Vec<Address>,
+    /// `enable` has run: from then on a function whose unit does not
+    /// translate may not master the bus (`may_master`).
+    enabled: bool,
 }
 
 static STATE: IrqLock<Option<State>> = IrqLock::new(None);
+
+/// Unit `unit` did not confirm a flush: what it may still translate is
+/// never handed out again (its addresses kept out of the window), and
+/// nothing more is mapped through it (`map`, `map_own` refuse). Said
+/// once.
+fn broke(broken: &mut [bool], unit: usize) {
+    if !broken[unit] {
+        broken[unit] = true;
+        kprintln!("[iommu] remapping unit {unit} did not confirm an invalidation: nothing more is mapped through it, and what it may still reach - those addresses, and the frames behind them - is never given out again");
+    }
+}
 
 /// What was found, for the boot log.
 pub enum Found {
@@ -344,6 +469,21 @@ pub(crate) fn write_entry(at: u64, entry: &[u64], coherent: bool) {
     }
 }
 
+/// Clears the `count`-word entry at physical `at`, its first word (the
+/// valid bit's) first: undoing an attach the unit never confirmed
+/// (k221-rest-2's second review).
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))] // (the SMMU's and RISC-V's)
+pub(crate) fn clear_entry(at: u64, count: usize, coherent: bool) {
+    let to = words(at);
+    for n in 0..count {
+        // SAFETY: as in `write_entry`.
+        unsafe { to.add(n).write_volatile(0) };
+    }
+    if !coherent {
+        crate::arch::dma_sync(to as u64, count as u64 * 8, true);
+    }
+}
+
 /// The page tables' memory, for iotables' walk.
 struct Frames {
     coherent: bool,
@@ -364,26 +504,13 @@ impl iotables::Memory for Frames {
 
 impl State {
     fn new(units: Vec<Box<dyn Unit>>, everyone: Vec<u64>) -> State {
-        State { given: alloc::vec![0; units.len()], units, domains: Vec::new(), everyone, on: false, unclaimed: Vec::new() }
+        State { given: alloc::vec![0; units.len()], broken: alloc::vec![false; units.len()], units, domains: Vec::new(), everyone, unclaimed: Vec::new(), enabled: false }
     }
 
     fn domain(&mut self, address: Address) -> Option<&mut Domain> {
         self.domains.iter_mut().find(|d| d.address == address)
     }
 
-    /// Maps into `address`'s tables, one to one; flushed if translation
-    /// is on.
-    fn map_one_to_one(&mut self, address: Address, physical: u64, pages: u64) -> bool {
-        let Some(domain) = self.domains.iter().find(|d| d.address == address) else { return false };
-        let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
-        // All or none (k225-rest-2's second review): the caller frees
-        // the pages if this fails.
-        let mapped = tables.map_all(&mut Frames { coherent: self.units[unit].coherent() }, physical, physical, pages, true);
-        if self.on {
-            self.units[unit].flush(address, id);
-        }
-        mapped
-    }
 }
 
 /// The PC's units, from the firmware's tables, translation still off:
@@ -461,21 +588,31 @@ pub fn attach(address: Address) -> bool {
     if state.domain(address).is_some() {
         return true;
     }
-    let best = (0..state.units.len()).max_by_key(|&n| state.units[n].claims(address));
-    let Some(unit) = best.filter(|&n| state.units[n].claims(address) != Claim::No) else {
+    let Some(unit) = claimer(&state.units, address) else {
         // Units are in use, but none claims this function: a PC whose
-        // DMAR has no catch-all unit and does not name it, a unit that
-        // could not be started, or one past the most used (K27). Its DMA
+        // DMAR has no catch-all unit and does not name it (K27). Its DMA
         // is not translated - it may reach any memory - so that is said,
         // once, as everything else the IOMMU does not confine is. Not
         // refused: firmware leaves out a function no unit sits in front
-        // of, and its device must still work.
+        // of, and its device must still work. (A unit that could not be
+        // started, or one past the most used, is a `Dead` unit, which
+        // claims its functions and refuses them: k221-rest-2's seventh
+        // review.)
         if !state.unclaimed.contains(&address) {
             state.unclaimed.push(address);
             kprintln!("[iommu] {address}: in no remapping unit's scope - its DMA is not translated (it may reach all of memory)");
         }
         return true;
     };
+    // A unit not working (broken, or one that never started: `Dead`)
+    // is given nothing, and no tables are made for it.
+    if state.units[unit].broken() {
+        if !state.broken[unit] {
+            state.broken[unit] = true;
+            kprintln!("[iommu] remapping unit {unit} is not working: nothing is mapped through it");
+        }
+        return false;
+    }
     // Domain 0 is kept out: VT-d reserves it when it caches entries
     // that are not present (CM), and an ASID of 0 is the CPUs' own.
     let id = state.given[unit] + 1;
@@ -485,18 +622,28 @@ pub fn attach(address: Address) -> bool {
     let coherent = state.units[unit].coherent();
     let Some(top) = table_pages(state.units[unit].top_pages(), coherent) else { return false };
     let tables = Tables { format: state.units[unit].format(), top, levels: state.units[unit].levels() };
-    let mut domain = Domain { address, unit, id: id as u16, tables, window: Window::new(WINDOW.0, WINDOW.1) };
+    let Some(space) = Space::new(WINDOW.0, WINDOW.1) else { return false };
+    let mut domain = Domain { address, unit, id: id as u16, tables, space };
     let mut frames = Frames { coherent };
     let mut one_to_one = state.units[unit].reserved(address);
     one_to_one.extend(state.everyone.iter().map(|&page| (page, page + PAGE)));
     for (start, end) in one_to_one {
         tables.map(&mut frames, start, start, (end - start) / PAGE, true);
-        domain.window.remove(start, end);
+        domain.space.window.remove(start, end);
     }
+    // Given whether or not the unit confirmed it (k221-rest-2's second
+    // review): an entry half made may have been seen with this number,
+    // so it is never handed out again.
+    state.given[unit] = id;
     if !state.units[unit].attach(address, id as u16, top) {
+        // Refused because the unit is broken (k221-rest-2's sixth
+        // review): marked here at once, so that `map` and `map_own`
+        // refuse it before they map anything more through it.
+        if state.units[unit].broken() {
+            broke(&mut state.broken, unit);
+        }
         return false;
     }
-    state.given[unit] = id;
     state.domains.push(domain);
     true
 }
@@ -514,109 +661,270 @@ pub fn allow_message(address: Address, at: u64) -> bool {
     state.units[unit].allow_message(address, id, at & !(PAGE - 1))
 }
 
+/// What `map_own` did (k221-rest-2: "mapped" and "nothing translates
+/// it" were one `true`, so a grant took back - and gave the window -
+/// memory that was never taken out of it, had a domain come later).
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Own {
+    /// Mapped one to one in the function's domain: `unmap_own` it.
+    Mapped,
+    /// Nothing translates the function: its DMA reaches the memory as it
+    /// is, and there is nothing to take back.
+    Untranslated,
+    /// A unit claims the function but it has no domain there (`attach`
+    /// failed: no domain or memory left), so no entry: with translation
+    /// on its DMA reaches nothing (k221-rest-2 review: said to be
+    /// `Untranslated`, as if it reached all of memory). Nothing to take
+    /// back.
+    Blocked,
+    /// Not mapped, and nothing of it left in the domain.
+    Refused,
+    /// Refused, and what it mapped part way may still be translated: its
+    /// unit did not confirm taking it back (k221-rest-2's third review).
+    /// Nothing to take back - but the frames must never be freed.
+    Stuck,
+}
+
 /// Function `address`'s own DMA memory (`Device::dma`): mapped one to
-/// one, until it goes (`unmap_own`). True if nothing translates it.
+/// one, until it goes (`unmap_own`).
 ///
-/// False, and nothing mapped, if any of its pages is mapped for the
+/// Refused, nothing mapped, if any of its pages is mapped for the
 /// device already (k221-rest-1): a program's memory given out there
 /// (`map`, whose window is in physical memory's addresses) would be
 /// written over, the device then reaching these frames where its driver
 /// lent others - and `unmap_own` would give back addresses still in use.
 /// Nothing does this today (init asks a device's DMA memory before its
 /// driver maps anything), so this is a check, not a path.
-pub fn map_own(address: Address, physical: u64, pages: u64) -> bool {
+pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
     // pseries (k171-2): the PHB's TCE table, which every DMA goes
-    // through - one to one, as here.
+    // through - one to one, as here (stack-night-2: its answer as an
+    // `Own`).
     #[cfg(target_arch = "powerpc64")]
     {
         let _ = address;
-        return crate::arch::pci::map_own(physical, pages);
+        return if crate::arch::pci::map_own(physical, pages) { Own::Mapped } else { Own::Refused };
     }
     #[allow(unreachable_code)]
     let mut held = STATE.lock();
-    let Some(state) = held.as_mut() else { return true };
-    let Some(unit) = state.domain(address).map(|domain| domain.unit) else { return true };
+    let Some(state) = held.as_mut() else { return Own::Untranslated };
+    let Some(unit) = state.domain(address).map(|domain| domain.unit) else {
+        let claimed = state.units.iter().any(|unit| unit.claims(address) != Claim::No);
+        return if claimed { Own::Blocked } else { Own::Untranslated };
+    };
+    if state.broken[unit] {
+        return Own::Refused;
+    }
     let coherent = state.units[unit].coherent();
-    let Some(domain) = state.domain(address) else { return true };
+    let Some(domain) = state.domain(address) else { return Own::Untranslated };
     if domain.tables.any_mapped(&Frames { coherent }, physical, pages) {
-        return false;
+        return Own::Refused;
     }
-    domain.window.remove(physical, physical + pages * PAGE);
-    if state.map_one_to_one(address, physical, pages) {
-        return true;
+    let end = physical + pages * PAGE;
+    let (id, tables) = (domain.id, domain.tables);
+    let device = &mut state.units[unit];
+    let mut confirmed = true;
+    // Out of the window, and out of `Held` (frames freed earlier, in use
+    // again), only once mapped (`Space::own`, k221-rest-2).
+    let map = || {
+        let mut frames = Frames { coherent };
+        // All or none (k225-rest-2's `map_all`): some of it mapped before
+        // the unit's table memory ran out is taken back whole (none of
+        // it was mapped before, checked above), so that a refusal leaves
+        // nothing behind for the memory's grant to miss - and the unit
+        // flushed, as it may have cached those (k221-rest-2).
+        if tables.map_all(&mut frames, physical, physical, pages, true) {
+            // Told each unit as it needs: its own state decides (as
+            // `map`'s).
+            confirmed = device.added(address, id);
+            return true;
+        }
+        confirmed = device.flush(address, id);
+        false
+    };
+    let Some(domain) = state.domains.iter_mut().find(|d| d.address == address) else { return Own::Refused };
+    let mapped = domain.space.own(physical, end, map);
+    if !confirmed {
+        broke(&mut state.broken, unit);
     }
-    // Some of it mapped before the unit's table memory ran out: taken
-    // back whole (none of it was mapped before, checked above), so that
-    // a refusal leaves nothing behind for the memory's grant to miss.
-    take_back_own(state, address, physical, pages);
-    false
+    match (mapped, confirmed) {
+        (true, _) => Own::Mapped,
+        (false, true) => Own::Refused,
+        (false, false) => Own::Stuck,
+    }
 }
 
-/// Takes back what `map_own` gave, as the memory goes (k221-rest-1:
-/// `Device::dma`'s and the screens' grants - only for memory `map_own`
-/// said true for): the device reaches those frames no more once this
-/// returns (flushed as `unmap` is), and the part of them inside the
-/// window is the window's again.
-pub fn unmap_own(address: Address, physical: u64, pages: u64) {
+/// Takes back what `map_own` mapped (`Own::Mapped`), as the memory goes
+/// (k221-rest-1: `Device::dma`'s and the screens' grants): the device
+/// reaches those frames no more once this returns (flushed as `unmap`
+/// is). The part of them inside the window goes back to it at once if
+/// `until()` is None (the device never could reach them: bus mastering
+/// never on while they were mapped), else once the driver-end count is
+/// what it says (`release_held`, k221-rest-2).
+///
+/// `until` is asked after the flush, under the state lock (k221-rest-2's
+/// second review: read by the caller before, a driver ending in between
+/// had its `release_held` find nothing held yet, and the memory then
+/// went back one driver end early). A driver end now either comes before
+/// it, and is counted, or waits for the lock and finds it held.
+///
+/// False if its unit did not confirm (or is broken, and is not asked):
+/// the device may still reach the frames, which must then never be freed
+/// (k221-rest-2's third review: the grants freed them all the same).
+#[must_use]
+pub fn unmap_own(address: Address, physical: u64, pages: u64, until: impl FnOnce() -> Option<u64>) -> bool {
+    let mut held = STATE.lock();
+    let Some(state) = held.as_mut() else { return true };
+    let flushed = take_out_own(state, address, physical, pages);
+    if let Some(domain) = state.domain(address) {
+        if flushed {
+            domain.space.own_freed(physical, physical + pages * PAGE, until());
+        } else {
+            // Its unit may still translate them: out of the window for
+            // good (`broke`).
+            domain.space.held.lose();
+        }
+    }
+    flushed
+}
+
+/// Function `address`'s driver ended for the `ends`-th time (its bus
+/// mastering switched off): its freed DMA memory whose time has come
+/// goes back to its window (k221-rest-2).
+pub fn release_held(address: Address, ends: u64) {
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return };
-    take_back_own(state, address, physical, pages);
+    let Some(domain) = state.domain(address) else { return };
+    domain.space.release(ends);
 }
 
-fn take_back_own(state: &mut State, address: Address, physical: u64, pages: u64) {
-    let Some(domain) = state.domain(address) else { return };
+/// Where function `address`'s DMA to `at` goes, and whether it may write
+/// there (None: nothing mapped) - its tables read as its unit reads
+/// them. None (outer) if nothing translates it. For the kernel's
+/// selftests (k221-rest-2, `Device::dma_selftest`).
+pub fn translate(address: Address, at: u64) -> Option<Option<(u64, bool)>> {
+    let mut held = STATE.lock();
+    let state = held.as_mut()?;
+    let unit = state.domain(address)?.unit;
+    let coherent = state.units[unit].coherent();
+    let domain = state.domain(address)?;
+    Some(domain.tables.translate(&Frames { coherent }, at))
+}
+
+/// Bytes of function `address`'s freed DMA memory held out of its
+/// window now (k221-rest-2), and its window's free bytes. None if
+/// nothing translates it. For the selftests.
+pub fn held_and_free(address: Address) -> Option<(u64, u64)> {
+    let mut held = STATE.lock();
+    let domain = held.as_mut()?.domain(address)?;
+    Some((domain.space.held.held_bytes(), domain.space.window.free_bytes()))
+}
+
+/// Memory mapped one to one taken out of `address`'s tables, flushed:
+/// the device reaches it no more once this returns. False if its unit
+/// did not confirm the flush (then `broke`).
+fn take_out_own(state: &mut State, address: Address, physical: u64, pages: u64) -> bool {
+    let Some(domain) = state.domain(address) else { return true };
     let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
     tables.unmap(&mut Frames { coherent: state.units[unit].coherent() }, physical, pages);
-    state.units[unit].flush(address, id);
-    if let Some(domain) = state.domain(address) {
-        domain.window.give_own(physical, physical + pages * PAGE);
+    flush(state, unit, address, id)
+}
+
+/// Unit `unit`'s flush of `address`'s domain: false if it did not
+/// confirm it (then `broke`), or is broken already - and then it is not
+/// asked (k221-rest-2's third review: each time a second's spin, with
+/// interrupts off).
+fn flush(state: &mut State, unit: usize, address: Address, id: u16) -> bool {
+    if state.broken[unit] {
+        return false;
     }
+    let flushed = state.units[unit].flush(address, id);
+    if !flushed {
+        broke(&mut state.broken, unit);
+    }
+    flushed
 }
 
 /// Memory of a program's for function `address` (K80): its `frames`,
 /// in order, at an address of the device's own below `limit`, taken
 /// from its window; the device may write them if `write`, else only
-/// read. None without a unit (nothing to confine with), or with no room.
-pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Option<u64> {
+/// read. `Unmapped::Refused` without a unit (nothing to confine with),
+/// with no room, or refused with nothing left behind; `Unmapped::Stuck`
+/// if refused part way and its unit did not confirm forgetting what was
+/// mapped: the device may still reach some of `frames`, which must then
+/// never be freed (k221-rest-2's fourth review).
+pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Result<u64, Unmapped> {
     let mut held = STATE.lock();
-    let state = held.as_mut()?;
-    let domain = state.domain(address)?;
+    let state = held.as_mut().ok_or(Unmapped::Refused)?;
+    let unit = state.domain(address).ok_or(Unmapped::Refused)?.unit;
+    if state.broken[unit] {
+        return Err(Unmapped::Refused);
+    }
+    let domain = state.domain(address).ok_or(Unmapped::Refused)?;
     let pages = frames.len() as u64;
-    let at = domain.window.take(pages, limit.min(domain.tables.reach()))?;
+    let at = domain.space.window.take(pages, limit.min(domain.tables.reach())).ok_or(Unmapped::Refused)?;
     let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
     let mut memory = Frames { coherent: state.units[unit].coherent() };
-    let mut mapped = true;
-    for (n, frame) in frames.iter().enumerate() {
-        mapped &= tables.map(&mut memory, at + n as u64 * PAGE, frame.as_u64(), 1, write);
-    }
-    if !mapped {
-        tables.unmap(&mut memory, at, pages);
-        if let Some(domain) = state.domain(address) {
-            domain.window.give(at, pages);
+    // Refused part way, what was mapped is taken out and flushed, as
+    // `unmap` is (k221-rest-2: the flush had gone with the one after
+    // every mapping, and a unit could keep the pages it cached
+    // meanwhile). Each unit's own state decides, not the old shared
+    // `on` (the second review: it was false if one unit would not
+    // translate while others did) - a unit not translating asks for
+    // nothing.
+    // Not confirmed, the addresses stay out of the window (`broke`).
+    let units = &mut state.units;
+    let mut flushed = true;
+    let flush = || flushed = units[unit].flush(address, id);
+    if !tables.map_frames(&mut memory, at, frames.iter().map(|frame| frame.as_u64()), write, flush) {
+        if !flushed {
+            broke(&mut state.broken, unit);
+            return Err(Unmapped::Stuck);
         }
-        return None;
+        if let Some(domain) = state.domain(address) {
+            domain.space.window.give(at, pages);
+        }
+        return Err(Unmapped::Refused);
     }
-    // A unit may cache "not there" (VT-d's caching mode, QEMU's): told
-    // of new pages too.
-    if state.on {
-        state.units[unit].flush(address, id);
+    // A unit that may cache "not there" (VT-d's caching mode) is told of
+    // new pages too; one that does not needs only to see them (`added`,
+    // k221-rest-2). Each unit's own state decides, as for the flush.
+    if !state.units[unit].added(address, id) {
+        broke(&mut state.broken, unit);
     }
-    Some(at)
+    Ok(at)
+}
+
+/// Why `map` gave no address.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Unmapped {
+    /// Nothing of the frames is in the device's tables, or ever was.
+    Refused,
+    /// Refused part way, and the unit did not confirm that it forgot
+    /// what was mapped: the frames must never be freed.
+    Stuck,
 }
 
 /// Takes back what `map` gave: the device reaches those pages no more
 /// once this returns - its unit's cached translations dropped, and its
-/// writes in flight drained (each unit's flush waits for both).
-pub fn unmap(address: Address, at: u64, pages: u64) {
+/// writes in flight drained (each unit's flush waits for both). False if
+/// its unit did not confirm (or is broken): the device may still reach
+/// the frames, which must then never be freed (k221-rest-2's third
+/// review).
+#[must_use]
+pub fn unmap(address: Address, at: u64, pages: u64) -> bool {
     let mut held = STATE.lock();
-    let Some(state) = held.as_mut() else { return };
-    let Some(domain) = state.domain(address) else { return };
+    let Some(state) = held.as_mut() else { return true };
+    let Some(domain) = state.domain(address) else { return true };
     let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
     tables.unmap(&mut Frames { coherent: state.units[unit].coherent() }, at, pages);
-    state.units[unit].flush(address, id);
-    if let Some(domain) = state.domain(address) {
-        domain.window.give(at, pages);
+    if !flush(state, unit, address, id) {
+        // Its unit may still translate them: out of the window for good.
+        return false;
     }
+    if let Some(domain) = state.domain(address) {
+        domain.space.window.give(at, pages);
+    }
+    true
 }
 
 /// Translation on, on every unit: from now on a device reaches only
@@ -633,15 +941,82 @@ pub fn enable() -> bool {
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return false };
     let mut all = true;
-    for unit in &mut state.units {
-        all &= unit.enable();
+    let mut started = 0;
+    for (n, unit) in state.units.iter_mut().enumerate() {
+        // One that never started is named, and does not keep the others'
+        // "translation on" from being said (k221-rest-2's eighth review);
+        // its functions were refused all along.
+        if !unit.started() {
+            state.broken[n] = true;
+            kprintln!("[iommu] remapping unit {n} never started: its functions get no DMA memory and may not master the bus");
+            continue;
+        }
+        started += 1;
+        // A unit that would not translate, or is broken, never has
+        // anything mapped through it (k221-rest-2's fifth review: it
+        // went on lending its window's addresses, which a device not
+        // translated would reach as physical memory).
+        if !unit.enable() {
+            all = false;
+            if !state.broken[n] {
+                state.broken[n] = true;
+                kprintln!("[iommu] remapping unit {n} did not turn translation on: nothing is mapped through it");
+            }
+        }
     }
-    state.on = all;
+    state.enabled = true;
+    let all = all && started > 0;
+    // The functions whose bus mastering will be refused, said once
+    // here (`may_master`): their unit does not translate. Their bus
+    // mastering off now, if anything switched it on (k221-rest-2's
+    // seventh review) - but a function the kernel keeps keeps its own
+    // (the card for debugging: its DMA then not confined, and said).
+    for domain in &state.domains {
+        if may_master_in(state, domain.address) {
+            continue;
+        }
+        if crate::devices::kept(domain.address) {
+            kprintln!("[iommu] {}: kept by the kernel, behind a unit that does not translate - its DMA is not confined", domain.address);
+            continue;
+        }
+        // Offer switched every endpoint's off but the boot screen's
+        // (k221-rest-2's ninth review); the gate kept drivers from
+        // switching any on before this.
+        if crate::devices::boot_display(domain.address) {
+            kprintln!("[iommu] {}: its unit does not translate - its driver's bus mastering will be refused; the firmware's, kept for the boot framebuffer, is not confined", domain.address);
+            continue;
+        }
+        let was_on = crate::devices::clear_bus_master(domain.address);
+        kprintln!(
+            "[iommu] {}: its unit does not translate - its bus mastering will be refused{}",
+            domain.address,
+            if was_on { ", and was switched off" } else { "" }
+        );
+    }
     drop(held);
     // Translating now (or, if a unit would not, never going to be):
     // drivers' bus mastering may go on (devices.rs's gate).
     crate::devices::iommu_decided();
     all
+}
+
+/// Whether function `address`'s driver may turn its bus mastering on
+/// (k221-rest-2's sixth review): not once translation was asked for,
+/// if the unit that claims it does not translate - its DMA would reach
+/// all of physical memory. A unit that broke later, translating, still
+/// lets it: its devices stay confined to their tables. True with no
+/// unit, for a function no unit claims, and before `enable`.
+pub fn may_master(address: Address) -> bool {
+    let held = STATE.lock();
+    held.as_ref().is_none_or(|state| may_master_in(state, address))
+}
+
+/// `may_master`, the state held.
+fn may_master_in(state: &State, address: Address) -> bool {
+    if !state.enabled {
+        return true;
+    }
+    claimer(&state.units, address).is_none_or(|n| state.units[n].translating())
 }
 
 /// VT-d's fault interrupt: each fault recorded, said, and cleared.
@@ -662,12 +1037,36 @@ pub fn faults() {}
 /// enough for a report. No lock: each reads its own queue, on CPU 0
 /// only; one register read when there is nothing.
 pub fn poll() {
+    // A burst of refusals that ended, its count said (`may_say`).
+    let hidden = REFUSALS.hidden_after(crate::interrupts::ticks(), crate::interrupts::HZ);
+    if hidden > 0 {
+        kprintln!("[iommu] {hidden} more refusal(s) not said (at most {SAY_MOST} a second)");
+    }
     #[cfg(target_arch = "x86_64")]
     amd::poll();
     #[cfg(target_arch = "aarch64")]
     arm::poll();
     #[cfg(target_arch = "riscv64")]
     riscv::poll();
+}
+
+/// Refusals said in a second at most (k221-rest-2's ninth review): a
+/// device the firmware left mastering, now switched off from memory,
+/// may fault until its driver resets it.
+const SAY_MOST: u32 = 20;
+static REFUSALS: kernel64::saylimit::SayLimit = kernel64::saylimit::SayLimit::new();
+
+/// Whether a refusal may be said now; the count of those not said
+/// before it said first. Every unit's refusal lines ask this.
+pub(crate) fn may_say() -> bool {
+    match REFUSALS.ask(crate::interrupts::ticks(), crate::interrupts::HZ, SAY_MOST) {
+        Some(0) => true,
+        Some(hidden) => {
+            kprintln!("[iommu] {hidden} more refusal(s) not said (at most {SAY_MOST} a second)");
+            true
+        }
+        None => false,
+    }
 }
 
 /// A refusal, said the same way by every kind (iommu-test.sh reads it):
@@ -679,5 +1078,7 @@ pub(crate) fn say_refused(address: Address, write: Option<bool>, page: u64, why:
         Some(false) => "reading",
         None => "reaching",
     };
-    kprintln!("[iommu] refused: {address} {what} {page:#x} - {why}");
+    if may_say() {
+        kprintln!("[iommu] refused: {address} {what} {page:#x} - {why}");
+    }
 }

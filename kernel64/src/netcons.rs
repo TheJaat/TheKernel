@@ -245,7 +245,9 @@ impl<'a> Claim<'a> {
         // the card's tables by `drop`, whole, before the pages are freed.
         self.pages.push((physical, pages));
         let address = self.device.address;
-        if !crate::iommu::attach(address) || !crate::iommu::map_own(address, physical, pages as u64) {
+        // Refused, or Stuck (its unit did not confirm): not used
+        // (k221-rest-2's `Own`, as its netcons had it).
+        if !crate::iommu::attach(address) || matches!(crate::iommu::map_own(address, physical, pages as u64), crate::iommu::Own::Refused | crate::iommu::Own::Stuck) {
             return Err("the IOMMU gave the card no room");
         }
         Ok((base, physical))
@@ -266,9 +268,15 @@ impl Drop for Claim<'_> {
         crate::devices::release(self.device);
         for &(physical, pages) in &self.pages {
             // Its translations dropped, all of the range given to
-            // `map_own` (none: nothing), and its writes drained.
-            crate::iommu::unmap(self.device.address, physical, pages as u64);
-            free_pages(physical, pages);
+            // `map_own` (none: nothing), and its writes drained - and
+            // the pages freed only if its unit confirmed it (k221-rest-2's
+            // third review: else the card may still reach them, and they
+            // are never freed).
+            if crate::iommu::unmap(self.device.address, physical, pages as u64) {
+                free_pages(physical, pages);
+            } else {
+                kprintln!("[netdebug] {}: its IOMMU did not confirm the rings' unmapping - {pages} pages kept, never freed", self.device.address);
+            }
         }
     }
 }

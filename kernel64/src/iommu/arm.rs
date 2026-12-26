@@ -186,15 +186,24 @@ impl Unit for Arm {
         write_entry(entry, &smmuv3::stream_entry(context), self.coherent);
         // The level-1 descriptor and the STE, as the SMMU may have read
         // them (invalid) before.
-        self.send(&[command::stream(id)])
+        if self.send(&[command::stream(id)]) {
+            return true;
+        }
+        // Not confirmed (k221-rest-2's second review): the STE invalid
+        // again - the function's DMA aborted, Blocked - and told, if the
+        // queue will still take it. Its ASID is never given again
+        // (`iommu::attach`).
+        super::clear_entry(entry, 8, self.coherent);
+        self.send(&[command::stream(id)]);
+        false
     }
 
     fn reserved(&self, _address: Address) -> Vec<(u64, u64)> {
         Vec::new()
     }
 
-    fn flush(&mut self, _address: Address, domain: u16) {
-        self.send(&[command::asid(domain)]);
+    fn flush(&mut self, _address: Address, domain: u16) -> bool {
+        self.send(&[command::asid(domain)])
     }
 
     fn enable(&mut self) -> bool {
@@ -202,6 +211,10 @@ impl Unit for Arm {
         write32(self.base, reg::CR0, cr0);
         let base = self.base;
         self.on = until(|| read32(base, reg::CR0_ACK) == cr0);
+        self.on
+    }
+
+    fn translating(&self) -> bool {
         self.on
     }
 }
@@ -314,7 +327,7 @@ pub(super) fn poll() {
         let address = Address::from_requester(requester(&map, event.stream));
         if event.has_address() {
             super::say_refused(address, Some(event.write), event.address & !(PAGE - 1), event.why());
-        } else {
+        } else if super::may_say() {
             kprintln!("[iommu] refused: {address} - {} (event {:#04x})", event.why(), event.code);
         }
         consume = smmuv3::next_index(consume, EVENTS_LOG2);
