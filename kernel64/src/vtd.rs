@@ -1685,6 +1685,78 @@ mod tests {
     }
 
     #[test]
+    fn a_window_under_mixed_churn_never_lends_twice_and_finds_its_room() {
+        // The fourth review's churn: small and large mappings (1 page,
+        // or 32 to 256), a device that reaches below 1 GiB only (bits
+        // 30) among ones that reach everything; no two live mappings
+        // overlap, a limited one ends below its limit, and a take as
+        // long as the longest gap the live mappings leave succeeds
+        // (the free list fragments no more than they do).
+        let (start, end) = (0x100_0000u64, 0x10_0000_0000u64);
+        let low = 1u64 << 30;
+        let mut window = Window::new(start, end).unwrap();
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let choose = |next: &mut dyn FnMut() -> u64| {
+            let pages = if next() % 10 < 7 { 1 } else { 32 + next() % 225 };
+            let limit = if next() % 4 == 0 { low } else { u64::MAX };
+            (pages, limit)
+        };
+        let mut live: alloc::collections::BTreeMap<u64, u64> = alloc::collections::BTreeMap::new();
+        let put = |live: &mut alloc::collections::BTreeMap<u64, u64>, at: u64, pages: u64, limit: u64| {
+            let bytes = pages * 4096;
+            assert!(at >= start && at + bytes <= end.min(limit), "inside the window, below its limit");
+            if let Some((&s, &p)) = live.range(..=at).next_back() {
+                assert!(s + p * 4096 <= at, "never lent twice");
+            }
+            if let Some((&s, _)) = live.range(at..).next() {
+                assert!(s >= at + bytes, "never lent twice");
+            }
+            live.insert(at, pages);
+        };
+        for _ in 0..500 {
+            let (pages, limit) = choose(&mut next);
+            let at = window.take(pages, limit).expect("room");
+            put(&mut live, at, pages, limit);
+        }
+        let mut order: alloc::vec::Vec<u64> = live.keys().copied().collect();
+        for round in 0..200_000u32 {
+            let n = (next() % order.len() as u64) as usize;
+            let at = order[n];
+            let pages = live.remove(&at).unwrap();
+            assert!(window.give(at, pages), "given back whole");
+            let (pages, limit) = choose(&mut next);
+            let at = window.take(pages, limit).expect("room: mappings far smaller than the window");
+            put(&mut live, at, pages, limit);
+            order[n] = at;
+            if round % 10_000 == 0 {
+                // The longest gap below the limit, from the live
+                // mappings alone, and a take that long.
+                let mut longest = 0;
+                let mut from = start;
+                for (&s, &p) in &live {
+                    longest = longest.max(s.min(low).saturating_sub(from));
+                    from = from.max(s + p * 4096);
+                }
+                longest = longest.max(low.saturating_sub(from));
+                let pages = longest / 4096;
+                let at = window.take(pages, low).expect("a take as long as the longest gap");
+                assert!(window.give(at, pages));
+                assert!(window.take(pages + 1, low).is_none(), "no gap longer than the live mappings leave");
+            }
+        }
+        for (at, pages) in live {
+            assert!(window.give(at, pages), "given back whole");
+        }
+        assert_eq!(window.free, [(start, end)], "whole again");
+    }
+
+    #[test]
     fn several_units_each_get_their_own_sources() {
         use super::remap::{check, switch_all, unit_of_device, unit_of_io_apic, Refusal, Unit};
         let both = 1 << 1 | 1 << 3; // QI and IR
