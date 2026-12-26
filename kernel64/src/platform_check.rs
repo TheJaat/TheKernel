@@ -79,10 +79,16 @@ pub enum Refusal {
     /// in another node's: two devices' registers in one page (the
     /// review of platform-dev-1).
     SharedPage,
-    /// Outside where this machine's firmware-only devices are (a PC's
-    /// 0xFEC00000 to 4 GiB, `PC_PLACE`): below it the PCI hole and
-    /// memory, above it memory and 64-bit BARs - nothing a platform
-    /// device's registers are in (the third review of platform-dev-1).
+    /// A chipset's own registers, named as a backstop to the place
+    /// (`PC_CHIPSET`, and Intel's MCHBAR, DMIBAR, EPBAR and RCBA where
+    /// the chipset says them): flash and its SPI controllers, AMD's
+    /// AcpiMmio, Intel's memory controller and TXT, the LAPIC's
+    /// megabyte (the fifth review of platform-dev-1).
+    ChipsetWindow,
+    /// Outside the windows a platform device a driver here drives is
+    /// known to be in (a PC's `PC_PLACES`: AMD's FCH I2C controllers) -
+    /// not memory, a BAR, the PCI hole, nor any other chipset register
+    /// (the third and fifth reviews of platform-dev-1).
     Placement,
     /// A line no interrupt controller here has.
     NoSuchLine,
@@ -114,7 +120,8 @@ impl Refusal {
             Refusal::InterruptController => "an interrupt controller's frame",
             Refusal::KernelDevice => "a device the kernel drives itself",
             Refusal::SharedPage => "a page another device's registers are in too",
-            Refusal::Placement => "outside where this machine's platform devices are (a PC's 0xfec00000 to 4 GiB)",
+            Refusal::ChipsetWindow => "a chipset's own registers (flash, SPI, the memory controller, TXT, AMD's AcpiMmio)",
+            Refusal::Placement => "outside the windows this machine's platform devices are known to be in",
             Refusal::NoSuchLine => "an interrupt no controller here has",
             Refusal::KernelLine => "one of the kernel's interrupts (timer, IPI, private, ISA)",
             Refusal::LineHeld => "an interrupt another holder has",
@@ -122,7 +129,7 @@ impl Refusal {
     }
 
     /// Every refusal, for the self-test's count.
-    pub const ALL: [Refusal; 20] = [
+    pub const ALL: [Refusal; 21] = [
         Refusal::Malformed,
         Refusal::Unaligned,
         Refusal::BeyondAddress,
@@ -139,6 +146,7 @@ impl Refusal {
         Refusal::InterruptController,
         Refusal::KernelDevice,
         Refusal::SharedPage,
+        Refusal::ChipsetWindow,
         Refusal::Placement,
         Refusal::NoSuchLine,
         Refusal::KernelLine,
@@ -172,8 +180,11 @@ pub struct Facts<'a> {
     /// the devices.
     pub map: Option<&'a [MapEntry]>,
     /// Where a platform device's registers may be at all (a PC's
-    /// `PC_PLACE`); None where a tree names the devices.
+    /// `PC_PLACES`); None where a tree names the devices.
     pub place: Option<&'a [Range<u64>]>,
+    /// A chipset's own registers (a PC's `PC_CHIPSET`, and what its
+    /// chipset says); none on a tree's machine.
+    pub chipset: &'a [Range<u64>],
     /// UEFI's runtime regions.
     pub firmware: &'a [Range<u64>],
     /// The ACPI tables' pages.
@@ -217,7 +228,7 @@ pub fn check(ask: &Ask, facts: &Facts<'_>) -> Result<Range<u64>, Refusal> {
         return Err(Refusal::BeyondAddress);
     }
     let range = ask.start..end;
-    let rules: [(&[Range<u64>], Refusal); 11] = [
+    let rules: [(&[Range<u64>], Refusal); 12] = [
         (facts.kernel, Refusal::KernelPages),
         (facts.usable, Refusal::UsableMemory),
         (facts.firmware, Refusal::FirmwareRuntime),
@@ -229,6 +240,7 @@ pub fn check(ask: &Ask, facts: &Facts<'_>) -> Result<Range<u64>, Refusal> {
         (facts.controllers, Refusal::InterruptController),
         (facts.kernel_devices, Refusal::KernelDevice),
         (facts.neighbours, Refusal::SharedPage),
+        (facts.chipset, Refusal::ChipsetWindow),
     ];
     for (ranges, refusal) in rules {
         if overlaps(&range, ranges) {
@@ -339,15 +351,67 @@ pub fn amd_encryption(leaf: Option<(u32, u32)>, syscfg: Option<u64>, sev_status:
     (sme || sev).then_some(((ebx & 0x3F) as u8, ((ebx >> 6) & 0x3F) as u8))
 }
 
-/// Where a PC's devices that only the firmware names may be (the third
-/// review of platform-dev-1): 0xFEC00000 to 4 GiB - the I/O APIC, HPET,
-/// TPM, LAPIC, the chipset's own (an AMD FCH's GPIO and I2C), the
-/// flash. Below it are memory and the PCI hole, where TOLUD (Intel's
-/// 0:0.0) or TOM (AMD's) start; above 4 GiB, memory up to TOUUD or TOM2
-/// and 64-bit BARs past it: nothing outside this place is given, so
-/// none of those need reading. (Intel's GPIO communities, in P2SB's
-/// SBREG below 0xFEC00000, are not given while SBREG is unknown.)
-pub const PC_PLACE: Range<u64> = 0xFEC0_0000..0x1_0000_0000;
+/// Where a PC's platform devices may be (the fifth review of
+/// platform-dev-1: an allowlist, not 0xFEC00000 to 4 GiB less what is
+/// refused): the windows of the controllers a driver here drives -
+/// AMD's FCH I2C controllers 0 to 4, a page each from 0xFEDC2000.
+/// Not AMD's GPIO: its banks (0xFED81500) are not page-aligned and
+/// share AcpiMmio's page (PM, SMI, the watchdog), which no grant may
+/// give. Not Intel's GPIO communities (P2SB's SBREG, unknown here), nor
+/// AMD's UARTs (no driver here), nor Intel's LPSS controllers, which are
+/// PCI functions handed out as such.
+pub const PC_PLACES: [Range<u64>; 1] = [0xFEDC_2000..0xFEDC_7000];
+
+/// A PC's chipset registers no platform device may have, named as a
+/// backstop to `PC_PLACES` (the fifth review of platform-dev-1): AMD's
+/// SPI (0xFEC10000) and eSPI (0xFEC20000) controllers - flash
+/// programming; Intel's MCHBAR, DMIBAR and EPBAR where firmware usually
+/// puts them (0xFED10000-0xFED1BFFF: memory timings, RAPL) and RCBA
+/// (0xFED1C000-0xFED1FFFF: the SPI controller, top swap); TXT
+/// (0xFED20000-0xFED3FFFF); AMD's AcpiMmio (0xFED80000-0xFED81FFF: PM,
+/// SMI, the watchdog, GPIO's bank 0); the LAPIC's megabyte
+/// (0xFEE00000-0xFEEFFFFF); the BIOS flash's window (0xFF000000-4 GiB).
+pub const PC_CHIPSET: [Range<u64>; 7] = [
+    0xFEC1_0000..0xFEC3_0000,
+    0xFED1_0000..0xFED1_C000,
+    0xFED1_C000..0xFED2_0000,
+    0xFED2_0000..0xFED4_0000,
+    0xFED8_0000..0xFED8_2000,
+    0xFEE0_0000..0xFEF0_0000,
+    0xFF00_0000..0x1_0000_0000,
+];
+
+/// Intel's host bridge's MCHBAR (00:00.0, 0x48, 64 bits, bit 0 enable;
+/// 32 KiB, or 64 KiB from Skylake - 64 taken), DMIBAR (0x68, 4 KiB, 8
+/// taken) and EPBAR (0x40, 4 KiB), each where enabled; and the LPC
+/// bridge's RCBA (00:1F.0, 0xF0, bit 0 enable, 16 KiB) - its chipset's
+/// own registers, wherever firmware put them (the fifth review). `read`
+/// gives a 32-bit configuration word of the function at `(device,
+/// offset)`; only an Intel function's (vendor 0x8086) are read.
+pub fn intel_chipset(mut read: impl FnMut(u8, u8) -> u32) -> alloc::vec::Vec<Range<u64>> {
+    const INTEL: u32 = 0x8086;
+    let mut ranges = alloc::vec::Vec::new();
+    let mut bar64 = |read: &mut dyn FnMut(u8, u8) -> u32, offset: u8, mask: u64, size: u64| {
+        let value = u64::from(read(0, offset)) | u64::from(read(0, offset + 4)) << 32;
+        if value & 1 != 0 && value & mask != 0 {
+            let base = value & mask;
+            ranges.push(base..base.saturating_add(size));
+        }
+    };
+    if read(0, 0) & 0xFFFF == INTEL {
+        bar64(&mut read, 0x48, 0x7F_FFFF_8000, 0x1_0000);
+        bar64(&mut read, 0x68, 0x7F_FFFF_F000, 0x2000);
+        bar64(&mut read, 0x40, 0x7F_FFFF_F000, 0x1000);
+    }
+    if read(0x1F, 0) & 0xFFFF == INTEL {
+        let rcba = read(0x1F, 0xF0);
+        if rcba & 1 != 0 && rcba & 0xFFFF_C000 != 0 {
+            let base = u64::from(rcba & 0xFFFF_C000);
+            ranges.push(base..base + 0x4000);
+        }
+    }
+    ranges
+}
 
 /// The command and response buffers of a CRB TPM, from its control area's
 /// first 0x30 bytes (TCG's PC Client Platform TPM Profile: command size
@@ -375,7 +439,11 @@ pub fn tpm2_crb_control(table: &[u8]) -> Option<u64> {
 /// whole entries after its 44 bytes: a table that cannot be read whole
 /// refuses every ask (the third review: fail closed).
 pub fn mcfg_ranges_checked(table: &[u8]) -> Option<alloc::vec::Vec<Range<u64>>> {
-    (table.len() >= 44 && (table.len() - 44) % 16 == 0).then(|| mcfg_ranges(table))
+    // An entry whose last bus is below its first is not read either (the
+    // fifth review): `mcfg_ranges` would leave it out.
+    let whole = table.len() >= 44 && (table.len() - 44) % 16 == 0;
+    let ordered = table.get(44..).is_some_and(|entries| entries.chunks_exact(16).all(|e| e[11] >= e[10]));
+    (whole && ordered).then(|| mcfg_ranges(table))
 }
 
 /// The PCIe configuration windows an MCFG names: one per entry, from its
@@ -470,6 +538,7 @@ mod tests {
             size_max: 16 << 20,
             address_limit: 1 << 46,
             place: None,
+            chipset: &[],
             map: None,
             firmware: &[],
             acpi_tables: &[],
@@ -568,6 +637,7 @@ mod tests {
             size_max: 16 << 20,
             address_limit: 1 << 46,
             place: None,
+            chipset: &[],
             map: None,
             firmware: &[],
             acpi_tables: &[],
@@ -696,6 +766,7 @@ mod tests {
                 size_max: 16 << 20,
                 address_limit: 1 << 46,
                 place: None,
+                chipset: &[],
                 map: None,
                 firmware: &[],
                 acpi_tables: &[],
@@ -778,7 +849,8 @@ mod tests {
             page: PAGE,
             size_max: 16 << 20,
             address_limit: 1 << 39,
-            place: Some(&[PC_PLACE]),
+            place: Some(&PC_PLACES),
+            chipset: &PC_CHIPSET,
             map: Some(&o.map),
             firmware: &o.firmware,
             acpi_tables: &o.acpi_tables,
@@ -839,11 +911,41 @@ mod tests {
         }
         // The ACPI memory's table: its memory, said first.
         with_ovmf(&o, |f| assert_eq!(check(&ask(0x7E80_0000, PAGE, None), f), Err(Refusal::FirmwareMemory)));
-        // Given: a hole in the place (an AMD GPIO controller's page), the
-        // flash's reserved memory, and the place's last page.
-        for start in [0xFED8_1000, 0xFFC0_0000, 0xFFFF_F000, 0xFEF0_1000] {
+        // The fifth review: every chipset window named, refused as such -
+        // AMD's SPI and eSPI, Intel's MCHBAR/DMIBAR/EPBAR, RCBA and TXT,
+        // AMD's AcpiMmio with GPIO's bank 0, the LAPIC's megabyte, the
+        // flash's window (its reserved memory too, and its last page).
+        for start in [0xFEC1_0000, 0xFEC2_F000, 0xFED1_0000, 0xFED1_B000, 0xFED1_C000, 0xFED1_E000, 0xFED2_0000, 0xFED3_F000, 0xFED8_0000, 0xFED8_1000, 0xFEE1_0000, 0xFEEF_F000, 0xFF00_0000, 0xFFC0_0000, 0xFFFF_F000] {
+            with_ovmf(&o, |f| assert_eq!(check(&ask(start, PAGE, None), f), Err(Refusal::ChipsetWindow), "{start:#x}"));
+        }
+        // Anywhere else in 0xFEC00000-4 GiB nothing names: outside the
+        // allowlist - a hole, the page past the I2C controllers'.
+        for start in [0xFEF0_1000, 0xFEDC_7000, 0xFEDC_1000, 0xFEC4_0000] {
+            with_ovmf(&o, |f| assert_eq!(check(&ask(start, PAGE, None), f), Err(Refusal::Placement), "{start:#x}"));
+        }
+        // Given: AMD's FCH I2C controllers' pages, the first and last.
+        for start in [0xFEDC_2000, 0xFEDC_6000] {
             with_ovmf(&o, |f| assert!(check(&ask(start, PAGE, None), f).is_ok(), "{start:#x}"));
         }
+        with_ovmf(&o, |f| assert!(check(&ask(0xFEDC_2000, 5 * PAGE, None), f).is_ok(), "all five"));
+    }
+
+    /// The fifth review: Intel's chipset says where its MCHBAR, DMIBAR,
+    /// EPBAR and RCBA are, each only where enabled, and only an Intel
+    /// function's are read.
+    #[test]
+    fn intels_chipset_says_where_its_own_registers_are() {
+        let config = |vendor: u32, words: &'static [(u8, u8, u32)]| move |device: u8, offset: u8| {
+            if offset == 0 && (device == 0 || device == 0x1F) {
+                return vendor;
+            }
+            words.iter().find(|&&(d, o, _)| d == device && o == offset).map_or(0, |&(_, _, v)| v)
+        };
+        let words: &[(u8, u8, u32)] = &[(0, 0x48, 0xFED1_0001), (0, 0x4C, 0), (0, 0x68, 0xFED1_8001), (0, 0x40, 0xFED1_9000), (0x1F, 0xF0, 0xFED1_C001)];
+        assert_eq!(intel_chipset(config(0x8086, words)), [0xFED1_0000..0xFED2_0000, 0xFED1_8000..0xFED1_A000, 0xFED1_C000..0xFED2_0000]);
+        assert!(intel_chipset(config(0x1022, words)).is_empty(), "AMD's: not Intel's registers");
+        let moved: &[(u8, u8, u32)] = &[(0, 0x48, 0x0001), (0, 0x4C, 0x2), (0x1F, 0xF0, 0xE000_0000)];
+        assert_eq!(intel_chipset(config(0x8086, moved)), [0x2_0000_0000..0x2_0001_0000], "MCHBAR above 4 GiB; RCBA not enabled");
     }
 
     /// The third review: a CRB TPM's buffers, from its control area; the
@@ -876,6 +978,11 @@ mod tests {
         assert_eq!(mcfg_ranges_checked(&[0u8; 44]), Some(alloc::vec![]));
         assert_eq!(mcfg_ranges_checked(&[0u8; 44 + 15]), None);
         assert_eq!(mcfg_ranges_checked(&[0u8; 40]), None);
+        let mut backwards = [0u8; 44 + 16];
+        backwards[44..52].copy_from_slice(&0xB000_0000u64.to_le_bytes());
+        backwards[54] = 5;
+        backwards[55] = 4;
+        assert_eq!(mcfg_ranges_checked(&backwards), None, "its last bus below its first: not read (the fifth review)");
     }
 
     #[test]
@@ -919,6 +1026,7 @@ mod tests {
                 size_max: 16 << 20,
                 address_limit: 1 << 46,
                 place: None,
+                chipset: &[],
                 map: None,
                 firmware: &[],
                 acpi_tables: &[],

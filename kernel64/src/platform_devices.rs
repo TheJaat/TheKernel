@@ -76,6 +76,10 @@ struct Kept {
     acpi_tables: Vec<Range<u64>>,
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     srat_memory: Vec<Range<u64>>,
+    /// Where an Intel chipset says its own registers are (the fifth
+    /// review of platform-dev-1: MCHBAR, DMIBAR, EPBAR, RCBA).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    chipset: Vec<Range<u64>>,
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     sci: Option<u32>,
     tpm: Vec<Range<u64>>,
@@ -90,7 +94,7 @@ struct Kept {
     #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
     sources: u32,
 }
-static KEPT: SpinLock<Kept> = SpinLock::new(Kept { firmware: Vec::new(), acpi_tables: Vec::new(), srat_memory: Vec::new(), sci: None, tpm: Vec::new(), controllers: Vec::new(), kernel_devices: Vec::new(), windows: Vec::new(), lines: Vec::new(), sources: 0 });
+static KEPT: SpinLock<Kept> = SpinLock::new(Kept { firmware: Vec::new(), acpi_tables: Vec::new(), srat_memory: Vec::new(), chipset: Vec::new(), sci: None, tpm: Vec::new(), controllers: Vec::new(), kernel_devices: Vec::new(), windows: Vec::new(), lines: Vec::new(), sources: 0 });
 
 /// The tree's nodes, as sent to init: PLATFORM's node numbers index it.
 static NODES: SpinLock<Vec<PlatformNode>> = SpinLock::new(Vec::new());
@@ -185,6 +189,7 @@ pub fn note_pc(rsdp: u64, framebuffer: Option<Range<u64>>) {
             kept.tpm.extend(facts.tpm);
             kept.acpi_tables.extend(facts.acpi_tables);
             kept.srat_memory.extend(facts.srat_memory);
+            kept.chipset.extend(facts.chipset);
             kept.sci = facts.sci;
         }
         Err(why) => note_cut(why),
@@ -198,6 +203,7 @@ struct PcFacts {
     tpm: Vec<Range<u64>>,
     acpi_tables: Vec<Range<u64>>,
     srat_memory: Vec<Range<u64>>,
+    chipset: Vec<Range<u64>>,
     sci: Option<u32>,
 }
 
@@ -232,10 +238,13 @@ fn read_pc(rsdp: u64, framebuffer: Option<Range<u64>>) -> Result<PcFacts, &'stat
     }
     // The TPM: its whole place, a CRB TPM's control area and, read from
     // that, its command and response buffers.
-    let tpm2 = each(b"TPM2", "ACPI's TPM2 could not be read")?.into_iter().next();
-    let mut tpm = rules::pc_tpm(tpm2.as_ref().map(|t| &t.bytes[..]));
-    if let Some(control) = tpm2.as_ref().and_then(|t| rules::tpm2_crb_control(&t.bytes)) {
-        tpm.extend(rules::crb_buffers(&read_crb_control(control).ok_or("the TPM's CRB control area could not be read")?));
+    // Every TPM2 table's, not only the first's (the fifth review).
+    let mut tpm = rules::pc_tpm(None);
+    for tpm2 in each(b"TPM2", "ACPI's TPM2 could not be read")? {
+        tpm.extend(rules::pc_tpm(Some(&tpm2.bytes)).into_iter().filter(|r| *r != rules::TPM_PLACE));
+        if let Some(control) = rules::tpm2_crb_control(&tpm2.bytes) {
+            tpm.extend(rules::crb_buffers(&read_crb_control(control).ok_or("the TPM's CRB control area could not be read")?));
+        }
     }
     // Memory the SRAT names, whatever the loader's map says.
     let mut srat_memory = Vec::new();
@@ -245,19 +254,23 @@ fn read_pc(rsdp: u64, framebuffer: Option<Range<u64>>) -> Result<PcFacts, &'stat
     }
     // Every table's own pages: the RSDP, the root, each table it lists,
     // the DSDT and the FACS.
-    let fadt = match acpi.find(&memory, b"FACP") {
-        Ok(table) => Some(Fadt::parse(&table).map_err(|_| "ACPI's FADT could not be read")?),
-        Err(kernel64::acpi::AcpiError::NotFound(_)) => None,
+    let (fadt, also) = match acpi.find(&memory, b"FACP") {
+        Ok(table) => (Some(Fadt::parse(&table).map_err(|_| "ACPI's FADT could not be read")?), kernel64::acpi::fadt_tables(&table.bytes)),
+        Err(kernel64::acpi::AcpiError::NotFound(_)) => (None, [0; 4]),
         Err(_) => return Err("ACPI's FADT could not be read"),
     };
-    let also = fadt.as_ref().map_or([0, 0], |f| [f.dsdt, f.facs]);
     let acpi_tables = acpi.table_ranges(&memory, &also).ok_or("an ACPI table's length could not be read")?;
     // The SCI: an ISA IRQ's number below 16, where the MADT routes it.
     let sci = fadt.map(|fadt| {
         let irq = u32::from(fadt.sci);
         if irq < 16 { crate::arch::platform::isa_gsi(irq as u8).unwrap_or(irq) } else { irq }
     });
-    Ok(PcFacts { devices, tpm, acpi_tables, srat_memory, sci })
+    // An Intel chipset's own registers, wherever firmware put them.
+    let chipset = rules::intel_chipset(|device, offset| {
+        use kernel64::pci::ConfigSpace;
+        crate::arch::pci::Config.read32(kernel64::pci::Address { bus: 0, device, function: 0 }, offset)
+    });
+    Ok(PcFacts { devices, tpm, acpi_tables, srat_memory, chipset, sci })
 }
 
 /// A CRB TPM's control area's first bytes, read as the device registers
@@ -407,6 +420,7 @@ pub fn address_limit() -> u64 {
 struct Gathered {
     address_limit: u64,
     place: Option<Vec<Range<u64>>>,
+    chipset: Vec<Range<u64>>,
     map: Option<Vec<MapEntry>>,
     firmware: Vec<Range<u64>>,
     acpi_tables: Vec<Range<u64>>,
@@ -439,7 +453,8 @@ fn gather(grants: &[Grant]) -> Gathered {
     usable.extend(kept.srat_memory.iter().cloned());
     Gathered {
         address_limit: address_limit(),
-        place: MAP_ALLOWS.then(|| alloc::vec![rules::PC_PLACE]),
+        place: MAP_ALLOWS.then(|| rules::PC_PLACES.to_vec()),
+        chipset: if MAP_ALLOWS { rules::PC_CHIPSET.iter().chain(&kept.chipset).cloned().collect() } else { Vec::new() },
         map,
         firmware: kept.firmware.clone(),
         acpi_tables: kept.acpi_tables.clone(),
@@ -467,6 +482,7 @@ fn check_with(ask: &Ask, g: &Gathered) -> Result<Range<u64>, Refusal> {
             size_max: op::PLATFORM_SIZE_MAX,
             address_limit: g.address_limit,
             place: g.place.as_deref(),
+            chipset: &g.chipset,
             map: g.map.as_deref(),
             firmware: &g.firmware,
             acpi_tables: &g.acpi_tables,
@@ -729,12 +745,17 @@ fn selftest() -> Result<String, String> {
     candidates.sort_unstable();
     let clear = |at: u64, size: u64| at + size <= (1 << 39).min(g.address_limit) && !facts.iter().any(|r| r.start < at + size && at < r.end);
     let placed = |at: u64, size: u64| g.place.as_ref().is_none_or(|place| place.iter().any(|p| p.start <= at && at + size <= p.end));
-    // Where a stretch may be given; and (a PC) a page no fact covers,
+    // A free page where a platform device may be, given dry; a free
+    // stretch anywhere for the stand-ins (refused for their own reasons
+    // before the place is asked); and (a PC) a page no fact covers,
     // outside the place.
-    let Some(free) = candidates.iter().copied().find(|&at| clear(at, stretch) && placed(at, stretch)) else {
-        return Err(String::from("no free 20 pages below 2^39, where platform devices are, to test with"));
+    let Some(free) = candidates.iter().copied().flat_map(|at| (0..20).map(move |n| at + n * PAGE)).find(|&at| clear(at, PAGE) && placed(at, PAGE)) else {
+        return Err(String::from("no free page below 2^39, where platform devices are, to test with"));
     };
-    let outside = candidates.iter().copied().find(|&at| clear(at, PAGE) && !placed(at, PAGE));
+    let Some(spare) = candidates.iter().copied().find(|&at| clear(at, stretch) && !(at <= free && free < at + stretch)) else {
+        return Err(String::from("no free 20 pages below 2^39 to test with"));
+    };
+    let outside = candidates.iter().copied().find(|&at| clear(at, PAGE) && !placed(at, PAGE) && !g.chipset.iter().any(|r| r.start < at + PAGE && at < r.end));
     if g.place.is_some() && outside.is_none() {
         return Err(String::from("no free page outside where platform devices are, to test with"));
     }
@@ -751,15 +772,16 @@ fn selftest() -> Result<String, String> {
         stand_ins += 1;
         at
     };
-    let tpm = pick(&mut g, |g| &mut g.tpm, Refusal::Tpm, free + 2 * PAGE);
-    let opregion = pick(&mut g, |g| &mut g.opregion, Refusal::OpRegion, free + 4 * PAGE);
-    let granted = pick(&mut g, |g| &mut g.granted, Refusal::Granted, free + 6 * PAGE);
-    let bar = pick(&mut g, |g| &mut g.bars, Refusal::PciBar, free + 8 * PAGE);
-    let kernel_device = pick(&mut g, |g| &mut g.kernel_devices, Refusal::KernelDevice, free + 10 * PAGE);
-    let controller = pick(&mut g, |g| &mut g.controllers, Refusal::InterruptController, free + 12 * PAGE);
-    let firmware = pick(&mut g, |g| &mut g.firmware, Refusal::FirmwareRuntime, free + 14 * PAGE);
-    let acpi_table = pick(&mut g, |g| &mut g.acpi_tables, Refusal::AcpiTable, free + 18 * PAGE);
-    let neighbour = pick(&mut g, |g| &mut g.neighbours, Refusal::SharedPage, free + 17 * PAGE);
+    let tpm = pick(&mut g, |g| &mut g.tpm, Refusal::Tpm, spare + 2 * PAGE);
+    let opregion = pick(&mut g, |g| &mut g.opregion, Refusal::OpRegion, spare + 4 * PAGE);
+    let granted = pick(&mut g, |g| &mut g.granted, Refusal::Granted, spare + 6 * PAGE);
+    let bar = pick(&mut g, |g| &mut g.bars, Refusal::PciBar, spare + 8 * PAGE);
+    let kernel_device = pick(&mut g, |g| &mut g.kernel_devices, Refusal::KernelDevice, spare + 10 * PAGE);
+    let controller = pick(&mut g, |g| &mut g.controllers, Refusal::InterruptController, spare + 12 * PAGE);
+    let firmware = pick(&mut g, |g| &mut g.firmware, Refusal::FirmwareRuntime, spare + 14 * PAGE);
+    let acpi_table = pick(&mut g, |g| &mut g.acpi_tables, Refusal::AcpiTable, spare + 18 * PAGE);
+    let neighbour = pick(&mut g, |g| &mut g.neighbours, Refusal::SharedPage, spare + 17 * PAGE);
+    let chipset = pick(&mut g, |g| &mut g.chipset, Refusal::ChipsetWindow, spare + 19 * PAGE);
     // Memory the map covers and does not call reserved, other than
     // usable: ACPI's, the loader's (a PC's map alone says).
     // Its first page, where no other fact is (the kernel's image is in
@@ -775,9 +797,9 @@ fn selftest() -> Result<String, String> {
     let firmware_memory = match firmware_memory {
         Some(Some(at)) => Some(at),
         Some(None) => {
-            g.map.as_mut().map(|map| map.push(MapEntry { range: free + 15 * PAGE..free + 16 * PAGE, reserved: false }));
+            g.map.as_mut().map(|map| map.push(MapEntry { range: spare + 15 * PAGE..spare + 16 * PAGE, reserved: false }));
             stand_ins += 1;
-            Some(free + 15 * PAGE)
+            Some(spare + 15 * PAGE)
         }
         None => None,
     };
@@ -822,6 +844,7 @@ fn selftest() -> Result<String, String> {
         (page(controller), Refusal::InterruptController),
         (page(kernel_device), Refusal::KernelDevice),
         (page(neighbour), Refusal::SharedPage),
+        (page(chipset), Refusal::ChipsetWindow),
         (on_free(0xFFFF_FFF0), Refusal::NoSuchLine),
         (on_free(held_line), Refusal::LineHeld),
     ];
