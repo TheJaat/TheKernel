@@ -356,9 +356,9 @@ pub fn timer() {
             ),
             // Said once, after: a line printed now would be written out
             // by the next windows' tick handlers, and spoil them too.
-            // Held back (tick-window-2): an interrupt came late with the
-            // CPU running - TCG's APIC timer is delivered by QEMU's main
-            // loop - and the other spacings kept the rate.
+            // Held back (tick-window-2): one or two interrupts came late
+            // with the CPU running - TCG's APIC timer is delivered by
+            // QEMU's main loop - and the rest stayed on the timer's grid.
             rate @ (Rate::Stopped | Rate::Delayed) if tries < TIMER_TRIES => {
                 if rate == Rate::Stopped {
                     stopped_windows += 1;
@@ -367,6 +367,14 @@ pub fn timer() {
                     delayed_windows += 1;
                 }
             }
+            // The old bounds, after TIMER_TRIES windows set aside. Safe
+            // only because no wrong rate is ever set aside as held back:
+            // a stopped window's CPU was away (the gap rule), and the grid
+            // rule (`RateWindow::delayed`) never calls a wrong rate
+            // Delayed - otherwise a timer twice too slow would reach here
+            // and pass at 200 ms. Raising `MOST_HELD`, or loosening the
+            // grid, needs that checked again (tickwindow's tests sweep
+            // wrong rates, with jitter, for it).
             rate @ (Rate::Stopped | Rate::Delayed) => {
                 if rate == Rate::Stopped {
                     stopped_windows += 1;
@@ -392,7 +400,7 @@ pub fn timer() {
         kprintln!("[selftest] timer: {stopped_windows} windows set aside: the host stopped this CPU in them, for up to {} ms (a busy host)", ms_up(longest_stop, tsc_hz));
     }
     if delayed_windows > 0 && tries < TIMER_TRIES {
-        kprintln!("[selftest] timer: {delayed_windows} windows set aside: an interrupt in each came over 1.5 periods late while this CPU ran (a busy host delivering them)");
+        kprintln!("[selftest] timer: {delayed_windows} windows set aside: one or two interrupts in each came late, off the timer's grid, while this CPU ran (a busy host delivering them)");
     }
     let ms = ms_down(window.steps, tsc_hz);
     // And the clock: the ticks it counted across the window, held to the
