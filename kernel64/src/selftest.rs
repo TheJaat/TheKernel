@@ -618,6 +618,7 @@ pub fn threads() {
     assert_eq!(mm::stack_slots_used(), slots, "thread churn leaked stack slots");
     assert_eq!(threads::count(), 2, "only boot and idle should remain");
     kprintln!("[selftest] threads: sleep(5) took {slept} ticks; 200 threads spawned and reaped, nothing leaked");
+    kprintln!("[sched] counts over a slice, charged a slice (a host stop, or interrupts off over 20 ms): {} on CPU 0 so far", threads::capped_counts(0));
 
     // 5. The FP and vector registers, each thread's own (hardfloat-1).
     #[cfg(not(target_arch = "loongarch64"))]
