@@ -13,7 +13,8 @@
 #   DISK   the disk to make and boot with
 #   ROOT   tools/build-python.sh's root for ARCH: bin/python3 and
 #          lib/python3.14; its tests are in ROOT/../Python-3.14.4/Lib/test
-#   TESTS  the test modules: test_json test_re ...
+#   TESTS  the test modules: test_json test_re ... (a package's own
+#          modules too: test_asyncio.test_tasks)
 #   SH     (in the environment) the sh program for ARCH
 #   WAITS  (in the environment) how many 90-second waits the run may
 #          take (default 6: nine minutes)
@@ -22,10 +23,14 @@
 #          that hangs on TheTaaJ - test_threading's
 #          test_main_thread_after_fork_from_dummy_thread (k264-1) - would
 #          else take the module's whole time limit and its counts
+#   LIMIT  (in the environment) each module's time limit in seconds
+#          (default 420, seven minutes), on the disk's /r/limit
 #
 # Each module runs as its own `python3 -m test -v NAME` (suite.py), with
-# a time limit of seven minutes (SUITE_LIMIT, seconds, on the disk's
-# /r/run): one that hangs is stopped, and the rest still run.
+# its time limit: one that hangs is stopped, and the rest still run. The
+# names go to suite.py in a file, /r/names: a program's arguments are at
+# most 4 KiB here (sysconf's ARG_MAX, one start message), and 80 module
+# names are more (k264-4).
 
 set -u
 ARCH=$1
@@ -38,6 +43,7 @@ TESTS="$*"
 SH=${SH:?the sh program, built for $ARCH}
 WAITS=${WAITS:-6}
 IGNORE=${IGNORE:-}
+LIMIT=${LIMIT:-420}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
@@ -55,6 +61,8 @@ keys() {
 [ -n "$TESTS" ] || fail "no test modules named"
 [ -x "$PYROOT/bin/python3" ] || fail "no $PYROOT/bin/python3: make python64 (or python-aarch64) first"
 [ -d "$TESTDIR" ] || fail "no $TESTDIR"
+case $LIMIT in ''|*[!0-9]*) fail "LIMIT is not a number of seconds: $LIMIT" ;; esac
+[ "$LIMIT" -gt 30 ] || fail "LIMIT must be more than 30 seconds (regrtest's own limit is 20 less)"
 WORK=$(cd "$(dirname "$LOG")" && pwd)/$(basename "$LOG").work
 rm -rf "$WORK"
 mkdir -p "$WORK/r" "$WORK/out"
@@ -76,6 +84,8 @@ import os, re, subprocess, sys, time
 # a line here with what unittest counted.
 OUT = os.environ.get("SUITE_OUT", "/r/out")
 LIMIT = int(os.environ.get("SUITE_LIMIT", "420"))
+if os.path.exists("/r/limit"):
+    LIMIT = int(open("/r/limit").read())
 os.makedirs(OUT, exist_ok=True)
 # The tests' temporary files on the disk, not in /tmp: TheTaaJ's /tmp
 # is in memory, 256 files and 8 MiB at most, and test_os alone makes
@@ -103,7 +113,13 @@ def counts(text):
     return ran, said, result[-1] if result else "none"
 
 
-for name in sys.argv[1:]:
+# The modules: named here, or one a line in a file given as @FILE (the
+# arguments a program is given are at most 4 KiB: k264-4).
+NAMES = []
+for word in sys.argv[1:]:
+    NAMES += open(word[1:]).read().split() if word.startswith("@") else [word]
+
+for name in NAMES:
     path = os.path.join(OUT, name + ".txt")
     start = time.monotonic()
     with open(path, "w") as out:
@@ -120,7 +136,9 @@ for name in sys.argv[1:]:
           f"result {result}, exit {code}, {took:.0f} s", flush=True)
 print("suite: done", flush=True)
 EOF
-echo "python3 /r/suite.py $TESTS" > "$WORK/r/run"
+echo "python3 /r/suite.py @/r/names" > "$WORK/r/run"
+for name in $TESTS; do echo "$name"; done > "$WORK/r/names"
+echo "$LIMIT" > "$WORK/r/limit"
 for pattern in $IGNORE; do echo "$pattern"; done > "$WORK/r/ignore"
 
 put() {
@@ -154,6 +172,8 @@ put_tree "$WORK/test" lib/python3.14/test || fail "cannot put the tests on the d
 directory r
 put r/suite.py "$WORK/r/suite.py"
 put r/run "$WORK/r/run"
+put r/names "$WORK/r/names"
+put r/limit "$WORK/r/limit"
 [ -s "$WORK/r/ignore" ] && put r/ignore "$WORK/r/ignore"
 
 steps="$(keys 'time source /r/run') ret"
