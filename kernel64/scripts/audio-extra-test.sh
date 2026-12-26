@@ -46,9 +46,12 @@
 #    the while - twice the machine's two CPUs. The audio service and the
 #    card's driver run at a real-time priority (init's AUDIO_PRIORITY),
 #    which no fair thread delays: the sound must have 3 underruns at
-#    most (the host's own stalls; at the default priority the mixer
-#    would get a fifth of a CPU in 20 ms slices, an underrun at nearly
-#    every one), and the spinning must have happened.
+#    most (the host's own stalls), and the spinning must have happened.
+#    Not a proof of the priority alone: with AUDIO_PRIORITY made the
+#    default (a boot mutant, small-audio-1) the sound kept to its lead
+#    too - the fair scheduler runs a thread that wakes for a moment
+#    before ones that spin - so this checks that a loaded machine keeps
+#    the sound whole, whichever keeps it.
 #
 #   usage: audio-extra-test.sh IMAGE DISK LOG
 
