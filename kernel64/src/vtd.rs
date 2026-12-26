@@ -538,7 +538,9 @@ pub struct Held {
     /// (k221-rest-2's second review: dropped, memory freed again with no
     /// driver running went back to the window before its old time).
     used: Vec<(u64, u64, u64)>,
-    /// A record was dropped (past HELD_RUNS_MAX, or no memory): from
+    /// Records it may keep: HELD_RUNS_MAX; smaller in the tests.
+    runs_max: usize,
+    /// A record was dropped (past `runs_max`, or no memory): from
     /// then on memory freed with no driver running is never given back
     /// - it may be on a dropped record's addresses.
     lost: bool,
@@ -548,11 +550,19 @@ pub struct Held {
 /// (k221-rest-2 review: unbounded, a driver freeing DMA memory again and
 /// again grew the list - and the kernel's heap - for as long as its
 /// device's bus mastering stayed on).
-pub const HELD_RUNS_MAX: usize = 64;
+///
+/// The list grows as it needs (try_reserve), as the window's does
+/// (k221-rest-2's fourth review: 64 were soon lost, and from then on the
+/// domain's freed memory with no driver running never came back to its
+/// window). Unlike the window's it keeps a bound: the window's runs are
+/// at most one more than the mappings alive, which the device's budget
+/// bounds, while held runs come from frees, which nothing bounds while
+/// a driver runs. 4096 records are at most 96 KiB of heap a domain.
+pub const HELD_RUNS_MAX: usize = 4096;
 
 impl Held {
     pub const fn new() -> Held {
-        Held { runs: Vec::new(), used: Vec::new(), lost: false }
+        Held { runs: Vec::new(), used: Vec::new(), runs_max: HELD_RUNS_MAX, lost: false }
     }
 
     fn records(&self) -> usize {
@@ -564,14 +574,14 @@ impl Held {
     fn room(&mut self, used: bool) -> bool {
         let records = self.records();
         let list = if used { &mut self.used } else { &mut self.runs };
-        let room = records < HELD_RUNS_MAX && list.try_reserve(1).is_ok();
+        let room = records < self.runs_max && list.try_reserve(1).is_ok();
         self.lost |= !room;
         room
     }
 
     /// Keeps [start, end) out until the driver-end count is `until`.
     /// Joined to the runs it touches, the whole kept until the latest
-    /// of their times. Past HELD_RUNS_MAX records the oldest run is
+    /// of their times. Past `runs_max` records the oldest run is
     /// dropped, and with no memory for one more the new one: either
     /// stays out of the window for good - addresses DMA_MAP no longer
     /// lends (its frames are the system's again either way), never one
@@ -584,7 +594,7 @@ impl Held {
             let (s, e, u) = self.runs.remove(n);
             (start, end, until) = (start.min(s), end.max(e), until.max(u));
         }
-        if self.records() >= HELD_RUNS_MAX {
+        if self.records() >= self.runs_max {
             self.lost = true;
             if self.runs.is_empty() {
                 self.used.remove(0);
@@ -735,7 +745,7 @@ impl Space {
     /// whatever part of it was held in use again. Refused, neither is
     /// changed (k221-rest-2's second review: the range was taken out of
     /// the window first and a refusal gave it all back but the runs
-    /// still held - a run kept out for good, past HELD_RUNS_MAX, came
+    /// still held - a run kept out for good, past `Held::runs_max`, came
     /// back to the window while the device might remember it). Nothing
     /// else reads the window meanwhile: `iommu`'s state lock is held
     /// throughout.
@@ -1434,21 +1444,22 @@ mod tests {
         held.hold(0x100_2000, 0x100_3000, 4);
         held.hold(0x100_1000, 0x100_2000, 2);
         assert_eq!(held.runs, [(0x100_0000, 0x100_3000, 4)]);
-        // Runs apart: never more than HELD_RUNS_MAX; past it the oldest
+        // Runs apart: never more than its bound; past it the oldest
         // stays out of the window for good, no longer counted.
         let mut held = Held::new();
+        held.runs_max = SMALL;
         for n in 0..1000u64 {
             held.hold(0x100_0000 + n * 0x8000, 0x100_4000 + n * 0x8000, 9);
         }
-        assert_eq!(held.runs.len(), HELD_RUNS_MAX);
-        assert_eq!(held.held_bytes(), HELD_RUNS_MAX as u64 * 0x4000);
-        let newest = (1000 - HELD_RUNS_MAX as u64..1000).map(|n| 0x100_0000 + n * 0x8000);
+        assert_eq!(held.runs.len(), SMALL);
+        assert_eq!(held.held_bytes(), SMALL as u64 * 0x4000);
+        let newest = (1000 - SMALL as u64..1000).map(|n| 0x100_0000 + n * 0x8000);
         assert!(newest.zip(&held.runs).all(|(at, r)| r.0 == at), "the newest kept");
         // Split by a mapping in its middle when full: the part past it
         // stays out for good, the count still bounded.
         let s = held.runs[3].0;
         held.take_out(s + 0x1000, s + 0x2000);
-        assert_eq!(held.runs.len(), HELD_RUNS_MAX);
+        assert_eq!(held.runs.len(), SMALL);
         assert!(held.runs.iter().all(|&(a, b, _)| b <= s + 0x1000 || a >= s + 0x2000), "nothing of the mapped part held");
         assert!(held.runs.contains(&(s, s + 0x1000, 9)), "the part before it still held");
         // Room again: split, both parts held.
@@ -1459,7 +1470,29 @@ mod tests {
         let mut back = alloc::vec::Vec::new();
         held.release(9, |a, b| back.push((a, b)));
         assert!(held.runs.is_empty());
-        assert!(back.len() <= HELD_RUNS_MAX);
+        assert!(back.len() <= SMALL);
+    }
+
+    /// A held list's bound in the tests: small, so that past it is
+    /// reached quickly.
+    const SMALL: usize = 64;
+
+    #[test]
+    fn a_held_list_grows_as_it_needs_up_to_its_bound() {
+        // Runs apart, more than the 64 it once kept: all held, none lost.
+        let mut held = Held::new();
+        for n in 0..1000u64 {
+            held.hold(0x100_0000 + n * 0x8000, 0x100_4000 + n * 0x8000, 9);
+        }
+        assert_eq!(held.runs.len(), 1000);
+        assert!(!held.lost);
+        assert!(held.freed(0x900_0000, 0x900_1000, None), "nothing lost: memory no driver reached goes back");
+        // Its bound still holds.
+        for n in 1000..HELD_RUNS_MAX as u64 + 10 {
+            held.hold(0x100_0000 + n * 0x8000, 0x100_4000 + n * 0x8000, 9);
+        }
+        assert_eq!(held.records(), HELD_RUNS_MAX);
+        assert!(held.lost);
     }
 
     #[test]
@@ -1499,14 +1532,15 @@ mod tests {
     fn a_refused_own_mapping_gives_back_nothing_it_did_not_take() {
         let (start, end) = (0x100_0000u64, 0x200_0000u64);
         let mut space = Space::new(start, end).unwrap();
+        space.held.runs_max = SMALL;
         // One run more than are held: the first stays out for good.
-        for n in 0..=HELD_RUNS_MAX as u64 {
+        for n in 0..=SMALL as u64 {
             let at = start + n * 0x2000;
             assert!(space.own(at, at + 0x1000, || true));
             space.own_freed(at, at + 0x1000, Some(5));
         }
         let free = space.window.free_bytes();
-        assert_eq!(free, end - start - (HELD_RUNS_MAX as u64 + 1) * 0x1000);
+        assert_eq!(free, end - start - (SMALL as u64 + 1) * 0x1000);
         // New memory there and on the free page after, refused.
         assert!(!space.own(start, start + 0x2000, || false));
         assert_eq!(space.window.free_bytes(), free, "the page out for good stays out");
@@ -1559,7 +1593,8 @@ mod tests {
         // A record lost (more runs than are kept): from then on memory
         // freed with no driver running is never given back - it may be
         // the lost run's.
-        for n in 0..=HELD_RUNS_MAX as u64 {
+        space.held.runs_max = SMALL;
+        for n in 0..=SMALL as u64 {
             let at = 0x180_0000 + n * 0x2000;
             assert!(space.own(at, at + 0x1000, || true));
             space.own_freed(at, at + 0x1000, Some(20));
