@@ -264,7 +264,7 @@ static STATE: IrqLock<Option<State>> = IrqLock::new(None);
 fn broke(broken: &mut [bool], unit: usize) {
     if !broken[unit] {
         broken[unit] = true;
-        kprintln!("[iommu] remapping unit {unit} did not confirm an invalidation: nothing more is mapped through it, and what it may still translate is never given out again");
+        kprintln!("[iommu] remapping unit {unit} did not confirm an invalidation: nothing more is mapped through it, and what it may still reach - those addresses, and the frames behind them - is never given out again");
     }
 }
 
@@ -502,6 +502,10 @@ pub enum Own {
     Blocked,
     /// Not mapped, and nothing of it left in the domain.
     Refused,
+    /// Refused, and what it mapped part way may still be translated: its
+    /// unit did not confirm taking it back (k221-rest-2's third review).
+    /// Nothing to take back - but the frames must never be freed.
+    Stuck,
 }
 
 /// Function `address`'s own DMA memory (`Device::dma`): mapped one to
@@ -556,10 +560,10 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
     if !confirmed {
         broke(&mut state.broken, unit);
     }
-    if mapped {
-        Own::Mapped
-    } else {
-        Own::Refused
+    match (mapped, confirmed) {
+        (true, _) => Own::Mapped,
+        (false, true) => Own::Refused,
+        (false, false) => Own::Stuck,
     }
 }
 
@@ -576,9 +580,14 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
 /// had its `release_held` find nothing held yet, and the memory then
 /// went back one driver end early). A driver end now either comes before
 /// it, and is counted, or waits for the lock and finds it held.
-pub fn unmap_own(address: Address, physical: u64, pages: u64, until: impl FnOnce() -> Option<u64>) {
+///
+/// False if its unit did not confirm (or is broken, and is not asked):
+/// the device may still reach the frames, which must then never be freed
+/// (k221-rest-2's third review: the grants freed them all the same).
+#[must_use]
+pub fn unmap_own(address: Address, physical: u64, pages: u64, until: impl FnOnce() -> Option<u64>) -> bool {
     let mut held = STATE.lock();
-    let Some(state) = held.as_mut() else { return };
+    let Some(state) = held.as_mut() else { return true };
     let flushed = take_out_own(state, address, physical, pages);
     if let Some(domain) = state.domain(address) {
         if flushed {
@@ -589,6 +598,7 @@ pub fn unmap_own(address: Address, physical: u64, pages: u64, until: impl FnOnce
             domain.space.held.lose();
         }
     }
+    flushed
 }
 
 /// Function `address`'s driver ended for the `ends`-th time (its bus
@@ -630,6 +640,17 @@ fn take_out_own(state: &mut State, address: Address, physical: u64, pages: u64) 
     let Some(domain) = state.domain(address) else { return true };
     let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
     tables.unmap(&mut Frames { coherent: state.units[unit].coherent() }, physical, pages);
+    flush(state, unit, address, id)
+}
+
+/// Unit `unit`'s flush of `address`'s domain: false if it did not
+/// confirm it (then `broke`), or is broken already - and then it is not
+/// asked (k221-rest-2's third review: each time a second's spin, with
+/// interrupts off).
+fn flush(state: &mut State, unit: usize, address: Address, id: u16) -> bool {
+    if state.broken[unit] {
+        return false;
+    }
     let flushed = state.units[unit].flush(address, id);
     if !flushed {
         broke(&mut state.broken, unit);
@@ -683,21 +704,25 @@ pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Op
 
 /// Takes back what `map` gave: the device reaches those pages no more
 /// once this returns - its unit's cached translations dropped, and its
-/// writes in flight drained (each unit's flush waits for both).
-pub fn unmap(address: Address, at: u64, pages: u64) {
+/// writes in flight drained (each unit's flush waits for both). False if
+/// its unit did not confirm (or is broken): the device may still reach
+/// the frames, which must then never be freed (k221-rest-2's third
+/// review).
+#[must_use]
+pub fn unmap(address: Address, at: u64, pages: u64) -> bool {
     let mut held = STATE.lock();
-    let Some(state) = held.as_mut() else { return };
-    let Some(domain) = state.domain(address) else { return };
+    let Some(state) = held.as_mut() else { return true };
+    let Some(domain) = state.domain(address) else { return true };
     let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
     tables.unmap(&mut Frames { coherent: state.units[unit].coherent() }, at, pages);
-    if !state.units[unit].flush(address, id) {
+    if !flush(state, unit, address, id) {
         // Its unit may still translate them: out of the window for good.
-        broke(&mut state.broken, unit);
-        return;
+        return false;
     }
     if let Some(domain) = state.domain(address) {
         domain.space.window.give(at, pages);
     }
+    true
 }
 
 /// Translation on, on every unit: from now on a device reaches only

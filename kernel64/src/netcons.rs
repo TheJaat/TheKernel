@@ -122,7 +122,7 @@ pub fn start(line: Option<&str>) {
     unsafe { base.write_bytes(0, pages * PAGE_SIZE as usize) };
     // Through the IOMMU, if there is one: the card reaches these pages
     // and nothing else (no unit: true, untranslated).
-    if !crate::iommu::attach(device.address) || crate::iommu::map_own(device.address, physical.as_u64(), pages as u64) == crate::iommu::Own::Refused {
+    if !crate::iommu::attach(device.address) || matches!(crate::iommu::map_own(device.address, physical.as_u64(), pages as u64), crate::iommu::Own::Refused | crate::iommu::Own::Stuck) {
         kprintln!("[netdebug] {}: the IOMMU gave the card no room - not used", device.address);
         return;
     }

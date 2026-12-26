@@ -28,7 +28,7 @@ use kernel64::cap::Rights;
 
 use crate::interrupts::InterruptLine;
 use crate::ipc::Object;
-use crate::memory_object::MemoryObject;
+use crate::memory_object::{MemoryObject, OnFree};
 use kernel64::sync::SpinLock;
 
 /// Where a device is.
@@ -98,20 +98,26 @@ struct ScreensGrant {
     runs: Vec<(u64, u64)>,
     /// The device's drivers when it was made (k221-rest-2).
     made: (Arc<Sessions>, (u64, u64)),
+    /// A run's mapping refused part way, unconfirmed (`Own::Stuck`): its
+    /// frames are never freed (k221-rest-2's third review).
+    stuck: bool,
 }
 
-impl Drop for ScreensGrant {
-    fn drop(&mut self) {
+impl OnFree for ScreensGrant {
+    fn free(&mut self) -> bool {
         // The device's view first (it reaches the frames no more once
         // this returns), then the budget. On every architecture with an
         // IOMMU (k221-rest-1: this was the PC's only, from before the
         // SMMU and RISC-V's units shared `iommu`).
         // (The counts read for each run after its flush, under the
-        // IOMMU's lock: `unmap_own`.)
+        // IOMMU's lock: `unmap_own`.) A run its unit did not confirm
+        // keeps the frames from being freed (k221-rest-2's third review).
+        let mut confirmed = !self.stuck;
         for &(physical, run) in &self.runs {
-            crate::iommu::unmap_own(self.address, physical, run, || self.made.0.held_until(self.made.1));
+            confirmed &= crate::iommu::unmap_own(self.address, physical, run, || self.made.0.held_until(self.made.1));
         }
         self.budget.fetch_sub(self.pages, Ordering::AcqRel);
+        confirmed
     }
 }
 
@@ -135,6 +141,9 @@ struct DmaGrant {
     physical: u64,
     /// The device's drivers when it was made (k221-rest-2).
     made: (Arc<Sessions>, (u64, u64)),
+    /// Its mapping refused part way, unconfirmed (`Own::Stuck`): its
+    /// frames are never freed (k221-rest-2's third review).
+    stuck: bool,
 }
 
 /// How many times a device's bus mastering was switched on and off
@@ -186,15 +195,18 @@ impl Sessions {
     }
 }
 
-impl Drop for DmaGrant {
-    fn drop(&mut self) {
+impl OnFree for DmaGrant {
+    fn free(&mut self) -> bool {
         // The device's view first, as for the screens: once `unmap`
         // returns (the unit's cached translations flushed) it reaches
-        // the frames no more, and only then are they freed.
+        // the frames no more, and only then are they freed - never, if
+        // its unit did not confirm (k221-rest-2's third review).
+        let mut confirmed = !self.stuck;
         if let Some(address) = self.address {
-            crate::iommu::unmap_own(address, self.physical, self.pages, || self.made.0.held_until(self.made.1));
+            confirmed &= crate::iommu::unmap_own(address, self.physical, self.pages, || self.made.0.held_until(self.made.1));
         }
         self.budget.fetch_sub(self.pages, Ordering::AcqRel);
+        confirmed
     }
 }
 
@@ -359,7 +371,7 @@ impl Device {
     fn dma_pieces(&self, pages: u64) -> Result<(MemoryObject, Vec<(u64, u64)>), Error> {
         self.dma_pieces_with(pages, |address, physical, run| {
             let mapped = crate::iommu::map_own(address, physical, run);
-            if mapped == crate::iommu::Own::Refused {
+            if matches!(mapped, crate::iommu::Own::Refused | crate::iommu::Own::Stuck) {
                 kprintln!("[iommu] {address}: its screens' memory could not be mapped for it - not given");
             }
             mapped
@@ -412,15 +424,16 @@ impl Device {
         // (Only runs mapped for real are kept: with nothing translating
         // the device there is nothing to take back, k221-rest-2.)
         let made = (Arc::clone(&self.sessions), self.sessions.now());
-        let mut refused = false;
+        let (mut refused, mut stuck) = (false, false);
         for &(physical, run) in &runs {
             match if refused { crate::iommu::Own::Refused } else { map(address, physical, run) } {
                 crate::iommu::Own::Mapped => held.push((physical, run)),
                 crate::iommu::Own::Untranslated | crate::iommu::Own::Blocked => {}
                 crate::iommu::Own::Refused => refused = true,
+                crate::iommu::Own::Stuck => (refused, stuck) = (true, true),
             }
         }
-        memory.hold_until_freed(alloc::boxed::Box::new(ScreensGrant { budget: Arc::clone(&self.screen_pages), pages, address, runs: held, made }));
+        memory.hold_until_freed(alloc::boxed::Box::new(ScreensGrant { budget: Arc::clone(&self.screen_pages), pages, address, runs: held, made, stuck }));
         if refused {
             drop(memory);
             return Err(Error::OutOfMemory);
@@ -460,6 +473,26 @@ impl Device {
         }
         if self.dma_pages.load(Ordering::Acquire) != before {
             return Err("a refused mapping's page was still counted");
+        }
+        // Refused, and its unit not confirming that it forgot what was
+        // mapped part way (k221-rest-2's third review): not given, its
+        // budget back - and its frames never freed.
+        let mut stuck = None;
+        let given = self.dma_with(1, |_, physical, _| {
+            stuck = Some(physical);
+            crate::iommu::Own::Stuck
+        });
+        if given.is_ok() {
+            return Err("memory was given though its mapping was refused");
+        }
+        let stuck = kernel64::memory::addr::PhysAddr::new(stuck.ok_or("a page could not be had")?);
+        if crate::mm::with_frames(|frames| frames.is_free(stuck)) {
+            return Err("memory its unit may still reach was freed");
+        }
+        // (The test's own page, which nothing reaches: freed by hand.)
+        crate::mm::with_frames(|frames| frames.free(stuck));
+        if self.dma_pages.load(Ordering::Acquire) != before {
+            return Err("a stuck mapping's page was still counted");
         }
         self.held_selftest(address)?;
         Ok(true)
@@ -552,7 +585,7 @@ impl Device {
     fn dma(&self, pages: u64) -> Result<(MemoryObject, u64), Error> {
         self.dma_with(pages, |address, physical, pages| {
             let mapped = crate::iommu::map_own(address, physical, pages);
-            if mapped == crate::iommu::Own::Refused {
+            if matches!(mapped, crate::iommu::Own::Refused | crate::iommu::Own::Stuck) {
                 kprintln!("[iommu] {address}: its DMA memory could not be mapped for it - not given");
             }
             mapped
@@ -594,9 +627,10 @@ impl Device {
         // when nothing translates the device).
         let made = (Arc::clone(&self.sessions), self.sessions.now());
         let own = function.map(|address| (address, map(address, physical, pages)));
-        let refused = own.filter(|o| o.1 == crate::iommu::Own::Refused);
+        let refused = own.filter(|o| matches!(o.1, crate::iommu::Own::Refused | crate::iommu::Own::Stuck));
+        let stuck = own.is_some_and(|o| o.1 == crate::iommu::Own::Stuck);
         let mapped = own.filter(|o| o.1 == crate::iommu::Own::Mapped).map(|o| o.0);
-        memory.hold_until_freed(alloc::boxed::Box::new(DmaGrant { budget: Arc::clone(&self.dma_pages), pages, address: mapped, physical, made }));
+        memory.hold_until_freed(alloc::boxed::Box::new(DmaGrant { budget: Arc::clone(&self.dma_pages), pages, address: mapped, physical, made, stuck }));
         // Refused, the memory is not given (k221-rest-2): the device's
         // addresses `physical..` are then another mapping's - a client's
         // page lent there by DMA_MAP, whose window is in physical
@@ -666,7 +700,11 @@ pub struct DmaMapping {
 
 impl Drop for DmaMapping {
     fn drop(&mut self) {
-        crate::iommu::unmap(self.address, self.at, self.memory.frames().len() as u64);
+        // Its unit not confirming, the device may still reach the frames:
+        // never freed (k221-rest-2's third review).
+        if !crate::iommu::unmap(self.address, self.at, self.memory.frames().len() as u64) {
+            self.memory.keep_frames();
+        }
         if self.write {
             self.memory.writable_unmapped();
         }
