@@ -9,7 +9,7 @@ Serves the bare repositories under ROOT with the host's own
 allowed: each repository has http.receivepack set), run as a CGI
 program for each request. Listens on 127.0.0.1 (QEMU's user network
 gives it to the machine as 10.0.2.2), writes its port to PORTFILE, and
-each request as a line "METHOD PATH?QUERY STATUS [Git-Protocol]" to
+each request as a line "METHOD PATH?QUERY STATUS [Git-Protocol] host=NAME" to
 LOG. With CERT (the chain, leaf first) and KEY it speaks HTTPS (TLS
 1.3). Connections are kept, as http-backend's answers allow. It runs
 until it is killed.
@@ -97,7 +97,7 @@ class Handler(BaseHTTPRequestHandler):
             elif name:
                 headers.append((name, value))
         with lock, open(LOG, "a") as log:
-            log.write(f"{self.command} {self.path} {status}{' ' + protocol if protocol else ''}\n")
+            log.write(f"{self.command} {self.path} {status}{' ' + protocol if protocol else ''} host={self.headers.get('Host', '-').rsplit(':', 1)[0]}\n")
         self.send_response(status)
         for name, value in headers:
             self.send_header(name, value)
