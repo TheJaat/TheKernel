@@ -2943,6 +2943,11 @@ pub mod stream {
     pub const DATA: u8 = super::display::TEXT;
     /// Most bytes in one message.
     pub const DATA_MAX: usize = super::MESSAGE_MAX as usize - 1;
+    /// The bytes of data a stream channel (channel_flags::STREAM: a
+    /// pipe's) holds at an end before a send is QueueFull: Linux's pipe's
+    /// 64 KiB (pipe-capacity-1). A plain channel counts messages instead
+    /// (CHANNEL_QUEUE_MAX), and so does a stream channel as well.
+    pub const CAPACITY: usize = 64 << 10;
     /// From the reader: it is waiting for input.
     pub const WANT: u8 = 0x57;
 
@@ -3727,6 +3732,31 @@ pub mod port_request {
 pub const MESSAGE_HANDLES_MAX: u64 = 8;
 /// Messages waiting at one channel end before sends fail with QueueFull.
 pub const CHANNEL_QUEUE_MAX: usize = 32;
+
+/// channel_create's second argument (pipe-capacity-1): 0 for a channel
+/// of messages, as every channel was before.
+pub mod channel_flags {
+    /// A byte stream (abi::stream): a pipe's. Its room at each end is
+    /// stream::CAPACITY bytes of data as well as CHANNEL_QUEUE_MAX
+    /// messages, and a send without handles whose first byte (the
+    /// stream's tag) is the last waiting message's, and whose bytes fit
+    /// in that message (MESSAGE_MAX), is appended to it rather than
+    /// queued in a place of its own: a program writing a byte at a time
+    /// fills 64 KiB, not 32 messages of a byte. Its bytes go whole into
+    /// one message, so a send of up to stream::DATA_MAX bytes (PIPE_BUF)
+    /// is never split, nor mixed with another sender's. A send is
+    /// accepted while its bytes fit; WRITABLE is room for a whole
+    /// message (DATA_MAX bytes, and a place), so a writer told there is
+    /// room is never refused. Messages with handles, or another first
+    /// byte, keep their own place, as on any channel. A receive into a
+    /// buffer smaller than a data message (and room for its tag and a
+    /// byte) takes its tag and as many bytes as fit, the rest left first
+    /// for the next receive - by any reader, as a pipe's read is - where
+    /// a plain channel refuses it (BufferTooSmall).
+    pub const STREAM: u64 = 1;
+    /// Every flag there is.
+    pub const KNOWN: u64 = STREAM;
+}
 
 /// The longest command line the kernel hands init, in bytes (as the
 /// "cmdline" message, K132/K133): what the UEFI loader's menu allows.

@@ -118,7 +118,7 @@ fn dispatch_inner(number: u64, args: &mut [u64; 6], returning_args: bool) -> u64
             call::SLEEP => Err(Error::InvalidArgument),
             call::PROCESS_ID => Ok(process::current().map_or(0, |p| p.pid)),
             call::TICKS => Ok(interrupts::ticks()),
-            call::CHANNEL_CREATE => ipc::create(args[0]),
+            call::CHANNEL_CREATE => ipc::create(args[0], args[1]),
             call::CHANNEL_SEND => ipc::send(args[0], args[1], args[2], args[3], args[4]),
             call::CHANNEL_RECEIVE => ipc::receive(args[0], args[1], args[2], args[3], args[4]),
             call::HANDLE_CLOSE => ipc::close(args[0]),
