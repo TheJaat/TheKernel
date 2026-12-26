@@ -296,13 +296,13 @@ pub mod leaf {
     }
 }
 
-/// The primary instruction cache's line and whole size in bytes, from
-/// Config1 (CP0 16, select 1): IL (bits 21-19) the line, 2 << IL bytes,
-/// 0 for no cache; IS (24-22) the sets a way, 64 << IS (7: 32); IA
-/// (18-16) the ways, IA + 1. None without an instruction cache. What an
-/// index operation must step over to reach every set of every way
-/// (ports-64-jit-1: `mmu::instruction_cache_dropped`).
-pub const fn instruction_cache(config1: u32) -> Option<(u64, u64)> {
+/// The primary instruction cache's geometry, from Config1 (CP0 16,
+/// select 1): IL (bits 21-19) the line, 2 << IL bytes, 0 for no cache;
+/// IS (24-22) the sets a way, 64 << IS (7: 32); IA (18-16) the ways,
+/// IA + 1. None without an instruction cache. What an index operation
+/// must step over to reach every set of every way (ports-64-jit-1:
+/// `mmu::instruction_cache_dropped`, through `index_addresses`).
+pub const fn instruction_cache(config1: u32) -> Option<CacheGeometry> {
     let il = (config1 >> 19) & 7;
     if il == 0 {
         return None;
@@ -311,7 +311,42 @@ pub const fn instruction_cache(config1: u32) -> Option<(u64, u64)> {
     let is = (config1 >> 22) & 7;
     let sets = if is == 7 { 32 } else { 64u64 << is };
     let ways = ((config1 >> 16) & 7) as u64 + 1;
-    Some((line, line * sets * ways))
+    Some(CacheGeometry { line, sets, ways })
+}
+
+/// A cache's line in bytes, its sets a way and its ways.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheGeometry {
+    pub line: u64,
+    pub sets: u64,
+    pub ways: u64,
+}
+
+impl CacheGeometry {
+    pub const fn size(self) -> u64 {
+        self.line * self.sets * self.ways
+    }
+}
+
+/// Whether PRId (CP0 15) names a Loongson-3 (Loongson64: legacy company
+/// 0, implementation 0x61, 0x63 or 0xC0 - Linux's PRID_IMP_LOONGSON_64R,
+/// 64C and 64G), whose index cache operations take the way from the
+/// address's lowest bits, not from above the way's size.
+pub const fn is_loongson64(prid: u32) -> bool {
+    let (company, implementation) = ((prid >> 16) & 0xFF, (prid >> 8) & 0xFF);
+    company == 0 && matches!(implementation, 0x61 | 0x63 | 0xC0)
+}
+
+/// The addresses, from `base`, an index operation is given to reach
+/// every set of every way once (ports-64-jit-1, from review). The
+/// release 2 rule: the way is the index's next bits above the set, so
+/// the whole cache is one run of lines. Loongson-3's (Linux's c-r4k.c,
+/// `waybit = 0`): each set's address with the way in its lowest bits -
+/// the run above reached way 0 only there.
+pub fn index_addresses(cache: CacheGeometry, base: u64, loongson: bool) -> impl Iterator<Item = u64> {
+    let way_size = cache.line * cache.sets;
+    let (ways, way_step, way_span) = if loongson { (cache.ways, 1, way_size) } else { (1, 0, cache.size()) };
+    (0..ways).flat_map(move |way| (0..way_span / cache.line).map(move |n| base + n * cache.line + way * way_step))
 }
 
 /// EntryHi's region bits (R, 63-62) for an address: 0 xuseg, 3 xkseg -
@@ -828,11 +863,36 @@ mod tests {
     /// is 32 sets; IL 0 is no cache, whatever the rest says.
     #[test]
     fn config1_gives_the_instruction_cache() {
-        assert_eq!(instruction_cache(3 << 22 | 4 << 19 | 3 << 16), Some((32, 64 << 10)));
-        assert_eq!(instruction_cache(7 << 22 | 1 << 19), Some((4, 4 * 32)), "IS 7: 32 sets; IA 0: one way");
-        assert_eq!(instruction_cache(5 << 22 | 2 << 16), None, "IL 0: no instruction cache");
-        assert_eq!(instruction_cache(0xFFFF_FFFF & !(7 << 19)), None);
-        assert_eq!(instruction_cache(2 << 22 | 5 << 19 | 1 << 16 | 0x8000_0000), Some((64, 64 * 256 * 2)), "the bits around are not read");
+        let geometry = |config1| instruction_cache(config1).map(|cache| (cache.line, cache.size()));
+        assert_eq!(geometry(3 << 22 | 4 << 19 | 3 << 16), Some((32, 64 << 10)));
+        assert_eq!(geometry(7 << 22 | 1 << 19), Some((4, 4 * 32)), "IS 7: 32 sets; IA 0: one way");
+        assert_eq!(geometry(5 << 22 | 2 << 16), None, "IL 0: no instruction cache");
+        assert_eq!(geometry(0xFFFF_FFFF & !(7 << 19)), None);
+        assert_eq!(geometry(2 << 22 | 5 << 19 | 1 << 16 | 0x8000_0000), Some((64, 64 * 256 * 2)), "the bits around are not read");
+        assert_eq!(instruction_cache(3 << 22 | 4 << 19 | 3 << 16), Some(CacheGeometry { line: 32, sets: 512, ways: 4 }));
+    }
+
+    /// ports-64-jit-1 (from review): every set of every way once - the
+    /// release 2 way bits above the set, Loongson-3's in the lowest bits.
+    #[test]
+    fn index_operations_reach_every_way() {
+        use alloc::vec::Vec;
+        let cache = CacheGeometry { line: 32, sets: 4, ways: 4 };
+        let r2: Vec<u64> = index_addresses(cache, 0x1000, false).collect();
+        assert_eq!(r2.len(), 16);
+        assert_eq!((r2[0], r2[4], r2[15]), (0x1000, 0x1000 + 4 * 32, 0x1000 + 15 * 32), "way n from n times the way's size");
+        let loongson: Vec<u64> = index_addresses(cache, 0x1000, true).collect();
+        assert_eq!(loongson.len(), 16);
+        for way in 0..4 {
+            for set in 0..4 {
+                assert!(loongson.contains(&(0x1000 + set * 32 + way)), "Loongson-3: set {set} of way {way}");
+            }
+        }
+        assert!(loongson.iter().all(|&at| at < 0x1000 + 4 * 32), "never past one way's size");
+        assert!(is_loongson64(0x6305), "QEMU's Loongson-3A1000");
+        assert!(is_loongson64(0x6308) && is_loongson64(0xC001) && is_loongson64(0x6100));
+        assert!(!is_loongson64(0x0001_8000), "a MIPS 4Kc: company 1");
+        assert!(!is_loongson64(0x0001_9300), "a 24K");
     }
 
     #[test]

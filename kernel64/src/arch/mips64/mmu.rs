@@ -387,14 +387,20 @@ pub fn instruction_cache_dropped() {
     let config1: u64;
     // SAFETY: reading a CP0 register, allowed in kernel mode.
     unsafe { asm!(".set push", ".set noat", "mfc0 {}, $16, 1", ".set pop", out(reg) config1, options(nomem, nostack, preserves_flags)) };
-    if let Some((line, size)) = kernel64::mips64::instruction_cache(config1 as u32) {
-        let base = kernel64::mips64::KERNEL_WINDOW;
-        let mut at = base;
-        while at < base + size {
+    let prid: u64;
+    // SAFETY: reading a CP0 register, allowed in kernel mode.
+    unsafe { asm!(".set push", ".set noat", "mfc0 {}, $15", ".set pop", out(reg) prid, options(nomem, nostack, preserves_flags)) };
+    if let Some(cache) = kernel64::mips64::instruction_cache(config1 as u32) {
+        // Loongson-3 takes the way from the index's lowest bits (as
+        // Linux's waybit 0); elsewhere from above the way's size. The
+        // instruction cache is taken to have no aliases that an index
+        // walk would miss: a release 2 core's is virtually indexed, but
+        // an index operation names the set, not an address.
+        let loongson = kernel64::mips64::is_loongson64(prid as u32);
+        for at in kernel64::mips64::index_addresses(cache, kernel64::mips64::KERNEL_WINDOW, loongson) {
             // SAFETY: an index operation on this CPU's instruction cache:
             // it reads and writes no memory.
             unsafe { asm!(".set push", ".set noat", ".set mips64r2", "cache 0x00, 0({})", ".set pop", in(reg) at, options(nostack, preserves_flags)) };
-            at += line;
         }
     }
     // SAFETY: a barrier, and a jump to the next instruction.
