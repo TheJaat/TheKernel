@@ -205,7 +205,7 @@ init_boot() {
         "[kernel] idle - the services take it from here" \
         "[serial] serial port ready: keys in, text out" \
         "refusals, each for its reason (" \
-        "; no line is the kernel's here); a free page" \
+        "; no line is the kernel's here; no firmware map here); a free page" \
         "device-tree nodes described to init (" \
         "taaj:/> "; do
         grep -qF "$want" "$log.text" || { echo "riscv64-test: init: missing: $want - see $log"; failed=1; return; }
