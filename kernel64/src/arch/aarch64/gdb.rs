@@ -308,8 +308,17 @@ pub fn enter(frame: &mut Frame, brk: Option<u16>) -> bool {
         send(b"S05");
     }
     let mut receiver = Receiver::default();
+    let mut epoch = crate::netcons::gdb_epoch();
     let action = loop {
-        match receiver.feed(get()) {
+        let byte = get();
+        // A session begun or ended since (k225-rest-2's fifth review):
+        // what the reader held was the old one's.
+        let now = crate::netcons::gdb_epoch();
+        if now != epoch {
+            epoch = now;
+            receiver = Receiver::default();
+        }
+        match receiver.feed(byte) {
             Some(Incoming::Packet(packet)) => {
                 put(b'+');
                 let (answer, action) = stub.handle(&packet, &mut registers, &mut Kernel);

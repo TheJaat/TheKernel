@@ -501,6 +501,10 @@ static ON: AtomicBool = AtomicBool::new(false);
 /// The CPU holding `NET`, plus one (0: none): the log of a fault while
 /// sending is not sent from inside the send.
 static HOLDER: AtomicUsize = AtomicUsize::new(0);
+/// Counted up each time gdb's bytes kept were dropped for a session
+/// begun or ended (k225-rest-2's fifth review): the stub then starts its
+/// packet reader again (`gdb_epoch`).
+static GDB_EPOCH: AtomicU64 = AtomicU64::new(0);
 /// Pieces not sent because another CPU was sending for too long, or
 /// this one already was.
 static BUSY: AtomicU64 = AtomicU64::new(0);
@@ -754,7 +758,7 @@ pub fn on() -> bool {
 /// k225-rest-2's third review). Said when not.
 #[cfg(feature = "gdb-stub")]
 pub fn gdb_allowed() -> bool {
-    let (token, insecure) = NET.lock().as_ref().map_or((false, false), |net| (net.link.options().token.is_some(), net.link.options().insecure));
+    let (token, insecure) = NET.lock().as_ref().map_or((false, false), |net| net.link.gdb_options());
     let allowed = kernel64::netdebug::gdb_over_network_allowed(token, insecure);
     if !allowed {
         kprintln!("[gdb] netdebug= has no token=HEX (nor insecure): gdb is not waited for over the network - anyone on it could be gdb");
@@ -886,6 +890,7 @@ fn work(net: &mut Net, bytes: Option<&[u8]>) {
             if link.epoch != *gdb_epoch {
                 *gdb_epoch = link.epoch;
                 *gdb_kept = 0;
+                GDB_EPOCH.fetch_add(1, Ordering::AcqRel);
             }
             if let Some(bytes) = bytes {
                 // For the stub; what does not fit is lost, and gdb, which
@@ -949,6 +954,14 @@ fn hold_for_gdb<R>(work: impl FnOnce(&mut Net) -> R) -> Option<R> {
     result
 }
 
+/// How many times gdb's session began or ended, as far as the bytes
+/// given go: read after `gdb_byte`, a change says that byte is the first
+/// of a new session, and the stub's half-read packet is the old one's.
+#[cfg_attr(not(feature = "gdb-stub"), allow(dead_code))]
+pub fn gdb_epoch() -> u64 {
+    GDB_EPOCH.load(Ordering::Acquire)
+}
+
 /// gdb's next byte, if one has come: the card polled first. For the
 /// stub (arch/x86_64/gdb.rs), interrupts off.
 #[cfg_attr(not(feature = "gdb-stub"), allow(dead_code))]
@@ -959,6 +972,7 @@ pub fn gdb_byte() -> Option<u8> {
         if net.link.epoch != net.gdb_epoch {
             net.gdb_epoch = net.link.epoch;
             net.gdb_kept = 0;
+            GDB_EPOCH.fetch_add(1, Ordering::AcqRel);
         }
         if net.gdb_kept == 0 {
             work(net, None);

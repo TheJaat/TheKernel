@@ -708,9 +708,12 @@ fn the_answer_binds_the_hosts_nonce() {
 /// clock) - no lock, nothing but the link's own state.
 #[test]
 fn nonces_come_from_the_links_secret_a_counter_and_the_clock() {
-    let challenge_of = |link: &mut Link, now: u64| {
+    let mut asked = 0u8;
+    let mut challenge_of = |link: &mut Link, now: u64| {
         let mut wire = Wire::default();
-        let (_, hello) = Host::hello(1);
+        // Each a new hello (the same one again gets the same challenge).
+        asked += 1;
+        let (_, hello) = Host::hello(asked);
         link.received(&host_udp(40000, GDB_PORT, &hello, true), now, &mut wire.send());
         host_reads(wire.frames.last().unwrap()).2[1 + NONCE..].to_vec()
     };
@@ -739,4 +742,27 @@ fn a_session_begun_or_ended_moves_the_epoch() {
     assert_eq!(link.epoch, 2);
     assert!(!link.gdb_session(12 + SESSION_TIMEOUT));
     assert_eq!(link.epoch, 2, "once");
+}
+
+/// k225-rest-2's fifth review: the same hello again (the host's, each
+/// half second, to a kernel polled seldom) gets the same challenge, and
+/// the answer to it still passes; another hello gets a new one.
+#[test]
+fn the_same_hello_again_gets_the_same_challenge() {
+    let mut link = link_with_token();
+    let mut wire = Wire::default();
+    let (mut host, hello) = Host::hello(3);
+    link.received(&host_udp(40000, GDB_PORT, &hello, true), 0, &mut wire.send());
+    let first = host_reads(wire.frames.last().unwrap()).2;
+    let answer = host.answer(&first, &token());
+    // Said again before the answer reached the kernel.
+    link.received(&host_udp(40000, GDB_PORT, &hello, true), 50, &mut wire.send());
+    assert_eq!(host_reads(wire.frames.last().unwrap()).2, first, "the same challenge again");
+    link.received(&host_udp(40000, GDB_PORT, &answer, true), 60, &mut wire.send());
+    assert!(link.gdb_session(60), "the answer to it still passes");
+    // Another host's hello: a challenge of its own.
+    let (_, other) = Host::hello(4);
+    wire.frames.clear();
+    link.received(&host_udp(40000, GDB_PORT, &other, true), 70, &mut wire.send());
+    assert_ne!(host_reads(&wire.frames[0]).2[1 + NONCE..], first[1 + NONCE..]);
 }

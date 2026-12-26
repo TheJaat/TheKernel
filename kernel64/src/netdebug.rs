@@ -130,6 +130,12 @@ impl Token {
         Some(Token { bytes, length: text.len() / 2 })
     }
 
+    /// Zeros over this copy's bytes (best effort: the compiler may
+    /// have made others).
+    fn wipe(&mut self) {
+        crate::sha256::wipe(&mut self.bytes);
+    }
+
     /// The secret's bytes: the HMAC's key, never sent.
     fn secret(&self) -> &[u8] {
         &self.bytes[..self.length]
@@ -411,6 +417,12 @@ impl Link {
         self.options
     }
 
+    /// Whether `netdebug=` gave a token, and whether it said `insecure`:
+    /// without a copy of the token.
+    pub fn gdb_options(&self) -> (bool, bool) {
+        (self.options.token.is_some(), self.options.insecure)
+    }
+
     /// The host's MAC, once it has answered.
     pub fn host_mac(&self) -> Option<[u8; 6]> {
         self.host_mac
@@ -462,11 +474,14 @@ impl Link {
     }
 
     fn send_log(&mut self, bytes: &[u8], send: &mut impl FnMut(&[u8]) -> bool) {
-        let (Some(host_mac), options) = (self.host_mac, self.options) else { return };
+        let Some(host_mac) = self.host_mac else { return };
+        // The addresses only, not a copy of the options and their token
+        // (k225-rest-2's fifth review).
+        let (ours, host, port) = (self.options.ours, self.options.host, self.options.port);
         for piece in bytes.chunks(PAYLOAD_MAX) {
             let mut frame = [0u8; FRAME_MAX];
             let id = self.next_id();
-            let length = udp(&mut frame, self.mac, host_mac, options.ours, options.host, LOG_PORT, options.port, id, piece);
+            let length = udp(&mut frame, self.mac, host_mac, ours, host, LOG_PORT, port, id, piece);
             if send(&frame[..length]) {
                 self.sent += 1;
             } else {
@@ -589,10 +604,16 @@ impl Link {
             }
         }
         let payload = &datagram[8..length];
-        match (self.options.token, self.options.insecure) {
-            (Some(token), _) => self.authenticated(&token, from, source, payload, now, send),
+        if let Some(mut token) = self.options.token {
+            // A copy, for `authenticated` borrows the link mutably; wiped
+            // after (best effort; k225-rest-2's fifth review).
+            let given = self.authenticated(&token, from, source, payload, now, send);
+            token.wipe();
+            return given;
+        }
+        match self.options.insecure {
             // `insecure`: the first gdb datagram's MAC is the session's.
-            (None, true) => {
+            true => {
                 if self.gdb_peer.is_some_and(|(mac, _)| mac != from) {
                     return None;
                 }
@@ -603,7 +624,7 @@ impl Link {
                 Some(payload)
             }
             // Neither: gdb is not taken from this network.
-            (None, false) => None,
+            false => None,
         }
     }
 
@@ -616,9 +637,16 @@ impl Link {
         match payload.first() {
             Some(&HELLO) if payload.len() == 1 + NONCE => {
                 let host: [u8; NONCE] = payload[1..].try_into().ok()?;
-                let kernel = self.nonce(now);
-                // A hello replaces the last one's challenge, not the
+                // The same hello again (the host says it each half second
+                // until it is answered, and a kernel polled seldom may see
+                // several): the same challenge again, so that the answer
+                // to it, perhaps on its way, still passes (k225-rest-2's
+                // fifth review). Another hello replaces it - not the
                 // session: only a good answer does that.
+                let kernel = match self.challenge {
+                    Some(pending) if pending.host == host => pending.kernel,
+                    _ => self.nonce(now),
+                };
                 self.challenge = Some(Challenge { kernel, host });
                 let mut message = [0u8; 1 + 2 * NONCE];
                 message[0] = CHALLENGE;
@@ -638,6 +666,10 @@ impl Link {
                 if !crate::sha256::same(&payload[1 + NONCE..], &answer(token, &challenge.kernel, &challenge.host)) {
                     self.refused += 1;
                     return None;
+                }
+                // A live session replaced: its key wiped first.
+                if let Some(old) = self.session.as_mut() {
+                    crate::sha256::wipe(&mut old.key);
                 }
                 self.session = Some(Session { key: session_key(token, &challenge.kernel, &challenge.host), nonce: challenge.kernel, received: 0, sent: 0, last: now });
                 self.gdb_peer = Some((from, source));
@@ -667,7 +699,7 @@ impl Link {
     /// The session ended if the host has sent no good datagram for
     /// SESSION_TIMEOUT ticks.
     fn expire(&mut self, now: u64) {
-        if self.session.is_some_and(|session| now.wrapping_sub(session.last) > SESSION_TIMEOUT) {
+        if self.session.as_ref().is_some_and(|session| now.wrapping_sub(session.last) > SESSION_TIMEOUT) {
             if let Some(session) = self.session.as_mut() {
                 crate::sha256::wipe(&mut session.key);
             }
@@ -682,9 +714,10 @@ impl Link {
     /// The session's time is checked first (`now`: the caller's ticks).
     pub fn gdb_session(&mut self, now: u64) -> bool {
         self.expire(now);
-        match self.options.token {
-            Some(_) => self.session.is_some(),
-            None => self.gdb_peer.is_some(),
+        if self.options.token.is_some() {
+            self.session.is_some()
+        } else {
+            self.gdb_peer.is_some()
         }
     }
 
@@ -717,10 +750,10 @@ impl Link {
     }
 
     fn send_to(&mut self, mac: [u8; 6], port: u16, payload: &[u8], send: &mut impl FnMut(&[u8]) -> bool) -> bool {
-        let options = self.options;
+        let (ours, host) = (self.options.ours, self.options.host);
         let mut frame = [0u8; FRAME_MAX];
         let id = self.next_id();
-        let length = udp(&mut frame, self.mac, mac, options.ours, options.host, GDB_PORT, port, id, payload);
+        let length = udp(&mut frame, self.mac, mac, ours, host, GDB_PORT, port, id, payload);
         send(&frame[..length])
     }
 
@@ -729,17 +762,15 @@ impl Link {
     /// (or, `insecure`, gdb has sent nothing yet), or the card had no
     /// room. `now`: the caller's ticks.
     pub fn gdb_send(&mut self, data: &[u8], now: u64, send: &mut impl FnMut(&[u8]) -> bool) -> bool {
-        match (self.options.token, self.options.insecure) {
-            (Some(_), _) => {
-                self.expire(now);
-                self.session.is_some() && data.chunks(PAYLOAD_MAX - DATA_HEADER).all(|piece| self.send_data(piece, send))
-            }
-            (None, true) => {
-                let Some((mac, port)) = self.gdb_peer else { return false };
-                data.chunks(PAYLOAD_MAX).all(|piece| self.send_to(mac, port, piece, send))
-            }
-            (None, false) => false,
+        if self.options.token.is_some() {
+            self.expire(now);
+            return self.session.is_some() && data.chunks(PAYLOAD_MAX - DATA_HEADER).all(|piece| self.send_data(piece, send));
         }
+        if !self.options.insecure {
+            return false;
+        }
+        let Some((mac, port)) = self.gdb_peer else { return false };
+        data.chunks(PAYLOAD_MAX).all(|piece| self.send_to(mac, port, piece, send))
     }
 }
 
