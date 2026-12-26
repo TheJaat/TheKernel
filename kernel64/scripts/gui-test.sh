@@ -72,7 +72,13 @@
 #   Ctrl+Alt+Delete, l         the system's own screen (K125), the lock:
 #     abc Ctrl+J abc Ctrl+J    a passphrase chosen twice: locked
 #     x Ctrl+J, abc Ctrl+J     not it; it: unlocked - and the shell got none
-#                              of it
+#                              of it. Between them (k125-lock-1) two more
+#                              wrong ones at once: the second too soon after
+#                              a wrong one, not checked; then, once the
+#                              display says the wait is over, the right one
+#   Super+L, echo z Ctrl+J     the lock by Super+L (k125-lock-1): what is
+#     abc Ctrl+J               typed is the lock's, never the shell's; not
+#                              the passphrase; after the wait, it unlocks
 #   display contrast on, display zoom 2, back   high contrast and the
 #                              magnifier (K127)
 
@@ -231,7 +237,14 @@ go 600 500; steps="$steps $MOVES"
 steps="$steps $(keys 'counter attention 4') spc shift-7 ret next:[counter],window"
 steps="$steps $(click) see:asks,for,attention"
 steps="$steps ctrl-alt-delete see:own,screen l see:choose,a,passphrase a b c ctrl-j see:passphrase,again"
-steps="$steps a b c ctrl-j see:screen,is,locked x ctrl-j see:not,the,passphrase a b c ctrl-j see:unlocked"
+steps="$steps a b c ctrl-j see:screen,is,locked x ctrl-j see:not,the,passphrase x ctrl-j x ctrl-j see:too,soon"
+steps="$steps next:wait,after,a,wrong,one,is,over a b c ctrl-j see:unlocked"
+# Super+L (k125-lock-1): locked again at once (the passphrase is chosen);
+# a line typed then is the lock's guess - not the passphrase, and never
+# the shell's; after the wait a wrong guess earns, it opens. The display
+# says when a wait is over: a pause made by holding Shift (the first
+# runs) left the printf below typed half shifted - wait for the line.
+steps="$steps meta_l-l next:screen,is,locked $(keys 'echo z') ctrl-j next:not,the,passphrase next:wait,after,a,wrong,one,is,over a b c ctrl-j next:unlocked"
 # The windows' programs are told too (K127): the picture waits for the
 # counter and the terminal to have drawn in it.
 # The terminal's colours (K269): three cells on xterm's red (SGR 41,
@@ -400,9 +413,11 @@ fi
 if [ "$ARCH" = aarch64 ]; then NOTES_X=264; NOTES_Y=214; else NOTES_X=296; NOTES_Y=246; fi
 SKETCH_X=$((NOTES_X + 1 + 216))
 SKETCH_Y=$((NOTES_Y + 23 + 252))
-# On the PC, view (above) still holds the terminal's shell, which the
-# menu's start goes through: Escape ends it first.
-[ "$ARCH" = x86_64 ] && steps="$steps esc see:[view],closed"
+# On the PC, view (above) has ended already: its `q` (gui64-stall-1)
+# gave the terminal's shell, which the menu's start goes through, its
+# prompt back. (k275-capi-1 ended view here with Escape, before
+# gui64-stall-1's `q` - one Escape too many, typed into the shell:
+# taken out in stack-night-1.)
 steps="$steps ctrl-esc see:menu,opened $(keys 'notes') see:\"notes\":,Notes,-,chosen,Notes ret see:menu:,start,notes see:[notes],window,open"
 steps="$steps tab $(keys 'shop') kp_enter see:[notes],new,note,3:,shop"
 steps="$steps $(keys 'milk') kp_enter $(keys 'eggs') see:[notes],note,3,has,2,lines,and,8,chars"
@@ -429,6 +444,35 @@ steps="$steps shift-tab shift-tab shift-tab shift-tab up next:[notes],note,3:,sh
 steps="$steps ctrl-shift-v next:[notes],pasted,9,bytes,as,note,5 ctrl-shift-x next:[notes],deleted,note,5:,Pasted,5"
 steps="$steps ctrl-s next:[notes],4,notes:,Welcome,/,Ideas,/,shop,/,milk,eggs next:[notes],kept,4,notes"
 steps="$steps esc see:[notes],closed"
+
+# The limits (K125, k125-lock-1) - last: they open windows. A program
+# may have 3 windows open (the setting, watched by the display): `counter
+# windows 5` gets its own two more, and its fourth is refused, with why.
+# The last one opened has the focus, and the highest number: Alt+Tab goes
+# round from it to 6, then the terminal, 7. A second counter has a door
+# of its own, so its window opens all the same - last, with the focus; it
+# asks to cover the screen - refused, its manifest does not say
+# `fullscreen`. Then the user's Super+F does it for that window (a main
+# counter window: the extra ones' events are not read), and
+# Ctrl+Alt+Delete leaves it (Escape back). Nothing typed after: the
+# focus is counter's.
+# First the focus back to the terminal's shell, 7. On the PC it has it
+# already: view ended with `q` (gui64-stall-1) and notes closed above,
+# and a closed window's focus goes to the top of the stack - the
+# terminal, raised by the Alt+Tab before view. (k125-lock-1 closed view
+# here with Alt+F4: in the stack, with view and notes gone, that would
+# close the terminal - stack-night-1.) On AArch64 the top is pcounter
+# (j99-system-1), the highest window, 9: Alt+Tab goes round by number to
+# 6, then 7.
+if [ "$ARCH" = aarch64 ]; then
+    steps="$steps alt-tab next:focus:,window,6 alt-tab next:focus:,window,7,\"terminal\""
+fi
+steps="$steps $(keys 'setting set desktop.window-limit 3') ret see:a,program,may,have,3,windows"
+steps="$steps $(keys 'counter windows 5') spc shift-7 ret see:[counter],extra,window,4,refused"
+steps="$steps alt-tab next:focus:,window,6 alt-tab next:focus:,window,7,\"terminal\""
+steps="$steps $(keys 'counter fullscreen') spc shift-7 ret see:[counter],full,screen,refused"
+steps="$steps meta_l-f see:covers,the,screen,(Super+F) see:[counter],covers,the,screen !screendump,$LOG.full.ppm"
+steps="$steps ctrl-alt-delete see:no,longer,covers,the,screen,(Ctrl+Alt+Delete) esc next:back,to,the,windows"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -566,7 +610,24 @@ said "\[display\] Ctrl\+Alt\+Delete: the system's own screen" "Ctrl+Alt+Delete d
 said '\[display\] the system.s screen: a passphrase chosen: the screen is locked' "the passphrase chosen twice did not lock the screen"
 said '\[display\] the system.s screen: not the passphrase: still locked' "a wrong passphrase did not keep the screen locked"
 said '\[display\] the system.s screen: unlocked' "the passphrase did not unlock the screen"
-grep -aE '\[shell\] line: "(abc|x|l)"' "$LOG" && fail "keys typed on the system's screen reached the shell"
+grep -aE '\[shell\] line: "(abc|x|l|echo z|z)"' "$LOG" && fail "keys typed on the system's screen reached the shell"
+# k125-lock-1: the waits after wrong guesses, and Super+L.
+said '\[display\] the system.s screen: too soon after a wrong one: not checked - [0-9]+ s left' "a guess right after a wrong one was checked (k125-lock-1)"
+said '\[display\] Super\+L: lock' "Super+L did not lock (k125-lock-1)"
+[ "$(grep -ac "the system.s screen: unlocked" "$LOG")" -ge 2 ] || fail "the screen locked by Super+L was not unlocked by the passphrase (k125-lock-1)"
+# The limits (k125-lock-1): each counter through its own door.
+said '\[display\] program door [0-9]+: at most [0-9]+ windows, may cover the screen: no' "no program was given a door of its own (k125-lock-1)"
+said '\[display\] a program may have 3 windows open, a user.s session 12 \(desktop.window-limit\)' "the display did not take the window limit's setting (k125-lock-1)"
+said '\[counter\] extra window 3 open' "counter's third window was not opened (k125-lock-1)"
+said '\[counter\] extra window 4 refused: a program may have at most 3 windows open \(desktop.window-limit\)' "a program's fourth window was not refused, with why (k125-lock-1)"
+said '\[display\] a window refused: a program may have at most 3 windows open' "the display did not say it refused the window (k125-lock-1)"
+grep -aq '\[counter\] extra window 5 open' "$LOG" && fail "a program opened more windows than its limit (k125-lock-1)"
+said '\[counter\] asked to cover the screen' "counter did not ask to cover the screen"
+said '\[display\] window [0-9]+ "counter": full screen refused' "the display did not refuse full screen without the permission (k125-lock-1)"
+said '\[counter\] full screen refused' "counter was not told full screen was refused (k125-lock-1)"
+said '\[display\] window [0-9]+ "counter[^"]*" covers the screen \(Super\+F\)' "Super+F did not make the window cover the screen (k125-lock-1)"
+said '\[counter\] covers the screen' "counter was not told it covers the screen (k125-lock-1)"
+said '\[display\] window [0-9]+ no longer covers the screen \(Ctrl\+Alt\+Delete\)' "Ctrl+Alt+Delete did not leave full screen (k125-lock-1)"
 grep -a 'ctrl-alt-delete\|\[counter\] key code 111' "$LOG" | grep -aq counter && fail "a window was told of Ctrl+Alt+Delete"
 said '\[term\] window 1: zoom: DejaVu Sans Mono 20 pixels per em, cells 12x25' "Ctrl+= did not zoom the terminal to DejaVu Sans Mono (K272)"
 said '\[term\] window 1: zoom: the bitmap font, cells 12x20' "Ctrl+0 did not bring the bitmap font back (K272)"
