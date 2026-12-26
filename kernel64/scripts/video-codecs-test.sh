@@ -25,6 +25,13 @@
 #                     and seek.srt beside it (k236-video-3): three cues
 #   pause.mp4         320x180 H.264 Main, 4 s, AAC 48 kHz stereo, 1000 Hz
 #                     (k236-video-3)
+#   sound-heaac.mp4   320x180 H.264 Main, 1.2 s, HE-AAC v2 (SBR and PS)
+#                     44.1 kHz stereo (K238, small-audio-1): FFmpeg's
+#                     own AAC decoder does SBR and PS. No encoder here
+#                     makes HE-AAC, so aac/testdata/he/ps.aac (fdk-aac's,
+#                     m8-small-1's) is muxed as it is - its MP4 config
+#                     says AAC-LC at 22.05 kHz, the SBR and PS found in
+#                     the stream (implicit signalling, as most files)
 # The host's FFmpeg says each film's frames' MD5s (`-f framemd5`, its own
 # decoders; and for VP9 libvpx's decoder too, which must agree), and
 # how fast it decodes the speed films with as many threads as the
@@ -149,7 +156,10 @@ printf '1\r\n00:00:00,000 --> 00:00:03,000\r\nFirst words\r\n\r\n2\r\n00:00:09,5
     || fail "the host's FFmpeg could not decode pause.mp4's sound"
 host_md5_count=$("$FFMPEG" -nostdin -hide_banner -loglevel error -i "$WORK/pause.mp4" -map 0:v:0 -fps_mode passthrough -f framemd5 - | grep -vc '^#')
 python3 -I "$ROOT/tools/make-test-avi.py" "$WORK/test-clip.avi" > /dev/null || fail "tools/make-test-avi.py could not make test-clip.avi"
-SOUND_FILMS="sound-aac.mp4 sound-opus.webm sound-vorbis.mkv test-clip.avi"
+"$FFMPEG" -nostdin -hide_banner -loglevel error -f lavfi -i "testsrc2=size=320x180:rate=25:duration=2" -i "$ROOT/aac/testdata/he/ps.aac" \
+    -map 0:v:0 -map 1:a:0 -pix_fmt yuv420p -threads 1 -c:v libx264 -profile:v main -g 25 -x264-params threads=1 -c:a copy -shortest \
+    -fflags +bitexact -flags:v +bitexact -y "$WORK/sound-heaac.mp4" || fail "the host's FFmpeg could not make sound-heaac.mp4"
+SOUND_FILMS="sound-aac.mp4 sound-opus.webm sound-vorbis.mkv test-clip.avi sound-heaac.mp4"
 
 # The host's frames: MD5 by MD5, in decoding order (passthrough: no
 # frame dropped or doubled to keep a rate).
@@ -355,6 +365,10 @@ PY
     for film in $SOUND_FILMS; do
         frames=$(wc -l < "$WORK/$film.want")
         said "\[vplay\] $film: sound: " "vplay found no sound in $film"
+        # HE-AAC: the rate and channels SBR and PS make, not the config's:
+        # said at the start, or once its first frame is decoded (vplay's
+        # "as decoded" line, small-audio-1).
+        [ "$film" = sound-heaac.mp4 ] && said '\[vplay\] sound-heaac\.mp4: sound: (aac, )?44100 Hz, 2 channel' "vplay did not take sound-heaac.mp4's sound as 44.1 kHz stereo (SBR and PS)"
         said "\[vplay\] $film: the sound's clock: [0-9.]+ ms ahead of the ear" "vplay's sound clock was not measured for $film"
         line=$(grep -aoE "\[vplay\] $film: played to the end: [0-9]+ frames shown, [0-9]+ passed over" "$LOG.text" | head -1)
         [ -n "$line" ] || fail "vplay did not play $film to the end"
