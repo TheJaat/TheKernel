@@ -343,73 +343,83 @@ impl Process {
         if end > abi::USER_END {
             return Err(Error::BadAddress);
         }
+        // Whatever was written, the CPUs are told on every way out - an
+        // error at a later page too (ports-64-jit-1, from review: the `?`s
+        // returned before the shootdown and the caches' steps, for the
+        // pages already written).
         let mut copied = false;
+        let mut written = false;
         let mut guard = self.tables.lock();
         let tables = guard.as_mut().ok_or(Error::BadAddress)?;
-        let mut at = address;
-        while at < end {
-            let chunk = ((PAGE_SIZE - at % PAGE_SIZE).min(end - at)) as usize;
-            let Some(translation) = tables.translate(VirtAddr::new(at)) else {
-                // A page of its .bss or stack not touched yet (spawn-4):
-                // zeroes to read; a frame of its own, zeroed, to write,
-                // as its own write would get one.
-                if !(self.stack.contains(&at) || self.zero_fill.iter().any(|range| range.contains(&at))) {
+        let mut walk = || -> Result<(), Error> {
+            let mut at = address;
+            while at < end {
+                let chunk = ((PAGE_SIZE - at % PAGE_SIZE).min(end - at)) as usize;
+                let Some(translation) = tables.translate(VirtAddr::new(at)) else {
+                    // A page of its .bss or stack not touched yet (spawn-4):
+                    // zeroes to read; a frame of its own, zeroed, to write,
+                    // as its own write would get one.
+                    if !(self.stack.contains(&at) || self.zero_fill.iter().any(|range| range.contains(&at))) {
+                        return Err(Error::BadAddress);
+                    }
+                    if !write {
+                        let done = (at - address) as usize;
+                        bytes[done..done + chunk].fill(0);
+                        at += chunk as u64;
+                        continue;
+                    }
+                    self.zeroed_page(tables, at)?;
+                    continue;
+                };
+                if !translation.flags.contains(Flags::USER) {
                     return Err(Error::BadAddress);
                 }
-                if !write {
-                    let done = (at - address) as usize;
-                    bytes[done..done + chunk].fill(0);
-                    at += chunk as u64;
-                    continue;
+                let done = (at - address) as usize;
+                let mut physical = translation.physical;
+                // A page it may only read and does not own is shared - a sealed
+                // program file's (J29), or a memory object mapped read-only. A
+                // breakpoint there would change it for everyone: the program's
+                // own pages get a copy of their own first; in the mapping area,
+                // the write is refused.
+                if write && !translation.flags.contains(Flags::OWNED) && !translation.flags.contains(Flags::WRITABLE) {
+                    if at >= MAPPING_AREA.start {
+                        return Err(Error::AccessDenied);
+                    }
+                    let mut flags = translation.flags;
+                    if self.cow.iter().any(|range| range.contains(&at)) {
+                        flags |= Flags::WRITABLE; // its own now: K87's copy, made early
+                    }
+                    // The copy's frame, at the same place in the page.
+                    let frame = self.own_copy(tables, at, translation.physical, flags)?;
+                    physical = PhysAddr::new(frame.as_u64() + at % PAGE_SIZE);
+                    copied = true;
                 }
-                self.zeroed_page(tables, at)?;
-                continue;
-            };
-            if !translation.flags.contains(Flags::USER) {
-                return Err(Error::BadAddress);
+                // SAFETY: `chunk` bytes of one of the process's pages, through
+                // the direct map or a temporary mapping (high memory, k175-8);
+                // the tables' lock keeps it mapped.
+                mm::with_page(physical, |there| unsafe {
+                    if write {
+                        core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), there, chunk);
+                        written = true;
+                        // Code written through another address than the
+                        // program's (ports-64-jit-1, from review): the bytes'
+                        // data cache lines to where instructions are fetched
+                        // from, and the instruction caches told - AArch64's
+                        // DC CVAU and IC IALLUIS, ARMv7's DCCMVAU and
+                        // ICIALLUIS, PowerPC64's dcbst and icbi, MIPS64's
+                        // synci (this CPU's; the others below), SPARC64's
+                        // flush. Nothing on the PC; RISC-V's fence.i below.
+                        #[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32")))]
+                        mmu::code_written(there, chunk);
+                    } else {
+                        core::ptr::copy_nonoverlapping(there, bytes[done..].as_mut_ptr(), chunk);
+                    }
+                });
+                at += chunk as u64;
             }
-            let done = (at - address) as usize;
-            let mut physical = translation.physical;
-            // A page it may only read and does not own is shared - a sealed
-            // program file's (J29), or a memory object mapped read-only. A
-            // breakpoint there would change it for everyone: the program's
-            // own pages get a copy of their own first; in the mapping area,
-            // the write is refused.
-            if write && !translation.flags.contains(Flags::OWNED) && !translation.flags.contains(Flags::WRITABLE) {
-                if at >= MAPPING_AREA.start {
-                    return Err(Error::AccessDenied);
-                }
-                let mut flags = translation.flags;
-                if self.cow.iter().any(|range| range.contains(&at)) {
-                    flags |= Flags::WRITABLE; // its own now: K87's copy, made early
-                }
-                // The copy's frame, at the same place in the page.
-                let frame = self.own_copy(tables, at, translation.physical, flags)?;
-                physical = PhysAddr::new(frame.as_u64() + at % PAGE_SIZE);
-                copied = true;
-            }
-            // SAFETY: `chunk` bytes of one of the process's pages, through
-            // the direct map or a temporary mapping (high memory, k175-8);
-            // the tables' lock keeps it mapped.
-            mm::with_page(physical, |there| unsafe {
-                if write {
-                    core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), there, chunk);
-                    // Code written through another address than the
-                    // program's (ports-64-jit-1, from review): the bytes'
-                    // data cache lines to where instructions are fetched
-                    // from, and the instruction caches told - AArch64's
-                    // DC CVAU and IC IALLUIS, ARMv7's DCCMVAU and
-                    // ICIALLUIS, PowerPC64's dcbst and icbi, MIPS64's
-                    // synci (this CPU's; the others below), SPARC64's
-                    // flush. Nothing on the PC; RISC-V's fence.i below.
-                    #[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32")))]
-                    mmu::code_written(there, chunk);
-                } else {
-                    core::ptr::copy_nonoverlapping(there, bytes[done..].as_mut_ptr(), chunk);
-                }
-            });
-            at += chunk as u64;
-        }
+            Ok(())
+        };
+        let walked = walk();
         drop(guard);
         if copied {
             // Every CPU forgets the shared frame (tlb.rs): all of the
@@ -420,7 +430,7 @@ impl Process {
         // MIPS64's synci above was this CPU's own: every other CPU drops
         // its instruction cache, with no lock held (ports-64-jit-1).
         #[cfg(target_arch = "mips64")]
-        if write {
+        if written {
             mmu::code_written_on_others();
         }
         // On RISC-V (K169) every hart's instruction fetches must be told,
@@ -428,10 +438,10 @@ impl Process {
         // breakpoint was otherwise not seen by a hart that had already
         // fetched the bytes it replaced.
         #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
-        if write {
+        if written {
             mmu::code_written(core::ptr::null(), bytes.len());
         }
-        Ok(())
+        walked
     }
 
     /// Gives the page at `at` - of the stack or .bss, never touched - a
