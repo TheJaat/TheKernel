@@ -1,20 +1,28 @@
 #!/bin/sh
 # keyring-tpm-test.sh (k182-3, K182): the system keyring's master key
-# kept a second time, sealed to the TPM's PCRs 0, 7 and 9. One machine,
-# one disk, one software TPM (swtpm, its state kept between boots) - QEMU's
-# tpm-tis, as tpm-test.sh:
+# kept a second time, sealed to the TPM's PCRs 0, 4, 7 and 9 and its
+# counter (j102-kernel-1). One machine, one disk, one software TPM (swtpm,
+# its state kept between boots) - QEMU's tpm-tis, as tpm-test.sh. The
+# boots with the TPM are UEFI starts (OVMF, the ISO's TheTaaJBoot, which
+# measures the kernel into PCR 9): since j102-kernel-1's second review
+# keyd seals nothing while PCR 9 is zero, as at a BIOS start:
 #
 #   first   the ring made (`keyring unlock < pass`), a kept key made, the
 #           master key sealed to the TPM (`keyring tpm seal`); locked,
 #           then unlocked by the TPM alone (`keyring tpm unlock`)
 #   second  keyd unlocks the ring at its start, with no passphrase
-#   third   another firmware (QEMU's other SeaBIOS build, bios.bin): PCR 0
-#           is not what it was, and the TPM refuses at keyd's start - a
+#   third   another firmware (OVMF's Secure Boot build, with no keys
+#           enrolled - Secure Boot off): PCR 0 is not what it was, and
+#           the TPM refuses at keyd's start - a
 #           firmware or kernel update, as the TPM sees it. (No program
 #           can extend PCR 0, 7 or 9 to stand in for one: tpmd refuses,
 #           MaK-WSL's 305.) The passphrase unlocks the ring, keyd seals
 #           the copy again to the PCRs as they are, and the TPM unlocks
 #           it once more
+#   bios    a BIOS start (SeaBIOS) with the TPM: PCR 9 is zero, and
+#           keyd does not even try the copy; after the passphrase keyd neither
+#           seals it again nor lets `keyring tpm seal` seal one - it
+#           says why - and the copy on the disk stays as it was
 #   fourth  no TPM: keyd stays locked, `keyring tpm unlock` says no TPM
 #           answers, `keyring tpm forget` removes the copy
 #
@@ -53,10 +61,18 @@ mkdir -p "$WORK/state" || fail "cannot make $WORK"
 
 # boot LOG STEPS [tpm [FIRMWARE]]: one boot on the disk, with the TPM if
 # asked - the same state directory each time, so the TPM is the same
-# machine's - and another firmware if one is named.
+# machine's. FIRMWARE: uefi (OVMF), other (OVMF's Secure Boot build) or
+# bios (SeaBIOS); with no TPM, SeaBIOS.
+OVMF_CODE=${OVMF_CODE:-/usr/share/OVMF/OVMF_CODE_4M.fd}
+OVMF_OTHER=${OVMF_OTHER:-/usr/share/OVMF/OVMF_CODE_4M.secboot.fd}
+OVMF_VARS=${OVMF_VARS:-/usr/share/OVMF/OVMF_VARS_4M.fd}
 boot() {
-    firmware=
-    [ -n "${4:-}" ] && firmware="-bios $4"
+    case "${4:-uefi}" in
+        uefi) firmware="-machine q35 -drive if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_CODE -drive if=pflash,format=raw,unit=1,file=$WORK/vars" ;;
+        # The Secure Boot build keeps its variables in SMM.
+        other) firmware="-machine q35,smm=on -global driver=cfi.pflash01,property=secure,value=on -drive if=pflash,format=raw,unit=0,readonly=on,file=$OVMF_OTHER -drive if=pflash,format=raw,unit=1,file=$WORK/vars.other" ;;
+        *) firmware= ;;
+    esac
     if [ "${3:-}" = tpm ]; then
         swtpm socket --tpm2 --tpmstate "dir=$WORK/state" --ctrl "type=unixio,path=$WORK/swtpm.sock" --terminate --log "file=$WORK/swtpm.log" &
         swtpm=$!
@@ -92,6 +108,10 @@ stopped() {
     return 0
 }
 
+for f in "$OVMF_CODE" "$OVMF_OTHER" "$OVMF_VARS"; do
+    [ -f "$f" ] || fail "no $f (sudo apt install ovmf)"
+done
+cp "$OVMF_VARS" "$WORK/vars" && cp "$OVMF_VARS" "$WORK/vars.other" || fail "cannot copy the firmware's variables"
 printf '%s\n' "$PASSPHRASE" > "$WORK/pass"
 "$TFSTOOL" put "$DISK" pass "$WORK/pass" > /dev/null || fail "cannot put the passphrase's file on the disk"
 rm -f "$WORK/pass"
@@ -105,8 +125,9 @@ $(keys 'echo == end ==') ret ~" tpm
 stopped "$LOG.first"
 has "$LOG.first" '^== end ==$' "the first boot's steps did not all run"
 has "$LOG.first" '^keyring: unlocked \(a new ring, made with this passphrase\)$' "the ring was not made"
-has "$LOG.first" '^keyring: the master key sealed to the TPM \(PCRs 0, 7, 9\)' "keyring tpm seal did not seal: $(grep -a '^keyring: ' "$LOG.first.text" | sed -n 3p)"
-has "$LOG.first" '^'"$PROMPT"'\[keyd\] the ring.s master key sealed to the TPM \(PCRs 0, 7, 9\)$' "keyd did not say it sealed the master key"
+has "$LOG.first" 'measured the kernel into the TPM: PCR 9 is [0-9a-f]{64}' "the first boot's loader did not measure the kernel into PCR 9 (a UEFI start by TheTaaJBoot, with the TPM)"
+has "$LOG.first" '^keyring: the master key sealed to the TPM \(PCRs 0, 4, 7, 9, and its counter\)' "keyring tpm seal did not seal: $(grep -a '^keyring: ' "$LOG.first.text" | sed -n 3p)"
+has "$LOG.first" '^'"$PROMPT"'\[keyd\] the ring.s master key sealed to the TPM \(PCRs 0, 4, 7, 9, and the TPM.s counter: every copy sealed before no longer unseals\)$' "keyd did not say it sealed the master key"
 has "$LOG.first" '^keyring: unlocked by the TPM$' "the TPM's copy did not unlock the ring: $(grep -a '^keyring: ' "$LOG.first.text" | tail -2 | head -1)"
 [ "$("$TFSTOOL" get "$DISK" var/keys/ring.tpm 2>/dev/null | head -c 8)" = TAAJTPM1 ] || fail "no TPM copy in /var/keys/ring.tpm"
 echo "  sealed to the TPM; unlocked by it alone"
@@ -116,7 +137,7 @@ boot "$LOG.second" "see:[shell],ready see~~:[keyd],unlocked,by,the,TPM \
 $(keys 'keyring state') ret ~ $(keys 'tpmcheck pcrs') ret see~~:tpmcheck:,PCR,16 $(keys 'echo == end ==') ret ~" tpm
 stopped "$LOG.second"
 has "$LOG.second" '^== end ==$' "the second boot's steps did not all run"
-has "$LOG.second" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs 0, 7, 9 as when it was sealed\)$' "keyd did not unlock the ring at its start"
+has "$LOG.second" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs as when it was sealed\)$' "keyd did not unlock the ring at its start"
 has "$LOG.second" '^keyring: unlocked$' "keyring state did not say unlocked after the start"
 echo "  unlocked at the start"
 
@@ -125,7 +146,7 @@ echo "keyring-tpm-test: third boot - another firmware (log: $LOG.third)..."
 boot "$LOG.third" "see:[shell],ready see~~:[keyd],the,TPM ~ \
 $(keys 'keyring state') ret ~ $(keys 'tpmcheck pcrs') ret see~~:tpmcheck:,PCR,16 \
 $(keys 'keyring unlock < pass') ret see~~:keyring:,unlocked ~ ~ $(keys 'keyring lock') ret see~~:keyring:,locked \
-$(keys 'keyring tpm unlock') ret see~~:keyring: ~ $(keys 'echo == end ==') ret ~" tpm bios.bin
+$(keys 'keyring tpm unlock') ret see~~:keyring: ~ $(keys 'echo == end ==') ret ~" tpm other
 stopped "$LOG.third"
 has "$LOG.third" '^== end ==$' "the third boot's steps did not all run"
 [ -n "$(pcr0 "$LOG.second")" ] && [ -n "$(pcr0 "$LOG.third")" ] || fail "tpmcheck pcrs did not show PCR 0"
@@ -133,9 +154,32 @@ has "$LOG.third" '^== end ==$' "the third boot's steps did not all run"
 lacks "$LOG.third" '\[keyd\] unlocked by the TPM \(PCRs' "keyd unlocked at the start with another firmware"
 has "$LOG.third" '^'"$PROMPT"'\[keyd\] the TPM would not unseal the ring.s copy \(at the start: ' "keyd did not say the TPM refused at the start"
 has "$LOG.third" '^keyring: locked$' "keyring state did not say locked with another firmware"
-has "$LOG.third" '^'"$PROMPT"'\[keyd\] the TPM.s copy sealed again \(the TPM would not unseal it: the PCRs changed\), to PCRs 0, 7, 9 as they are now$' "keyd did not seal the copy again after the passphrase"
+has "$LOG.third" '^'"$PROMPT"'\[keyd\] the TPM.s copy sealed again \(the TPM would not unseal it: the PCRs changed, or a newer copy was sealed\), to PCRs 0, 4, 7, 9 as they are now$' "keyd did not seal the copy again after the passphrase"
 has "$LOG.third" '^keyring: unlocked by the TPM$' "the copy sealed again did not unlock the ring"
 echo "  refused with another firmware (PCR 0 changed); sealed again after the passphrase; unlocked by the TPM"
+
+echo "keyring-tpm-test: fifth boot - a BIOS start with the TPM: PCR 9 is zero (log: $LOG.bios)..."
+"$TFSTOOL" get "$DISK" var/keys/ring.tpm > "$WORK/before.tpm" 2>/dev/null || fail "no TPM copy before the BIOS start"
+boot "$LOG.bios" "see:[shell],ready see~~:[keyd],the,TPM ~ \
+$(keys 'keyring state') ret ~ $(keys 'tpmcheck pcrs') ret see~~:tpmcheck:,PCR,16 \
+$(keys 'keyring unlock < pass') ret see~~:keyring:,unlocked ~ ~ $(keys 'keyring tpm seal') ret see~~:keyring: ~ \
+$(keys 'echo == end ==') ret ~" tpm bios
+stopped "$LOG.bios"
+has "$LOG.bios" '^== end ==$' "the fifth boot's steps did not all run"
+lacks "$LOG.bios" 'measured the kernel into the TPM' "the fifth boot was not a BIOS start"
+has "$LOG.bios" '^tpmcheck: PCR 9 0{64}' "PCR 9 is not zero at a BIOS start: $(grep -a '^tpmcheck: PCR 9 ' "$LOG.bios.text" | head -1)"
+lacks "$LOG.bios" '\[keyd\] unlocked by the TPM' "keyd unlocked at a BIOS start"
+has "$LOG.bios" '^'"$PROMPT"'\[keyd\] the TPM could not be asked \(at the start\): PCR 9 is zero' "keyd tried the TPM's copy at a BIOS start (a copy an older keyd sealed to a zero PCR 9 would unseal there)"
+has "$LOG.bios" '^keyring: locked$' "keyring state did not say locked at a BIOS start"
+has "$LOG.bios" '^'"$PROMPT"'\[keyd\] the TPM could not be asked \(sealing\): PCR 9 is zero: no loader measured this start.s kernel ' \
+    "keyring tpm seal at a BIOS start was not refused for PCR 9 (second review): $(grep -a '\[keyd\]' "$LOG.bios.text" | tail -3 | tr '\n' ' ')"
+has "$LOG.bios" '^keyring: .*PCR 9 is zero' "keyring tpm seal did not say why it was refused: $(grep -a '^keyring: ' "$LOG.bios.text" | tail -2 | tr '\n' ' ')"
+lacks "$LOG.bios" 'master key sealed to the TPM' "a copy was sealed at a BIOS start"
+lacks "$LOG.bios" 'copy sealed again' "the copy was sealed again at a BIOS start"
+"$TFSTOOL" get "$DISK" var/keys/ring.tpm > "$WORK/after.tpm" 2>/dev/null || fail "the TPM copy went at the BIOS start"
+cmp -s "$WORK/before.tpm" "$WORK/after.tpm" || fail "the TPM copy changed at the BIOS start"
+rm -f "$WORK/before.tpm" "$WORK/after.tpm"
+echo "  PCR 9 zero: nothing unsealed, nothing sealed, and keyring tpm seal said why"
 
 echo "keyring-tpm-test: fourth boot - no TPM (log: $LOG.fourth)..."
 boot "$LOG.fourth" "see:[shell],ready see:[keyd],ready ~ \
@@ -151,8 +195,8 @@ has "$LOG.fourth" '^keyring: the TPM.s copy forgotten' "keyring tpm forget did n
 has "$LOG.fourth" '^keyring: no TPM copy \(keyring tpm seal makes one\)$' "a second forget did not say there is none"
 "$TFSTOOL" get "$DISK" var/keys/ring.tpm > /dev/null 2>&1 && fail "the TPM copy is still on the disk"
 "$TFSTOOL" get "$DISK" pass > /dev/null 2>&1 && fail "the passphrase's file was not removed"
-for f in "$LOG.first.err" "$LOG.second.err" "$LOG.third.err" "$LOG.fourth.err"; do
+for f in "$LOG.first.err" "$LOG.second.err" "$LOG.third.err" "$LOG.bios.err" "$LOG.fourth.err"; do
     grep -aq "$PASSPHRASE" "$f" && fail "the passphrase is in $f"
 done
 rm -rf "$WORK"
-echo "keyring-tpm-test: sealed to the TPM, unlocked at the start, refused with another firmware and sealed again; none without a TPM"
+echo "keyring-tpm-test: sealed to the TPM, unlocked at the start, refused with another firmware and sealed again; nothing sealed at a BIOS start (PCR 9 zero); none without a TPM"
