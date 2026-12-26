@@ -569,6 +569,12 @@ pub fn to_ask(candidates: kernel64::smp::CpuSet, me: usize) -> kernel64::smp::Cp
     HOTPLUG.to_ask(candidates, me)
 }
 
+/// The CPUs switched off now (K256): the state dump neither waits for
+/// them nor calls them silent (k223-arm-2).
+pub fn cpus_off() -> kernel64::smp::CpuSet {
+    HOTPLUG.off()
+}
+
 /// This CPU, offline and drained, switches itself off (K256): masked,
 /// its timer and its side of the interrupt controller off, said to be
 /// off (from then on nobody waits for it), then the firmware's CPU_OFF.
@@ -2308,7 +2314,10 @@ impl WaitQueue {
 /// The thread `cpu` runs, in words, for the state dump (K222): its
 /// name and number, and its program's. Read with no lock, as
 /// `current_for_report`: the thread runs, so it is not freed under us.
-pub fn running_on(cpu: usize) -> Option<alloc::string::String> {
+/// Written out where it is printed, not into a `String` (k223-arm-2):
+/// the dump is the watchdog's report too, made in an NMI on a CPU that
+/// may have hung inside the allocator, holding its lock.
+pub fn running_on(cpu: usize) -> Option<RunningOn> {
     let policy = try_policy()?;
     let handle = HOT.get(cpu)?.current.load(Ordering::Relaxed);
     if handle == 0 {
@@ -2317,10 +2326,23 @@ pub fn running_on(cpu: usize) -> Option<alloc::string::String> {
     let id = policy.current(cpu);
     // SAFETY: as `current_for_report`: the thread `cpu` runs now.
     let thread = unsafe { &*at(handle) };
-    Some(match &thread.process {
-        Some(p) => alloc::format!("thread {id} \"{}\" of {} (process {})", thread.name, p.name, p.pid),
-        None => alloc::format!("thread {id} \"{}\" (the kernel's)", thread.name),
-    })
+    Some(RunningOn { id, thread })
+}
+
+/// `running_on`'s answer: printed with `{}`, allocating nothing.
+pub struct RunningOn {
+    id: ThreadId,
+    thread: &'static Thread,
+}
+
+impl core::fmt::Display for RunningOn {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let (id, thread) = (self.id, self.thread);
+        match &thread.process {
+            Some(p) => write!(f, "thread {id} \"{}\" of {} (process {})", thread.name, p.name, p.pid),
+            None => write!(f, "thread {id} \"{}\" (the kernel's)", thread.name),
+        }
+    }
 }
 
 /// Every thread and its state, to the log, for the state dump (K222).

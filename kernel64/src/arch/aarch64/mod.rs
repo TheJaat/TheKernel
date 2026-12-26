@@ -840,6 +840,23 @@ pub fn halt_forever() -> ! {
     }
 }
 
+/// Stops a CPU that is not the kernel's yet (k223-arm-2): one started
+/// that lost the race with the boot CPU's giving up (`secondary_main`).
+/// Its GIC system registers may still be off (ICC_SRE_EL1.SRE) and its
+/// vectors are not the kernel's, so it must not touch ICC_PMR_EL1 -
+/// `halt_forever` would, through `disable_interrupts`, with pseudo-NMIs
+/// on: on a real GICv3 that access is UNDEFINED or traps to EL2, and
+/// the exception would go to whatever VBAR_EL1 held. PSTATE's four masks
+/// and `wfi`, and nothing else: no interrupt is enabled for it anyway.
+pub fn halt_unready() -> ! {
+    // SAFETY: sets PSTATE's masks only.
+    unsafe { asm!("msr daifset, #0xf", options(nomem, nostack, preserves_flags)) };
+    loop {
+        // SAFETY: wfi touches no memory; this CPU simply stops.
+        unsafe { asm!("wfi", options(nomem, nostack, preserves_flags)) };
+    }
+}
+
 /// What the kernel can say about the CPU it finds itself on.
 pub struct Report {
     /// `MIDR_EL1`: who designed the CPU, and which one it is.

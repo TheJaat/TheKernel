@@ -440,14 +440,19 @@ pub fn poke(cpus: kernel64::smp::CpuSet) {
 /// kernel's "interrupts off" lets through - so one stuck with its
 /// interrupts off still answers, as x86's NMI does. Without pseudo-NMIs
 /// (a GICv2, `pseudo_nmi=0`) they are not asked, and the dump says so.
+///
+/// Not a CPU switched off (K256, k223-arm-2): it cannot answer, and the
+/// request would stay pending in its redistributor until it came back
+/// (`wake_v3` clears it there, for one sent as it was going off).
 pub fn nmi_others_for_dump() -> bool {
     if !super::pnmi::on() {
         return false;
     }
     let this = super::cpu();
     let running = OTHERS.load(Ordering::Acquire) + 1;
+    let asked = crate::threads::to_ask(kernel64::smp::CpuSet::first(running), this);
     for (cpu, mpidr) in MPIDRS.iter().enumerate().take(running) {
-        if cpu != this {
+        if asked.contains(cpu) {
             gic::send(cpu, mpidr.load(Ordering::Relaxed), SOFTWARE_DUMP);
         }
     }
@@ -486,10 +491,19 @@ pub fn stop_others() {
 extern "C" fn secondary_main(index: u64) -> ! {
     // First, before anything shared is touched (the console, the
     // interrupt controller, memory): is this CPU still wanted? One the
-    // boot CPU gave up on stops here, silently.
+    // boot CPU gave up on stops here, silently - by `halt_unready`, not
+    // `halt_forever`: with pseudo-NMIs on, that one masks by ICC_PMR_EL1,
+    // which this CPU may not be able to reach yet (k223-arm-2).
     if STATE.compare_exchange(STARTING, ARRIVED, Ordering::AcqRel, Ordering::Acquire).is_err() {
-        super::halt_forever();
+        super::halt_unready();
     }
+    // Wanted: the GIC's system registers on, before anything here can
+    // mask interrupts by priority - a panic's console lock, a fault's
+    // report, `halt_forever` (k223-arm-2: on a real GICv3 an access to
+    // ICC_PMR_EL1 before SRE is set is UNDEFINED; QEMU's and KVM's CPUs
+    // have SRE set from the start). A CPU switched on again (K256)
+    // comes this way too, its registers reset by the firmware.
+    super::pnmi::system_registers_here();
     // SAFETY: this CPU is being set up for the first time, with
     // interrupts off; the low half was needed only to get here.
     unsafe {

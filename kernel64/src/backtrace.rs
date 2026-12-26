@@ -41,12 +41,30 @@ fn table() -> Option<Table<'static>> {
 
 /// An address in words: the kernel function it is in and how far in,
 /// or the bare address. `returned_to`: a return address, looked up one
-/// byte back (the call), as `report` does. For the state dump (K222).
-pub fn name(address: u64, returned_to: bool) -> alloc::string::String {
+/// byte back (the call), as `report` does. For the state dump (K222)
+/// and the watchdog's report. Printed with `{}`: nothing is allocated
+/// (k223-arm-2) - the watchdog's report is made in an NMI, maybe on a
+/// CPU that hung inside the allocator, holding its lock (a `String`
+/// here would wait for it for ever, and no report would come).
+pub fn name(address: u64, returned_to: bool) -> Named {
     let look = if returned_to { address.saturating_sub(1) } else { address };
-    match table().as_ref().and_then(|t| t.lookup(look.wrapping_sub(crate::arch::mmu::image_slide()))) {
-        Some((name, offset)) => alloc::format!("{address:#018x}  {name}+{:#x}", offset + (look != address) as u64),
-        None => alloc::format!("{address:#018x}"),
+    let symbol = table().and_then(|t| t.lookup(look.wrapping_sub(crate::arch::mmu::image_slide())));
+    Named { address, symbol: symbol.map(|(name, offset)| (name, offset + (look != address) as u64)) }
+}
+
+/// `name`'s answer: the address, and the function and how far in.
+pub struct Named {
+    address: u64,
+    symbol: Option<(&'static str, u64)>,
+}
+
+impl core::fmt::Display for Named {
+    fn fmt(&self, f: &mut core::fmt::Formatter) -> core::fmt::Result {
+        let address = self.address;
+        match self.symbol {
+            Some((name, offset)) => write!(f, "{address:#018x}  {name}+{offset:#x}"),
+            None => write!(f, "{address:#018x}"),
+        }
     }
 }
 
