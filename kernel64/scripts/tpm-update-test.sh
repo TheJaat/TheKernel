@@ -16,6 +16,16 @@
 #               keyd says the PCR 9 it predicts, which must be what the
 #               host computes, SHA-256(zeros, SHA-256(kernel2.elf));
 #               \kernel\unrun names B until a start of it comes up
+#   hang        third review: the loader tries kernel B, in a recovery
+#               start (a menu entry booting the default kernel with
+#               "recovery"): keyd unlocks the ring by the copy for B's
+#               start, but init never says B came up - as a B that hangs
+#               before "up". Left up three minutes: keyd ends no copy
+#               by itself (a timer did, after 120 s, and the fallback
+#               then asked for the passphrase)
+#   hangback    the loader gives up on B: kernel A, unlocked by its own
+#               copy with no passphrase; `kernels good a` ends B's copy,
+#               and `kernels try boot/kernel2.elf` puts B up again
 #   next        the loader tries kernel B: PCR 9 is the one predicted, and
 #               keyd unlocks the ring at its start from the next start's
 #               copy, no passphrase; `kernels` has keyd check B (KernelUp,
@@ -62,6 +72,11 @@
 #               A's, PCR 4 - the firmware's measurement of the loader -
 #               is not, and the TPM refuses
 #   control     the build's loader put back: A unseals the ring again
+#   undefined   third review: the host undefines keyd's TPM counter (as
+#               another system on the machine could): the ring's file
+#               records the epoch, so keyd tries no copy and says why;
+#               the passphrase unlocks the ring, and keyd seals again
+#   redefined   the copy sealed then unlocks the ring by the TPM
 #
 # Then, from the host: the passphrase is in no log. Without swtpm it says
 # so and passes.
@@ -175,8 +190,10 @@ pcr9() { # the PCR 9 the loader said it measured: the first whole value -
     # the firmware's console and COM1 both reach the log, and their copies
     # of the loader's line can interleave ("   measured ... PCR 9 is
     # measured ... PCR 9 is 3342..."), which a check anchored at the
-    # line's start missed (j102-kernel-1's final run)
-    grep -aoE 'PCR 9 is [0-9a-f]{64}' "$1.text" | head -1 | sed 's/.* is //'
+    # line's start missed (j102-kernel-1's final run); and the copies can
+    # cut the words too ("PCR 9 is 9 is 9a22...", the third review's run):
+    # the first 64 hex digits after "PCR " and anything up to " is "
+    grep -aoE 'PCR ([^ ]* )*is [0-9a-f]{64}' "$1.text" | head -1 | grep -oE '[0-9a-f]{64}$'
 }
 
 A=$(sha "$KERNEL")
@@ -233,6 +250,48 @@ fsget var/keys/ring.tpm "$WORK/first.tpm"
 [ "$(head -c 8 "$WORK/first.tpm")" = TAAJTPM1 ] || fail "seal: no TPM copy in /var/keys/ring.tpm"
 grep -aq TPME "$WORK/first.tpm" || fail "seal: the first copy is not bound to the TPM's epoch (no TPME object in it)"
 echo "  sealed; kernel2.elf put in B's place, the copy sealed for PCR 9 = $(short "$B")..."
+
+echo "tpm-update-test: B tried in a recovery start, never up, left three minutes (log: $LOG.hang)..."
+printf 'timeout 0\nentry Recovery | default | recovery\n' > "$WORK/menu.cfg"
+mcopy -o -i "$ESP" "$WORK/menu.cfg" ::/kernel/menu.cfg || fail "cannot write menu.cfg"
+# Two waits of ninety seconds for the line keyd's own settle printed: it
+# never comes now (with the timer it came after 120 s, ending the wait).
+SETTLED="see~~:[keyd],the,TPM's,copy,sealed,again,for,this,start"
+boot "$LOG.hang" "see:[shell],ready see~~:[keyd],unlocked,by,the,TPM $SETTLED $SETTLED \
+$(keys 'keyring state') ret ~ $(keys 'echo == end ==') ret ~"
+stopped "$LOG.hang"
+has "$LOG.hang" '^== end ==$' "the hang boot's steps did not all run"
+has "$LOG.hang" 'trying kernel B ' "hang: the loader did not try kernel B"
+has "$LOG.hang" 'command line   recovery slot=b' "hang: B was not started with recovery"
+has "$LOG.hang" '^\[init\] a recovery start' "hang: init did not see a recovery start"
+[ "$(pcr9 "$LOG.hang")" = "$B" ] || fail "hang: the loader's PCR 9 is \"$(pcr9 "$LOG.hang")\", not B's ($B)"
+has "$LOG.hang" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(the copy sealed for this start: PCRs as predicted\)$' \
+    "hang: keyd did not unlock by the copy for B's start: $(grep -a '\[keyd\]' "$LOG.hang.text" | head -3 | tr '\n' ' ')"
+lacks "$LOG.hang" '\[kernels\]' "hang: kernels ran in a recovery start"
+lacks "$LOG.hang" 'sealed again for this start' "hang: keyd sealed the first copy for B by itself, though B never came up (third review): A's copy is ended"
+lacks "$LOG.hang" '\[keyd\] .*let go' "hang: keyd let a copy go by itself, though B never came up"
+has "$LOG.hang" '^keyring: unlocked$' "hang: keyring state did not say unlocked"
+[ "$(state)" = "good=a try=b left=0" ] || fail "hang: boot.state is \"$(state)\", not good=a try=b left=0"
+mdel -i "$ESP" ::/kernel/menu.cfg || fail "cannot take the menu away"
+echo "  B unlocked by its copy, never up for three minutes: no copy sealed or ended"
+
+echo "tpm-update-test: the loader gives up on B - A unlocks with no passphrase (log: $LOG.hangback)..."
+boot "$LOG.hangback" "see:[shell],ready see~~:[kernels],kernel,B,was,tried \
+$(keys 'keyring state') ret ~ $(keys 'echo == try ==') ret ~ \
+$(keys 'kernels try boot/kernel2.elf') ret see~~:the,next,start,tries ~ $(keys 'echo == end ==') ret ~"
+stopped "$LOG.hangback"
+has "$LOG.hangback" '^== end ==$' "the hangback boot's steps did not all run"
+has "$LOG.hangback" 'kernel B was tried and not marked good' "hangback: the loader did not give up on B"
+[ "$(pcr9 "$LOG.hangback")" = "$A" ] || fail "hangback: the loader's PCR 9 is \"$(pcr9 "$LOG.hangback")\", not A's ($A)"
+has "$LOG.hangback" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs as when it was sealed\)$' \
+    "hangback: A's own copy did not unlock the ring after B hung (third review): $(grep -a '\[keyd\]' "$LOG.hangback.text" | head -3 | tr '\n' ' ')"
+has "$LOG.hangback" '^keyring: unlocked$' "hangback: keyring state did not say unlocked"
+has "$LOG.hangback" '^\[kernels\] kernel B was tried and did not come up: kernel A stays the good one$' "hangback: kernels good did not tell the try failed"
+has "$LOG.hangback" '^'"$PROMPT"'\[keyd\] the TPM.s copy sealed again for this start, and for the next: PCR 9 will be '"$B"'$' "hangback: kernels try did not seal for B again"
+[ "$(slotfile tried)" = b ] || fail "hangback: \\kernel\\tried does not name B"
+[ "$(slotfile unrun)" = b ] || fail "hangback: \\kernel\\unrun does not name B"
+[ "$(state)" = "good=a try=b left=1" ] || fail "hangback: boot.state is \"$(state)\", not good=a try=b left=1"
+echo "  back to A with no passphrase; B's copy ended, and B put up again"
 
 echo "tpm-update-test: second boot - the update's kernel, unlocked by the TPM (log: $LOG.next)..."
 boot "$LOG.next" "see:[shell],ready see~~:[kernels],kernel,B,came,up \
@@ -417,8 +476,58 @@ has "$LOG.control" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs as when it w
 has "$LOG.control" '^keyring: unlocked$' "control: keyring state did not say unlocked"
 echo "  the build's loader and A: unlocked by the TPM"
 
-for f in "$LOG.seal.err" "$LOG.next.err" "$LOG.old.err" "$LOG.back.err" "$LOG.cut.err" "$LOG.fallback.err" "$LOG.unforeseen.err" "$LOG.attack.err" "$LOG.evil.err" "$LOG.loader.err" "$LOG.control.err"; do
+# Third review: another system on the machine undefines keyd's counter
+# (the owner's authorization is empty) - played from the host, through
+# swtpm's TCP port, with TPM2_NV_UndefineSpace, which tpmd never carries.
+echo "tpm-update-test: the TPM's counter undefined from outside (log: $LOG.undefined)..."
+PORT=$(python3 -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+swtpm socket --tpm2 --tpmstate "dir=$WORK/state" --server "type=tcp,port=$PORT,bindaddr=127.0.0.1" \
+    --ctrl "type=tcp,port=$((PORT + 1)),bindaddr=127.0.0.1" --flags not-need-init,startup-clear --log "file=$WORK/swtpm.log" &
+swtpm=$!
+python3 - "$PORT" <<'PY' || { kill -TERM "$swtpm" 2>/dev/null; fail "the counter could not be undefined from the host"; }
+import socket, struct, sys, time
+port = int(sys.argv[1])
+for _ in range(50):
+    try:
+        tpm = socket.create_connection(("127.0.0.1", port))
+        break
+    except OSError:
+        time.sleep(0.1)
+else:
+    sys.exit("swtpm did not answer")
+# TPM2_NV_UndefineSpace (0x122): the owner (0x40000001), keyd's index;
+# a password session (TPM_RS_PW) with the owner's empty authorization.
+body = struct.pack(">II", 0x40000001, 0x01807A4A) + struct.pack(">IIHBH", 9, 0x40000009, 0, 0, 0)
+tpm.sendall(struct.pack(">HII", 0x8002, 10 + len(body), 0x122) + body)
+answer = tpm.recv(4096)
+code = struct.unpack(">I", answer[6:10])[0]
+sys.exit(0 if code == 0 else "NV_UndefineSpace answered %#x" % code)
+PY
+kill -TERM "$swtpm" 2>/dev/null
+wait "$swtpm" 2>/dev/null
+boot "$LOG.undefined" "see:[shell],ready see~~:[keyd],the,TPM ~ \
+$(keys 'keyring state') ret ~ $(keys 'keyring unlock < pass') ret see~~:keyring:,unlocked ~ $(keys 'echo == end ==') ret ~"
+stopped "$LOG.undefined"
+has "$LOG.undefined" '^== end ==$' "the undefined boot's steps did not all run"
+[ "$(pcr9 "$LOG.undefined")" = "$A" ] || fail "undefined: the loader's PCR 9 is \"$(pcr9 "$LOG.undefined")\", not A's ($A)"
+lacks "$LOG.undefined" '\[keyd\] unlocked by the TPM' "undefined: a copy was tried with keyd's counter gone (third review)"
+has "$LOG.undefined" '^'"$PROMPT"'\[keyd\] the TPM would not unseal the ring.s copy \(at the start: the TPM.s epoch counter is gone \(keyd last moved it to [0-9]*\): something else undefined it, so no copy is tried\)' \
+    "undefined: keyd did not refuse every copy with its counter gone: $(grep -a '\[keyd\] the TPM' "$LOG.undefined.text" | head -1)"
+has "$LOG.undefined" '^keyring: locked$' "undefined: keyring state did not say locked"
+has "$LOG.undefined" '^keyring: unlocked' "undefined: the passphrase did not unlock the ring"
+has "$LOG.undefined" '^'"$PROMPT"'\[keyd\] the TPM.s copy sealed again \(the TPM would not unseal it: the PCRs changed, or a newer copy was sealed\), to PCRs 0, 4, 7, 9 as they are now$' "undefined: the copy was not sealed again after the passphrase"
+echo "  no copy tried with the counter gone; sealed again after the passphrase"
+
+echo "tpm-update-test: the counter defined again by keyd's seal (log: $LOG.redefined)..."
+boot "$LOG.redefined" "see:[shell],ready see~~:[keyd],unlocked ~ \
+$(keys 'keyring state') ret ~ $(keys 'echo == end ==') ret ~"
+stopped "$LOG.redefined"
+has "$LOG.redefined" '^== end ==$' "the redefined boot's steps did not all run"
+has "$LOG.redefined" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs as when it was sealed\)$' "redefined: the copy sealed after the passphrase did not unseal"
+echo "  unlocked by the TPM again"
+
+for f in "$LOG.seal.err" "$LOG.hang.err" "$LOG.hangback.err" "$LOG.next.err" "$LOG.old.err" "$LOG.back.err" "$LOG.cut.err" "$LOG.fallback.err" "$LOG.unforeseen.err" "$LOG.attack.err" "$LOG.evil.err" "$LOG.loader.err" "$LOG.control.err" "$LOG.undefined.err" "$LOG.redefined.err"; do
     grep -aq "$PASSPHRASE" "$f" && fail "the passphrase is in $f"
 done
 rm -rf "$WORK"
-echo "tpm-update-test: an update's kernel put in place by kernels try had the TPM's copy sealed for its PCR 9, as predicted and checked; its first start unlocked the ring with no passphrase and sealed the first copy again, so the kernel before no longer unsealed it; kernels back sealed only for the kernel recorded when it came up; a start that fell back let go of the failed kernel's copy, and the first boot's copy put back no longer unsealed (the epoch); an attacker's menu entry, tried and boot.state got nothing sealed for their kernel, which then could not unseal; another loader measuring the real kernel was refused (PCR 4)"
+echo "tpm-update-test: a try that unlocked by its copy and never came up ended no copy, and the start falling back unlocked by the good kernel's copy; an update's kernel put in place by kernels try had the TPM's copy sealed for its PCR 9, as predicted and checked; its first start unlocked the ring with no passphrase and sealed the first copy again, so the kernel before no longer unsealed it; kernels back sealed only for the kernel recorded when it came up; a start that fell back let go of the failed kernel's copy, and the first boot's copy put back no longer unsealed (the epoch); an attacker's menu entry, tried and boot.state got nothing sealed for their kernel, which then could not unseal; another loader measuring the real kernel was refused (PCR 4); with the counter undefined from outside no copy was tried"
