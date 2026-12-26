@@ -24,10 +24,14 @@ use core::ops::Range;
 pub const PORTS: usize = 65536;
 pub const BYTES: usize = PORTS / 8;
 
-/// PCI's configuration ports (0xCF8 address, 0xCFC data): never a
-/// process's (k221-rest-2's seventh review) - through them it could
-/// switch any function's bus mastering on, past `devices::may_master`.
-pub const PCI_CONFIG: Range<u32> = 0xCF8..0xD00;
+/// PCI's configuration ports (CONFIG_ADDRESS, the dword at 0xCF8;
+/// CONFIG_DATA, 0xCFC-0xCFF): never a process's (k221-rest-2's seventh
+/// review) - through them it could switch any function's bus mastering
+/// on, past `devices::may_master`. All but 0xCF9, the chipset's reset
+/// control register, which power is given for the FADT's reset (a byte
+/// there is not a configuration access; a dword at 0xCF8 needs 0xCF8's
+/// bit too, and one at 0xCF9 needs 0xCFA's).
+pub const PCI_CONFIG: [Range<u32>; 2] = [0xCF8..0xCF9, 0xCFA..0xD00];
 
 /// The bytes up to the last allowed port; every port past them refused.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
@@ -44,7 +48,7 @@ impl PortBitmap {
         if ports.is_empty() || ports.end as usize > PORTS {
             return false;
         }
-        if ports.start < PCI_CONFIG.end && PCI_CONFIG.start < ports.end {
+        if PCI_CONFIG.iter().any(|refused| ports.start < refused.end && refused.start < ports.end) {
             return false;
         }
         let needed = (ports.end as usize).div_ceil(8);
@@ -89,12 +93,15 @@ mod tests {
     fn pci_configuration_ports_are_never_allowed() {
         let mut map = PortBitmap::NONE;
         assert!(!map.allow(0xCF8..0xCFC));
+        assert!(!map.allow(0xCF8..0xCF9), "CONFIG_ADDRESS's first byte");
+        assert!(!map.allow(0xCF9..0xCFB), "past the reset register");
         assert!(!map.allow(0xCFC..0xD00));
         assert!(!map.allow(0xCFF..0xD00));
         assert!(!map.allow(0xC00..0xD10), "a range around them");
         assert!(map.bytes().is_empty(), "nothing changed");
         assert!(map.allow(0xCF0..0xCF8) && map.allow(0xD00..0xD08), "the ports beside them");
-        assert!(!map.allows(0xCF8) && !map.allows(0xCFF));
+        assert!(map.allow(0xCF9..0xCFA), "the chipset's reset control register (power's, from the FADT)");
+        assert!(!map.allows(0xCF8) && !map.allows(0xCFA) && !map.allows(0xCFF));
     }
 
     #[test]
