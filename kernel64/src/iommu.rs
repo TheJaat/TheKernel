@@ -49,7 +49,7 @@ use alloc::vec::Vec;
 use kernel64::iotables::{self, Format, Tables};
 use kernel64::memory::addr::{phys_to_virt, PhysAddr};
 use kernel64::pci::Address;
-use kernel64::vtd::{Held, Window};
+use kernel64::vtd::Space;
 
 use crate::irqlock::IrqLock;
 use crate::mm;
@@ -232,10 +232,9 @@ struct Domain {
     unit: usize,
     id: u16,
     tables: Tables,
-    window: Window,
-    /// Its own DMA memory freed, kept out of `window` until a whole
-    /// driver has run after (k221-rest-2, `Held`).
-    held: Held,
+    /// Its window, and its own DMA memory freed, kept out of the window
+    /// until a whole driver has run after (k221-rest-2, `Space`).
+    space: Space,
 }
 
 struct State {
@@ -432,13 +431,13 @@ pub fn attach(address: Address) -> bool {
     let coherent = state.units[unit].coherent();
     let Some(top) = table_pages(state.units[unit].top_pages(), coherent) else { return false };
     let tables = Tables { format: state.units[unit].format(), top, levels: state.units[unit].levels() };
-    let mut domain = Domain { address, unit, id: id as u16, tables, window: Window::new(WINDOW.0, WINDOW.1), held: Held::new() };
+    let mut domain = Domain { address, unit, id: id as u16, tables, space: Space::new(WINDOW.0, WINDOW.1) };
     let mut frames = Frames { coherent };
     let mut one_to_one = state.units[unit].reserved(address);
     one_to_one.extend(state.everyone.iter().map(|&page| (page, page + PAGE)));
     for (start, end) in one_to_one {
         tables.map(&mut frames, start, start, (end - start) / PAGE, true);
-        domain.window.remove(start, end);
+        domain.space.window.remove(start, end);
     }
     if !state.units[unit].attach(address, id as u16, top) {
         return false;
@@ -495,18 +494,27 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
         return Own::Refused;
     }
     let end = physical + pages * PAGE;
-    domain.window.remove(physical, end);
-    // Frames freed earlier and held out of the window (k221-rest-2) are
-    // in use again: never given back from there.
-    domain.held.take_out(physical, end);
-    if state.map_one_to_one(address, physical, pages) {
-        return Own::Mapped;
+    domain.space.own(physical, end);
+    let mapped = state.map_one_to_one(address, physical, pages);
+    if !mapped {
+        // Some of it mapped before the unit's table memory ran out: taken
+        // back whole (none of it was mapped before, checked above), so
+        // that a refusal leaves nothing behind for the memory's grant to
+        // miss.
+        take_out_own(state, address, physical, pages);
     }
-    // Some of it mapped before the unit's table memory ran out: taken
-    // back whole (none of it was mapped before, checked above), so that
-    // a refusal leaves nothing behind for the memory's grant to miss.
-    take_back_own(state, address, physical, pages, None);
-    Own::Refused
+    let Some(domain) = state.domain(address) else { return Own::Refused };
+    if mapped {
+        // Frames freed earlier and held out of the window (k221-rest-2)
+        // are in use again: never given back from there.
+        domain.space.own_mapped(physical, end);
+        Own::Mapped
+    } else {
+        // Held, they stay held (k221-rest-2 review: given to the window
+        // here, before a whole driver had run, as a refusal once did).
+        domain.space.own_refused(physical, end);
+        Own::Refused
+    }
 }
 
 /// Takes back what `map_own` mapped (`Own::Mapped`), as the memory goes
@@ -519,7 +527,10 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
 pub fn unmap_own(address: Address, physical: u64, pages: u64, until: Option<u64>) {
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return };
-    take_back_own(state, address, physical, pages, until);
+    take_out_own(state, address, physical, pages);
+    if let Some(domain) = state.domain(address) {
+        domain.space.own_freed(physical, physical + pages * PAGE, until);
+    }
 }
 
 /// Function `address`'s driver ended for the `ends`-th time (its bus
@@ -529,9 +540,7 @@ pub fn release_held(address: Address, ends: u64) {
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return };
     let Some(domain) = state.domain(address) else { return };
-    for (start, end) in domain.held.release(ends) {
-        domain.window.give_own(start, end);
-    }
+    domain.space.release(ends);
 }
 
 /// Where function `address`'s DMA to `at` goes, and whether it may write
@@ -553,21 +562,16 @@ pub fn translate(address: Address, at: u64) -> Option<Option<(u64, bool)>> {
 pub fn held_and_free(address: Address) -> Option<(u64, u64)> {
     let mut held = STATE.lock();
     let domain = held.as_mut()?.domain(address)?;
-    Some((domain.held.held_bytes(), domain.window.free_bytes()))
+    Some((domain.space.held.held_bytes(), domain.space.window.free_bytes()))
 }
 
-fn take_back_own(state: &mut State, address: Address, physical: u64, pages: u64, until: Option<u64>) {
+/// Memory mapped one to one taken out of `address`'s tables, flushed:
+/// the device reaches it no more once this returns.
+fn take_out_own(state: &mut State, address: Address, physical: u64, pages: u64) {
     let Some(domain) = state.domain(address) else { return };
     let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
     tables.unmap(&mut Frames { coherent: state.units[unit].coherent() }, physical, pages);
     state.units[unit].flush(address, id);
-    if let Some(domain) = state.domain(address) {
-        let end = physical + pages * PAGE;
-        match until {
-            None => domain.window.give_own(physical, end),
-            Some(until) => domain.held.hold(physical, end, until),
-        }
-    }
 }
 
 /// Memory of a program's for function `address` (K80): its `frames`,
@@ -579,7 +583,7 @@ pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Op
     let state = held.as_mut()?;
     let domain = state.domain(address)?;
     let pages = frames.len() as u64;
-    let at = domain.window.take(pages, limit.min(domain.tables.reach()))?;
+    let at = domain.space.window.take(pages, limit.min(domain.tables.reach()))?;
     let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
     let mut memory = Frames { coherent: state.units[unit].coherent() };
     // Refused part way, what was mapped is taken out and flushed with
@@ -595,7 +599,7 @@ pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Op
     };
     if !tables.map_frames(&mut memory, at, frames.iter().map(|frame| frame.as_u64()), write, flush) {
         if let Some(domain) = state.domain(address) {
-            domain.window.give(at, pages);
+            domain.space.window.give(at, pages);
         }
         return None;
     }
@@ -619,7 +623,7 @@ pub fn unmap(address: Address, at: u64, pages: u64) {
     tables.unmap(&mut Frames { coherent: state.units[unit].coherent() }, at, pages);
     state.units[unit].flush(address, id);
     if let Some(domain) = state.domain(address) {
-        domain.window.give(at, pages);
+        domain.space.window.give(at, pages);
     }
 }
 

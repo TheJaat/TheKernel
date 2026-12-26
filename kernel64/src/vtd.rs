@@ -575,6 +575,62 @@ impl Default for Held {
     }
 }
 
+/// A domain's own addresses (k221-rest-2): its window, where programs'
+/// memory is lent (DMA_MAP), and its freed DMA memory held out of it -
+/// the steps of `iommu::map_own` and `unmap_own` on both, kept together
+/// so that neither is changed without the other.
+pub struct Space {
+    pub window: Window,
+    pub held: Held,
+}
+
+impl Space {
+    pub fn new(start: u64, end: u64) -> Space {
+        Space { window: Window::new(start, end), held: Held::new() }
+    }
+
+    /// [start, end) about to be mapped one to one: out of the window.
+    pub fn own(&mut self, start: u64, end: u64) {
+        self.window.remove(start, end);
+    }
+
+    /// ... and mapped: whatever part of it was held is in use again.
+    pub fn own_mapped(&mut self, start: u64, end: u64) {
+        self.held.take_out(start, end);
+    }
+
+    /// ... or refused, and taken out of the tables again: as it was
+    /// before `own`. A part held stays held, out of the window, until
+    /// its time - given to the window now, the addresses an old ring of
+    /// the device's may still hold would be lent to a client's page.
+    pub fn own_refused(&mut self, start: u64, end: u64) {
+        self.window.give_own(start, end);
+        for &(s, e, _) in &self.held.runs {
+            if s < end && e > start {
+                self.window.remove(s, e);
+            }
+        }
+    }
+
+    /// Memory mapped one to one, freed and taken out of the tables: back
+    /// in the window now if the device never could reach it (`until`
+    /// None), else held until the driver-end count is `until`.
+    pub fn own_freed(&mut self, start: u64, end: u64, until: Option<u64>) {
+        match until {
+            None => self.window.give_own(start, end),
+            Some(until) => self.held.hold(start, end, until),
+        }
+    }
+
+    /// The driver-end count is `ends`: the held memory whose time has
+    /// come goes back to the window.
+    pub fn release(&mut self, ends: u64) {
+        for (start, end) in self.held.release(ends) {
+            self.window.give_own(start, end);
+        }
+    }
+}
+
 /// Where a device's own addresses for programs' memory go (K80): free
 /// runs, of pages, in a window. Taken first-fit, below the limit the
 /// device can reach; given back and merged.
@@ -1157,6 +1213,43 @@ mod tests {
         held.hold(0x700_0000, 0x701_0000, 9);
         assert_eq!(held.release(8), [(0x600_0000, 0x601_0000)]);
         assert_eq!(held.release(9), [(0x700_0000, 0x701_0000)]);
+    }
+
+    #[test]
+    fn a_refused_own_mapping_leaves_held_memory_held() {
+        let (start, end) = (0x100_0000u64, 0x200_0000u64);
+        let mut space = Space::new(start, end);
+        // Memory a driver's device could reach, freed: held.
+        space.own(0x140_0000, 0x144_0000);
+        space.own_mapped(0x140_0000, 0x144_0000);
+        space.own_freed(0x140_0000, 0x144_0000, Some(3));
+        let free = space.window.free_bytes();
+        // New memory over half of it and a page past it, refused.
+        space.own(0x142_0000, 0x145_0000);
+        space.own_refused(0x142_0000, 0x145_0000);
+        assert_eq!(space.held.held_bytes(), 0x4_0000, "still held, all of it");
+        assert_eq!(space.window.free_bytes(), free, "the window as before: only the page that was free");
+        let mut seen = alloc::vec::Vec::new();
+        while let Some(at) = space.window.take(1, u64::MAX) {
+            seen.push(at);
+        }
+        assert!(seen.iter().all(|&at| !(0x140_0000..0x144_0000).contains(&at)), "none of the held addresses lent");
+        // Its time comes: back, once.
+        space.release(3);
+        assert_eq!(space.held.held_bytes(), 0);
+        assert_eq!(space.window.free_bytes(), 0x4_0000);
+        // Mapped for real over held memory: in use, never given back.
+        let mut space = Space::new(start, end);
+        space.own(0x140_0000, 0x144_0000);
+        space.own_mapped(0x140_0000, 0x144_0000);
+        space.own_freed(0x140_0000, 0x144_0000, Some(3));
+        space.own(0x142_0000, 0x143_0000);
+        space.own_mapped(0x142_0000, 0x143_0000);
+        space.release(3);
+        assert_eq!(space.window.free_bytes(), end - start - 0x1_0000);
+        // Freed where no driver could reach it: back at once.
+        space.own_freed(0x142_0000, 0x143_0000, None);
+        assert_eq!(space.window.free_bytes(), end - start);
     }
 
     #[test]
