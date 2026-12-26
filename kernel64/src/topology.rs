@@ -470,9 +470,10 @@ mod tests {
         assert_eq!(cut.processors.len(), 2);
         assert!(cut.cut, "said to be cut");
         assert!(!Srat::parse(&srat()).unwrap().cut);
-        // A table shorter than its header says, and an entry of size 0.
+        // A table shorter than its header says (ending where an entry
+        // does), and an entry of size 0.
         let mut table = srat();
-        table.truncate(table.len() - 1);
+        table.truncate(48 + 16);
         assert!(Srat::parse(&table).unwrap().cut);
         let mut table = srat();
         table[49] = 0;
