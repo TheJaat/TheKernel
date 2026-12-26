@@ -55,9 +55,11 @@ pub mod op {
     /// own single-stepping (x86's trap flag, AArch64's MDSCR_EL1.SS);
     /// it stops again after it (`reason::STEP`), and the process's
     /// other threads stay stopped meanwhile. A system call counts as
-    /// one instruction: the stop comes after it returns - for a thread
-    /// stopped in one (`reason::IN_CALL`), when it returns. A signal
-    /// delivered meanwhile: the stop comes at its handler's first
+    /// one instruction: the stop comes after it returns. For a thread
+    /// stopped in one (`reason::IN_CALL`), when it returns: just after
+    /// the call, before any signal that came meanwhile is delivered (its
+    /// handler runs once the thread is let go). For any other thread, a
+    /// signal delivered meanwhile: the stop comes at its handler's first
     /// instruction. `UnknownCall` where the CPU has no single-step the
     /// kernel uses (RISC-V, so far).
     pub const STEP: u64 = 9;
@@ -172,8 +174,9 @@ pub mod reason {
     /// them; read-only (SET_REGISTERS refuses), as the call's answer is
     /// still to come. CONTINUE leaves it waiting; STEP lets the call
     /// finish and stops it just after. If the call ends while the
-    /// process is still stopped, the thread stops there, its stop
-    /// (reason ASKED) told again only if this one was not.
+    /// process is still stopped, the thread stops there (reason ASKED,
+    /// no IN_CALL) and `WAIT` tells it again, whether or not this one
+    /// was told: its registers are now the call's answer, and writable.
     pub const IN_CALL: u64 = 1 << 16;
 }
 

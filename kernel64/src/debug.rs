@@ -473,7 +473,8 @@ fn stop_here(process: &Process, context: Context) -> (Option<Context>, u64) {
         let pending = state.pending.iter().position(|p| p.0 == number).or_else(|| state.pending.iter().position(|p| p.0 == 0));
         let (_, reason, address) = pending.map_or((0, reason::ASKED, context.pc), |at| state.pending.remove(at));
         // Its record from inside the call it now returns from (K262):
-        // replaced by this stop, the debugger told of it once.
+        // replaced by this stop, and told again (`reported_after_park`):
+        // its registers are now the call's answer, and writable.
         let parked = state.stopped.iter().position(|s| s.number == number && s.parked).map(|at| state.stopped.remove(at).reported);
         let reported = kernel64::incall::reported_after_park(parked);
         let first = state.stopped.is_empty();
@@ -786,9 +787,10 @@ pub fn call(handle: Handle, operation: u64, a: u64, b: u64, c: u64) -> Result<u6
             let stopped = state.stopped.iter_mut().find(|s| s.number == a && !s.release).ok_or(Error::InvalidArgument)?;
             // Recorded in a call (K262): the step is the call's end - a
             // system call is one instruction. Its record goes; it stops
-            // just after the call returns (`after_syscall`, its step
-            // `trapped` already), or at a signal handler's first
-            // instruction if one is delivered then.
+            // just after the call returns: its step is `trapped` already,
+            // so the checkpoint on the call's way back takes it - before
+            // any signal is delivered (a handler, if one is due, runs
+            // after this stop, when the thread is let go).
             if stopped.parked {
                 let from = stopped.context.pc;
                 state.stopped.retain(|s| s.number != a);

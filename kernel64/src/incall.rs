@@ -56,11 +56,14 @@ pub fn after_sleep(cut: bool, park: bool, time_came: bool) -> AfterSleep {
 }
 
 /// A thread's stop at its way back (`debug::stop_here`), when its record
-/// from inside the call is there (`parked_reported`: whether the
-/// debugger was told of that one): told again only if it was not. Its
-/// reason and registers are the new stop's - the call's answer in them.
+/// from inside the call may be there (`parked_reported`: whether the
+/// debugger was told of that one): whether the new stop counts as told.
+/// Never: a debugger told of the stop inside the call is told again,
+/// as the registers changed (the call's answer is in them) and are now
+/// writable - its copy of them is stale (the review of small-kernel-1).
 pub fn reported_after_park(parked_reported: Option<bool>) -> bool {
-    parked_reported.unwrap_or(false)
+    let _ = parked_reported;
+    false
 }
 
 #[cfg(test)]
@@ -104,6 +107,6 @@ mod tests {
     fn a_stop_at_the_way_back_is_told_once() {
         assert!(!reported_after_park(None), "no record from the call: told");
         assert!(!reported_after_park(Some(false)), "a record not yet told: told now");
-        assert!(reported_after_park(Some(true)), "already told inside the call: not again");
+        assert!(!reported_after_park(Some(true)), "told inside the call: told again, its registers changed");
     }
 }
