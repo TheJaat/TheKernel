@@ -270,7 +270,10 @@ pub unsafe fn start(machine: &Machine) {
             options(nomem, nostack, preserves_flags),
         );
     }
-    START.tables.store(tables, Ordering::Relaxed);
+    // The tree only: the ASID is TTBR1's (TCR_EL1.A1, K94), and a CPU
+    // starts under ASID 0, as the boot CPU did, whichever ASID this one
+    // has now.
+    START.tables.store(tables & 0x0000_FFFF_FFFF_FFFF, Ordering::Relaxed);
     // The boot CPU has its low half off (bit 7) unless a program is
     // running; the starting CPU needs it, for a moment.
     START.translation.store(translation & !(1 << 7), Ordering::Relaxed);

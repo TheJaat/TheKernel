@@ -125,13 +125,19 @@ pub const CONTROL_MMU_ON: u64 = CONTROL_MMU_OFF | 1 | 1 << 2 | 1 << 3 | 1 << 4 |
 /// is what the CPU reports it can address (`ID_AA64MMFR0_EL1`, bits 0-3:
 /// 0 is 32 bits, 5 is 48); the kernel passes it straight back, and never
 /// more than 5, since 48 bits is all these tables can express.
+///
+/// The ASID is TTBR1's (A1, bit 22; K94, arch/aarch64/split.rs): with
+/// separate tables the kernel's tree and its ASID then change in one
+/// write, and no ASID ever sees two trees. Set for every kernel, so that
+/// there is one way of switching tags, K94 on or off. 8-bit ASIDs (AS,
+/// bit 36, clear).
 pub const fn translation_control(physical_range: u64) -> u64 {
     let range = if physical_range > 5 { 5 } else { physical_range };
     let size = 16; // 64 - 48
     let (low_granule, high_granule) = granule_codes(crate::memory::addr::PAGE_SIZE);
     let low = size | 1 << 8 | 1 << 10 | 0b11 << 12 | low_granule << 14; // TTBR0: size, cached, shared, granule
     let high = size << 16 | 1 << 24 | 1 << 26 | 0b11 << 28 | high_granule << 30; // TTBR1 likewise
-    low | high | range << 32
+    low | high | 1 << 22 | range << 32
 }
 
 /// The granule's codes in `TCR_EL1`, for TTBR0 (TG0) and TTBR1 (TG1):
@@ -729,7 +735,9 @@ mod tests {
         assert_eq!((tcr >> 14) & 0b11, 0b00, "4 KiB pages below");
         assert_eq!((tcr >> 30) & 0b11, 0b10, "4 KiB pages above (a different code)");
         assert_eq!((tcr >> 32) & 0b111, 4);
-        assert_eq!(tcr, 0x4_B510_3510);
+        assert_eq!((tcr >> 22) & 1, 1, "the ASID is TTBR1's (K94)");
+        assert_eq!((tcr >> 36) & 1, 0, "8-bit ASIDs");
+        assert_eq!(tcr, 0x4_B550_3510);
     }
 
     #[test]

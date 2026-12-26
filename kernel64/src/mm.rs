@@ -529,15 +529,26 @@ pub fn init(memory: &BootMemory) {
     let format = kernel64::paging::Format::native();
     kprintln!("[memory] page tables of {} levels ({:?}), pages of {} KiB", format.levels(), format, PAGE_SIZE / 1024);
 
-    // SAFETY: every frame the allocator has so far is in the reach, so
-    // each new table can be written at its physical address (offset 0).
-    let mut tables = unsafe { PageTables::new(&mut frames, 0) }.expect("no frame for the top table");
     // Separate tables on AArch64 (K94, arch/aarch64/split.rs): the
     // kernel's tree leaves TTBR1 while a program runs, so none of its
     // entries may be global - one would outlive the switch in the TLB.
-    // Decided before this, the first mapping.
+    // And its top table is the one in the image a page below the
+    // trampoline's, which the way in and out count on (split.rs,
+    // `ROOTS`). Decided before this, the first mapping.
     #[cfg(target_arch = "aarch64")]
-    if crate::arch::split::decided() {
+    let separate = crate::arch::split::decided().then(crate::arch::split::kernel_root_frame);
+    #[cfg(not(target_arch = "aarch64"))]
+    let separate: Option<kernel64::memory::addr::PhysAddr> = None;
+    let mut tables = match separate {
+        // SAFETY: zero (.bss) and in the image, which is in the reach:
+        // written at its physical address like every table here.
+        Some(root) => unsafe { PageTables::adopt(root, 0, kernel64::paging::Format::native()) },
+        // SAFETY: every frame the allocator has so far is in the reach,
+        // so each new table can be written at its physical address
+        // (offset 0).
+        None => unsafe { PageTables::new(&mut frames, 0) }.expect("no frame for the top table"),
+    };
+    if separate.is_some() {
         tables.set_no_global();
     }
 
