@@ -384,21 +384,28 @@ has program '^hello: derived by a proc-macro on TheTaaJ: Point$' "the program us
 [ -n "$CARGO" ] || [ "$(grep -ac '"rustc" exited with code 0$' "$WORK/log")" = 3 ] || fail "rustc did not end with 0 for -vV, the macro and the program"
 has denied 'dlopen failed: .*build-code' "rustc without build-code did not say the macro needs it: $(part denied | grep -a 'error' | head -3)"
 part denied | grep -aq 'linked the unsigned file' && fail "the macro was loaded without build-code"
-# k261-cargo-2: what rustc starts - its linker - is given a namespace of
-# its own without build-code: libc's posix_spawn hands build-code itself
-# to no program (a project's `linker = "./evil"` would get nothing).
-grep -aq '\[registry\] rustc gave ' "$WORK/log" || fail "rustc, holding build-code, started its linker without a namespace of its own: $(grep -a 'gave' "$WORK/log" | head -3)"
-grep -a '\[registry\] rustc gave ' "$WORK/log" | grep -aq 'build-code' && fail "rustc handed build-code to what it started: $(grep -a 'rustc gave' "$WORK/log" | grep -a 'build-code' | head -2)"
+# k261-cargo-2's second review: build-code is no name - init hands it to
+# the signed, dynamic /bin/rustc as a startup handle, asked by the shell
+# on carried.build-code's channel - so rustc's namespace has none, and
+# neither has anything it starts (its linker, a project's `linker =
+# "./evil"`): the handle itself cannot be handed on.
+part program | grep -a '\[registry\] shell gave rustc:' | grep -q . || fail "the shell gave rustc no names of its own: $(part program | grep -a 'gave' | head -3)"
+grep -a '\[registry\] [a-z-]* gave [a-z-]*:' "$WORK/log" | grep -aEq '[ :=]build-code( |=|$)' && fail "a namespace was given build-code: $(grep -a 'gave' "$WORK/log" | grep -a 'build-code' | head -2)"
+has program '^\[init\] build-code handed to rustc: asked on carried.build-code.s channel' "init did not hand build-code to rustc typed by name: $(part program | grep -a 'init\] build-code\|error' | head -3)"
+part denied | grep -aq '^\[init\] build-code handed' && fail "init handed build-code to rustc started with files"
 if [ -n "$CARGO" ]; then
     grep -aq 'panicked at' "$WORK/log" && fail "a program panicked: $(grep -a -A1 'panicked at' "$WORK/log" | head -4)"
     has cargo '^cargo 1\.100\.0' "cargo -V did not say 1.100.0"
-    # cargo given build-code to carry, by its manifest - under the name
-    # it cannot look up, the shell's own (k261-cargo-2: init made it; the
-    # registry makes none from build-code); rustc handed it, the build
-    # script not.
+    # cargo given build-code to carry, by its manifest: the shell's own
+    # carried.build-code, init's channel to ask on (k261-cargo-2's second
+    # review). init hands rustc build-code; the build script's rustc,
+    # asked on init's own channel, not - and no namespace has either name
+    # but cargo's.
     has cargo '\[registry\] shell gave cargo: .* carried\.build-code( |$)' "the shell did not give cargo build-code to carry: $(part cargo | grep -a 'registry\] shell gave' | head -2)"
-    has cargo 'cargo gave rustc: .*build-code=carried\.build-code' "cargo did not hand build-code to rustc: $(part cargo | grep -a 'cargo gave' | head -3)"
-    part cargo | grep -a 'cargo gave build-script' | grep -aq 'build-code' && fail "cargo gave its build script build-code: $(part cargo | grep -a 'cargo gave build-script' | head -2)"
+    part cargo | grep -aq 'cargo gave rustc:' || fail "cargo did not give rustc a namespace of its own: $(part cargo | grep -a 'cargo gave' | head -3)"
+    part cargo | grep -a 'cargo gave' | grep -aq 'build-code' && fail "cargo handed a build-code name on: $(part cargo | grep -a 'cargo gave' | grep -a 'build-code' | head -2)"
+    has cargo '^\[init\] build-code handed to rustc: asked on carried.build-code.s channel' "init did not hand build-code to cargo's rustc: $(part cargo | grep -a 'init\] build-code' | head -3)"
+    has cargo "^\\[init\\] build-code not handed to rustc: not asked on carried.build-code's channel" "init did not refuse build-code to the build script's rustc: $(part cargo | grep -a 'init\] build-code' | head -3)"
     part cargo | grep -aq 'cargo gave build-script' || fail "cargo started no build script (or not in its own namespace)"
     has cargo 'Compiling hello_derive v0\.1\.0 \(/app/hello_derive\)' "cargo did not compile hello_derive: $(part cargo | grep -a 'error' | head -3)"
     has cargo 'Compiling app v0\.1\.0 \(/app\)' "cargo did not compile app: $(part cargo | grep -a 'error' | head -5)"
@@ -414,6 +421,7 @@ if [ -n "$CARGO" ]; then
     has serde '\[imaged\] linked the unsigned file libserde_derive-[0-9a-f]*\.so for a running process' "imaged did not link serde_derive for rustc"
     has serde '^serde: Point \{ x: 1, y: 2 \}$' "serde_app did not run: $(part serde | grep -a 'serde\|error' | head -3)"
     has nocarry 'dlopen failed: .*build-code' "cargo with nothing to carry: rustc did not say the macro needs build-code: $(part nocarry | grep -a 'error' | head -3)"
+    part nocarry | grep -aq '^\[init\] build-code handed' && fail "init handed build-code to the rustc of a cargo with nothing to carry"
     part nocarry | grep -aq 'linked the unsigned file' && fail "a macro was loaded by cargo's rustc with nothing carried"
     part nocarry | grep -aq 'Finished `dev` profile' && fail "cargo with nothing to carry finished a build that needs a macro"
 fi
