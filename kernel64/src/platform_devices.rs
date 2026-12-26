@@ -745,21 +745,33 @@ fn selftest() -> Result<String, String> {
     candidates.sort_unstable();
     let clear = |at: u64, size: u64| at + size <= (1 << 39).min(g.address_limit) && !facts.iter().any(|r| r.start < at + size && at < r.end);
     let placed = |at: u64, size: u64| g.place.as_ref().is_none_or(|place| place.iter().any(|p| p.start <= at && at + size <= p.end));
-    // A free page where a platform device may be, given dry; a free
-    // stretch anywhere for the stand-ins (refused for their own reasons
-    // before the place is asked); and (a PC) a page no fact covers,
-    // outside the place.
-    let Some(free) = candidates.iter().copied().flat_map(|at| (0..20).map(move |n| at + n * PAGE)).find(|&at| clear(at, PAGE) && placed(at, PAGE)) else {
-        return Err(String::from("no free page below 2^39, where platform devices are, to test with"));
-    };
-    let Some(spare) = candidates.iter().copied().find(|&at| clear(at, stretch) && !(at <= free && free < at + stretch)) else {
+    // A free stretch for the stand-ins (refused for their own reasons
+    // before the place is asked); a free page where a platform device
+    // may be, given dry - outside the stretch - or, where every such page
+    // is some fact's (QEMU's AMD-Vi takes in AMD's I2C window), a
+    // stand-in place in the stretch's second page; and (a PC) a free
+    // page outside the place and the stretch, and no chipset's.
+    let Some(spare) = candidates.iter().copied().find(|&at| clear(at, stretch)) else {
         return Err(String::from("no free 20 pages below 2^39 to test with"));
     };
-    let outside = candidates.iter().copied().find(|&at| clear(at, PAGE) && !placed(at, PAGE) && !g.chipset.iter().any(|r| r.start < at + PAGE && at < r.end));
+    let in_spare = |at: u64| spare <= at && at < spare + stretch;
+    let free = candidates.iter().copied().flat_map(|at| (0..20).map(move |n| at + n * PAGE)).find(|&at| clear(at, PAGE) && placed(at, PAGE) && !in_spare(at));
+    let outside = candidates.iter().copied().find(|&at| clear(at, PAGE) && !placed(at, PAGE) && !in_spare(at) && !g.chipset.iter().any(|r| r.start < at + PAGE && at < r.end));
     if g.place.is_some() && outside.is_none() {
         return Err(String::from("no free page outside where platform devices are, to test with"));
     }
     let mut stand_ins = 0;
+    let free = match free {
+        Some(free) => free,
+        None => {
+            let free = spare + PAGE;
+            if let Some(place) = g.place.as_mut() {
+                place.push(free..free + PAGE);
+            }
+            stand_ins += 1;
+            free
+        }
+    };
     // Each kind's page: the first of its ranges that is refused for that
     // reason - another fact may come first (a framebuffer that is a PCI
     // BAR too) - or a stand-in in the free stretch where none is.
