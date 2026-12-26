@@ -4738,10 +4738,19 @@ pub fn job_terminal_set(setter: &Process, group: &Arc<kernel64::sched::Group>, w
 /// started) - as POSIX's killpg. The list is read once: a process
 /// started into the group meanwhile is not sent it, as a fork after a
 /// killpg is not. Each send as `send_signal` (an exec's newest record).
-pub fn signal_group(group: &kernel64::sched::Group, info: abi::signal::Info) {
-    for process in all().iter().filter(|process| process.sched_group().is_in(group)) {
-        let _ = send_signal(process, info);
+/// How many processes of the group had not ended (k45-tty-1's review:
+/// libc keeps a group's handle while it has any) - each sent `info`, or
+/// with signal 0 only counted (POSIX's kill with signal 0). An ended
+/// process still referenced is neither counted nor sent anything.
+pub fn signal_group(group: &kernel64::sched::Group, info: abi::signal::Info) -> u64 {
+    let mut running = 0;
+    for process in all().iter().filter(|process| process.sched_group().is_in(group) && process.exit_code.load(Ordering::Acquire) == RUNNING) {
+        running += 1;
+        if info.signal != 0 {
+            let _ = send_signal(process, info);
+        }
     }
+    running
 }
 
 /// The end of `process` (K45, k45-2): every job group whose word it set
