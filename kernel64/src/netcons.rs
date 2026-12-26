@@ -108,6 +108,9 @@ pub fn start(line: Option<&str>) {
         kprintln!("[netdebug] no Intel gigabit card the kernel can drive (82540EM, 82545EM, 82543GC, 82574L): the log stays on the serial port");
         return;
     };
+    // Given up after this (no memory, no room in the IOMMU, the card not
+    // starting), its bus mastering, which `keep` switched on, is off
+    // again (k221-rest-2's seventh review).
     let Some((registers, size)) = crate::devices::keep(device) else {
         kprintln!("[netdebug] {} {model}: its registers (BAR 0) are not memory - not used", device.address);
         return;
@@ -115,6 +118,7 @@ pub fn start(line: Option<&str>) {
     let pages = e1000::layout::NEEDED.div_ceil(PAGE_SIZE as usize);
     let Some(physical) = crate::mm::with_frames(|frames| frames.allocate_contiguous(pages)) else {
         kprintln!("[netdebug] no {pages} pages side by side for the card's rings - not used");
+        crate::devices::clear_bus_master(device.address);
         return;
     };
     let base = phys_to_virt(physical).as_mut_ptr::<u8>();
@@ -124,6 +128,7 @@ pub fn start(line: Option<&str>) {
     // and nothing else (no unit: true, untranslated).
     if !crate::iommu::attach(device.address) || matches!(crate::iommu::map_own(device.address, physical.as_u64(), pages as u64), crate::iommu::Own::Refused | crate::iommu::Own::Stuck) {
         kprintln!("[netdebug] {}: the IOMMU gave the card no room - not used", device.address);
+        crate::devices::clear_bus_master(device.address);
         return;
     }
     let mapped = crate::mm::map_mmio(registers, size);
@@ -134,6 +139,7 @@ pub fn start(line: Option<&str>) {
         Ok(card) => card,
         Err(why) => {
             kprintln!("[netdebug] {} {model}: {why} - not used", device.address);
+            crate::devices::clear_bus_master(device.address);
             return;
         }
     };

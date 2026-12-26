@@ -162,7 +162,10 @@ fn restore_pci(config: &mut super::pci::Config, saved: &[Header]) {
         super::delay_us(kernel64::pci::transition_wait_us(kernel64::pci::D3HOT, kernel64::pci::D0));
     }
     for h in saved {
-        kernel64::pci::restore_config(config, h.address, &h.words);
+        // Bus mastering as it was saved: only drivers' (`BusMaster`) and
+        // the kernel's own were on by then - what the firmware left on
+        // was switched off when the functions were offered.
+        kernel64::pci::restore_config(config, h.address, &h.words, true);
     }
 }
 

@@ -158,6 +158,14 @@ pub fn offer(to_init: &Object) {
             kprintln!("[pci] {}: kept by the kernel (its IOMMU, or its card for debugging), not handed to init", d.address);
             continue;
         }
+        // Bus mastering the firmware left on (a USB controller's legacy
+        // emulation, a network card's PXE, a disk controller) off until
+        // a driver asks for it (`BusMaster`; k221-rest-2's seventh
+        // review: a refusal there did not stop a device already
+        // mastering). Not a bridge's: it carries its devices' DMA.
+        if d.header_type & 0x7F == 0 && d.class != 0x06 && clear_bus_master(d.address) {
+            kprintln!("[pci] {}: bus mastering left on by the firmware - off until its driver asks", d.address);
+        }
         let bars = size_bars(&mut config, d);
         if d.class == 0x03 {
             say_display(&mut config, d, &bars);
@@ -179,7 +187,7 @@ pub fn offer(to_init: &Object) {
         // Its own domain in the IOMMU, empty until memory is given to it
         // (K27, K221); nothing to do without one.
         if !crate::iommu::attach(d.address) {
-            kprintln!("[iommu] {}: no domain left - it will reach nothing", d.address);
+            kprintln!("[iommu] {}: no domain (none left, or its unit is not working) - it will reach nothing", d.address);
         }
         let device = Arc::new(Device::new(Bus::Pci(d.address), bus::coherent()));
         // A display controller's screens' budget comes back when their
@@ -363,7 +371,10 @@ fn power(address: Address, state: u8) -> Result<u8, Error> {
             at.map(|n| asleep.swap_remove(n).1)
         };
         if let (Some(saved), false) = (saved, pm.no_soft_reset) {
-            pci::restore_config(&mut config, address, &saved);
+            // Bus mastering back only for a driver that holds it, and
+            // may (k221-rest-2's seventh review).
+            let master = offered(address).is_some_and(|device| device.mastering()) && crate::iommu::may_master(address);
+            pci::restore_config(&mut config, address, &saved, master);
         }
     }
     kprintln!("[pci] {address}: D{from} -> D{state}, for its driver");
@@ -500,6 +511,28 @@ fn decode(device: &Device, config: &mut Config, address: Address) {
         let command = pci::command(config, address);
         pci::set_command(config, address, command | pci::COMMAND_IO | pci::COMMAND_MEMORY | pci::COMMAND_INTX_DISABLE);
     });
+}
+
+/// The function's bus mastering off, if it was on: whether it was.
+pub fn clear_bus_master(address: Address) -> bool {
+    let mut config = Config;
+    let command = pci::command(&mut config, address);
+    if command & pci::COMMAND_BUS_MASTER == 0 {
+        return false;
+    }
+    pci::set_command(&mut config, address, command & !pci::COMMAND_BUS_MASTER);
+    true
+}
+
+/// Whether the kernel keeps `address` (its IOMMU, its card for
+/// debugging).
+pub fn kept(address: Address) -> bool {
+    GATE.lock().kept(address)
+}
+
+/// The device offered to init at `address`, if any.
+fn offered(address: Address) -> Option<Arc<Device>> {
+    OFFERED.lock().iter().find(|(_, device)| matches!(device.bus, Bus::Pci(at) if at == address)).map(|(_, device)| Arc::clone(device))
 }
 
 /// Switches the function's bus mastering - whether it may read and

@@ -304,6 +304,12 @@ impl Device {
         }
     }
 
+    /// Whether a driver holds its bus mastering now (a `BusMaster`
+    /// alive).
+    pub fn mastering(&self) -> bool {
+        self.master.lock().upgrade().is_some()
+    }
+
     /// Records where its wired interrupt arrives (K14): once, and not
     /// after an interrupt was given.
     pub fn set_route(&self, argument: u64) -> Result<(), Error> {

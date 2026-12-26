@@ -24,6 +24,11 @@ use core::ops::Range;
 pub const PORTS: usize = 65536;
 pub const BYTES: usize = PORTS / 8;
 
+/// PCI's configuration ports (0xCF8 address, 0xCFC data): never a
+/// process's (k221-rest-2's seventh review) - through them it could
+/// switch any function's bus mastering on, past `devices::may_master`.
+pub const PCI_CONFIG: Range<u32> = 0xCF8..0xD00;
+
 /// The bytes up to the last allowed port; every port past them refused.
 #[derive(Clone, PartialEq, Eq, Default, Debug)]
 pub struct PortBitmap(Vec<u8>);
@@ -32,10 +37,14 @@ impl PortBitmap {
     /// Every port refused: what kernel threads and new processes get.
     pub const NONE: PortBitmap = PortBitmap(Vec::new());
 
-    /// Allows `ports`. False (and nothing changed) if the range is empty
-    /// or runs past the last port.
+    /// Allows `ports`. False (and nothing changed) if the range is empty,
+    /// runs past the last port, or touches PCI's configuration ports
+    /// (`PCI_CONFIG`).
     pub fn allow(&mut self, ports: Range<u32>) -> bool {
         if ports.is_empty() || ports.end as usize > PORTS {
+            return false;
+        }
+        if ports.start < PCI_CONFIG.end && PCI_CONFIG.start < ports.end {
             return false;
         }
         let needed = (ports.end as usize).div_ceil(8);
@@ -74,6 +83,18 @@ mod tests {
         assert_eq!(allowed, vec![0x60, 0x64], "and not 0x61-0x63 between them");
         assert_eq!(map.bytes()[0x60 / 8], !0b0001_0001);
         assert_eq!(map.bytes().len(), 13, "only as far as the last allowed port");
+    }
+
+    #[test]
+    fn pci_configuration_ports_are_never_allowed() {
+        let mut map = PortBitmap::NONE;
+        assert!(!map.allow(0xCF8..0xCFC));
+        assert!(!map.allow(0xCFC..0xD00));
+        assert!(!map.allow(0xCFF..0xD00));
+        assert!(!map.allow(0xC00..0xD10), "a range around them");
+        assert!(map.bytes().is_empty(), "nothing changed");
+        assert!(map.allow(0xCF0..0xCF8) && map.allow(0xD00..0xD08), "the ports beside them");
+        assert!(!map.allows(0xCF8) && !map.allows(0xCFF));
     }
 
     #[test]

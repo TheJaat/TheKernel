@@ -756,8 +756,10 @@ pub fn save_config(config: &mut impl ConfigSpace, address: Address) -> [u32; 64]
 /// change the state - then the header from the end down, the BARs before
 /// the command register, which is last: a function decodes only once
 /// its addresses are right. Its ids and status (words 0 and 2, and the
-/// status half of 1) are not written.
-pub fn restore_config(config: &mut impl ConfigSpace, address: Address, saved: &[u32; 64]) {
+/// status half of 1) are not written. Bus mastering only if `master`
+/// (k221-rest-2's seventh review: written back as saved, it went on
+/// again with no driver holding it - the caller says whether one does).
+pub fn restore_config(config: &mut impl ConfigSpace, address: Address, saved: &[u32; 64], master: bool) {
     let pmcsr = power_management(config, address).map(|pm| usize::from(pm.capability) / 4 + 1);
     for i in (16..64).rev().filter(|&i| Some(i) != pmcsr) {
         config.write32(address, (i * 4) as u8, saved[i]);
@@ -766,7 +768,9 @@ pub fn restore_config(config: &mut impl ConfigSpace, address: Address, saved: &[
         config.write32(address, (i * 4) as u8, saved[i]);
     }
     config.write32(address, 0x0C, saved[3]);
-    config.write32(address, 0x04, saved[1] & 0xFFFF);
+    let command = saved[1] & 0xFFFF;
+    let command = if master { command } else { command & !u32::from(COMMAND_BUS_MASTER) };
+    config.write32(address, 0x04, command);
 }
 
 /// A function's MSI-X capability: where its table of messages is.
@@ -1480,7 +1484,11 @@ mod tests {
             f.words[0x54 / 4] = 0;
             f.words[0x5C / 4] = 0;
         }
-        restore_config(&mut bus, a, &saved);
+        let reset = bus.0.get(&a).unwrap().words;
+        restore_config(&mut bus, a, &saved, false);
+        assert_eq!(bus.read32(a, 0x04) & 0xFFFF, 0x0003, "decoding back, bus mastering not: no driver holds it");
+        bus.0.get_mut(&a).unwrap().words = reset;
+        restore_config(&mut bus, a, &saved, true);
         assert_eq!(bus.read32(a, 0x04) & 0xFFFF, 0x0007, "decoding and bus mastering back");
         assert_eq!(bus.read32(a, 0x10), 0xFEB0_0000, "BAR 0 back");
         assert_eq!((bus.read32(a, 0x50) >> 16 & 1, bus.read32(a, 0x54), bus.read32(a, 0x5C)), (1, 0xFEE0_0000, 0x31), "MSI back");
