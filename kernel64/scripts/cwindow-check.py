@@ -3,12 +3,19 @@
 
     usage: cwindow-check.py first SCREEN.ppm
            cwindow-check.py second SCREEN.ppm WIDTHxHEIGHT
+           cwindow-check.py popups SCREEN.ppm
 
 first:  a magenta 200x100 block, a green one of the same size 210
         pixels to its right on the same rows, and white between them -
         the 440x240 window's drawing (libc/programs/cwindow.c);
 second: a blue WIDTHxHEIGHT block - the same window resized (to what
-        the display asked for) and drawn again - and no magenta left.
+        the display asked for) and drawn again - and no magenta left;
+popups: k233-popup-1's three popups over the blue window - a cyan
+        120x80 menu 20 right of and 30 below the window's corner, an
+        orange 100x60 submenu right of it, 20 lower, and a yellow 80x24
+        tool tip 280 right of the menu, on its row - each whole, no frame
+        (their colours are exact: a frame or the window over them would
+        cut a block short).
 
 A block is every pixel of its exact colour on the screen: their bounds
 must be the size asked for, and every pixel within them that colour. So
@@ -100,7 +107,7 @@ def fail(why):
 
 
 def main():
-    if not (sys.argv[1:2] == ["first"] and len(sys.argv) == 3 or sys.argv[1:2] == ["second"] and len(sys.argv) == 4):
+    if not (sys.argv[1:2] in (["first"], ["popups"]) and len(sys.argv) == 3 or sys.argv[1:2] == ["second"] and len(sys.argv) == 4):
         sys.exit(__doc__)
     screen = read_ppm(sys.argv[2])
     if sys.argv[1] == "first":
@@ -113,6 +120,21 @@ def main():
                 if pixel(screen, x, y) != (255, 255, 255):
                     fail(f"({x}, {y}) between the blocks is {pixel(screen, x, y)}, not white")
         print(f"cwindow-check: magenta and green 200x100 at ({left}, {top}) and {green}, white between")
+    elif sys.argv[1] == "popups":
+        blue = where(screen, (0, 0, 255))
+        if not blue:
+            fail("no blue window on the screen")
+        corner = (min(x for x, _ in blue), min(y for _, y in blue))
+        menu = block(screen, (0, 255, 255), "cyan menu", (120, 80))
+        if menu != (corner[0] + 20, corner[1] + 30):
+            fail(f"the menu is at {menu}, not (20, 30) from the window's corner {corner}")
+        sub = block(screen, (255, 128, 0), "orange submenu", (100, 60))
+        if sub != (menu[0] + 120, menu[1] + 20):
+            fail(f"the submenu is at {sub}, not right of the menu's item at {menu}")
+        tip = block(screen, (255, 255, 0), "yellow tool tip", (80, 24))
+        if tip != (menu[0] + 280, menu[1]):
+            fail(f"the tool tip is at {tip}, not 280 right of the menu at {menu}")
+        print(f"cwindow-check: menu at {menu}, submenu at {sub}, tool tip at {tip}, over the window at {corner}")
     else:
         size = tuple(int(n) for n in sys.argv[3].split("x"))
         left, top = block(screen, (0, 0, 255), "blue", size, grip=True)
