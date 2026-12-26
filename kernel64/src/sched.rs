@@ -3699,6 +3699,10 @@ mod tests {
         let text = |r: Reported| std::format!("{r}");
         assert_eq!(text(s.state_for_report(2)), "sleeping until 7 ms after boot");
         assert_eq!(text(s.state_for_report(3)), "sleeping, with no time to wake");
+        // A wait of "forever" from now: a time just short of the end
+        // (a deadline saturated from now), not a time to print.
+        assert_eq!(text(Reported::Sleeping(Some(u64::MAX - 1000))), "sleeping, with no time to wake");
+        assert_eq!(text(Reported::Sleeping(Some(u64::MAX / 2))), std::format!("sleeping until {} ms after boot", u64::MAX / 2 / 1_000_000));
         assert_eq!(text(s.state_for_report(4)), "running on CPU 0");
         assert_eq!(text(s.state_for_report(1)), "blocked (waiting)");
         // A record's lock held: its time not read, the rest read.
