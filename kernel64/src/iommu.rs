@@ -436,7 +436,8 @@ pub fn attach(address: Address) -> bool {
     let coherent = state.units[unit].coherent();
     let Some(top) = table_pages(state.units[unit].top_pages(), coherent) else { return false };
     let tables = Tables { format: state.units[unit].format(), top, levels: state.units[unit].levels() };
-    let mut domain = Domain { address, unit, id: id as u16, tables, space: Space::new(WINDOW.0, WINDOW.1) };
+    let Some(space) = Space::new(WINDOW.0, WINDOW.1) else { return false };
+    let mut domain = Domain { address, unit, id: id as u16, tables, space };
     let mut frames = Frames { coherent };
     let mut one_to_one = state.units[unit].reserved(address);
     one_to_one.extend(state.everyone.iter().map(|&page| (page, page + PAGE)));

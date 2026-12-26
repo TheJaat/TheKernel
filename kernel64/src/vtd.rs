@@ -715,8 +715,9 @@ pub struct Space {
 }
 
 impl Space {
-    pub fn new(start: u64, end: u64) -> Space {
-        Space { window: Window::new(start, end), held: Held::new() }
+    /// None with no memory for its window's list.
+    pub fn new(start: u64, end: u64) -> Option<Space> {
+        Some(Space { window: Window::new(start, end)?, held: Held::new() })
     }
 
     /// [start, end) mapped one to one by `map` (true if it did; refused,
@@ -751,7 +752,9 @@ impl Space {
     /// come goes back to the window.
     pub fn release(&mut self, ends: u64) {
         let window = &mut self.window;
-        self.held.release(ends, |start, end| window.give_own(start, end));
+        self.held.release(ends, |start, end| {
+            window.give_own(start, end);
+        });
     }
 }
 
@@ -765,9 +768,18 @@ pub struct Window {
     bounds: (u64, u64),
 }
 
+/// Free runs a window keeps at most (k221-rest-2's second review): its
+/// list made once, whole, so that taking and giving never allocate - and
+/// never panic under `iommu`'s lock.
+pub const WINDOW_RUNS_MAX: usize = 256;
+
 impl Window {
-    pub fn new(start: u64, end: u64) -> Window {
-        Window { free: alloc::vec![(start, end)], bounds: (start, end) }
+    /// None with no memory for its list.
+    pub fn new(start: u64, end: u64) -> Option<Window> {
+        let mut free = Vec::new();
+        free.try_reserve_exact(WINDOW_RUNS_MAX).ok()?;
+        free.push((start, end));
+        Some(Window { free, bounds: (start, end) })
     }
 
     /// `pages` pages at an address whose end is at most `limit`; None
@@ -784,39 +796,68 @@ impl Window {
         Some(start)
     }
 
-    /// Gives back what `take` gave.
-    pub fn give(&mut self, start: u64, pages: u64) {
+    /// Gives back what `take` gave. False if it touches no free run and
+    /// WINDOW_RUNS_MAX are kept: then it stays out for good (addresses
+    /// DMA_MAP no longer lends - never one lent twice).
+    pub fn give(&mut self, start: u64, pages: u64) -> bool {
         let end = start + pages * 4096;
         let n = self.free.partition_point(|&(s, _)| s < start);
-        self.free.insert(n, (start, end));
-        if n + 1 < self.free.len() && self.free[n + 1].0 == end {
-            self.free[n].1 = self.free[n + 1].1;
-            self.free.remove(n + 1);
+        let after = n < self.free.len() && self.free[n].0 == end;
+        let before = n > 0 && self.free[n - 1].1 == start;
+        match (before, after) {
+            (true, true) => {
+                self.free[n - 1].1 = self.free[n].1;
+                self.free.remove(n);
+            }
+            (true, false) => self.free[n - 1].1 = end,
+            (false, true) => self.free[n].0 = start,
+            (false, false) => {
+                if self.free.len() >= WINDOW_RUNS_MAX {
+                    return false;
+                }
+                self.free.insert(n, (start, end));
+            }
         }
-        if n > 0 && self.free[n - 1].1 == start {
-            self.free[n - 1].1 = self.free[n].1;
-            self.free.remove(n);
-        }
+        true
     }
 
     /// Takes [start, end) out of the free runs, whatever part of it is
     /// in them: memory mapped one to one (a device's own DMA memory) is
-    /// never given out again.
-    pub fn remove(&mut self, start: u64, end: u64) {
-        let mut kept = Vec::with_capacity(self.free.len() + 1);
-        for &(s, e) in &self.free {
-            if e <= start || s >= end {
-                kept.push((s, e));
-                continue;
-            }
-            if s < start {
-                kept.push((s, start));
-            }
-            if e > end {
-                kept.push((end, e));
+    /// never given out again. In place (k221-rest-2's second review: a
+    /// new list each time). False if a run cut in two had no room for
+    /// both parts, past WINDOW_RUNS_MAX: the smaller then stays out for
+    /// good.
+    pub fn remove(&mut self, start: u64, end: u64) -> bool {
+        let mut n = self.free.partition_point(|&(_, e)| e <= start);
+        while n < self.free.len() && self.free[n].0 < end {
+            let (s, e) = self.free[n];
+            match (s < start, e > end) {
+                (false, false) => {
+                    self.free.remove(n);
+                }
+                (true, false) => {
+                    self.free[n].1 = start;
+                    n += 1;
+                }
+                (false, true) => {
+                    self.free[n].0 = end;
+                    n += 1;
+                }
+                (true, true) => {
+                    // Nothing past it reaches [start, end): runs are
+                    // sorted, apart. With no room for both parts, the
+                    // bigger is kept.
+                    if self.free.len() >= WINDOW_RUNS_MAX {
+                        self.free[n] = if e - end > start - s { (end, e) } else { (s, start) };
+                        return false;
+                    }
+                    self.free[n].1 = start;
+                    self.free.insert(n + 1, (end, e));
+                    return true;
+                }
             }
         }
-        self.free = kept;
+        true
     }
 
     /// Gives back memory mapped one to one as it goes (k221-rest-1: a
@@ -832,12 +873,14 @@ impl Window {
     /// then handed the same addresses out twice. Nothing does that now
     /// (`iommu::map_own` says whether it mapped for real, and only that
     /// is given back), so this is a guard, not a path.
-    pub fn give_own(&mut self, start: u64, end: u64) {
+    ///
+    /// False if some of it stays out for good (`give`, `remove`).
+    pub fn give_own(&mut self, start: u64, end: u64) -> bool {
         let (start, end) = (start.max(self.bounds.0), end.min(self.bounds.1));
-        if start < end {
-            self.remove(start, end);
-            self.give(start, (end - start) / 4096);
+        if start >= end {
+            return true;
         }
+        self.remove(start, end) & self.give(start, (end - start) / 4096)
     }
 
     pub fn free_bytes(&self) -> u64 {
@@ -1241,7 +1284,7 @@ mod tests {
 
     #[test]
     fn a_window_takes_below_a_limit_gives_back_and_merges() {
-        let mut window = Window::new(0x10_0000, 0x1000_0000);
+        let mut window = Window::new(0x10_0000, 0x1000_0000).unwrap();
         assert_eq!(window.take(2, u64::MAX), Some(0x10_0000));
         assert_eq!(window.take(1, u64::MAX), Some(0x10_2000));
         assert_eq!(window.take(0x1_0000, u64::MAX), None, "more than the window");
@@ -1256,7 +1299,7 @@ mod tests {
 
     #[test]
     fn memory_mapped_one_to_one_is_never_given_out() {
-        let mut window = Window::new(0x10_0000, 0x20_0000);
+        let mut window = Window::new(0x10_0000, 0x20_0000).unwrap();
         window.remove(0x10_0000, 0x18_0000);
         window.remove(0x1A_0000, 0x1B_0000);
         assert_eq!(window.take(1, u64::MAX), Some(0x18_0000));
@@ -1274,7 +1317,7 @@ mod tests {
         let (start, end) = (0x100_0000, 0x1_0000_0000);
         let all = end - start;
         for (from, to) in [(0x200_0000, 0x280_0000), (0xFFF0_0000, 0x1_0010_0000), (0x80_0000, 0x110_0000), (0x2_0000_0000, 0x2_0080_0000), (0, 0x2_0000_0000)] {
-            let mut window = Window::new(start, end);
+            let mut window = Window::new(start, end).unwrap();
             window.remove(from, to);
             window.give_own(from, to);
             assert_eq!(window.free_bytes(), all, "{from:#x}..{to:#x}: all of the window, and no more");
@@ -1282,7 +1325,7 @@ mod tests {
             assert_eq!(window.free, [(start + 0x1000, end)], "{from:#x}..{to:#x}: one run, its ends where they were");
         }
         // Beside memory still taken out: merged with neither's part.
-        let mut window = Window::new(start, end);
+        let mut window = Window::new(start, end).unwrap();
         window.remove(0x200_0000, 0x210_0000);
         window.remove(0x210_0000, 0x220_0000);
         window.give_own(0x200_0000, 0x210_0000);
@@ -1296,7 +1339,7 @@ mod tests {
         // taken out, as a function with no domain then had), the window
         // still hands each address out once.
         let (start, end) = (0x100_0000, 0x200_0000);
-        let mut window = Window::new(start, end);
+        let mut window = Window::new(start, end).unwrap();
         window.give_own(0x140_0000, 0x180_0000);
         assert_eq!(window.free, [(start, end)], "nothing taken out: nothing added");
         window.remove(0x140_0000, 0x150_0000);
@@ -1390,7 +1433,7 @@ mod tests {
     #[test]
     fn a_refused_own_mapping_leaves_held_memory_held() {
         let (start, end) = (0x100_0000u64, 0x200_0000u64);
-        let mut space = Space::new(start, end);
+        let mut space = Space::new(start, end).unwrap();
         // Memory a driver's device could reach, freed: held.
         assert!(space.own(0x140_0000, 0x144_0000, || true));
         space.own_freed(0x140_0000, 0x144_0000, Some(3));
@@ -1409,7 +1452,7 @@ mod tests {
         assert_eq!(space.held.held_bytes(), 0);
         assert_eq!(space.window.free_bytes(), 0x4_0000);
         // Mapped for real over held memory: in use, never given back.
-        let mut space = Space::new(start, end);
+        let mut space = Space::new(start, end).unwrap();
         assert!(space.own(0x140_0000, 0x144_0000, || true));
         space.own_freed(0x140_0000, 0x144_0000, Some(3));
         assert!(space.own(0x142_0000, 0x143_0000, || true));
@@ -1423,7 +1466,7 @@ mod tests {
     #[test]
     fn a_refused_own_mapping_gives_back_nothing_it_did_not_take() {
         let (start, end) = (0x100_0000u64, 0x200_0000u64);
-        let mut space = Space::new(start, end);
+        let mut space = Space::new(start, end).unwrap();
         // One run more than are held: the first stays out for good.
         for n in 0..=HELD_RUNS_MAX as u64 {
             let at = start + n * 0x2000;
@@ -1441,7 +1484,7 @@ mod tests {
     #[test]
     fn held_memory_mapped_again_keeps_its_time() {
         let (start, end) = (0x100_0000u64, 0x200_0000u64);
-        let mut space = Space::new(start, end);
+        let mut space = Space::new(start, end).unwrap();
         let all = end - start;
         // Freed during driver N (its device may remember it): until the
         // driver-end count is 7.
@@ -1484,6 +1527,38 @@ mod tests {
         assert!(space.own(0x180_0000, 0x180_1000, || true));
         space.own_freed(0x180_0000, 0x180_1000, None);
         assert_eq!(space.window.free_bytes(), free, "the lost run stays out");
+    }
+
+    #[test]
+    fn a_window_keeps_at_most_its_runs_and_never_grows_its_list() {
+        let (start, end) = (0x100_0000u64, 0x1100_0000u64);
+        let mut window = Window::new(start, end).unwrap();
+        let capacity = window.free.capacity();
+        // Every other page taken out: far more runs than are kept.
+        for n in 0..1000u64 {
+            let at = start + 0x1000 + n * 0x2000;
+            window.remove(at, at + 0x1000);
+            assert!(window.free.len() <= WINDOW_RUNS_MAX);
+        }
+        assert_eq!(window.free.capacity(), capacity, "never grown: never allocated");
+        assert!(window.free_bytes() > (end - start) / 2, "the bigger part kept when full");
+        // Pages given back apart from every run: kept only while there is room.
+        let mut seen = alloc::vec::Vec::new();
+        for n in 0..1000u64 {
+            let at = start + 0x1000 + n * 0x2000;
+            window.give(at, 1);
+            assert!(window.free.len() <= WINDOW_RUNS_MAX);
+        }
+        assert_eq!(window.free.capacity(), capacity);
+        assert!(window.free.windows(2).all(|w| w[0].1 < w[1].0), "sorted, apart");
+        while let Some(at) = window.take(1, u64::MAX) {
+            seen.push(at);
+        }
+        let count = seen.len();
+        seen.sort_unstable();
+        seen.dedup();
+        assert_eq!(seen.len(), count, "no address handed out twice");
+        assert!(seen.iter().all(|&at| (start..end).contains(&at)));
     }
 
     #[test]
