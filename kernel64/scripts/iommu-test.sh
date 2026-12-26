@@ -227,9 +227,10 @@ logged '\[logd\] the console is the virtio console.s from here' "logd did not ha
 grep -aEq '\[vconsole\] the device would not start|\[logd\] the virtio console is gone|\[logd\] the kernel took the console back' "$TEXT" && fail "the virtio console stopped behind the IOMMU"
 grep -aq '\[selftest\] .*FAILED' "$TEXT" && fail "a kernel selftest failed"
 # Each device's DMA memory mapped in its domain, taken out when freed,
-# none given when refused (k221-rest-2): checked by the kernel for every
+# none given when refused, kept when its unit does not confirm, and no
+# page kept at the end (k221-rest-2): checked by the kernel for every
 # function the unit translates.
-logged '^\[selftest\] DMA memory of [1-9][0-9]* function\(s\) mapped in each one.s IOMMU domain, taken out when freed, none given when refused$' "the kernel's DMA memory selftest did not run"
+logged '^\[selftest\] DMA memory of [1-9][0-9]* function\(s\) mapped in each one.s IOMMU domain, taken out when freed, none given when refused, kept when not confirmed \(0 page\(s\) kept now\)$' "the kernel's DMA memory selftest did not run"
 if [ "$CONTROLLER" = nvme ]; then
     logged '\[gpu\] virtio GPU at [0-9a-f:.]+: ' "the virtio GPU (iommu_platform=on) did not start behind the IOMMU"
     grep -aq '\[gpu\] the device will show nothing more' "$TEXT" && fail "the GPU stopped: it found an error in a command"

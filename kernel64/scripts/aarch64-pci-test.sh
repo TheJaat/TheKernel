@@ -243,7 +243,7 @@ for machine in ahci nvme usb legacy; do
             tr -d '\r' < "$LOG.$machine" | grep -aEq '\[vconsole\] the device would not start|\[logd\] the virtio console is gone|\[logd\] the kernel took the console back' && fail "$machine: the virtio console stopped behind the SMMU"
         fi
         tr -d '\r' < "$LOG.$machine" | grep -aq '\[selftest\] .*FAILED' && fail "$machine: a kernel selftest failed"
-        logged $machine '^\[selftest\] DMA memory of [1-9][0-9]* function\(s\) mapped in each one.s IOMMU domain, taken out when freed, none given when refused$' "the kernel's DMA memory selftest did not run"
+        logged $machine '^\[selftest\] DMA memory of [1-9][0-9]* function\(s\) mapped in each one.s IOMMU domain, taken out when freed, none given when refused, kept when not confirmed \(0 page\(s\) kept now\)$' "the kernel's DMA memory selftest did not run"
         refusals=$(tr -d '\r' < "$LOG.$machine" | grep -ac '\[iommu\] refused')
         if [ $machine = ahci ]; then
             # edu, beside the AHCI controller: what it may reach, and
