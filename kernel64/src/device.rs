@@ -477,6 +477,7 @@ impl Device {
         // Refused, and its unit not confirming that it forgot what was
         // mapped part way (k221-rest-2's third review): not given, its
         // budget back - and its frames never freed.
+        let kept = crate::memory_object::KEPT_FRAMES.load(Ordering::Acquire);
         let mut stuck = None;
         let given = self.dma_with(1, |_, physical, _| {
             stuck = Some(physical);
@@ -489,8 +490,13 @@ impl Device {
         if crate::mm::with_frames(|frames| frames.is_free(stuck)) {
             return Err("memory its unit may still reach was freed");
         }
-        // (The test's own page, which nothing reaches: freed by hand.)
+        if crate::memory_object::KEPT_FRAMES.load(Ordering::Acquire) != kept + 1 {
+            return Err("memory its unit may still reach was not counted as kept");
+        }
+        // (The test's own page, which nothing reaches: freed by hand, and
+        // no more counted.)
         crate::mm::with_frames(|frames| frames.free(stuck));
+        crate::memory_object::KEPT_FRAMES.fetch_sub(1, Ordering::AcqRel);
         if self.dma_pages.load(Ordering::Acquire) != before {
             return Err("a stuck mapping's page was still counted");
         }
@@ -506,8 +512,11 @@ impl Device {
         if crate::mm::with_frames(|frames| frames.is_free(lent)) {
             return Err("a client's memory its unit may still reach was freed");
         }
-        // (The test's own page, which nothing reaches: freed by hand.)
+        if crate::memory_object::KEPT_FRAMES.load(Ordering::Acquire) != kept + 1 {
+            return Err("a client's memory its unit may still reach was not counted as kept");
+        }
         crate::mm::with_frames(|frames| frames.free(lent));
+        crate::memory_object::KEPT_FRAMES.fetch_sub(1, Ordering::AcqRel);
         self.held_selftest(address)?;
         Ok(true)
     }

@@ -962,6 +962,9 @@ impl Drop for MemoryObject {
         // one as they came. Never the zero page (K92): a page showing it
         // is Fresh, and holds no frame.
         if let Some(paged) = &self.paged {
+            // Never kept: DMA_MAP and DMA memory refuse a pager's object
+            // (k221-rest-2's fourth review).
+            debug_assert!(!self.kept.load(Ordering::Acquire), "a paged object's frames kept");
             let frames: Vec<PhysAddr> = paged.pages.lock().iter().filter_map(|page| page.frame()).collect();
             if let Some(account) = &self.account {
                 account.uncharge(frames.len() as u64);
@@ -972,12 +975,28 @@ impl Drop for MemoryObject {
         if let Some(account) = &self.account {
             account.uncharge(self.frames.len() as u64);
         }
-        if self.owned && !self.kept.load(Ordering::Acquire) {
-            mm::with_frames(|frames| {
-                for &frame in &self.frames {
-                    frames.free(frame);
-                }
-            });
+        if !self.owned {
+            return;
         }
+        // Kept (a device may still reach them): out of the program's
+        // account, which goes with it, and counted where they stay -
+        // in the log and in `KEPT_FRAMES` (k221-rest-2's fourth review:
+        // not given back without a trace).
+        if self.kept.load(Ordering::Acquire) {
+            let pages = self.frames.len() as u64;
+            let all = KEPT_FRAMES.fetch_add(pages, Ordering::AcqRel) + pages;
+            kprintln!("[memory] {pages} pages never freed: a device may still reach them through a broken IOMMU unit ({all} so kept in all)");
+            return;
+        }
+        mm::with_frames(|frames| {
+            for &frame in &self.frames {
+                frames.free(frame);
+            }
+        });
     }
 }
+
+/// Frames never freed because a device may still reach them through an
+/// IOMMU unit that did not confirm forgetting their mapping (`keep_frames`,
+/// k221-rest-2's fourth review): lost until the machine restarts.
+pub static KEPT_FRAMES: AtomicU64 = AtomicU64::new(0);
