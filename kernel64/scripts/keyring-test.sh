@@ -160,9 +160,11 @@ has "$LOG.second" '^keyring: not something this kind of key does$' "a sealing ke
 # the passphrase nowhere on the disk.
 ring=$("$TFSTOOL" get "$DISK" var/keys/ring 2>/dev/null | wc -c)
 key=$("$TFSTOOL" get "$DISK" var/keys/keycheck.key 2>/dev/null | wc -c)
-# Version 2 since users-4: the master key wrapped (8 + 1 + 12 + 16 of
-# header, 24 + 32 + 16 sealed), not version 1's 94 with its check.
-[ "$ring" -eq 109 ] || fail "/var/keys/ring is $ring bytes, not 109 (a version 2 ring)"
+# Version 3 since j102-kernel-1: version 2's (users-4: the master key
+# wrapped - 8 + 1 + 12 + 16 of header, 24 + 32 + 16 sealed - 109 bytes),
+# then the master key's check sealed under it (24 + 17 + 16) and 16 bytes
+# of the TPM epoch's record: 182. Not version 1's 94 with its check.
+[ "$ring" -eq 182 ] || fail "/var/keys/ring is $ring bytes, not 182 (a version 3 ring)"
 [ "$key" -eq 81 ] || fail "/var/keys/keycheck.key is $key bytes, not 81"
 hybrid=$("$TFSTOOL" get "$DISK" var/keys/packager.key 2>/dev/null | wc -c)
 [ "$hybrid" -eq 113 ] || fail "/var/keys/packager.key is $hybrid bytes, not 113 (9 + 64 + 40)"
