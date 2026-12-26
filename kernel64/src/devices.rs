@@ -364,6 +364,13 @@ fn power(address: Address, state: u8) -> Result<u8, Error> {
             if rewritten > 0 {
                 kprintln!("[pci] {address}: {rewritten} MSI-X entries written again after D3hot");
             }
+            // And its MSI message as it is now, not as it was saved: a
+            // CPU taken offline meanwhile moved it (retarget_messages
+            // wrote the configuration in D3hot), and the restore above
+            // just put the old destination back.
+            if restore_msi_of(address) {
+                kprintln!("[pci] {address}: its MSI message written again after D3hot");
+            }
         }
     }
     kprintln!("[pci] {address}: D{from} -> D{state}, for its driver");
@@ -812,6 +819,22 @@ fn restore_msix_of(function: Address) -> usize {
         count += 1;
     }
     count
+}
+
+/// The function's MSI message written again as the kernel keeps it now
+/// (big-pm-1, the review: out of D3hot, after `restore_config` wrote
+/// back the copy saved going there, which a retarget meanwhile made
+/// stale). Whether it has one.
+fn restore_msi_of(function: Address) -> bool {
+    let _placing = PLACING.lock();
+    let written = MSI_WRITTEN.lock();
+    let mut config = Config;
+    let mut any = false;
+    for message in written.iter().filter(|message| message.function == function) {
+        pci::enable_msi(&mut config, function, &message.msi, message.address, message.data);
+        any = true;
+    }
+    any
 }
 
 /// Points the device's MSI message at a new device line, and turns MSI
