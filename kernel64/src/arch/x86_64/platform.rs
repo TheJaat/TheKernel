@@ -742,3 +742,31 @@ pub fn kvmclock_stable() -> bool {
 pub fn pit_windows() -> (u64, u64, u64, u64, bool) {
     apic::windows_kept()
 }
+
+/// The first physical address past this machine's (the review of
+/// platform-dev-1): MAXPHYADDR, less AMD's C-bit and the bits SME/SEV
+/// take, less TME-MK's key-id bits - `platform_check::x86_address_limit`
+/// on what the CPU says.
+pub fn address_limit() -> u64 {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    // CPUID is on every x86_64 CPU; leaves past the highest one the CPU
+    // reports are not read.
+    let extended = __cpuid(0x8000_0000).eax;
+    let maxphyaddr = if extended >= 0x8000_0008 { (__cpuid(0x8000_0008).eax & 0xFF) as u8 } else { 0 };
+    let encryption = (extended >= 0x8000_001F)
+        .then(|| __cpuid(0x8000_001F))
+        .filter(|leaf| leaf.eax & 0b11 != 0)
+        .map(|leaf| ((leaf.ebx & 0x3F) as u8, ((leaf.ebx >> 6) & 0x3F) as u8));
+    let basic = __cpuid(0).eax;
+    let tme = basic >= 7 && __cpuid_count(7, 0).ecx & (1 << 13) != 0;
+    // IA32_TME_ACTIVATE (0x982), there when CPUID says TME: its key-id
+    // bits [35:32], used once enabled (bit 1).
+    let keyid_bits = if tme {
+        // SAFETY: the MSR exists where CPUID.7.0:ECX[13] says TME.
+        let activate = unsafe { super::mmu::read_msr(0x982) };
+        if activate & 0b10 != 0 { ((activate >> 32) & 0xF) as u8 } else { 0 }
+    } else {
+        0
+    };
+    kernel64::platform_check::x86_address_limit(maxphyaddr, encryption, keyid_bits)
+}

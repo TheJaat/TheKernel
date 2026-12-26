@@ -137,6 +137,11 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         lastboot::keep(unsafe { core::slice::from_raw_parts(address as *const u8, size.min(kernel64::crashvar::MAX + 1)) });
     }
     efi::take(info);
+    // The BIOS loader keeps 64 of E820's entries (stage2's
+    // MEMORY_REGIONS_MAX); UEFI's map is not cut. Read while the map is.
+    if info.runtime_services().is_none() && info.memory_map().len() >= 64 {
+        platform_devices::note_cut("the BIOS's memory map");
+    }
     // The firmware's random bytes (boot-rng-1): copied, then zeroed in
     // the loader's buffer - before its memory may be reused, and so that
     // once in the generator's key they are nowhere else.
@@ -1375,7 +1380,14 @@ fn start_init(info: &BootInfo) {
     // The TPM, if ACPI's TPM2 says one is at the PC's place (tpmd-1).
     tpm::offer(&to_init, info.acpi_rsdp);
     // The platform handle (platform-dev-1), after every fact it checks
-    // against - the BARs, the TPM - is known.
+    // against - the BARs, the TPM, the firmware's runtime regions, the
+    // devices ACPI names and the console's framebuffer - is known.
+    let runtime = efi::regions();
+    platform_devices::note_firmware(&runtime);
+    if runtime.len() >= efi::REGIONS_MAX {
+        platform_devices::note_cut("the firmware's runtime regions");
+    }
+    platform_devices::note_pc(info.acpi_rsdp, info.framebuffer().map(|fb| fb.address..fb.address.saturating_add(u64::from(fb.pitch) * u64::from(fb.height))));
     platform_devices::offer(&to_init);
     logtap::offer(&to_init);
     tracing::offer(&to_init);

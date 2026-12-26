@@ -31,7 +31,7 @@ use abi::device::{self as op, PlatformAsk};
 use abi::{DtNodeInfo, Error};
 use kernel64::cap::Rights;
 use kernel64::devicetree::PlatformNode;
-use kernel64::platform_check::{self as rules, Ask, Facts, Line, Refusal};
+use kernel64::platform_check::{self as rules, Ask, Facts, Line, MapEntry, Refusal};
 use kernel64::sync::SpinLock;
 
 use crate::device::{Bus, Device};
@@ -39,30 +39,52 @@ use crate::ipc::{self, Object};
 
 const PAGE: u64 = kernel64::memory::addr::PAGE_SIZE;
 
-/// The firmware's memory map's memory (usable, ACPI reclaimable, ACPI
-/// NVS) and the kernel's image, from mm::init - before the heap, so
-/// fixed. A map longer than kept refuses every ask (fail closed).
+/// The firmware's memory map's memory (usable; on a tree's machine also
+/// ACPI reclaimable and NVS), the whole map (each range and whether it
+/// says reserved), and the kernel's image, from mm::init - before the
+/// heap, so fixed. A map longer than kept refuses every ask (fail
+/// closed).
 const MEMORY_MAX: usize = 128;
 struct Memory {
     ranges: [Range<u64>; MEMORY_MAX],
     count: usize,
+    map: [(Range<u64>, bool); MEMORY_MAX],
+    map_count: usize,
     overflow: bool,
+    /// A list cut short (`note_cut`): what.
+    cut: Option<&'static str>,
     kernel: Range<u64>,
 }
-static MEMORY: SpinLock<Memory> = SpinLock::new(Memory { ranges: [const { 0..0 }; MEMORY_MAX], count: 0, overflow: false, kernel: 0..0 });
+static MEMORY: SpinLock<Memory> =
+    SpinLock::new(Memory { ranges: [const { 0..0 }; MEMORY_MAX], count: 0, map: [const { (0..0, false) }; MEMORY_MAX], map_count: 0, overflow: false, cut: None, kernel: 0..0 });
+
+/// Where only reserved memory and the map's holes may be given: a PC,
+/// whose map says what is the firmware's (review of platform-dev-1).
+/// A tree's machine names its devices' ranges itself.
+const MAP_ALLOWS: bool = cfg!(target_arch = "x86_64");
 
 /// What else is not free: the TPM's page, the interrupt controllers'
-/// frames, the tree's devices the kernel drives, PCI hosts' windows,
-/// the lines the tree gives virtio places and the serial port.
+/// frames, the devices the kernel drives (a tree's, or on a PC its
+/// ECAM, HPET, IOMMUs, WDAT's registers and the console's framebuffer),
+/// PCI hosts' windows, UEFI's runtime regions, the lines the tree gives
+/// virtio places and the serial port; the PC's SCI.
 struct Kept {
+    firmware: Vec<Range<u64>>,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    sci: Option<u32>,
     tpm: Vec<Range<u64>>,
     controllers: Vec<Range<u64>>,
     kernel_devices: Vec<Range<u64>>,
     windows: Vec<Range<u64>>,
     #[cfg_attr(not(any(target_arch = "aarch64", target_arch = "riscv64")), allow(dead_code))]
     lines: Vec<u32>,
+    /// RISC-V: the interrupt controller's sources, 1 to this (the
+    /// PLIC's `riscv,ndev`, the APLIC's `riscv,num-sources`; the fewer
+    /// where a tree has both).
+    #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+    sources: u32,
 }
-static KEPT: SpinLock<Kept> = SpinLock::new(Kept { tpm: Vec::new(), controllers: Vec::new(), kernel_devices: Vec::new(), windows: Vec::new(), lines: Vec::new() });
+static KEPT: SpinLock<Kept> = SpinLock::new(Kept { firmware: Vec::new(), sci: None, tpm: Vec::new(), controllers: Vec::new(), kernel_devices: Vec::new(), windows: Vec::new(), lines: Vec::new(), sources: 0 });
 
 /// The tree's nodes, as sent to init: PLATFORM's node numbers index it.
 static NODES: SpinLock<Vec<PlatformNode>> = SpinLock::new(Vec::new());
@@ -90,18 +112,91 @@ fn range(start: u64, size: u64) -> Range<u64> {
 /// mm::init: the firmware's map and the kernel's physical image.
 pub fn note_memory(regions: &[kernel64::bootinfo::MemoryRegion], kernel: Range<u64>) {
     use kernel64::bootinfo::{MEMORY_ACPI_NVS, MEMORY_ACPI_RECLAIMABLE};
+    use kernel64::bootinfo::MEMORY_RESERVED;
     let mut memory = MEMORY.lock();
     memory.kernel = kernel;
-    for region in regions.iter().filter(|r| r.is_usable() || r.kind == MEMORY_ACPI_RECLAIMABLE || r.kind == MEMORY_ACPI_NVS) {
-        let at = memory.count;
+    for region in regions {
+        let at = memory.map_count;
         if at == MEMORY_MAX {
             memory.overflow = true;
             return;
         }
-        memory.ranges[at] = range(region.base, region.length);
-        memory.count += 1;
+        memory.map[at] = (range(region.base, region.length), region.kind == MEMORY_RESERVED);
+        memory.map_count += 1;
+        let acpi = region.kind == MEMORY_ACPI_RECLAIMABLE || region.kind == MEMORY_ACPI_NVS;
+        if region.is_usable() || (acpi && !MAP_ALLOWS) {
+            let at = memory.count;
+            memory.ranges[at] = range(region.base, region.length);
+            memory.count += 1;
+        }
     }
 }
+
+/// The firmware's runtime regions (UEFI's code, data and the devices
+/// its services reach), which the loader's map calls reserved.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub fn note_firmware(regions: &[kernel64::bootinfo::MemoryRegion]) {
+    KEPT.lock().firmware.extend(regions.iter().map(|r| range(r.base, r.length)));
+}
+
+/// A list the facts come from was cut short by its keeper - the BIOS
+/// loader's 64 map entries, the 64 runtime regions kept: what was left
+/// out would be a hole, or a reserved range, and given. Every ask is
+/// then refused, as for a map too long to keep (fail closed; the review
+/// of platform-dev-1).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub fn note_cut(what: &'static str) {
+    MEMORY.lock().cut = Some(what);
+}
+
+/// A PC's devices the kernel itself drives or the firmware keeps, from
+/// ACPI's tables, and its console's framebuffer: never a platform
+/// device's. Once, at boot, before `offer`. A table that cannot be read
+/// names nothing; one that says a thing in I/O space names nothing here.
+#[cfg(target_arch = "x86_64")]
+pub fn note_pc(rsdp: u64, framebuffer: Option<Range<u64>>) {
+    use kernel64::acpi::{Acpi, Fadt};
+    let memory = crate::mm::DirectMap;
+    let mut devices: Vec<Range<u64>> = framebuffer.into_iter().collect();
+    let mut tpm2 = None;
+    let mut sci = None;
+    if let Ok(acpi) = Acpi::new(&memory, rsdp) {
+        for table in acpi.find_all(&memory, b"MCFG") {
+            devices.extend(rules::mcfg_ranges(&table.bytes));
+        }
+        devices.extend(acpi.find_all(&memory, b"HPET").iter().filter_map(|t| rules::hpet_range(&t.bytes)));
+        if let Ok(dmar) = acpi.find(&memory, b"DMAR").and_then(|t| kernel64::vtd::Dmar::parse(&t)) {
+            // A unit's registers: 4 KiB in VT-d 1, up to 64 KiB since.
+            devices.extend(dmar.units.iter().map(|u| range(u.registers & !(PAGE - 1), 0x1_0000)));
+        }
+        if let Ok(ivrs) = acpi.find(&memory, b"IVRS").and_then(|t| kernel64::amdvi::Ivrs::parse(&t)) {
+            // An AMD-Vi unit's: 16 KiB, 512 KiB with its extensions.
+            devices.extend(ivrs.units.iter().map(|u| range(u.registers & !(PAGE - 1), 0x8_0000)));
+        }
+        if let Ok(table) = acpi.find(&memory, b"WDAT") {
+            if let Ok(wdat) = kernel64::wdat::Wdat::parse(&table.bytes, |_, _| false) {
+                devices.extend(
+                    wdat.instructions
+                        .iter()
+                        .filter(|i| i.register.space == kernel64::wdat::Space::Memory)
+                        .map(|i| range(i.register.address & !(PAGE - 1), PAGE)),
+                );
+            }
+        }
+        tpm2 = acpi.find(&memory, b"TPM2").ok();
+
+        if let Ok(fadt) = acpi.find(&memory, b"FACP").and_then(|t| Fadt::parse(&t)) {
+            // An ISA IRQ's number below 16, where the MADT routes it.
+            let irq = u32::from(fadt.sci);
+            sci = Some(if irq < 16 { crate::arch::platform::isa_gsi(irq as u8).unwrap_or(irq) } else { irq });
+        }
+    }
+    let mut kept = KEPT.lock();
+    kept.kernel_devices.extend(devices);
+    kept.tpm.extend(rules::pc_tpm(tpm2.as_ref().map(|t| &t.bytes[..])));
+    kept.sci = sci;
+}
+
 
 /// tpm.rs: the TPM's registers, tpmd's.
 pub fn note_tpm(start: u64, size: u64) {
@@ -128,6 +223,7 @@ pub fn note_tree(machine: &kernel64::devicetree::Machine, tree: Option<&kernel64
     kept.controllers.extend(machine.msi_frame.iter().chain(&machine.its).map(|&x| r(x)));
     kept.controllers.extend(machine.riscv.plic.iter().map(|p| r(p.registers)));
     kept.controllers.extend(machine.riscv.aplic.iter().map(|a| r(a.registers)));
+    kept.sources = machine.riscv.plic.iter().map(|p| p.sources).chain(machine.riscv.aplic.iter().map(|a| a.sources)).min().unwrap_or(0);
     if let Some(serial) = machine.serial {
         kept.kernel_devices.push(r(serial.registers));
         kept.lines.extend(serial.interrupt.map(|(line, _)| line));
@@ -161,7 +257,8 @@ fn line_exists(gsi: u32) -> bool {
 }
 #[cfg(target_arch = "x86_64")]
 fn line_kernels(gsi: u32) -> bool {
-    rules::pc_kernels(gsi, |irq| crate::arch::platform::isa_gsi(irq).unwrap_or(u32::MAX))
+    let sci = KEPT.lock().sci;
+    rules::pc_kernels(gsi, |irq| crate::arch::platform::isa_gsi(irq).unwrap_or(u32::MAX), sci)
 }
 #[cfg(target_arch = "x86_64")]
 fn line_held(gsi: u32) -> bool {
@@ -179,7 +276,7 @@ fn line_kernels(intid: u32) -> bool {
 
 #[cfg(target_arch = "riscv64")]
 fn line_exists(source: u32) -> bool {
-    source != 0 && source < 1024
+    source != 0 && source <= KEPT.lock().sources
 }
 #[cfg(target_arch = "riscv64")]
 fn line_kernels(_source: u32) -> bool {
@@ -204,11 +301,28 @@ fn line_held(_number: u32) -> bool {
     true
 }
 
+/// The first physical address past this machine's: the CPU's on a PC
+/// (CPUID, less encryption's bits); on the others what a page table's
+/// entry holds (AArch64's 48 bits; RISC-V's 44-bit page number), a
+/// tree's nodes being the kernel's own reading anyway.
+fn address_limit() -> u64 {
+    #[cfg(target_arch = "x86_64")]
+    return crate::arch::platform::address_limit();
+    #[cfg(target_arch = "riscv64")]
+    return 1 << 56;
+    #[cfg(not(any(target_arch = "x86_64", target_arch = "riscv64")))]
+    return 1 << 48;
+}
+
 // ---- The check ------------------------------------------------------------
 
 /// Everything `platform_check::check` is given, gathered now; `extra`
 /// adds to it (the self-test's stand-ins for what a machine lacks).
+#[derive(Clone)]
 struct Gathered {
+    address_limit: u64,
+    map: Option<Vec<MapEntry>>,
+    firmware: Vec<Range<u64>>,
     usable: Vec<Range<u64>>,
     kernel: Vec<Range<u64>>,
     bars: Vec<Range<u64>>,
@@ -217,21 +331,27 @@ struct Gathered {
     opregion: Vec<Range<u64>>,
     controllers: Vec<Range<u64>>,
     kernel_devices: Vec<Range<u64>>,
+    neighbours: Vec<Range<u64>>,
     granted_lines: Vec<u32>,
 }
 
 /// The facts as they are, `grants` the grants made (held locked by the
 /// caller). A memory map too long to keep counts as all memory.
 fn gather(grants: &[Grant]) -> Gathered {
-    let (usable, kernel) = {
+    let (usable, kernel, map) = {
         let memory = MEMORY.lock();
-        let usable = if memory.overflow || memory.count == 0 { alloc::vec![0..u64::MAX] } else { memory.ranges[..memory.count].to_vec() };
-        (usable, alloc::vec![memory.kernel.clone()])
+        let failed = memory.overflow || memory.cut.is_some() || memory.map_count == 0;
+        let usable = if failed { alloc::vec![0..u64::MAX] } else { memory.ranges[..memory.count].to_vec() };
+        let map = MAP_ALLOWS.then(|| memory.map[..memory.map_count].iter().map(|(range, reserved)| MapEntry { range: range.clone(), reserved: *reserved }).collect());
+        (usable, alloc::vec![memory.kernel.clone()], map)
     };
     let kept = KEPT.lock();
     let mut bars = crate::devices::bar_ranges();
     bars.extend(kept.windows.iter().cloned());
     Gathered {
+        address_limit: address_limit(),
+        map,
+        firmware: kept.firmware.clone(),
         usable,
         kernel,
         bars,
@@ -240,6 +360,7 @@ fn gather(grants: &[Grant]) -> Gathered {
         opregion: crate::devices::opregions(),
         controllers: kept.controllers.clone(),
         kernel_devices: kept.kernel_devices.clone(),
+        neighbours: Vec::new(),
         granted_lines: grants.iter().filter_map(|g| g.line.map(|l| l.number)).collect(),
     }
 }
@@ -253,6 +374,9 @@ fn check_with(ask: &Ask, g: &Gathered) -> Result<Range<u64>, Refusal> {
         &Facts {
             page: PAGE,
             size_max: op::PLATFORM_SIZE_MAX,
+            address_limit: g.address_limit,
+            map: g.map.as_deref(),
+            firmware: &g.firmware,
             usable: &g.usable,
             kernel: &g.kernel,
             bars: &g.bars,
@@ -261,12 +385,19 @@ fn check_with(ask: &Ask, g: &Gathered) -> Result<Range<u64>, Refusal> {
             opregion: &g.opregion,
             controllers: &g.controllers,
             kernel_devices: &g.kernel_devices,
+            neighbours: &g.neighbours,
             granted_lines: &g.granted_lines,
             line_exists: &exists,
             line_kernels: &kernels,
             line_held: &held,
         },
     )
+}
+
+/// The other nodes' registers, as the tree gives them: what node
+/// `number`'s pages may not take in.
+fn neighbours(number: usize) -> Vec<Range<u64>> {
+    NODES.lock().iter().enumerate().filter(|&(n, _)| n != number).map(|(_, node)| range(node.registers.start, node.registers.size)).collect()
 }
 
 /// A node's ask: its first range rounded out to whole pages (the
@@ -303,12 +434,17 @@ fn ask(argument: u64, acpi: Option<PlatformAsk>, who: &str) -> Result<Arc<Device
         }
         (Key::Node(number), node_ask(&node), alloc::format!("node {number} ({})", node.name()))
     };
+    let others = match key {
+        Key::Node(number) => neighbours(number as usize),
+        Key::Acpi(_) => Vec::new(),
+    };
     // Held throughout: two asks for one range at once make one grant.
     let mut grants = GRANTS.lock();
     if let Some(grant) = grants.iter().find(|g| g.key == key) {
         return Ok(Arc::clone(&grant.device));
     }
-    let gathered = gather(&grants);
+    let mut gathered = gather(&grants);
+    gathered.neighbours = others;
     match check_with(&asked, &gathered) {
         Ok(pages) => {
             grants.try_reserve(1).map_err(|_| Error::OutOfMemory)?;
@@ -405,8 +541,11 @@ pub fn offer(to_init: &Object) {
         // The kernel's by name, or refused by the rules as things are:
         // said here, so that init does not ask in vain.
         let refused = node.kernels || {
+            let others = neighbours(number);
             let grants = GRANTS.lock();
-            check_with(&node_ask(node), &gather(&grants)).is_err()
+            let mut gathered = gather(&grants);
+            gathered.neighbours = others;
+            check_with(&node_ask(node), &gathered).is_err()
         };
         if refused {
             flags |= abi::DT_KERNELS;
@@ -443,17 +582,23 @@ pub fn offer(to_init: &Object) {
 /// also an address asked (refused) and a node of the kernel's (refused)
 /// through `ask` itself.
 fn selftest() -> Result<String, String> {
+    if let Some(what) = MEMORY.lock().cut {
+        return Ok(alloc::format!("not run - {what} may have been cut short, so every ask is refused"));
+    }
     let grants = GRANTS.lock();
     let before = grants.len();
     let mut g = gather(&grants);
     drop(grants);
-    // A free stretch of 16 pages, below 2^39 (every machine here has
+    // A free stretch of 20 pages, below 2^39 (every machine here has
     // that much address): the lowest after the end of some fact that
     // touches none - a gap, not above everything (AArch64's virt has a
     // PCI window up to 1 TiB).
+    let not_reserved: Vec<Range<u64>> = g.map.iter().flatten().filter(|e| !e.reserved).map(|e| e.range.clone()).collect();
     let facts: Vec<Range<u64>> = g
         .usable
         .iter()
+        .chain(&not_reserved)
+        .chain(&g.firmware)
         .chain(&g.kernel)
         .chain(&g.bars)
         .chain(&g.granted)
@@ -463,12 +608,12 @@ fn selftest() -> Result<String, String> {
         .chain(&g.kernel_devices)
         .cloned()
         .collect();
-    let stretch = 16 * PAGE;
+    let stretch = 20 * PAGE;
     let mut candidates: Vec<u64> = facts.iter().filter_map(|r| r.end.checked_add(PAGE << 8)).map(|end| end.next_multiple_of(PAGE << 8)).collect();
     candidates.push(PAGE << 16);
     candidates.sort_unstable();
-    let Some(free) = candidates.into_iter().find(|&at| at + stretch <= 1 << 39 && !facts.iter().any(|r| r.start < at + stretch && at < r.end)) else {
-        return Err(String::from("no free 16 pages below 2^39 to test with"));
+    let Some(free) = candidates.into_iter().find(|&at| at + stretch <= (1 << 39).min(g.address_limit) && !facts.iter().any(|r| r.start < at + stretch && at < r.end)) else {
+        return Err(String::from("no free 20 pages below 2^39 to test with"));
     };
     let mut stand_ins = 0;
     let mut stand_in = |list: &mut Vec<Range<u64>>, at: u64| -> u64 {
@@ -484,6 +629,29 @@ fn selftest() -> Result<String, String> {
     let bar = stand_in(&mut g.bars, free + 8 * PAGE);
     let kernel_device = stand_in(&mut g.kernel_devices, free + 10 * PAGE);
     let controller = stand_in(&mut g.controllers, free + 12 * PAGE);
+    let firmware = stand_in(&mut g.firmware, free + 14 * PAGE);
+    let neighbour = stand_in(&mut g.neighbours, free + 17 * PAGE);
+    // Memory the map covers and does not call reserved, other than
+    // usable: ACPI's, the loader's (a PC's map alone says).
+    // Its first page, where no other fact is (the kernel's image is in
+    // the loader's memory, say).
+    let other_facts: Vec<Range<u64>> = g.usable.iter().chain(&g.kernel).chain(&g.firmware).chain(&g.bars).chain(&g.granted).chain(&g.tpm).chain(&g.opregion).chain(&g.controllers).chain(&g.kernel_devices).cloned().collect();
+    let firmware_memory = g.map.as_ref().map(|map| {
+        map.iter()
+            .filter(|e| !e.reserved)
+            .map(|e| (e.range.start.next_multiple_of(PAGE), e.range.end))
+            .find(|&(at, end)| at.checked_add(PAGE).is_some_and(|after| after <= end) && !other_facts.iter().any(|r| r.start < at + PAGE && at < r.end))
+            .map(|(at, _)| at)
+    });
+    let firmware_memory = match firmware_memory {
+        Some(Some(at)) => Some(at),
+        Some(None) => {
+            g.map.as_mut().map(|map| map.push(MapEntry { range: free + 15 * PAGE..free + 16 * PAGE, reserved: false }));
+            stand_ins += 1;
+            Some(free + 15 * PAGE)
+        }
+        None => None,
+    };
     let usable = g.usable.iter().find(|r| r.end - r.start >= PAGE).map(|r| r.start.next_multiple_of(PAGE)).unwrap_or(0);
     let kernel = g.kernel[0].start & !(PAGE - 1);
     // Lines: a kept one, a held one (wired already, or a stand-in grant's).
@@ -510,6 +678,11 @@ fn selftest() -> Result<String, String> {
     let mut cases: Vec<(Ask, Refusal)> = alloc::vec![
         (Ask { start: free, size: 0, line: None }, Refusal::Malformed),
         (Ask { start: free + 0x500, size: 0x400, line: None }, Refusal::Unaligned),
+        // The review's alias: the kernel's own page with a bit past the
+        // machine's addresses set; and the first page past them.
+        (page(g.address_limit | kernel), Refusal::BeyondAddress),
+        (page(g.address_limit), Refusal::BeyondAddress),
+        (page(firmware), Refusal::FirmwareRuntime),
         (page(usable), Refusal::UsableMemory),
         (page(kernel), Refusal::KernelPages),
         (page(bar), Refusal::PciBar),
@@ -518,9 +691,20 @@ fn selftest() -> Result<String, String> {
         (page(opregion), Refusal::OpRegion),
         (page(controller), Refusal::InterruptController),
         (page(kernel_device), Refusal::KernelDevice),
+        (page(neighbour), Refusal::SharedPage),
         (on_free(0xFFFF_FFF0), Refusal::NoSuchLine),
         (on_free(held_line), Refusal::LineHeld),
     ];
+    if let Some(at) = firmware_memory {
+        cases.push((page(at), Refusal::FirmwareMemory));
+    }
+    // Every locality of the PC's TPM, whether or not TPM2 named one -
+    // unless the firmware's runtime regions take the page in (refused
+    // first, for that).
+    let locality_4 = rules::TPM_PLACE.end - PAGE;
+    if cfg!(target_arch = "x86_64") && !g.firmware.iter().any(|r| r.start < locality_4 + PAGE && locality_4 < r.end) {
+        cases.push((page(locality_4), Refusal::Tpm));
+    }
     match kernel_line {
         Some(n) => cases.push((on_free(n), Refusal::KernelLine)),
         None if (0..1024u32).any(line_kernels) => return Err(String::from("no kernel's line found to ask for")),
@@ -532,8 +716,19 @@ fn selftest() -> Result<String, String> {
             return Err(alloc::format!("{:#x} ({:#x} bytes, {:?}) gave {got:x?}, not {refusal:?}", asked.start, asked.size, asked.line.map(|l| l.number)));
         }
     }
+    // No more grants than the kernel gives: as many stand-in grants as
+    // that, past the machine's addresses where no ask reaches.
+    let mut full = g.clone();
+    full.granted.extend((0..rules::GRANTS_MAX as u64).map(|i| g.address_limit + i * PAGE..g.address_limit + (i + 1) * PAGE));
+    let too_many = Ask { start: free, size: PAGE, line: None };
+    let got = check_with(&too_many, &full);
+    if got != Err(Refusal::TooMany) {
+        return Err(alloc::format!("{} grants made, and one more gave {got:x?}", full.granted.len()));
+    }
+    cases.push((too_many, Refusal::TooMany));
     let counted = cases.iter().map(|(_, r)| *r).collect::<Vec<_>>();
-    if Refusal::ALL.iter().any(|r| !counted.contains(r) && !(*r == Refusal::KernelLine && kernel_line.is_none())) {
+    let untestable = |r: Refusal| (r == Refusal::KernelLine && kernel_line.is_none()) || (r == Refusal::FirmwareMemory && firmware_memory.is_none());
+    if Refusal::ALL.iter().any(|&r| !counted.contains(&r) && !untestable(r)) {
         return Err(String::from("a refusal is not tested"));
     }
     let pass = Ask { start: free, size: PAGE, line: free_line.map(|number| Line { number, level: true, active_low: false }) };
@@ -571,7 +766,7 @@ fn selftest() -> Result<String, String> {
         "{} refusals, each for its reason ({} stand-ins for what this machine lacks{}); a free page {}granted dry; nothing granted",
         cases.len(),
         stand_ins,
-        if kernel_line.is_none() { "; no line is the kernel's here" } else { "" },
+        alloc::format!("{}{}", if kernel_line.is_none() { "; no line is the kernel's here" } else { "" }, if firmware_memory.is_none() { "; no firmware map here" } else { "" }),
         if free_line.is_some() { "and line " } else { "" }
     ))
 }

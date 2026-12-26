@@ -28,7 +28,7 @@ use kernel64::paging::{Flags, MapError, PageSize, PageTables};
 
 use crate::{arch, mm};
 
-const REGIONS_MAX: usize = 64;
+pub const REGIONS_MAX: usize = 64;
 /// The kernel's page. UEFI's map counts in 4 KiB; with bigger pages
 /// (AArch64's `pages-16k`, `pages-64k`) a region is mapped in the whole
 /// pages that hold it.
@@ -66,6 +66,13 @@ pub fn keep(table: u64, regions: impl Iterator<Item = MemoryRegion>) {
     }
     kept.1 = count;
     TABLE.store(table, Ordering::Relaxed);
+}
+
+/// The runtime regions kept: never a platform device's (platform-dev-1).
+#[cfg(target_arch = "x86_64")]
+pub fn regions() -> alloc::vec::Vec<MemoryRegion> {
+    let kept = REGIONS.lock();
+    kept.0[..kept.1].to_vec()
 }
 
 /// Makes the services' tables. After `mm::init`; says what it did.

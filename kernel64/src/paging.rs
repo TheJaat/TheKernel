@@ -444,8 +444,33 @@ impl Format {
         if self.is_x86() { entry | Flags::USER.bits() } else { entry }
     }
 
+    /// The bits of an entry that hold a physical address, for this
+    /// format: x86's 12-51, AArch64's 12-47, RISC-V's page number at bit
+    /// 10 (44 bits: addresses below 2^56), LoongArch's 12-47.
+    fn address_mask(self) -> u64 {
+        match self {
+            Format::X86_64 | Format::X86_64La57 => ADDRESS_MASK,
+            Format::AArch64 => a64::ADDRESS_MASK,
+            Format::Sv39 | Format::Sv48 | Format::Sv57 => rv::PPN_MASK << 12,
+            Format::LoongArch => la::ADDRESS_MASK,
+        }
+    }
+
+    /// `phys` as a leaf may hold it: never with a bit past what the
+    /// format holds, which the CPU would take as a flag, ignore, or take
+    /// as a reserved bit - an alias of a low address (the review of
+    /// platform-dev-1: bit 52 over the kernel's own page mapped it).
+    /// Every caller's address is checked before here (a platform
+    /// device's by `platform_check`); this is the last guard.
+    fn leaf_address(self, phys: PhysAddr) -> u64 {
+        let mask = self.address_mask();
+        debug_assert!(phys.as_u64() & !mask == 0, "{:#x}: not an address a {self:?} entry holds", phys.as_u64());
+        phys.as_u64() & mask
+    }
+
     /// The entry that maps a page of `size` at `phys` with `flags`.
     fn leaf_entry(self, phys: PhysAddr, size: PageSize, flags: Flags) -> u64 {
+        let address = self.leaf_address(phys);
         match self {
             Format::X86_64 | Format::X86_64La57 => {
                 let huge = match size {
@@ -454,11 +479,11 @@ impl Format {
                 };
                 // HUGE means "PAT" in a 4 KiB entry; never let a caller set it there.
                 let flags = (flags.without(Flags::HUGE) | Flags::PRESENT | huge).bits();
-                phys.as_u64() | (flags & FLAG_MASK)
+                address | (flags & FLAG_MASK)
             }
             Format::AArch64 => {
                 let user = flags.contains(Flags::USER);
-                let mut entry = phys.as_u64() | a64::VALID | a64::ACCESSED;
+                let mut entry = address | a64::VALID | a64::ACCESSED;
                 if size == PageSize::Size4K {
                     entry |= a64::TABLE_OR_PAGE;
                 }
@@ -499,7 +524,7 @@ impl Format {
             Format::Sv39 | Format::Sv48 | Format::Sv57 => {
                 // Every page may be read; R set also says "a page", at
                 // any level, so a 2 MiB one needs nothing more.
-                let mut entry = (phys.as_u64() >> 12) << rv::PPN_SHIFT | rv::VALID | rv::READ | rv::ACCESSED;
+                let mut entry = (address >> 12) << rv::PPN_SHIFT | rv::VALID | rv::READ | rv::ACCESSED;
                 if flags.contains(Flags::WRITABLE) {
                     entry |= rv::WRITE | rv::DIRTY;
                 }
@@ -530,7 +555,7 @@ impl Format {
                 entry
             }
             Format::LoongArch => {
-                let mut entry = phys.as_u64() | la::VALID;
+                let mut entry = address | la::VALID;
                 if size == PageSize::Size2M {
                     entry |= la::BIG;
                 }
@@ -1111,6 +1136,25 @@ impl PageTables {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The review of platform-dev-1: bit 52 over the kernel's page made
+    /// an x86 entry that mapped the kernel's page (the CPU ignores the
+    /// bit). No format's leaf may hold a bit past its address: a debug
+    /// build stops, a release one drops the bit.
+    #[test]
+    fn a_leaf_never_holds_a_bit_past_its_address() {
+        let low = 0x20_0000;
+        for (format, past) in [(Format::X86_64, 1u64 << 52), (Format::X86_64La57, 1 << 52), (Format::AArch64, 1 << 48), (Format::Sv39, 1 << 56), (Format::LoongArch, 1 << 48)] {
+            let entry = format.leaf_entry(PhysAddr::new(low), PageSize::Size4K, Flags::WRITABLE);
+            assert_eq!(format.address(entry), low, "{format:?}");
+            let made = std::panic::catch_unwind(|| format.leaf_entry(PhysAddr::new(past | low), PageSize::Size4K, Flags::WRITABLE));
+            if cfg!(debug_assertions) {
+                assert!(made.is_err(), "{format:?}: {past:#x} | {low:#x} made an entry");
+            } else {
+                assert_eq!(made.unwrap(), entry, "{format:?}: the bit past the address dropped");
+            }
+        }
+    }
 
     /// A few pages of "physical memory" for tests. Physical address p is
     /// at `base + p`, so the PageTables offset is simply `base`. Frame 0

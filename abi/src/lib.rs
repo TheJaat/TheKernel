@@ -4704,8 +4704,13 @@ pub mod power {
     /// count of 0 where there are none (or no ACPI).
     pub const I2C_HID: u8 = 14;
     /// To power, number 17 (platform-dev-1): "which controllers only the
-    /// AML describes were you granted?" - PLATFORM_DEVICES alone, with
-    /// one handle, the answer's channel (on "power.watch", as I2C_HID).
+    /// AML describes were you granted?" - PLATFORM_DEVICES and the
+    /// asker's byte (idl/power.idl's PlatformDevices), with one handle,
+    /// the answer's channel. Sent on the gpio driver's "platform.gpio" or
+    /// i2chid's "platform.i2c", channels to init their service files alone
+    /// are granted; init writes the asker and passes it on. Never on
+    /// "power.watch", which any program may hold (the review of
+    /// platform-dev-1): each driver is told its own controllers only.
     /// The answer: a message per controller power asked the kernel for
     /// and was given (device::PLATFORM) - `devices::acpi_pins::Granted`'s
     /// bytes in idl/power.idl's PlatformDevice - each with a copy of its
