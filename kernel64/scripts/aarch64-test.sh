@@ -414,10 +414,8 @@ boot() {
     # many found occupied as this machine was given devices.
     devices=${DEVICES:-0}
     need "$log" "\[virtio\] 32 places at 0xa000000 - 0xa004000: $devices with a device, $((32 - devices)) empty"
-    # Discovery lines only: since k168-5 a driver's claim and its last
-    # close say "[virtio] 0x...: its DMA allowed, for its driver" and
-    # "... reset, its DMA stopped" (kill-test.sh counts those), which are
-    # no devices (stack-night-1: six disk boots failed on them).
+    # Discovery lines only: k168-5's lines about a device's DMA (allowed for
+    # its driver, stopped at its reset) start the same way (MaK 607).
     [ "$(grep -aE '^\[virtio\] 0x[0-9a-f]+: ' "$log" | grep -avcE ': (its DMA allowed|reset, its DMA stopped)')" -eq "$devices" ] || fail "not exactly $devices virtio devices reported"
     # The end of the kernel's own part: init started, with the serial
     # port for a terminal - or, with no interrupts, nothing can run.
