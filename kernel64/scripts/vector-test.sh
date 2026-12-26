@@ -74,7 +74,7 @@ echo "Booting x86_64 again on -cpu max: XSAVE and AVX (log: $LOG.max)..."
 boot "$LOG.max" max
 tr -d '\r' < "$LOG.max" > "$WORK/max"
 grep -aq '^== end ==$' "$WORK/max" || fail "the second boot's steps did not all run"
-SAVED=$(grep -aE '^\[cpu\] each thread.s registers: x87 SSE AVX( AVX-512)?, by XSAVE(C|OPT)? \([0-9]+ bytes\)' "$WORK/max" | head -1)
+SAVED=$(grep -aE '^\[cpu\] each thread.s registers: x87 SSE AVX( AVX-512)?, by XSAVE(C|OPT|S)? \([0-9]+ bytes\)' "$WORK/max" | head -1)
 [ -n "$SAVED" ] || fail "on -cpu max the kernel did not save AVX's registers with xsave"
 grep -aEq '^vector: AVX on: XCR0 0x[0-9a-f]+' "$WORK/max" || fail "vector did not find AVX on"
 grep -a '^vector: ' "$WORK/log" | grep -av 'no AVX here\|mixed (SSE):' | head -5

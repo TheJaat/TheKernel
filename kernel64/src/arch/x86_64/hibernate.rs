@@ -104,7 +104,12 @@ global_asm!(
     // this one is stack. Its xrstor64 at the wake is a load from another
     // address than any thread's block, so the hibernating thread's next
     // xsaveopt64 (context::fp_leave) writes every part in use.
+    // XSAVES (4, small-kernel-1): AREA is the compacted size too, so the
+    // compacted form here as well - xsavec64, the user parts only (no
+    // supervisor part is on), which xrstor64 loads.
     "    cmp byte ptr [rip + {xsave}], 2",
+    "    je 12f",
+    "    cmp byte ptr [rip + {xsave}], 4",
     "    je 12f",
     "    xsave64 [rsp]",
     "    jmp 2f",

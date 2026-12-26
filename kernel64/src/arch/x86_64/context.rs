@@ -31,6 +31,9 @@
 //! (`fp_enter`), each in the thread's own block (`FpArea`, in its
 //! record):
 //!
+//!   with XSAVES           `xsaves64`: XSAVEOPT's two optimizations in
+//!   (small-kernel-1)      the compacted form, and the supervisor parts
+//!                         (IA32_XSS: none on yet); loaded by `xrstors64`
 //!   with XSAVEOPT         `xsaveopt64` writes only the parts changed
 //!   (k254-fpu-1)          since the block was loaded, and none still in
 //!                         its initial state - `kernel64::xstate` says
@@ -43,7 +46,8 @@
 //!   without it            `fxsave64`'s 512 bytes: x87 and SSE only, all
 //!                         a CPU without XSAVE has
 //!
-//! `xrstor64` loads either XSAVE form (XCOMP_BV's bit 63 says which).
+//! `xrstor64` loads either XSAVE form (XCOMP_BV's bit 63 says which);
+//! `xrstors64` the XSAVES block (its tracking is XRSTORS's).
 //!
 //! Until k254-fpu-1 the block was in the switch frame, on the leaving
 //! thread's stack; now it is the thread's own, made once
@@ -58,8 +62,9 @@
 //! optimization trusts the block to hold what was last loaded from it,
 //! so this list is the proof; the journal, k254-fpu-1, has it at length):
 //!   - `FpArea::new` writes it once, before the thread can run.
-//!   - `fp_enter` reads it (xrstor64/fxrstor64) on the CPU the thread
-//!     arrives on - the load XSAVEOPT's tracking starts from.
+//!   - `fp_enter` reads it (xrstors64/xrstor64/fxrstor64) on the CPU the
+//!     thread arrives on - the load XSAVES's or XSAVEOPT's tracking
+//!     starts from.
 //!   - `fp_leave` writes it (the save) on the same CPU, when the thread
 //!     leaves it; nothing touches the block in between: the kernel has
 //!     no FP code, signals keep the FP registers in user memory (libc's
@@ -87,7 +92,8 @@ const LEGACY_AREA: u64 = 512;
 use kernel64::xstate::{How, AVX, AVX512, SSE, X87};
 
 /// How switches save (CR4.OSXSAVE is on for the XSAVE forms): 0
-/// fxsave64, 1 xsave64, 2 xsavec64, 3 xsaveopt64 (k254-fpu-1) - a byte,
+/// fxsave64, 1 xsave64, 2 xsavec64, 3 xsaveopt64 (k254-fpu-1), 4
+/// xsaves64 (small-kernel-1) - a byte,
 /// for the `cmp` of hibernate_save, which saves in the same form.
 /// And XCR0: set on the boot CPU, copied to each CPU started later
 /// (`enable_fpu_here`).
@@ -97,6 +103,9 @@ pub(super) static XSAVE: AtomicU8 = AtomicU8::new(0);
 const SAVE_XSAVE: u8 = 1;
 const SAVE_XSAVEC: u8 = 2;
 const SAVE_XSAVEOPT: u8 = 3;
+const SAVE_XSAVES: u8 = 4;
+/// IA32_XSS: the supervisor parts XSAVES saves (`xstate::SUPERVISOR`).
+const IA32_XSS: u32 = 0xDA0;
 static XCR0: AtomicU64 = AtomicU64::new(X87 | SSE);
 /// The block's size, a multiple of 64: CPUID's for XCR0's parts, or
 /// fxsave64's 512. The size of each thread's block, and of
@@ -158,14 +167,22 @@ pub unsafe fn enable_fpu() {
     // SAFETY: CR4.OSXSAVE is on (above), and XCR0 holds only parts the
     // CPU says it can save, x87 among them - what XSETBV requires.
     unsafe { set_xcr0(xcr0) };
-    // The block's size for the parts XCR0 has now: leaf 13's EBX for
-    // the standard form, sub-leaf 1's EBX for the compacted (IA32_XSS
-    // is 0: no supervisor parts).
     let how = kernel64::xstate::how(&cpuid);
+    // XSAVES: the supervisor parts it is to save, before the size is
+    // read - sub-leaf 1's EBX counts XCR0's and IA32_XSS's parts.
+    if how == How::Xsaves {
+        // SAFETY: CPUID 0xD,1:EAX bit 3 says IA32_XSS is there; SUPERVISOR
+        // holds only parts the kernel manages (none, so far).
+        unsafe { super::mmu::write_msr(IA32_XSS, kernel64::xstate::SUPERVISOR) };
+    }
+    // The block's size for the parts XCR0 (and IA32_XSS) have now:
+    // leaf 13's EBX for the standard form, sub-leaf 1's EBX for the
+    // compacted.
     let size = kernel64::xstate::area(how, core::arch::x86_64::__cpuid_count(13, 0).ebx, core::arch::x86_64::__cpuid_count(13, 1).ebx);
     AREA.store(size, Ordering::Relaxed);
     XCR0.store(xcr0, Ordering::Relaxed);
     let byte = match how {
+        How::Xsaves => SAVE_XSAVES,
         How::Xsaveopt => SAVE_XSAVEOPT,
         How::Xsavec => SAVE_XSAVEC,
         _ => SAVE_XSAVE,
@@ -180,10 +197,16 @@ pub unsafe fn enable_fpu() {
 /// # Safety
 /// On the CPU being started, with CR4 copied from the boot CPU.
 pub unsafe fn enable_fpu_here() {
-    if XSAVE.load(Ordering::Acquire) != 0 {
+    let xsave = XSAVE.load(Ordering::Acquire);
+    if xsave != 0 {
         // SAFETY: CR4.OSXSAVE was copied from the boot CPU, where this
         // XCR0 was accepted; the CPUs of one machine have the same parts.
         unsafe { set_xcr0(XCR0.load(Ordering::Relaxed)) };
+    }
+    if xsave == SAVE_XSAVES {
+        // SAFETY: as the boot CPU's (`enable_fpu`): it has XSAVES, so this
+        // one has, and the same supervisor parts.
+        unsafe { super::mmu::write_msr(IA32_XSS, kernel64::xstate::SUPERVISOR) };
     }
     // SAFETY: resets this CPU's x87 state; nothing has used it yet.
     unsafe { asm!("fninit", options(nomem, nostack)) };
@@ -210,6 +233,7 @@ pub fn saved_state() -> (&'static str, &'static str, u64) {
         "x87 SSE"
     };
     let how = match XSAVE.load(Ordering::Relaxed) {
+        SAVE_XSAVES => "XSAVES",
         SAVE_XSAVEOPT => "XSAVEOPT",
         SAVE_XSAVEC => "XSAVEC",
         SAVE_XSAVE => "XSAVE",
@@ -358,6 +382,7 @@ fn layout() -> Layout {
 /// The form the switch saves in, as `kernel64::xstate` names it.
 fn how() -> How {
     match XSAVE.load(Ordering::Relaxed) {
+        SAVE_XSAVES => How::Xsaves,
         SAVE_XSAVEOPT => How::Xsaveopt,
         SAVE_XSAVEC => How::Xsavec,
         SAVE_XSAVE => How::Xsave,
@@ -413,6 +438,7 @@ pub fn fp_leave(area: &mut FpArea) {
     // XCR0 has. No other CPU touches it until this thread's flag clears.
     unsafe {
         match XSAVE.load(Ordering::Relaxed) {
+            SAVE_XSAVES => asm!("xsaves64 [{}]", in(reg) block, in("eax") -1i32, in("edx") -1i32, options(nostack, preserves_flags)),
             SAVE_XSAVEOPT => asm!("xsaveopt64 [{}]", in(reg) block, in("eax") -1i32, in("edx") -1i32, options(nostack, preserves_flags)),
             SAVE_XSAVEC => asm!("xsavec64 [{}]", in(reg) block, in("eax") -1i32, in("edx") -1i32, options(nostack, preserves_flags)),
             SAVE_XSAVE => asm!("xsave64 [{}]", in(reg) block, in("eax") -1i32, in("edx") -1i32, options(nostack, preserves_flags)),
@@ -434,7 +460,12 @@ pub fn fp_enter(area: &FpArea) {
     // `fp_leave` in the same form; its header's reserved bytes are 0
     // (init_block), and XSTATE_BV holds only XCR0's parts.
     unsafe {
-        if XSAVE.load(Ordering::Relaxed) != 0 {
+        let xsave = XSAVE.load(Ordering::Relaxed);
+        if xsave == SAVE_XSAVES {
+            // XRSTORS: the XSAVES block (XCOMP_BV's bit 63 set, its parts
+            // XCR0's and IA32_XSS's), and the load its tracking needs.
+            asm!("xrstors64 [{}]", in(reg) block, in("eax") -1i32, in("edx") -1i32, options(nostack, preserves_flags, readonly));
+        } else if xsave != 0 {
             asm!("xrstor64 [{}]", in(reg) block, in("eax") -1i32, in("edx") -1i32, options(nostack, preserves_flags, readonly));
         } else {
             asm!("fxrstor64 [{}]", in(reg) block, options(nostack, preserves_flags, readonly));

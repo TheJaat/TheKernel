@@ -21,6 +21,18 @@
 //!   was used since, by XSAVEOPT's own tracking": a thread that used
 //!   only its general registers since it arrived (most threads, between
 //!   two waits) stores nothing of its x87, SSE or AVX state at all.
+//! - **XSAVES** (small-kernel-1, where CPUID 0xD,1:EAX bit 3 says so;
+//!   preferred over XSAVEOPT): the compacted layout with both of
+//!   XSAVEOPT's optimizations, loaded by XRSTORS - and the supervisor
+//!   parts, the kernel's own state the CPU keeps for a thread (IA32_XSS:
+//!   Processor Trace, CET's shadow stack pointers, ...), saved with the
+//!   rest once the kernel turns one on. None is on yet (`SUPERVISOR` is
+//!   0, IA32_XSS written 0 on every CPU), so today it saves what
+//!   XSAVEOPT saves, in the smaller compacted block (AVX-512: 2496 bytes
+//!   rather than 2688), tracked the same way (the CPU's XRSTOR_INFO: the
+//!   last XRSTORS's address, privilege level, VMX mode and XCOMP_BV).
+//!   A CPU without it keeps the order below: XSAVEOPT, XSAVEC, XSAVE,
+//!   FXSAVE.
 //!
 //! Until k254-fpu-1 the block was on the thread's kernel stack, below
 //! switch_context's frame, at whatever depth the switch was called from,
@@ -32,8 +44,7 @@
 //! the save at its switches (and filled once, at creation). That is what
 //! makes the modified optimization right; `context` lists every reader
 //! and writer of the block, and the journal (k254-fpu-1) why each stays
-//! right. (XSAVES would add the compacted form to XSAVEOPT's tracking,
-//! but needs XRSTORS and IA32_XSS: not here, for now.)
+//! right. XSAVES (above) keeps the same block and the same rules.
 
 /// XCR0's parts (Intel SDM vol. 1, 13.1), as `context` has them.
 pub const X87: u64 = 1 << 0;
@@ -55,6 +66,15 @@ const CPUID_AVX: u32 = 1 << 28;
 /// CPUID leaf 0xD, sub-leaf 1, EAX: XSAVEOPT; XSAVEC.
 const CPUID_XSAVEOPT: u32 = 1 << 0;
 const CPUID_XSAVEC: u32 = 1 << 1;
+/// And bit 3: XSAVES, XRSTORS and the IA32_XSS register.
+const CPUID_XSAVES: u32 = 1 << 3;
+
+/// The supervisor parts XSAVES saves (IA32_XSS): none - the kernel uses
+/// no Processor Trace, CET or other state the CPU would keep per thread.
+/// Turning one on is a bit here, and every block grows to hold it:
+/// CPUID 0xD,1:EBX, the compacted size, counts XCR0's and IA32_XSS's
+/// parts (read after both are written).
+pub const SUPERVISOR: u64 = 0;
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum How {
@@ -62,6 +82,7 @@ pub enum How {
     Xsave,
     Xsavec,
     Xsaveopt,
+    Xsaves,
 }
 
 /// What CPUID says, as `plan` reads it.
@@ -87,13 +108,16 @@ pub fn parts(cpuid: &Cpuid) -> u64 {
     xcr0
 }
 
-/// Which instruction saves: XSAVEOPT where the CPU has it (it skips the
-/// parts unchanged since they were loaded as well as the initial ones),
-/// else XSAVEC (the initial ones only), else XSAVE, else (no XSAVE at
-/// all) FXSAVE.
+/// Which instruction saves: XSAVES where the CPU has it (XSAVEOPT's
+/// optimizations, the compacted form, the supervisor parts), else
+/// XSAVEOPT (it skips the parts unchanged since they were loaded as well
+/// as the initial ones), else XSAVEC (the initial ones only), else
+/// XSAVE, else (no XSAVE at all) FXSAVE.
 pub fn how(cpuid: &Cpuid) -> How {
     if cpuid.leaf1_ecx & CPUID_XSAVE == 0 {
         How::Fxsave
+    } else if cpuid.leaf13_1_eax & CPUID_XSAVES != 0 {
+        How::Xsaves
     } else if cpuid.leaf13_1_eax & CPUID_XSAVEOPT != 0 {
         How::Xsaveopt
     } else if cpuid.leaf13_1_eax & CPUID_XSAVEC != 0 {
@@ -104,14 +128,15 @@ pub fn how(cpuid: &Cpuid) -> How {
 }
 
 /// The block's size for `how`, a multiple of 64: for XSAVE and XSAVEOPT,
-/// CPUID 0xD,0 EBX once XCR0 is set (the standard layout's size); for XSAVEC, CPUID
-/// 0xD,1 EBX (the compacted size of XCR0's parts - with IA32_XSS 0, as
-/// here). Never below what the form itself needs.
+/// CPUID 0xD,0 EBX once XCR0 is set (the standard layout's size); for
+/// XSAVEC and XSAVES, CPUID 0xD,1 EBX (the compacted size of XCR0's and
+/// IA32_XSS's parts - XSAVEC writes only XCR0's, which fit). Never below
+/// what the form itself needs.
 pub fn area(how: How, standard: u32, compacted: u32) -> u64 {
     let size = match how {
         How::Fxsave => LEGACY_AREA,
         How::Xsave | How::Xsaveopt => u64::from(standard).max(HEADER_END),
-        How::Xsavec => u64::from(compacted).max(HEADER_END),
+        How::Xsavec | How::Xsaves => u64::from(compacted).max(HEADER_END),
     };
     size.next_multiple_of(64)
 }
@@ -119,12 +144,16 @@ pub fn area(how: How, standard: u32, compacted: u32) -> u64 {
 /// A new thread's header words (XSTATE_BV, XCOMP_BV): x87 and SSE as
 /// written in the legacy area (the reset values), every other part as
 /// at reset; in the compacted form, XCOMP_BV names the form and XCR0's
-/// parts, as XSAVEC would have written it.
+/// parts, as XSAVEC would have written it - and for XSAVES the
+/// supervisor parts too (`SUPERVISOR`), as XSAVES writes it and XRSTORS
+/// requires (a part in XSTATE_BV or XCOMP_BV that XCR0 | IA32_XSS lacks
+/// is a #GP).
 pub fn initial_header(how: How, xcr0: u64) -> (u64, u64) {
     match how {
         How::Fxsave => (0, 0),
         How::Xsave | How::Xsaveopt => (X87 | SSE, 0),
         How::Xsavec => (X87 | SSE, COMPACTED | xcr0),
+        How::Xsaves => (X87 | SSE, COMPACTED | xcr0 | SUPERVISOR),
     }
 }
 
@@ -171,8 +200,12 @@ mod tests {
     #[test]
     fn the_cpu_decides_the_instruction_and_the_parts() {
         assert_eq!(how(&Cpuid::default()), How::Fxsave, "no XSAVE");
-        assert_eq!(how(&SKYLAKE_CLIENT), How::Xsaveopt, "XSAVEOPT first (k254-fpu-1)");
-        assert_eq!(how(&SERVER_512), How::Xsaveopt);
+        assert_eq!(how(&SKYLAKE_CLIENT), How::Xsaves, "XSAVES first (small-kernel-1)");
+        assert_eq!(how(&SERVER_512), How::Xsaveopt, "no XSAVES (bit 3): XSAVEOPT (k254-fpu-1)");
+        let xsaves_only = Cpuid { leaf13_1_eax: 0b1000, ..SKYLAKE_CLIENT };
+        assert_eq!(how(&xsaves_only), How::Xsaves, "XSAVES alone is enough");
+        let xsaves_no_xsave = Cpuid { leaf1_ecx: CPUID_AVX, ..xsaves_only };
+        assert_eq!(how(&xsaves_no_xsave), How::Fxsave, "nor XSAVES without XSAVE");
         let old = Cpuid { leaf13_1_eax: 0b0001, ..SKYLAKE_CLIENT }; // XSAVEOPT only
         assert_eq!(how(&old), How::Xsaveopt, "XSAVEOPT alone is enough");
         let compact_only = Cpuid { leaf13_1_eax: 0b0010, ..SKYLAKE_CLIENT };
@@ -199,6 +232,15 @@ mod tests {
         assert_eq!(initial_header(How::Xsaveopt, X87 | SSE | AVX), (X87 | SSE, 0), "XSAVEOPT: the standard form");
         assert_eq!(initial_header(How::Xsave, X87 | SSE | AVX), (X87 | SSE, 0));
         assert_eq!(initial_header(How::Xsavec, X87 | SSE | AVX), (X87 | SSE, COMPACTED | X87 | SSE | AVX));
+        assert_eq!(area(How::Xsaves, 2696, 2440), 2496, "XSAVES: the compacted size, rounded to 64");
+        assert_eq!(area(How::Xsaves, 832, 832), 832);
+        assert_eq!(area(How::Xsaves, 0, 0), 576, "never below the header's end");
+        assert_eq!(
+            initial_header(How::Xsaves, X87 | SSE | AVX),
+            (X87 | SSE, COMPACTED | X87 | SSE | AVX | SUPERVISOR),
+            "XSAVES: compacted, XCR0's and the supervisor parts"
+        );
+        assert_eq!(SUPERVISOR, 0, "no supervisor part is on yet: IA32_XSS stays 0");
     }
 
     #[test]
@@ -215,6 +257,12 @@ mod tests {
         init_block(&mut block, How::Xsavec, X87 | SSE | AVX);
         assert_eq!(&block[XCOMP_BV..XCOMP_BV + 8], &(COMPACTED | X87 | SSE | AVX).to_le_bytes());
         assert!(block[XCOMP_BV + 8..].iter().all(|&b| b == 0));
+        let mut block = [0xAAu8; 832];
+        init_block(&mut block, How::Xsaves, X87 | SSE | AVX);
+        assert_eq!(&block[XSTATE_BV..XSTATE_BV + 8], &(X87 | SSE).to_le_bytes());
+        assert_eq!(&block[XCOMP_BV..XCOMP_BV + 8], &(COMPACTED | X87 | SSE | AVX).to_le_bytes(), "XSAVES: XRSTORS needs bit 63");
+        assert!(block[XCOMP_BV + 8..].iter().all(|&b| b == 0), "reserved bytes and the parts 0");
+        assert_eq!(&block[FCW..FCW + 2], &[0x7F, 0x03]);
         let mut block = [0xAAu8; 512];
         init_block(&mut block, How::Fxsave, X87 | SSE);
         assert_eq!(&block[MXCSR..MXCSR + 4], &[0x80, 0x1F, 0, 0]);
