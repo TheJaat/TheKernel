@@ -29,7 +29,8 @@
 #      `cchoose` through libc's taaj/window.h - a save of fromc.txt
 #      (Enter), an open of it ("fromc.txt", Enter: what it wrote read
 #      back), an open cancelled (Escape), and a save picked (Enter, `y`
-#      to replace) then given up. Then `notes` through libtaajui:
+#      to replace) then said kept before its file was taken - given up
+#      for it (fromc.txt left as saved first). Then `notes` through libtaajui:
 #      Ctrl+E saves its first note, "Welcome", as Welcome.txt (Enter),
 #      Ctrl+O opens fromc.txt as a new note.
 #   6b. `choosecheck session` (chooser-session-2): it plays the log-in -
