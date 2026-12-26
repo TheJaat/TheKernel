@@ -52,8 +52,9 @@
 #                    derive again, with 1200 more `--cfg`s for every
 #                    rustc (its own .cargo/config.toml) - too long for a
 #                    start's request (E2BIG), so cargo runs rustc with
-#                    `@/tmp/cargo-argfile.X`; init reads that file for
-#                    its checks and hands build-code, and long_app runs
+#                    `@/tmp/cargo-argfile.X`; init takes that file
+#                    unread (the fifth review: the stable channel guards
+#                    it) and hands build-code, and long_app runs
 #
 #   usage: procmacro-test.sh IMAGE DISK LOG RUSTC STD_DIR LLD LIB_DIR
 #
@@ -472,9 +473,9 @@ if [ -n "$CARGO" ]; then
     part nocarry | grep -aq 'linked the unsigned file' && fail "a macro was loaded by cargo's rustc with nothing carried"
     part nocarry | grep -aq 'Finished `dev` profile' && fail "cargo with nothing to carry finished a build that needs a macro"
     # The fourth review: arguments too long for a request go in cargo's
-    # argument file; init reads it, checks it, and hands build-code.
-    has argfile '^\[init\] rustc: its argument file /tmp/cargo-argfile\.[^ ]* read for build-code' "init did not read cargo's argument file: $(part argfile | grep -a 'init\]\|error' | head -5)"
-    part argfile | grep -a '^\[init\] rustc: its argument file' | grep -aq 'not read' && fail "init could not read cargo's argument file: $(part argfile | grep -a 'argument file' | head -3)"
+    # argument file; init takes it unread (the fifth review), says so,
+    # and hands build-code.
+    has argfile '^\[init\] rustc: argument file /tmp/cargo-argfile\.[^ ]* not read; the stable channel guards it$' "init did not say it took cargo's argument file unread: $(part argfile | grep -a 'init\]\|error' | head -5)"
     has argfile '^\[init\] build-code handed to rustc' "init did not hand build-code to a rustc started with an argument file: $(part argfile | grep -a 'init\] build-code' | head -3)"
     part argfile | grep -aq '^\[init\] build-code not handed' && fail "init refused build-code in the long build: $(part argfile | grep -a 'init\] build-code not' | head -3)"
     has argfile 'Compiling long_app v0\.1\.0 \(/long_app\)' "cargo did not compile long_app: $(part argfile | grep -a 'error' | head -5)"
@@ -485,4 +486,4 @@ grep -aE '"(rustc|rust-lld|hello|cargo|app|serde_app|long_app|build-script-build
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 part program | grep -a 'imaged\] linked' | sed 's/^/procmacro-test: /'
 echo "x86_64: rustc on TheTaaJ built a proc-macro, loaded it into itself through build-code (unsigned), and the program using it ran; without build-code, refused"
-[ -z "$CARGO" ] || echo "x86_64: cargo carried build-code to its rustc alone: a derive crate and serde_derive (syn, quote, from a mirror) built and ran; its build script's rustc was refused the macro; cargo given nothing to carry, refused; a command line too long for a request went through cargo's argument file, read by init"
+[ -z "$CARGO" ] || echo "x86_64: cargo carried build-code to its rustc alone: a derive crate and serde_derive (syn, quote, from a mirror) built and ran; its build script's rustc was refused the macro; cargo given nothing to carry, refused; a command line too long for a request went through cargo's argument file, taken unread by init"
