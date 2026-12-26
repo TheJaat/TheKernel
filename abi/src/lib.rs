@@ -1464,8 +1464,9 @@ pub mod energy {
     pub const SPEEDS_HEADER: usize = 3 + 2 * super::perf::ENTRIES_MAX;
     pub const SPEEDS_PER_CPU: usize = 1 + super::perf::ENTRIES_MAX;
     /// The devices' part: DEVICES_HEADER words (DEVICES_VERSION, the PCI
-    /// functions whose D-state a driver ever changed, those reported -
-    /// at most DEVICES_MAX), then DEVICE_WORDS a function: its address
+    /// functions whose D-state a driver ever changed - each counted once,
+    /// at most 2 * DEVICES_MAX, with DEVICES_MORE set when there were
+    /// more - those reported, at most DEVICES_MAX), then DEVICE_WORDS a function: its address
     /// (bus << 8 | device << 3 | function), the D-state it is in now
     /// (0-3), how many times it left D0, and the microseconds in D1, D2
     /// and D3hot (the current stay's time so far counted).
@@ -1473,6 +1474,9 @@ pub mod energy {
     pub const DEVICES_HEADER: usize = 3;
     pub const DEVICE_WORDS: usize = 6;
     pub const DEVICES_MAX: usize = 32;
+    /// In the devices' part's second word: more functions changed than
+    /// the count says (the kernel notes 2 * DEVICES_MAX at most).
+    pub const DEVICES_MORE: u64 = 1 << 63;
     /// The words of the longest reply with room for `cpus` CPUs.
     pub const fn words_with_more(cpus: usize) -> usize {
         words_with_idle(cpus) + SPEEDS_HEADER + SPEEDS_PER_CPU * cpus + DEVICES_HEADER + DEVICE_WORDS * DEVICES_MAX

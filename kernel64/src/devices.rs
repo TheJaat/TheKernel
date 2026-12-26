@@ -319,8 +319,11 @@ static D_TIMES: kernel64::sync::SpinLock<kernel64::dtime::Times> = kernel64::syn
 
 /// ENERGY_INFO's devices part (K247): kernel64::dtime's words, now.
 pub fn d_state_words() -> Vec<u64> {
+    // Allocated before the lock: none while it is held.
+    let mut words = Vec::with_capacity(kernel64::dtime::Times::WORDS_MAX);
     let now = crate::threads::now_ns();
-    D_TIMES.lock().words(now)
+    D_TIMES.lock().words(now, &mut words);
+    words
 }
 
 /// abi::device::POWER (K83, devpower-1): the function to D-state
