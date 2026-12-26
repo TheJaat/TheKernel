@@ -635,11 +635,13 @@ impl Paged {
         if message.try_reserve_exact(abi::pager::HEADER + 2 * counts.len()).is_err() {
             return;
         }
-        message.extend_from_slice(&abi::pager::encode(abi::pager::FORGET, self.key, first * PAGE_SIZE));
+        message.extend_from_slice(&abi::pager::encode(abi::pager::FORGET, self.key.load(Ordering::Relaxed), first * PAGE_SIZE));
         for count in counts {
             message.extend_from_slice(&count.to_le_bytes());
         }
-        let _ = crate::ipc::kernel_send(&self.pager, &message, Vec::new());
+        // The pager as it is now (k88-restart-1: MEMORY_ATTACH may replace
+        // it): a FORGET for a replaced one is only a copy it drops anyway.
+        let _ = crate::ipc::kernel_send(&self.pager_end(), &message, Vec::new());
     }
 
     /// The pager's "cannot be had" for page `n` (K294): Lost if it was

@@ -61,7 +61,7 @@ use kernel64::memory::numa::NodeLists;
 use heap::{magazines, Heap};
 use kernel64::memory::layout::{big_pieces, covered_windows, find_free_space, find_free_space_avoiding, inside, outside};
 use kernel64::memory::windows::{SlotMmu, Temporary, Windows};
-use kernel64::paging::{FrameSource, Flags, MapError, PageSize, PageTables};
+use kernel64::paging::{FrameSource, Flags, PageSize, PageTables};
 use kernel64::acpi::PhysicalMemory;
 
 use crate::arch::mmu;
