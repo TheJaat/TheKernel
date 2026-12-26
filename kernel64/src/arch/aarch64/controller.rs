@@ -9,6 +9,22 @@ use crate::interrupts::{self, InterruptLine};
 pub struct Gic;
 pub struct GenericTimer;
 
+/// Each device line's home (K79): the CPU its message was made for, plus
+/// one; 0 for a line no message was made for. What `cpuoff=cycle` asks
+/// (`home_of_line`), as on the PC.
+static HOMES: [core::sync::atomic::AtomicUsize; interrupts::DEVICE_LINES] = [const { core::sync::atomic::AtomicUsize::new(0) }; interrupts::DEVICE_LINES];
+
+/// Device line `n`'s home, if a message was made for it.
+pub fn home_of_line(n: usize) -> Option<usize> {
+    HOMES.get(n)?.load(core::sync::atomic::Ordering::Relaxed).checked_sub(1)
+}
+
+fn remember_home(line: &InterruptLine, home: usize) {
+    if let Some(slot) = interrupts::device_line_number(line).and_then(|n| HOMES.get(n)) {
+        slot.store(home + 1, core::sync::atomic::Ordering::Relaxed);
+    }
+}
+
 pub static CONTROLLER: Gic = Gic;
 pub static TIMER: GenericTimer = GenericTimer;
 
@@ -56,6 +72,7 @@ impl InterruptController for Gic {
         let home = kernel64::smp::entry_cpu(cpu, smp::started());
         if let Some((number, address)) = gic::v2m_message() {
             let line = interrupts::allocate_device_line_for(number)?;
+            remember_home(line, home);
             let at = gic::place(number, home);
             gic::enable_shared(number, true);
             gic::disable(number);
@@ -64,6 +81,7 @@ impl InterruptController for Gic {
         }
         let (lpi, address, event, at) = gic::its_message(requester, home)?;
         let line = interrupts::allocate_device_line_for(lpi)?;
+        remember_home(line, home);
         kprintln!("[irq] message interrupt {lpi} (ITS), entry {cpu}: raised on CPU {at}");
         Some((line, address, event))
     }

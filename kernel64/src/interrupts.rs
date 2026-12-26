@@ -359,13 +359,22 @@ pub fn allocate_device_line_for(source: u32) -> Option<&'static InterruptLine> {
 /// line; false if no line has that source.
 #[allow(dead_code)] // as allocate_device_line_for
 pub fn source_fired(source: u32) -> bool {
-    match DEVICES.iter().find(|line| line.source.load(Ordering::Relaxed) == source) {
-        Some(line) => {
-            line.fire();
-            true
-        }
-        None => false,
-    }
+    source_fired_line(source).is_some()
+}
+
+/// `source_fired`, saying which device line it counted on (K79's move
+/// test counts each line's interrupts, AArch64's `platform`).
+#[allow(dead_code)] // as allocate_device_line_for
+pub fn source_fired_line(source: u32) -> Option<usize> {
+    let n = DEVICES.iter().position(|line| line.source.load(Ordering::Relaxed) == source)?;
+    DEVICES[n].fire();
+    Some(n)
+}
+
+/// Device line `line`'s number (`allocate_device_line`'s first answer).
+#[allow(dead_code)] // a controller that keeps the number it was given has no use for it
+pub fn device_line_number(line: &InterruptLine) -> Option<usize> {
+    DEVICES.iter().position(|other| core::ptr::eq(other, line))
 }
 
 /// A free device line for a wired interrupt the controller calls

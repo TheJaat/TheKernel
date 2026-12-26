@@ -52,7 +52,7 @@ extern crate alloc;
 
 #[macro_use]
 mod console; // first, so its macros are visible in every later module
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod cpuoff;
 
 mod alarms;
@@ -817,6 +817,13 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         kprintln!("[test] FAILED: the fault did not happen");
     }
 
+    // `cpuoff=cycle` (K79's move test, small-kernel-1): its thread,
+    // before init, as the PC's.
+    #[cfg(target_arch = "aarch64")]
+    if threads_run {
+        cpuoff::start();
+    }
+
     // The rest is programs: init, and what init starts. They need
     // threads, and a terminal to be of any use.
     if threads_run && start_init(&machine, screen, handed, boot_record) {
@@ -1382,7 +1389,7 @@ fn options(line: &str) {
         iommu::intremap_off();
     }
     // A CPU switched off and on under load (k256-offline-1's test).
-    #[cfg(target_arch = "x86_64")]
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
     if line.split_ascii_whitespace().any(|word| word == "cpuoff=cycle") {
         cpuoff::ask();
         kprintln!("  cpuoff=cycle: CPU 1 is switched off and started again three times once its devices' interrupts flow (K256)");

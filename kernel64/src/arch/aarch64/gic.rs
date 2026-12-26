@@ -122,16 +122,32 @@ pub fn place(id: u32, cpu: usize) -> usize {
 /// CPU `cpu` takes interrupts (started, or back after being offline):
 /// the lines whose home it is go there.
 pub fn cpu_back(cpu: usize) {
-    HOMES.back(cpu, LINES.load(Ordering::Relaxed), &mut route);
-    its_rehome();
+    let mut rerouted = 0u32;
+    HOMES.back(cpu, LINES.load(Ordering::Relaxed), &mut |id| {
+        rerouted += 1;
+        route(id)
+    });
+    let moved = its_rehome();
+    // Said when something moved (K79): not at boot, when no device has
+    // a line yet.
+    if rerouted + moved > 0 {
+        kprintln!("[irq] CPU {cpu} back: {rerouted} shared interrupt(s) routed home, {moved} ITS event(s) moved home (K79)");
+    }
 }
 
 /// Before CPU `cpu` stops taking interrupts (it goes offline): the
 /// lines whose home it is go to the boot CPU. Called by
 /// `threads::cpu_offline` (K256), before the CPU switches itself off.
 pub fn cpu_leaving(cpu: usize) {
-    HOMES.leaving(cpu, LINES.load(Ordering::Relaxed), &mut route);
-    its_rehome();
+    let mut rerouted = 0u32;
+    HOMES.leaving(cpu, LINES.load(Ordering::Relaxed), &mut |id| {
+        rerouted += 1;
+        route(id)
+    });
+    let moved = its_rehome();
+    if rerouted + moved > 0 {
+        kprintln!("[irq] CPU {cpu} leaving: {rerouted} shared interrupt(s) rerouted to the boot CPU, {moved} ITS event(s) moved (MOVI) (K79)");
+    }
 }
 
 /// This CPU's side of the controller off, or on again (K256): around a
@@ -1033,16 +1049,18 @@ fn its_cpu_up(cpu: usize) {
     }
 }
 
-/// K79-its: every event moved to where it should be now.
-fn its_rehome() {
+/// K79-its: every event moved to where it should be now. How many were
+/// (0 without an ITS, or if the ITS refused - said).
+fn its_rehome() -> u32 {
     let answer = {
         let mut its = ITS.lock();
-        let Some(its) = its.as_mut() else { return };
+        let Some(its) = its.as_mut() else { return 0 };
         its.rehome()
     };
-    if let Err(why) = answer {
+    answer.unwrap_or_else(|why| {
         kprintln!("[irq] ITS: events not moved: {why}");
-    }
+        0
+    })
 }
 
 /// An LPI for a message of the PCI function whose requester ID (bus,

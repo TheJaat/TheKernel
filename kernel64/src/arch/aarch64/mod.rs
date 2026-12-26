@@ -554,6 +554,28 @@ pub fn device_interrupts() -> u64 {
     DEVICE_INTERRUPTS.load(core::sync::atomic::Ordering::Relaxed)
 }
 
+/// Device interrupts counted per CPU and per line, as the PC's
+/// `platform` counts them: what `cpuoff=cycle` (K79's move test on
+/// AArch64, small-kernel-1) watches - a line homed on CPU 1 firing
+/// elsewhere while CPU 1 is off, and on CPU 1 again once it is back.
+pub mod platform {
+    use core::sync::atomic::AtomicU64;
+    pub static DEVICE_TAKEN: [AtomicU64; kernel64::smp::MAX_CPUS] = [const { AtomicU64::new(0) }; kernel64::smp::MAX_CPUS];
+    pub static LINE_TAKEN: [AtomicU64; crate::interrupts::DEVICE_LINES] = [const { AtomicU64::new(0) }; crate::interrupts::DEVICE_LINES];
+}
+
+pub use controller::home_of_line;
+
+/// A device's interrupt `id` counted on its line (and on this CPU, and
+/// on the line, for `platform`): false if no line has it.
+fn device_fired(id: u32) -> bool {
+    use core::sync::atomic::Ordering::Relaxed;
+    let Some(n) = crate::interrupts::source_fired_line(id) else { return false };
+    platform::DEVICE_TAKEN[cpu()].fetch_add(1, Relaxed);
+    platform::LINE_TAKEN[n].fetch_add(1, Relaxed);
+    true
+}
+
 /// Called from the vectors when the CPU's interrupt input is raised:
 /// ask the controller which, handle, say done - until it has no more.
 /// Then, last, let the scheduler take the CPU from the interrupted
@@ -595,7 +617,7 @@ fn interrupt(frame: &vectors::Frame) {
             // A pseudo-NMI that came while interrupts were on (k223-arm-1):
             // handled as one, here as in `nmi`.
             nmi_one(id, raw, frame);
-        } else if kernel64::gic::is_lpi(id) && crate::interrupts::source_fired(id) {
+        } else if kernel64::gic::is_lpi(id) && device_fired(id) {
             // A device's message, through the ITS (K207). Left on: a
             // message is one event, so it cannot keep interrupting as a
             // raised line would; one more while its driver is busy is
@@ -617,7 +639,7 @@ fn interrupt(frame: &vectors::Frame) {
             // interrupt again at once, for ever. It comes back on
             // when the driver waits again (the controller's `rearm`).
             gic::disable(id);
-            crate::interrupts::source_fired(id)
+            device_fired(id)
         } {
             DEVICE_INTERRUPTS.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
             source = kernel64::irqtime::Source::Device;
