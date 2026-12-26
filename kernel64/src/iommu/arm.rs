@@ -186,7 +186,16 @@ impl Unit for Arm {
         write_entry(entry, &smmuv3::stream_entry(context), self.coherent);
         // The level-1 descriptor and the STE, as the SMMU may have read
         // them (invalid) before.
-        self.send(&[command::stream(id)])
+        if self.send(&[command::stream(id)]) {
+            return true;
+        }
+        // Not confirmed (k221-rest-2's second review): the STE invalid
+        // again - the function's DMA aborted, Blocked - and told, if the
+        // queue will still take it. Its ASID is never given again
+        // (`iommu::attach`).
+        super::clear_entry(entry, 8, self.coherent);
+        self.send(&[command::stream(id)]);
+        false
     }
 
     fn reserved(&self, _address: Address) -> Vec<(u64, u64)> {

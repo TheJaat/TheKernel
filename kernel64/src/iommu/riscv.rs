@@ -183,11 +183,20 @@ impl Unit for Riscv {
         };
         let Some(context) = self.context(id) else { return false };
         write_entry(context, &riscviommu::context(top, self.mode, domain, msi), COHERENT);
+        // The context, as the IOMMU may have read it (invalid) before.
+        if !self.send(&[command::device(id)]) {
+            // Not confirmed (k221-rest-2's second review): the context
+            // invalid again - the function's DMA faults, Blocked - and
+            // told, if the queue will still take it. Its GSCID is never
+            // given again (`iommu::attach`).
+            super::clear_entry(context, (riscviommu::CONTEXT_BYTES / 8) as usize, COHERENT);
+            self.send(&[command::device(id)]);
+            return false;
+        }
         if let Some(msi) = msi {
             self.tables.push((address, msi.table));
         }
-        // The context, as the IOMMU may have read it (invalid) before.
-        self.send(&[command::device(id)])
+        true
     }
 
     fn reserved(&self, _address: Address) -> Vec<(u64, u64)> {

@@ -316,6 +316,21 @@ pub(crate) fn write_entry(at: u64, entry: &[u64], coherent: bool) {
     }
 }
 
+/// Clears the `count`-word entry at physical `at`, its first word (the
+/// valid bit's) first: undoing an attach the unit never confirmed
+/// (k221-rest-2's second review).
+#[cfg_attr(target_arch = "x86_64", allow(dead_code))] // (the SMMU's and RISC-V's)
+pub(crate) fn clear_entry(at: u64, count: usize, coherent: bool) {
+    let to = words(at);
+    for n in 0..count {
+        // SAFETY: as in `write_entry`.
+        unsafe { to.add(n).write_volatile(0) };
+    }
+    if !coherent {
+        crate::arch::dma_sync(to as u64, count as u64 * 8, true);
+    }
+}
+
 /// The page tables' memory, for iotables' walk.
 struct Frames {
     coherent: bool,
@@ -445,10 +460,13 @@ pub fn attach(address: Address) -> bool {
         tables.map(&mut frames, start, start, (end - start) / PAGE, true);
         domain.space.window.remove(start, end);
     }
+    // Given whether or not the unit confirmed it (k221-rest-2's second
+    // review): an entry half made may have been seen with this number,
+    // so it is never handed out again.
+    state.given[unit] = id;
     if !state.units[unit].attach(address, id as u16, top) {
         return false;
     }
-    state.given[unit] = id;
     state.domains.push(domain);
     true
 }
