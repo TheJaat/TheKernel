@@ -245,7 +245,6 @@ struct State {
     /// Pages every domain gets, one to one and writable (ARM's
     /// interrupt doorbells).
     everyone: Vec<u64>,
-    on: bool,
     /// Functions no unit claims, said once each (`attach`).
     unclaimed: Vec<Address>,
 }
@@ -320,7 +319,7 @@ impl iotables::Memory for Frames {
 
 impl State {
     fn new(units: Vec<Box<dyn Unit>>, everyone: Vec<u64>) -> State {
-        State { given: alloc::vec![0; units.len()], units, domains: Vec::new(), everyone, on: false, unclaimed: Vec::new() }
+        State { given: alloc::vec![0; units.len()], units, domains: Vec::new(), everyone, unclaimed: Vec::new() }
     }
 
     fn domain(&mut self, address: Address) -> Option<&mut Domain> {
@@ -492,16 +491,16 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
         return Own::Refused;
     }
     let end = physical + pages * PAGE;
-    let (id, tables, on) = (domain.id, domain.tables, state.on);
+    let (id, tables) = (domain.id, domain.tables);
     let device = &mut state.units[unit];
     // Out of the window, and out of `Held` (frames freed earlier, in use
     // again), only once mapped (`Space::own`, k221-rest-2).
     let map = || {
         let mut frames = Frames { coherent };
         if tables.map(&mut frames, physical, physical, pages, true) {
-            if on {
-                device.added(address, id);
-            }
+            // Told each unit as it needs: its own state decides (as
+            // `map`'s).
+            device.added(address, id);
             return true;
         }
         // Some of it mapped before the unit's table memory ran out: taken
@@ -589,17 +588,15 @@ pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Op
     let at = domain.space.window.take(pages, limit.min(domain.tables.reach()))?;
     let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
     let mut memory = Frames { coherent: state.units[unit].coherent() };
-    // Refused part way, what was mapped is taken out and flushed with
-    // translation on, as `unmap` is (k221-rest-2: the flush had gone
-    // with the one after every mapping, and a unit could keep the pages
-    // it cached meanwhile).
-    let on = state.on;
+    // Refused part way, what was mapped is taken out and flushed, as
+    // `unmap` is (k221-rest-2: the flush had gone with the one after
+    // every mapping, and a unit could keep the pages it cached
+    // meanwhile). Each unit's own state decides, not the old shared
+    // `on` (the second review: it was false if one unit would not
+    // translate while others did) - a unit not translating asks for
+    // nothing.
     let units = &mut state.units;
-    let flush = || {
-        if on {
-            units[unit].flush(address, id);
-        }
-    };
+    let flush = || units[unit].flush(address, id);
     if !tables.map_frames(&mut memory, at, frames.iter().map(|frame| frame.as_u64()), write, flush) {
         if let Some(domain) = state.domain(address) {
             domain.space.window.give(at, pages);
@@ -608,10 +605,8 @@ pub fn map(address: Address, frames: &[PhysAddr], limit: u64, write: bool) -> Op
     }
     // A unit that may cache "not there" (VT-d's caching mode) is told of
     // new pages too; one that does not needs only to see them (`added`,
-    // k221-rest-2).
-    if state.on {
-        state.units[unit].added(address, id);
-    }
+    // k221-rest-2). Each unit's own state decides, as for the flush.
+    state.units[unit].added(address, id);
     Some(at)
 }
 
@@ -639,7 +634,6 @@ pub fn enable() -> bool {
     for unit in &mut state.units {
         all &= unit.enable();
     }
-    state.on = all;
     drop(held);
     // Translating now (or, if a unit would not, never going to be):
     // drivers' bus mastering may go on (devices.rs's gate).
