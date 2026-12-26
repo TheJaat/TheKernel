@@ -17,6 +17,14 @@
 //! client's key at once (ipcbench's pool under emulation, 1 round in
 //! some hundreds).
 //!
+//! A hand-out that cannot reach its waiter (the keys' words not
+//! writable after all) is given back (`give_back`, tick-window-2): the key
+//! armed again as it was, if that hand-out is still the key's last -
+//! otherwise it would be lost, disarmed with nobody holding it, until
+//! bound again. The claim returns a `Handout` that names it, so that a
+//! give-back after the binder armed the key again and another waiter
+//! claimed it does not arm it under that waiter: two holders.
+//!
 //! `B` is what the kernel keeps of a binding (its end, what it waits
 //! for, the handle it was bound with).
 
@@ -28,13 +36,21 @@ struct Slot<B> {
     armed: bool,
     /// In `queued` now.
     queued: bool,
+    /// The last hand-out's number (`Handout`), 0 for none since bound.
+    handout: u64,
 }
+
+/// One hand-out of a key, named for `Keys::give_back`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Handout(u64);
 
 /// A port's keys.
 pub struct Keys<B> {
     bindings: BTreeMap<u64, Slot<B>>,
     /// Keys told ready, in order, each at most once.
     queued: VecDeque<u64>,
+    /// The last hand-out's number, of any key: each is new.
+    handouts: u64,
 }
 
 impl<B> Default for Keys<B> {
@@ -45,7 +61,7 @@ impl<B> Default for Keys<B> {
 
 impl<B> Keys<B> {
     pub const fn new() -> Self {
-        Keys { bindings: BTreeMap::new(), queued: VecDeque::new() }
+        Keys { bindings: BTreeMap::new(), queued: VecDeque::new(), handouts: 0 }
     }
 
     /// How many keys are bound.
@@ -69,7 +85,7 @@ impl<B> Keys<B> {
     /// (port_bind again). The binding it had, if any.
     pub fn bind(&mut self, key: u64, binding: B) -> Option<B> {
         let queued = self.bindings.get(&key).is_some_and(|slot| slot.queued);
-        self.bindings.insert(key, Slot { binding, armed: true, queued }).map(|slot| slot.binding)
+        self.bindings.insert(key, Slot { binding, armed: true, queued, handout: 0 }).map(|slot| slot.binding)
     }
 
     /// `key` unbound. A copy of it in the queue is passed over at its pop.
@@ -128,18 +144,35 @@ impl<B> Keys<B> {
     /// `key` handed out, its end found ready: disarmed - only if it is
     /// still armed (no other waiter claimed it since the pop) and `still`
     /// says its binding is the one asked. A copy queued since the pop is
-    /// taken back. Whether it is this caller's.
-    pub fn claim(&mut self, key: u64, still: impl FnOnce(&B) -> bool) -> bool {
-        let Some(slot) = self.bindings.get_mut(&key) else { return false };
+    /// taken back. The hand-out, if it is this caller's.
+    pub fn claim(&mut self, key: u64, still: impl FnOnce(&B) -> bool) -> Option<Handout> {
+        let slot = self.bindings.get_mut(&key)?;
         if !slot.armed || !still(&slot.binding) {
-            return false;
+            return None;
         }
         slot.armed = false;
+        self.handouts += 1;
+        slot.handout = self.handouts;
         if slot.queued {
             slot.queued = false;
             self.queued.retain(|&queued| queued != key);
         }
-        true
+        Some(Handout(self.handouts))
+    }
+
+    /// `handout` of `key` given back, its holder unable to take it on
+    /// (its words not writable after all): the key armed again - only if
+    /// it is still bound as it was handed out, not armed since, and not
+    /// handed out since. Whether it was (then it is to be queued if its
+    /// end is ready, as `arm`'s caller does).
+    pub fn give_back(&mut self, key: u64, handout: Handout) -> bool {
+        match self.bindings.get_mut(&key) {
+            Some(slot) if !slot.armed && slot.handout == handout.0 => {
+                slot.armed = true;
+                true
+            }
+            _ => false,
+        }
     }
 }
 
@@ -160,7 +193,7 @@ mod tests {
         assert!(keys.post(7));
         assert!(!keys.post(7), "queued already");
         assert_eq!(keys.pop(), Some(7));
-        assert!(keys.claim(7, |_| true));
+        assert!(keys.claim(7, |_| true).is_some());
         assert!(!keys.post(7), "handed out: asleep until armed again");
         assert_eq!(keys.pop(), None);
         assert!(!keys.arm(7, |&b| b == 71), "bound otherwise since: not armed");
@@ -179,7 +212,7 @@ mod tests {
         keys.post(7);
         assert_eq!(keys.pop(), Some(7));
         assert!(keys.post(7), "armed and in no queue: queued again");
-        assert!(keys.claim(7, |_| true));
+        assert!(keys.claim(7, |_| true).is_some());
         assert!(!keys.has_pending(), "the copy queued meanwhile was handed out with the claim: no waiter woken for it");
         assert_eq!(keys.pop(), None);
         // Armed again: queued afresh, once.
@@ -195,8 +228,8 @@ mod tests {
         assert_eq!(keys.pop(), Some(7)); // waiter A
         keys.post(7);
         assert_eq!(keys.pop(), Some(7)); // waiter B
-        assert!(keys.claim(7, |_| true), "B first");
-        assert!(!keys.claim(7, |_| true), "A: claimed already");
+        assert!(keys.claim(7, |_| true).is_some(), "B first");
+        assert!(keys.claim(7, |_| true).is_none(), "A: claimed already");
     }
 
     #[test]
@@ -205,9 +238,9 @@ mod tests {
         keys.post(7);
         assert_eq!(keys.pop(), Some(7));
         keys.bind(7, 71);
-        assert!(!keys.claim(7, |&b| b == 70));
-        assert!(keys.claim(7, |&b| b == 71));
-        assert!(!keys.claim(8, |_| true), "not bound");
+        assert!(keys.claim(7, |&b| b == 70).is_none());
+        assert!(keys.claim(7, |&b| b == 71).is_some());
+        assert!(keys.claim(8, |_| true).is_none(), "not bound");
     }
 
     #[test]
@@ -228,6 +261,68 @@ mod tests {
         assert_eq!(keys.get(7), Some(&72));
         assert_eq!(keys.take_all().collect::<Vec<_>>(), [72, 80]);
         assert!(keys.is_empty() && !keys.has_pending());
+    }
+
+    #[test]
+    fn a_hand_out_given_back_is_armed_again_and_queued_afresh() {
+        // port_wait's copy of the keys fails after the take: the key is
+        // armed again, and a post (its end ready) queues it for another
+        // waiter - before tick-window-2 it stayed disarmed, nobody's.
+        let mut keys = bound();
+        keys.post(7);
+        assert_eq!(keys.pop(), Some(7));
+        let handout = keys.claim(7, |_| true).expect("claimed");
+        assert!(!keys.post(7), "handed out");
+        assert!(keys.give_back(7, handout));
+        assert!(keys.post(7), "armed again: queued");
+        assert_eq!(keys.pop(), Some(7));
+        assert!(keys.claim(7, |_| true).is_some(), "another waiter has it");
+        assert!(!keys.give_back(7, handout), "an old hand-out, given back twice");
+    }
+
+    #[test]
+    fn a_give_back_never_makes_a_second_holder() {
+        // Armed again by its binder and claimed by another waiter before
+        // the give-back: that waiter holds it, and it stays disarmed.
+        let mut keys = bound();
+        keys.post(7);
+        keys.pop();
+        let first = keys.claim(7, |_| true).unwrap();
+        assert!(keys.arm(7, |_| true) && keys.post(7));
+        assert_eq!(keys.pop(), Some(7));
+        let second = keys.claim(7, |_| true).unwrap();
+        assert_ne!(first, second);
+        assert!(!keys.give_back(7, first));
+        assert!(!keys.post(7), "still the second waiter's");
+        assert!(keys.give_back(7, second));
+        // Armed again by its binder, not claimed since: armed already.
+        keys.post(7);
+        keys.pop();
+        let third = keys.claim(7, |_| true).unwrap();
+        assert!(keys.arm(7, |_| true));
+        assert!(!keys.give_back(7, third), "armed already: nothing to give back");
+        // Bound again, or unbound: the new binding is armed by its bind.
+        keys.post(7);
+        keys.pop();
+        let fourth = keys.claim(7, |_| true).unwrap();
+        keys.bind(7, 71);
+        assert!(!keys.give_back(7, fourth));
+        keys.post(7);
+        keys.pop();
+        let fifth = keys.claim(7, |_| true).unwrap();
+        keys.remove(7);
+        assert!(!keys.give_back(7, fifth));
+        // Another key's hand-out names no hand-out of this one.
+        let mut keys = bound();
+        keys.bind(8, 80);
+        keys.post(7);
+        keys.post(8);
+        keys.pop();
+        keys.pop();
+        let seven = keys.claim(7, |_| true).unwrap();
+        let eight = keys.claim(8, |_| true).unwrap();
+        assert!(!keys.give_back(7, eight) && !keys.give_back(8, seven));
+        assert!(keys.give_back(7, seven) && keys.give_back(8, eight));
     }
 
     /// One step of a run: waiter 0 or 1 popping, or claiming what it
@@ -279,7 +374,7 @@ mod tests {
                 match steps[n] {
                     Step::Pop(w) => popped[w] = keys.pop() == Some(7),
                     Step::Claim(w) => {
-                        if popped[w] && keys.claim(7, |_| true) {
+                        if popped[w] && keys.claim(7, |_| true).is_some() {
                             handed += 1;
                         }
                     }

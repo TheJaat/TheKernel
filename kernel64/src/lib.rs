@@ -78,6 +78,7 @@ pub mod smmuv3;
 pub mod riscviommu;
 pub mod symbols;
 pub mod tscrate;
+pub mod tickwindow;
 pub mod energy;
 pub mod idle;
 pub mod perf;

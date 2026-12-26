@@ -304,12 +304,6 @@ pub fn halt_masked() {
     unsafe { asm!("wfi", options(nostack, preserves_flags)) };
 }
 
-/// Lets interrupts in and sleeps until one is pending.
-pub fn wait_for_interrupt() {
-    // SAFETY: sets SIE, as `enable_interrupts`; wfi only waits.
-    unsafe { asm!("csrsi sstatus, 2", "wfi", options(nomem, nostack, preserves_flags)) };
-}
-
 /// What `init_interrupts` set up, for the kernel to say.
 pub struct Interrupts {
     pub lines: u32,
@@ -424,6 +418,7 @@ fn interrupt(code: u64) {
 /// must; interrupts keep every register; masked means masked.
 pub fn selftest_interrupts() {
     use crate::interrupts::ticks;
+    use kernel64::tickwindow::{ms_up, Bracket, TickWindow};
 
     let stack = crate::mm::allocate_stack().expect("no stack for the switch test");
     let were_enabled = disable_interrupts();
@@ -440,24 +435,46 @@ pub fn selftest_interrupts() {
 
     let taken = timer::interrupts_taken();
     disable_interrupts();
-    let (before, start) = (ticks(), timer::counter());
+    // The tick count read between two readings of the counter, and the
+    // 35 ms counted from the second (tick-window-1, `kernel64::tickwindow`).
+    // It was the ticks, then the counter: a host that stopped this CPU
+    // between the two gave the ticks time the counter's span did not see
+    // - "5 ticks were counted in 37 ms: more than the 4 periods that
+    // passed" (aarch64-test's reserved-high boot, a loaded host).
+    let (before, start) = Bracket::read(timer::counter, ticks);
     let interrupts_before = taken.load(Ordering::Relaxed);
-    while timer::milliseconds_since(start) < 35 {
+    while timer::milliseconds_since(start.last) < 35 {
         core::hint::spin_loop();
     }
     let during = taken.load(Ordering::Relaxed) - interrupts_before;
     enable_interrupts();
+    // "At once" counted in this CPU's own steps, not the clock's: the
+    // interrupt is pending, so it comes within a few instructions. Five
+    // milliseconds of the clock was the limit, and a busy host that
+    // stopped this emulated CPU for longer failed it (K194's `make
+    // test64`; K?-under-load, journal entry 250).
     let mut spins = 0u32;
     while taken.load(Ordering::Relaxed) == interrupts_before + during && spins < 1_000_000 {
         core::hint::spin_loop();
         spins += 1;
     }
     let came = taken.load(Ordering::Relaxed) - interrupts_before;
-    let after = ticks() - before;
+    let (counted, end) = Bracket::read(timer::counter, ticks);
+    let after = counted - before;
+    // The time that really passed, by the counter: 35 ms at least, more
+    // if the host stopped this machine meanwhile, and then more ticks -
+    // but never fewer than the periods surely between the readings, nor
+    // more than those that can have been, plus one for where the start
+    // fell. Outside that the count does not keep to the counter: a bug,
+    // not a busy host.
+    let allowed = TickWindow::new(start, end, timer::frequency(), crate::interrupts::HZ, !crate::clock::started());
+    let elapsed = ms_up(allowed.longest, timer::frequency());
     assert!(during == 0, "{during} timer interrupts arrived while interrupts were masked");
     assert!(came >= 1, "no timer interrupt came within a million spins of unmasking");
-    assert!(after >= 3, "after 35 ms masked only {after} ticks were counted, not the 3 that passed");
-    kprintln!("[selftest] interrupts masked for 35 ms: no tick arrived; unmasked: {after} counted at once");
+    let least = allowed.least.max(3);
+    assert!(after >= least, "after 35 ms masked only {after} ticks were counted, not the {least} that passed");
+    assert!(after <= allowed.most, "{after} ticks were counted in {elapsed} ms: more than the {} periods that passed", allowed.most);
+    kprintln!("[selftest] interrupts masked for 35 ms: no tick arrived; unmasked: {after} counted at once, {elapsed} ms after masking");
 
     let unexpected = UNEXPECTED.load(Ordering::Relaxed);
     assert!(unexpected == 0, "{unexpected} interrupts arrived that nothing asked for");
