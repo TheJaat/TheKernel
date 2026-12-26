@@ -298,6 +298,13 @@ pub unsafe fn init(controller: InterruptController) -> Info {
     Info { version, lines }
 }
 
+/// The distributor's control register (GICD_CTLR), as read: whether the
+/// GIC has one security state (k223-arm-1's pseudo-NMIs ask). After `init`.
+pub fn distributor_control() -> u32 {
+    // SAFETY: the distributor, mapped by `init`; reading it changes nothing.
+    unsafe { read(DISTRIBUTOR.load(Ordering::Relaxed), distributor::CONTROL) }
+}
+
 /// Version 3's share of `init`. Returns this CPU's redistributor.
 ///
 /// # Safety
@@ -425,6 +432,9 @@ pub unsafe fn init_here(cpu: usize) {
             PER_CPU[cpu].store(mine, Ordering::Relaxed);
             wake_v3(mine);
         }
+        // Pseudo-NMIs (k223-arm-1), decided on the boot CPU: this CPU's
+        // binary point and mask, as there. `wake_v3` opened the mask.
+        super::pnmi::setup_here();
         its_cpu_up(cpu);
         cpu_back(cpu);
     }
@@ -477,7 +487,11 @@ pub fn enable(id: u32) {
     // SAFETY: registers mapped by `init`; the offsets are the
     // interrupt's own priority byte, group bit and enable bit.
     unsafe {
-        base.add(gic::byte(distributor::PRIORITY, id)).write_volatile(gic::PRIORITY);
+        // The stop, the dump and the watchdog's timer above the rest when
+        // pseudo-NMIs are on (k223-arm-1); every other, and all of them
+        // without, at `gic::PRIORITY`. A private interrupt's priority is
+        // in this CPU's own redistributor, set as each CPU enables it.
+        base.add(gic::byte(distributor::PRIORITY, id)).write_volatile(kernel64::pnmi::priority_for(id, super::pnmi::nmis()));
         if version == 2 && gic::kind(id) == Kind::Shared {
             // To its home CPU if online, else the boot CPU (K79) -
             // whoever is asking.

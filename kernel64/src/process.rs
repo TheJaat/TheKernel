@@ -33,6 +33,7 @@ use abi::Error;
 use kernel64::account::{self, Account};
 use kernel64::cap::{CapTable, Rights};
 use kernel64::elf::{self, ElfError};
+use kernel64::memory::filepages::{FilePage, FileRanges};
 use kernel64::ioports::PortBitmap;
 use kernel64::protections::{Access, Protections};
 use kernel64::regions::Regions;
@@ -55,8 +56,15 @@ const USER_STACK_TOP: u64 = abi::stack::TOP;
 /// Where memory objects are mapped, and reserved memory is put: far from
 /// the program (which sits low, near 4 MiB) and the stack (at the very
 /// top). The page below it is never a program's (`load`), so the first
-/// region has an unmapped page under it like every other.
-const MAPPING_AREA: core::ops::Range<u64> = 0x0000_1000_0000_0000..0x0000_7000_0000_0000;
+/// region has an unmapped page under it like every other. Per CPU
+/// (`kernel64::memory::user_layout`): 96 TiB on the PC, 160 GiB in
+/// RISC-V's 256 GiB half (k169-sv39-1).
+const MAPPING_AREA: core::ops::Range<u64> = kernel64::memory::user_layout::NATIVE.mapping_area;
+
+// The build's own layout checked once more where it is used: in order,
+// aligned to this build's pages, inside the ABI's half.
+const _: () = assert!(kernel64::memory::user_layout::NATIVE.is_consistent(PAGE_SIZE));
+const _: () = assert!(kernel64::memory::user_layout::NATIVE.space.end == abi::USER_END);
 
 /// What a region of the mapping area holds.
 enum Mapping {
@@ -111,6 +119,16 @@ impl Drop for ObjectMapping {
 
 const RUNNING: i64 = i64::MIN;
 
+/// A process's counts its threads add to as they run (`Process::counts`).
+struct Counts {
+    /// The CPU time its threads have used, in nanoseconds: added to by
+    /// threads.rs when one of them leaves a CPU and at every tick
+    /// (clock::PROCESS_CPU, journal entry 114).
+    cpu_ns: AtomicU64,
+    /// Its threads' waits that ended in a wake-up (K247).
+    wakeups: AtomicU64,
+}
+
 pub struct Process {
     pub pid: u64,
     pub name: String,
@@ -132,16 +150,22 @@ pub struct Process {
     /// it, if one did. The exit code is published before the state goes
     /// to Ended (see `end_current`).
     link: kernel64::exec::Link<Process>,
-    /// The CPU time its threads have used, in nanoseconds: added to by
-    /// threads.rs when one of them leaves a CPU and at every tick
-    /// (clock::PROCESS_CPU, journal entry 114).
-    cpu_ns: AtomicU64,
-    /// Its threads' waits that ended in a wake-up (K247).
-    wakeups: AtomicU64,
+    /// The two counts its threads add to at their switches, on a line of
+    /// their own (k252-wake-2): beside the fields a switch to it reads -
+    /// its tables, its tag, its state - each add by one thread's CPU made
+    /// the next switch to another of its threads, on another CPU, miss.
+    counts: kernel64::smp::Padded<Counts>,
     /// Scheduling (journal entry 124): the priority its new threads get,
     /// the CPUs they may run on, and its ceiling - the most important
     /// priority it may give itself, its threads or a process it started.
     sched_priority: AtomicI64,
+    /// Its new threads' SCHED_FIFO flag (K253, k45-k253-1).
+    sched_fifo: AtomicBool,
+    /// The job groups whose terminal word this process set (K45's
+    /// SIGTTOU, k45-2: a shell's jobs): orphaned at its end, and those
+    /// with a stopped member sent SIGHUP and SIGCONT (`orphan_jobs`).
+    /// Weak: a job's group lives as long as its members, not its shell.
+    terminal_groups: IrqLock<Vec<alloc::sync::Weak<kernel64::sched::Group>>>,
     /// The CPUs its new threads may run on: a set, which may name CPUs
     /// past the first 64 (K258).
     sched_affinity: IrqLock<kernel64::smp::CpuSet>,
@@ -218,6 +242,11 @@ pub struct Process {
     /// The I/O ports it may use directly; loaded into the TSS whenever
     /// it runs. Granted for the life of the process.
     pub io_ports: IrqLock<PortBitmap>,
+    /// Whether `io_ports` allows any port: set, under its lock, by the
+    /// first grant, and never cleared. A switch to a process without
+    /// (nearly every one) loads the empty bitmap without taking the
+    /// lock, on a line its other threads' CPUs write (k252-wake-2).
+    io_ports_any: AtomicBool,
     /// Where its ports are mapped, on a machine whose ports are memory
     /// (AArch64, K207): 64 KiB, port `p` at `start + p`, only the pages
     /// of the ports it was allowed mapped. With the object, to tell the
@@ -243,6 +272,11 @@ pub struct Process {
     /// (`fill`; spawn-4), as the stack - but charged, all of it, when it
     /// was loaded, so a touch never meets the limit. Fixed then.
     zero_fill: Vec<core::ops::Range<u64>>,
+    /// Its read-only pages that are its file's, if it was started from a
+    /// clean paged object (J29 part 2): mapped at their first touch
+    /// (`file_fault`), read from the file only then. Fixed when it is
+    /// loaded.
+    file_pages: FilePages,
     /// Its private mappings of memory objects (K201) now: while none,
     /// a kernel write into the process need not look for them.
     private_mappings: AtomicUsize,
@@ -311,6 +345,60 @@ pub enum LoadError {
     OutOfMemory,
     /// More than the new program's memory limit.
     OverLimit,
+    /// A page of a paged program file could not be read (J29 part 2):
+    /// its pager said so, or is gone, or the wait was cut short.
+    Unread(Error),
+}
+
+/// A program's pages that are its file's (J29 part 2), and the clean
+/// paged object they are pages of - held, so their frames stay while
+/// they are mapped.
+struct FilePages {
+    /// Let go when the program ends (`last_thread_gone`), with its
+    /// mappings: the file service learns then that nobody runs from that
+    /// version of the file any more.
+    object: IrqLock<Option<Arc<MemoryObject>>>,
+    ranges: FileRanges,
+}
+
+impl FilePages {
+    /// The object, and which of its pages `address` is, if it is one of
+    /// the program's file pages.
+    fn find(&self, address: u64) -> Option<(Arc<MemoryObject>, FilePage)> {
+        let page = self.ranges.find(address)?;
+        Some((self.object.lock().as_ref().map(Arc::clone)?, page))
+    }
+
+    /// Whether `object` is the program's file's.
+    fn is(&self, object: &Arc<MemoryObject>) -> bool {
+        self.object.lock().as_ref().is_some_and(|file| Arc::ptr_eq(file, object))
+    }
+}
+
+/// A clean paged program file (J29 part 2), as the loader reads it: its
+/// pages asked of its pager as they are read, waiting - never with a
+/// lock held. The first read that fails is kept (`failed`), and the
+/// load refused with it: a page that cannot be had reads as zeros.
+struct PagedFile<'a> {
+    object: &'a MemoryObject,
+    failed: IrqLock<Option<Error>>,
+}
+
+impl elf::Source for PagedFile<'_> {
+    fn file_size(&self) -> u64 {
+        self.object.size()
+    }
+
+    fn read(&self, offset: u64, out: &mut [u8]) {
+        if let Err(error) = self.object.read_paged(offset, out) {
+            out.fill(0);
+            self.failed.lock().get_or_insert(error);
+        }
+    }
+
+    fn failed(&self) -> Option<Error> {
+        *self.failed.lock()
+    }
 }
 
 impl Process {
@@ -342,6 +430,13 @@ impl Process {
         if end > abi::USER_END {
             return Err(Error::BadAddress);
         }
+        // Its file pages not in memory (J29 part 2) brought in first, with
+        // no lock held: their pager may have to be asked.
+        if !self.file_pages.ranges.is_empty() {
+            for page in (address & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
+                file_fault(self, page, false);
+            }
+        }
         let mut copied = false;
         let mut guard = self.tables.lock();
         let tables = guard.as_mut().ok_or(Error::BadAddress)?;
@@ -349,6 +444,16 @@ impl Process {
         while at < end {
             let chunk = ((PAGE_SIZE - at % PAGE_SIZE).min(end - at)) as usize;
             let Some(translation) = tables.translate(VirtAddr::new(at)) else {
+                // One of its file pages (J29 part 2), in memory: mapped
+                // now, and looked at again - a write then makes the
+                // program's own copy, as of any shared page.
+                if let Some(touch) = file_page_now(self, tables, at) {
+                    match touch {
+                        FileTouch::Mapped => continue,
+                        FileTouch::NoTable => return Err(Error::OutOfMemory),
+                        FileTouch::NotThere => return Err(Error::BadAddress),
+                    }
+                }
                 // A page of its .bss or stack not touched yet (spawn-4):
                 // zeroes to read; a frame of its own, zeroed, to write,
                 // as its own write would get one.
@@ -492,7 +597,7 @@ impl Process {
     }
 
     pub fn cpu_ns(&self) -> u64 {
-        self.cpu_ns.load(Ordering::Relaxed)
+        self.counts.cpu_ns.load(Ordering::Relaxed)
     }
 
     /// The priority its new threads get.
@@ -502,6 +607,26 @@ impl Process {
 
     pub fn set_sched_priority(&self, priority: i64) {
         self.sched_priority.store(priority, Ordering::Relaxed);
+    }
+
+    /// Whether its new threads start SCHED_FIFO (K253, k45-k253-1):
+    /// SCHED_SET of FIFO on the process sets it, with every thread's.
+    pub fn sched_fifo(&self) -> bool {
+        self.sched_fifo.load(Ordering::Relaxed)
+    }
+
+    pub fn set_sched_fifo(&self, fifo: bool) {
+        self.sched_fifo.store(fifo, Ordering::Relaxed);
+    }
+
+    /// Its place at its terminal (K45's SIGTTOU): the words of the job
+    /// groups around it, together (`kernel64::job::terminal_word`) -
+    /// abi::job_terminal's BACKGROUND and TOSTOP bits. Kept on its
+    /// groups since k45-2, so a program started by a job's program has
+    /// its job's word too.
+    pub fn job_terminal(&self) -> u64 {
+        let levels: Vec<kernel64::job::Level> = self.sched_group().terminal_levels().into_iter().map(|(_, level)| level).collect();
+        kernel64::job::terminal_word(&levels)
     }
 
     /// The CPUs its new threads may run on, as the 64-bit mask
@@ -584,17 +709,43 @@ impl Process {
 
     /// Counts a wait of one of its threads that ended in a wake-up
     /// (threads.rs): what `top` weighs beside CPU time (K247).
+    /// The lines a switch to one of its threads reads, and the way back
+    /// to its program after - its tables and tag, its I/O ports' flag,
+    /// its counts, its kill and signal flags - asked for ahead
+    /// (k252-wake-2, `arch::prefetch`). Nothing is read.
+    pub fn prefetch_for_switch(&self) {
+        use crate::arch::prefetch;
+        prefetch((&raw const self.root).cast());
+        prefetch((&raw const self.space).cast());
+        prefetch((&raw const self.io_ports_any).cast());
+        prefetch((&raw const self.counts).cast());
+        prefetch((&raw const self.kill_requested).cast());
+        prefetch((&raw const self.signals_pending).cast());
+        prefetch((&raw const self.exec_stopping).cast());
+    }
+
+    /// Whether any I/O port was granted (`io_ports_any`).
+    pub fn has_io_ports(&self) -> bool {
+        self.io_ports_any.load(Ordering::Acquire)
+    }
+
+    /// The first grant of a port made (`io_ports_any`): with
+    /// `io_ports` held, after the bitmap changed.
+    pub fn granted_io_ports(&self) {
+        self.io_ports_any.store(true, Ordering::Release);
+    }
+
     pub fn add_wakeup(&self) {
-        self.wakeups.fetch_add(1, Ordering::Relaxed);
+        self.counts.wakeups.fetch_add(1, Ordering::Relaxed);
     }
 
     pub fn wakeups(&self) -> u64 {
-        self.wakeups.load(Ordering::Relaxed)
+        self.counts.wakeups.load(Ordering::Relaxed)
     }
 
     /// Counts `nanoseconds` more of CPU time (threads.rs, under its lock).
     pub fn add_cpu(&self, nanoseconds: u64) {
-        self.cpu_ns.fetch_add(nanoseconds, Ordering::Relaxed);
+        self.counts.cpu_ns.fetch_add(nanoseconds, Ordering::Relaxed);
     }
 
     /// The exit code, once the process has ended (J57): the end of the
@@ -1350,7 +1501,25 @@ pub enum Fault {
 /// frame left and a memory manager there (K86), once there is one.
 pub fn fault_in(address: u64, write: bool) -> Fault {
     crate::tracing::point(abi::trace::kind::FAULT, address);
-    match fault_in_now(address, write) {
+    waiting_for_memory(|| fault_in_now(address, write))
+}
+
+/// A user-mode instruction fetch at `address` found no page: one of the
+/// program's file pages (J29 part 2), its code, not read in yet - or put
+/// back by memory short - is mapped now, asked of its pager first if need
+/// be. Nothing else is filled for a fetch: NotOurs.
+pub fn fetch_in(address: u64) -> Fault {
+    crate::tracing::point(abi::trace::kind::FAULT, address);
+    waiting_for_memory(|| match current() {
+        Some(process) => file_fault(&process, address, false).unwrap_or(Fault::NotOurs),
+        None => Fault::NotOurs,
+    })
+}
+
+/// `touch` tried, and again while it finds no memory and a memory
+/// manager may make some (K86).
+fn waiting_for_memory(touch: impl Fn() -> Fault) -> Fault {
+    match touch() {
         Fault::NoMemory => {}
         fault => return fault,
     }
@@ -1366,7 +1535,7 @@ pub fn fault_in(address: u64, write: bool) -> Fault {
             // whose instruction then runs again.
             crate::pressure::Waited::CutShort => return Fault::Filled,
         }
-        match fault_in_now(address, write) {
+        match touch() {
             Fault::NoMemory => {}
             fault => return fault,
         }
@@ -1379,6 +1548,9 @@ fn fault_in_now(address: u64, write: bool) -> Fault {
         if let Some(fault) = copy_on_write(&process, address) {
             return fault;
         }
+    }
+    if let Some(fault) = file_fault(&process, address, write) {
+        return fault;
     }
     if let Some(fault) = paged_fault(&process, address, write) {
         return fault;
@@ -1484,12 +1656,21 @@ pub fn unmap_paged(process: &Arc<Process>, object: &Arc<MemoryObject>, start: u6
 /// `which` (the frame the entry names, whether it is OWNED) says so;
 /// every CPU of the process told before this returns.
 fn take_out_paged(process: &Arc<Process>, object: &Arc<MemoryObject>, start: u64, n: u64, which: impl Fn(PhysAddr, bool) -> bool) {
-    let page = start + n * PAGE_SIZE;
+    // Wrapping: a program's file pages are noted at their base, which
+    // may lie below page 0 of the file (`FileRange::base`).
+    let page = start.wrapping_add(n.wrapping_mul(PAGE_SIZE));
     let taken = {
         let mappings = process.mappings.lock();
-        match mappings.find(page) {
-            Some((range, Mapping::Object(mapping))) if range.start == start && Arc::ptr_eq(&mapping.object, object) => {}
-            _ => return,
+        let ours = match mappings.find(page) {
+            Some((range, Mapping::Object(mapping))) => range.start == start && Arc::ptr_eq(&mapping.object, object),
+            Some(_) => false,
+            // Not in the mapping area: one of the program's file pages
+            // (J29 part 2), if it was started from `object` and noted at
+            // `start` - its tables map the page as a mapping's do.
+            None => process.file_pages.ranges.holds(start, page) && process.file_pages.is(object),
+        };
+        if !ours {
+            return;
         }
         let mut tables = process.tables.lock();
         let Some(tables) = tables.as_mut() else { return };
@@ -1750,49 +1931,145 @@ fn paged_fault(process: &Arc<Process>, address: u64, write: bool) -> Option<Faul
                 Err(_) => return Some(Fault::NoMemory),
             }
         }
-        // The pager's answer refused at the maker's limit
-        // (supply-limit-1): ended, as for reserved memory; the page is
-        // Missing again for whoever touches it next.
-        if paged.take_refusal(n, object.account()) {
-            let account = object.account();
-            return Some(Fault::OverLimit(account.map_or(0, |a| a.used()), account.map_or(0, |a| a.limit())));
+        if let Some(fault) = wait_for_page(&object, paged, n, &mut asked_before) {
+            return Some(fault);
         }
-        // Its pager cannot give it back (K294): ended, and said why - not
-        // left waiting for an answer that will not come.
-        if paged.take_loss(n) {
-            return Some(Fault::Lost);
+    }
+}
+
+/// A touch's wait for page `n` of the paged `object` that was not there
+/// (`paged_fault`, `file_fault`): the pager asked for it, once, and the
+/// thread waits for it to come - or for an eviction or a fill to end.
+/// None when the toucher is to look again; Some(fault) when the touch
+/// ends here. No lock is held.
+fn wait_for_page(object: &MemoryObject, paged: &crate::memory_object::Paged, n: u64, asked_before: &mut bool) -> Option<Fault> {
+    // The pager's answer refused at the maker's limit
+    // (supply-limit-1): ended, as for reserved memory; the page is
+    // Missing again for whoever touches it next.
+    if paged.take_refusal(n, object.account()) {
+        let account = object.account();
+        return Some(Fault::OverLimit(account.map_or(0, |a| a.used()), account.map_or(0, |a| a.limit())));
+    }
+    // Its pager cannot give it back (K294): ended, and said why - not
+    // left waiting for an answer that will not come.
+    if paged.take_loss(n) {
+        return Some(Fault::Lost);
+    }
+    // Asked before in this fault, and Missing again: given back for
+    // want of a frame (supply). Asked again only after a tick and
+    // reclaim's turn while memory is short, so that toucher and
+    // pager do not trade FILLs and refusals as fast as they can. A
+    // first ask never waits: that is every swap-in's.
+    if *asked_before && crate::reclaim::short() {
+        crate::reclaim::make_room();
+        if !crate::threads::sleep(1) {
+            return Some(Fault::Filled); // a kill or a signal first
         }
-        // Asked before in this fault, and Missing again: given back for
-        // want of a frame (supply). Asked again only after a tick and
-        // reclaim's turn while memory is short, so that toucher and
-        // pager do not trade FILLs and refusals as fast as they can. A
-        // first ask never waits: that is every swap-in's.
-        if asked_before && crate::reclaim::short() {
-            crate::reclaim::make_room();
+    }
+    // Not there: the pager asked, and a wait until the page comes -
+    // or an eviction ends, or the page goes missing again, when it
+    // is asked for once more.
+    match paged.ask(n) {
+        Ok(()) => *asked_before = true,
+        // Its channel full - of pages on their way to it, most often:
+        // asked again in a moment, once the pager has read some.
+        Err(Error::QueueFull) => {
             if !crate::threads::sleep(1) {
                 return Some(Fault::Filled); // a kill or a signal first
             }
+            return None;
         }
-        // Not there: the pager asked, and a wait until the page comes -
-        // or an eviction ends, or the page goes missing again, when it
-        // is asked for once more.
-        match paged.ask(n) {
-            Ok(()) => asked_before = true,
-            // Its channel full - of pages on their way to it, most often:
-            // asked again in a moment, once the pager has read some.
-            Err(Error::QueueFull) => {
-                if !crate::threads::sleep(1) {
-                    return Some(Fault::Filled); // a kill or a signal first
-                }
-                continue;
+        // No pager to ask: the touch is a fault.
+        Err(_) => return Some(Fault::NotOurs),
+    }
+    // Asked, Evicting, or Filling (K92): each ends, and wakes.
+    if !paged.changed.wait_while(|| paged.page(n).waited()) {
+        // A kill or a signal: the instruction runs again after it.
+        return Some(Fault::Filled);
+    }
+    None
+}
+
+/// What a look at one of a program's file pages found (J29 part 2,
+/// `file_page_now`).
+enum FileTouch {
+    /// Mapped now, or already.
+    Mapped,
+    /// Not in memory: the pager must be asked (`file_fault`).
+    NotThere,
+    /// In memory, but no frame for a page table to map it with.
+    NoTable,
+}
+
+/// One of `process`'s file pages (J29 part 2) at `address`, with its
+/// tables locked: mapped if its object has the page in memory - the
+/// object's frame, read-only, executable if its segment is, the
+/// instruction caches told first (code written by the pager, through
+/// the direct map, as `map_page` tells them of a shared frame at a
+/// start) - under the object's pages' lock, so an eviction cannot take
+/// the frame between the look and the mapping. None if `address` is not
+/// one of its file pages.
+fn file_page_now(process: &Process, tables: &mut PageTables, address: u64) -> Option<FileTouch> {
+    let (object, file_page) = process.file_pages.find(address)?;
+    let paged = object.pager()?;
+    let page = address & !(PAGE_SIZE - 1);
+    if tables.translate(VirtAddr::new(page)).is_some() {
+        return Some(FileTouch::Mapped);
+    }
+    let mut flags = Flags::USER;
+    if !file_page.executable {
+        flags |= mm::no_execute();
+    }
+    use kernel64::memory::paged::{Entry, Touch};
+    let touch = paged.with_pages(|pages| match pages.touch(file_page.n, false, Entry::Empty) {
+        Touch::Map(frame) => {
+            if file_page.executable {
+                mmu::code_written(phys_to_virt(frame).as_mut_ptr::<u8>(), PAGE_SIZE as usize);
             }
-            // No pager to ask: the touch is a fault.
-            Err(_) => return Some(Fault::NotOurs),
+            match mm::with_frames(|frames| tables.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, frames)) {
+                Ok(_) => FileTouch::Mapped,
+                Err(_) => FileTouch::NoTable,
+            }
         }
-        // Asked, Evicting, or Filling (K92): each ends, and wakes.
-        if !paged.changed.wait_while(|| paged.page(n).waited()) {
-            // A kill or a signal: the instruction runs again after it.
-            return Some(Fault::Filled);
+        // (Entry::Empty, never a ZERO object's page: Map or Later.)
+        _ => FileTouch::NotThere,
+    });
+    if matches!(touch, FileTouch::Mapped) {
+        mmu::user_page_added(page);
+    }
+    Some(touch)
+}
+
+/// A touch of one of `process`'s file pages (J29 part 2): a page of a
+/// read-only segment the program was started without. Mapped from its
+/// clean paged object - asked of the pager first, and waited for, if
+/// it is not in memory (`wait_for_page`, as a paged mapping's touch).
+/// A write is the program's fault: its code and constants are never
+/// written (a debugger's breakpoint makes a copy, `debug_memory`). None
+/// if `address` is not one of its file pages.
+fn file_fault(process: &Process, address: u64, write: bool) -> Option<Fault> {
+    let (object, file_page) = process.file_pages.find(address)?;
+    if write {
+        return Some(Fault::NotOurs);
+    }
+    let paged = object.pager()?;
+    let mut asked_before = false;
+    loop {
+        let touch = {
+            // The locks in their order (mappings, tables, the object's
+            // pages), as an eviction takes them (`take_out_paged`).
+            let _mappings = process.mappings.lock();
+            let mut tables = process.tables.lock();
+            let Some(tables) = tables.as_mut() else { return Some(Fault::NotOurs) };
+            file_page_now(process, tables, address)?
+        };
+        match touch {
+            FileTouch::Mapped => return Some(Fault::Filled),
+            FileTouch::NoTable => return Some(Fault::NoMemory),
+            FileTouch::NotThere => {}
+        }
+        if let Some(fault) = wait_for_page(&object, paged, file_page.n, &mut asked_before) {
+            return Some(fault);
         }
     }
 }
@@ -2048,6 +2325,20 @@ impl Drop for Forget {
 /// (K92: the zero page, written): every CPU must forget the old one,
 /// once the caller has let the locks go (tlb.rs).
 fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables, address: u64, write: bool, shoot: &mut bool) -> Fault {
+    // One of its file pages (J29 part 2): mapped if in memory; never
+    // written. Not there, it is NotOurs here - `user_page` tells that
+    // from a bad address (`Refused::Paged`), and the CPU's fault asks
+    // the pager first (`file_fault`).
+    if process.file_pages.find(address).is_some() {
+        if write {
+            return Fault::NotOurs;
+        }
+        return match file_page_now(process, tables, address) {
+            Some(FileTouch::Mapped) => Fault::Filled,
+            Some(FileTouch::NoTable) => Fault::NoMemory,
+            _ => Fault::NotOurs,
+        };
+    }
     let prepaid = process.zero_fill.iter().any(|range| range.contains(&address));
     let access = if prepaid || process.stack.contains(&address) {
         Access::ReadWrite
@@ -2282,16 +2573,46 @@ pub fn load_limited_as(name: &str, file: &(impl elf::Source + ?Sized), limit: Op
 /// `load_sealed` for an exec (J57).
 pub fn load_sealed_as(name: &str, object: &Arc<MemoryObject>, limit: Option<u64>, requester: &Arc<Process>) -> Result<Loaded, LoadError> {
     debug_assert!(object.sealed());
-    load_from(name, &**object, limit, Some(object), Some(requester))
+    load_image(name, object, limit, Some(requester))
+}
+
+/// `load_from` a sealed object: a clean paged one (J29 part 2), or an
+/// alias of one, read through its pager (`PagedFile`); any other where
+/// its pages are.
+fn load_image(name: &str, object: &Arc<MemoryObject>, limit: Option<u64>, load_as: LoadAs) -> Result<Loaded, LoadError> {
+    if object.pager().is_some() {
+        let file = PagedFile { object, failed: IrqLock::new(None) };
+        return load_from(name, &file, limit, Some(object), load_as);
+    }
+    load_from(name, &**object, limit, Some(object), load_as)
 }
 
 /// `load_limited` from a sealed memory object (J29): its read-only pages
 /// - code, constants - are the object's own frames, not copies. Nobody
 /// can write them: the object is sealed, so no writable mapping of it
 /// can exist (J58). The rest is copied, as from any file.
+///
+/// From a clean paged object (J29 part 2) those pages are not even read:
+/// each is the object's page, mapped at its first touch (`file_fault`).
 pub fn load_sealed(name: &str, object: &Arc<MemoryObject>, limit: Option<u64>) -> Result<Loaded, LoadError> {
     debug_assert!(object.sealed());
-    load_from(name, &**object, limit, Some(object), None)
+    load_image(name, object, limit, None)
+}
+
+/// Whether the file's page at `page_offset` is a whole page of an
+/// object of `size` bytes: the frame `whole_page_of` would share, of a
+/// paged object (J29 part 2).
+fn whole_page_in(size: u64, page_offset: u64) -> bool {
+    page_offset.is_multiple_of(PAGE_SIZE) && page_offset.checked_add(PAGE_SIZE).is_some_and(|end| end <= size)
+}
+
+/// What the loader does with a page of a clean paged file that is not
+/// .bss (J29 part 2), decided before the page tables are made.
+enum Planned {
+    /// The object's page, mapped at the first touch.
+    Later,
+    /// A frame of the program's own, filled and charged already.
+    Ready(PhysAddr),
 }
 
 /// The frame of `object` that holds file offset `offset`, if a page of
@@ -2311,7 +2632,13 @@ fn load_from(
     load_as: LoadAs,
 ) -> Result<Loaded, LoadError> {
     // Below the mapping area, and off its first page's neighbour.
-    let mut image = elf::parse(file, MAPPING_AREA.start - PAGE_SIZE).map_err(LoadError::Elf)?;
+    let parsed = elf::parse(file, MAPPING_AREA.start - PAGE_SIZE);
+    // A paged file's page that could not be read was zeros (J29 part 2):
+    // that, not what the zeros looked like, is why it failed.
+    if let Some(error) = file.failed() {
+        return Err(LoadError::Unread(error));
+    }
+    let mut image = parsed.map_err(LoadError::Elf)?;
     let linked_at = image.span().start;
     if image.movable {
         image.place(program_base(&image), MAPPING_AREA.start - PAGE_SIZE).map_err(LoadError::Elf)?;
@@ -2333,6 +2660,38 @@ fn load_from(
         None => Arc::new(Account::new(pages)),
     };
 
+    // A clean paged file (J29 part 2): each page decided now, and the
+    // pages the loader writes - relocations, RELRO, a writable segment's,
+    // a page only partly the file's - made and filled now, before any
+    // lock is taken: reading them may wait for the pager. The rest of
+    // the file's pages are left for their first touch (`file_fault`),
+    // and never read unless touched.
+    let mut own = 0u64;
+    let clean = shared.and_then(MemoryObject::clean_of);
+    let mut file_ranges = FileRanges::new();
+    let mut plan: Vec<Planned> = Vec::new();
+    let give_back_plan = |plan: &[Planned]| {
+        mm::with_frames(|frames| {
+            for planned in plan {
+                if let Planned::Ready(frame) = planned {
+                    frames.free(*frame);
+                }
+            }
+        })
+    };
+    if let Some(object) = &clean {
+        let planned = plan_paged(&image, file, &account, object.size(), &mut plan, &mut own, &mut file_ranges);
+        let planned = match (planned, file.failed()) {
+            (_, Some(error)) => Err(LoadError::Unread(error)),
+            (planned, None) => planned,
+        };
+        if let Err(error) = planned {
+            give_back_plan(&plan);
+            account.uncharge(own);
+            return Err(error);
+        }
+    }
+
     // SAFETY: frames are reached through the direct map.
     let mut tables = mm::with_memory(|kernel, frames| unsafe {
         PageTables::new_user(frames, mm::DIRECT_MAP, kernel)
@@ -2342,10 +2701,14 @@ fn load_from(
     // programs (K94, x86): 0 if not.
     let Ok(user_root) = mmu::add_user_root(&mut tables) else {
         mm::with_frames(|frames| tables.destroy(frames));
+        give_back_plan(&plan);
+        account.uncharge(own);
         return Err(LoadError::OutOfMemory);
     };
 
-    let mut own = 0u64;
+    // The plan's next page (a clean paged file's, J29 part 2): those
+    // before it are mapped, or taken.
+    let mut next_planned = 0usize;
     let mut cow: Vec<core::ops::Range<u64>> = Vec::new();
     let mut zero_fill: Vec<core::ops::Range<u64>> = Vec::new();
     let loaded = mm::with_frames(|frames| -> Result<(), LoadError> {
@@ -2360,7 +2723,18 @@ fn load_from(
                             from: u64,
                             bytes: usize,
                             shared: Option<PhysAddr>,
-                            fixes: &[elf::Relocation]| {
+                            fixes: &[elf::Relocation],
+                            ready: Option<PhysAddr>| {
+            // Made already, filled and charged (J29 part 2, `plan_paged`):
+            // mapped as a page made here is, OWNED.
+            if let Some(frame) = ready {
+                let flags = flags | Flags::USER | Flags::OWNED;
+                return tables.map(VirtAddr::new(virt), frame, PageSize::Size4K, flags, frames).map_err(|_| {
+                    // Not mapped, so `destroy` will not find it.
+                    frames.free(frame);
+                    LoadError::OutOfMemory
+                });
+            }
             if let Some(frame) = shared {
                 if !flags.contains(Flags::NO_EXECUTE) {
                     mmu::code_written(phys_to_virt(frame).as_mut_ptr::<u8>(), PAGE_SIZE as usize);
@@ -2450,6 +2824,16 @@ fn load_from(
                         Some(last) if last.end == page => last.end += PAGE_SIZE,
                         _ => zero_fill.push(page..page + PAGE_SIZE),
                     },
+                    // A clean paged file's page (J29 part 2), as planned:
+                    // left for its first touch, or its frame made already
+                    // - mapped as `map_page` maps one it made, OWNED.
+                    _ if clean.is_some() => {
+                        let planned = plan.get(next_planned).ok_or(LoadError::OutOfMemory)?;
+                        next_planned += 1;
+                        if let Planned::Ready(frame) = *planned {
+                            map_page(page, flags, 0, 0, 0, None, &[], Some(frame))?;
+                        }
+                    }
                     // A page that is all the file's, nothing written over
                     // it, is the sealed object's own frame (J29). Not
                     // OWNED: the object frees it, not the tables - and
@@ -2459,9 +2843,9 @@ fn load_from(
                     // object.
                     elf::Page::File { page_offset, at, from, bytes } => {
                         let frame = shared.and_then(|object| whole_page_of(object, page_offset));
-                        map_page(page, flags, at, from, bytes, frame, fixes)?;
+                        map_page(page, flags, at, from, bytes, frame, fixes, None)?;
                     }
-                    elf::Page::Copy { at, from, bytes } => map_page(page, flags, at, from, bytes, None, fixes)?,
+                    elf::Page::Copy { at, from, bytes } => map_page(page, flags, at, from, bytes, None, fixes, None)?,
                 }
             }
         }
@@ -2469,6 +2853,8 @@ fn load_from(
     });
     if let Err(error) = loaded {
         mm::with_frames(|frames| tables.destroy(frames));
+        // The planned frames not mapped yet (J29 part 2).
+        give_back_plan(plan.get(next_planned..).unwrap_or(&[]));
         account.uncharge(own);
         return Err(error);
     }
@@ -2493,9 +2879,10 @@ fn load_from(
         // A record prepared for an exec (J57) is Prepared until the swap:
         // not listed, nothing begins on it.
         link: if load_as.is_some() { kernel64::exec::Link::prepared() } else { kernel64::exec::Link::new() },
-        cpu_ns: AtomicU64::new(0),
-        wakeups: AtomicU64::new(0),
+        counts: kernel64::smp::Padded::new(Counts { cpu_ns: AtomicU64::new(0), wakeups: AtomicU64::new(0) }),
         sched_priority: AtomicI64::new(abi::sched::DEFAULT),
+        sched_fifo: AtomicBool::new(false),
+        terminal_groups: IrqLock::new(Vec::new()),
         sched_affinity: IrqLock::new(kernel64::smp::CpuSet::ALL),
         // The first program, the one the kernel loads itself, is init:
         // it may give any priority. Every other starts at the default,
@@ -2524,6 +2911,7 @@ fn load_from(
         interrupts_asked: AtomicUsize::new(0),
         handles: IrqLock::new(CapTable::new(abi::HANDLES_MAX)),
         io_ports: IrqLock::new(PortBitmap::NONE),
+        io_ports_any: AtomicBool::new(false),
         ports: IrqLock::new(None),
         mappings: IrqLock::new(mappings),
         stack: stack_top - image.stack..stack_top,
@@ -2541,10 +2929,90 @@ fn load_from(
         images: IrqLock::new(alloc::vec![Placed { bias, object: shared.cloned() }]),
         cow,
         zero_fill,
+        file_pages: FilePages { object: IrqLock::new(clean.filter(|_| !file_ranges.is_empty())), ranges: file_ranges },
         private_mappings: AtomicUsize::new(0),
     });
+    // Noted as mapping its file's object (J29 part 2), once for each base
+    // its file pages are at, before any is mapped: an eviction takes a
+    // page out of its tables as out of any mapping's (`take_out_paged`).
+    let file = process.file_pages.object.lock().clone();
+    if let Some(paged) = file.as_ref().and_then(|object| object.pager()) {
+        for base in process.file_pages.ranges.bases() {
+            paged.mapped_at(&process, base);
+        }
+    }
+    drop(file);
     ALL.lock().push(Arc::downgrade(&process));
     Ok(Loaded { process, entry: image.entry })
+}
+
+/// A clean paged file's pages planned (J29 part 2, `load_from`), in the
+/// order its loop meets them, .bss left out: a read-only page that is
+/// a whole page of the file is noted in `ranges`, for its first touch;
+/// every other is made now - a frame charged to `account` (counted in
+/// `own`), zeroed, the file's bytes read into it (the pager asked, and
+/// waited for, if they are not in memory), its relocations written,
+/// and the instruction caches told if it is code. As `map_page` makes
+/// a page, but before any lock is taken. On an error what was made
+/// is in `plan` and `own`, for the caller to give back.
+fn plan_paged(
+    image: &elf::Image,
+    file: &(impl elf::Source + ?Sized),
+    account: &Account,
+    size: u64,
+    plan: &mut Vec<Planned>,
+    own: &mut u64,
+    ranges: &mut FileRanges,
+) -> Result<(), LoadError> {
+    for segment in &image.segments {
+        let first = segment.virtual_range.start & !(PAGE_SIZE - 1);
+        for page in (first..segment.virtual_range.end).step_by(PAGE_SIZE as usize) {
+            let writable = segment.writable && !image.read_only_after_relocation(page);
+            let (at, from, bytes) = match image.page(segment, page) {
+                elf::Page::Zero => continue,
+                // Read-only, all the file's: the object's page, later. (A
+                // writable one is copied now: a page written by the
+                // program is its own from the start, rather than shared
+                // until written - K87's copy-on-write is for a file in
+                // memory, which this one is not.)
+                elf::Page::File { page_offset, .. } if !writable && whole_page_in(size, page_offset) && ranges.add(page, page_offset, segment.executable) => {
+                    plan.try_reserve(1).map_err(|_| LoadError::OutOfMemory)?;
+                    plan.push(Planned::Later);
+                    continue;
+                }
+                elf::Page::File { at, from, bytes, .. } | elf::Page::Copy { at, from, bytes } => (at, from, bytes),
+            };
+            plan.try_reserve(1).map_err(|_| LoadError::OutOfMemory)?;
+            if !account.charge(1) {
+                return Err(LoadError::OverLimit);
+            }
+            *own += 1;
+            let Some(frame) = mm::with_frames(|frames| frames.allocate_for_program()) else {
+                account.uncharge(1);
+                *own -= 1;
+                return Err(LoadError::OutOfMemory);
+            };
+            plan.push(Planned::Ready(frame));
+            let start = phys_to_virt(frame).as_mut_ptr::<u8>();
+            // SAFETY: a fresh frame, reached through the direct map, and
+            // nothing else refers to it yet.
+            let contents = unsafe {
+                start.write_bytes(0, PAGE_SIZE as usize);
+                core::slice::from_raw_parts_mut(start, PAGE_SIZE as usize)
+            };
+            if bytes > 0 {
+                file.read(from, &mut contents[at..at + bytes]);
+            }
+            for fix in image.relocations_in(page) {
+                let at = (fix.address - page) as usize;
+                contents[at..at + 8].copy_from_slice(&fix.value.to_le_bytes());
+            }
+            if segment.executable {
+                mmu::code_written(start, PAGE_SIZE as usize);
+            }
+        }
+    }
+    Ok(())
 }
 
 /// `process`'s images' load biases (aslr-c-1, the debugger's IMAGES):
@@ -2749,9 +3217,10 @@ fn ready_pages(process: &Process, image: &elf::Image, object: &Arc<MemoryObject>
     }
 }
 
-/// Where position-independent programs go (K25): 1 TiB from 4 GiB,
-/// below the mapping area and far from a fixed program's 4 MiB.
-const PROGRAM_AREA: core::ops::Range<u64> = 0x1_0000_0000..0x101_0000_0000;
+/// Where position-independent programs go (K25): from 4 GiB, below the
+/// mapping area and far from a fixed program's 4 MiB - 1 TiB of it on
+/// the PC, 32 GiB on RISC-V (k169-sv39-1; `user_layout`).
+const PROGRAM_AREA: core::ops::Range<u64> = kernel64::memory::user_layout::NATIVE.program_area;
 
 /// ASLR (K25), on unless the kernel's command line says "aslr=off":
 /// then each program is where it was linked, and its stack and memory
@@ -2784,7 +3253,7 @@ fn program_base(image: &elf::Image) -> u64 {
 /// from a random base (K25). Page-aligned, as libc's `_start` relies on
 /// when it works out the top from its own frame.
 fn randomized_layout() -> (u64, Regions<Mapping>) {
-    const STACK_PAGES: u64 = (64 << 20) / PAGE_SIZE; // 64 MiB, whatever the page size (K205)
+    const STACK_PAGES: u64 = kernel64::memory::user_layout::STACK_SLIDE / PAGE_SIZE; // 64 MiB, whatever the page size (K205)
     let quarter = (MAPPING_AREA.end - MAPPING_AREA.start) / 4 / PAGE_SIZE;
     let (a, b) = (crate::random::number(), crate::random::number());
     let stack_top = USER_STACK_TOP - (a % STACK_PAGES) * PAGE_SIZE;
@@ -3132,7 +3601,7 @@ pub fn exec(prepared: Arc<Prepared>, blocked: u64, kept: u64) -> Error {
     old.close_all_handles();
     let cpu = old.cpu_ns();
     old.cpu_handed.store(cpu, Ordering::Release);
-    new.cpu_ns.store(cpu, Ordering::Relaxed);
+    new.counts.cpu_ns.store(cpu, Ordering::Relaxed);
     // The process's, and its new main thread's, made at prepare with
     // the new record's own (threads take theirs when made).
     new.set_sched_ceiling(old.sched_ceiling());
@@ -3140,6 +3609,16 @@ pub fn exec(prepared: Arc<Prepared>, blocked: u64, kept: u64) -> Error {
     new.set_sched_affinity(old.sched_affinity());
     threads::set_priority(prepared.thread, old.sched_priority());
     threads::set_affinity(prepared.thread, old.sched_affinity());
+    // POSIX's exec keeps the policy (k45-k253-1): SCHED_FIFO too.
+    new.set_sched_fifo(old.sched_fifo());
+    threads::set_fifo(prepared.thread, old.sched_fifo());
+    // Still the same job at the same terminal (K45's SIGTTOU): its word
+    // is its group's, and the new record's group is beside the old one,
+    // inside the same job (`prepare`'s sibling). And a shell that execs
+    // still has the jobs it set: they are orphaned at the new program's
+    // end, not at this swap (k45-2).
+    let jobs = core::mem::take(&mut *old.terminal_groups.lock());
+    new.terminal_groups.lock().extend(jobs);
     *new.started_by.lock() = old.started_by.lock().take();
     // Never more than the old program had (the log right, K-may-log).
     new.may_log.store(new.may_log() && old.may_log(), Ordering::Relaxed);
@@ -3261,6 +3740,10 @@ pub fn thread_reaped(process: Arc<Process>) {
     // as J57-4's journal asks): a stub keeps none of their objects.
     let images = core::mem::take(&mut *process.images.lock());
     drop(images);
+    // Its file's paged object (J29 part 2) too: the tables that mapped
+    // its pages are gone.
+    let file = process.file_pages.object.lock().take();
+    drop(file);
     drop(process.ports.lock().take());
 }
 
@@ -3447,6 +3930,8 @@ fn end_current(code: i64, how: core::fmt::Arguments) -> ! {
             // Then the wake-up: a waker changes what the condition reads
             // first.
             EXITS.wake_all();
+            // Its jobs, if it was a shell (K45, k45-2): orphaned.
+            orphan_jobs(&process);
         }
     }
     threads::exit()
@@ -3587,6 +4072,16 @@ fn kill_with(target: &Arc<Process>, code: i64) {
 /// Ends the current process if a kill was asked for. Called only where
 /// the thread is about to return to user mode.
 pub fn stop_if_killed() {
+    // Every system call's way out comes here, and nearly always neither
+    // is asked: both looked at first through a borrow, not a clone of
+    // the process's `Arc`, whose count all its threads' CPUs write
+    // (k252-wake-2). Either flag set, the full look below, as before.
+    let asked = threads::with_current_process(|process| {
+        process.is_some_and(|process| process.exec_stopping.load(Ordering::Acquire) || process.kill_requested())
+    });
+    if !asked {
+        return;
+    }
     // An exec stopping the other threads (J57): this one leaves, quietly
     // - no end of the process, whose exec goes on. Out of its record's
     // list first, which the exec waits on; the reference dropped before
@@ -3723,6 +4218,120 @@ pub fn send_signal(target: &Arc<Process>, info: abi::signal::Info) -> Result<(),
     result
 }
 
+/// JOB_TERMINAL's CHECK (K45's SIGTTOU, k45-k253-1, k45-2) for `me`,
+/// about to do `what` at its terminal: SIGTTOU sent as
+/// `kernel64::job::terminal_check` says - by the words of the job groups
+/// around it and what the signal would do to it now (its handlers, its
+/// ignored set, its defaults, the kernel's hold) - to every process of
+/// the job (`signal_group`, POSIX's process group: a pipeline's other
+/// programs, and the programs they started), and the answer. Stopped by
+/// it, `me` is held here, in the call, and asks again once continued. A
+/// record an exec replaced meanwhile decides again (`send_signal`).
+pub fn job_terminal_check(me: &Arc<Process>, what: u64) -> Result<u64, Error> {
+    loop {
+        if let Some(answer) = job_terminal_look(me, what)? {
+            return Ok(answer);
+        }
+    }
+}
+
+/// One look of `job_terminal_check`: the answer, or None to look again -
+/// the job SIGTTOU was sent to was orphaned meanwhile.
+fn job_terminal_look(me: &Arc<Process>, what: u64) -> Result<Option<u64>, Error> {
+    use abi::signal::{bit, Info, SIGTTOU};
+    let caught = me.signals_caught.load(Ordering::Acquire);
+    let ignored = me.signals_ignored.load(Ordering::Acquire);
+    let held = me.held_now();
+    let (by_default, stopping) = me.signal_defaults();
+    let decision = kernel64::exec::decide(bit(SIGTTOU), caught, ignored, held, by_default, stopping);
+    let group = me.sched_group();
+    let levels = group.terminal_levels();
+    let words: Vec<kernel64::job::Level> = levels.iter().map(|&(_, level)| level).collect();
+    let (answer, to) = kernel64::job::terminal_check(&words, what, decision, held & bit(SIGTTOU) != 0).ok_or(Error::InvalidArgument)?;
+    let Some(job) = to.and_then(|n| group.nth_out(levels[n].0)) else {
+        return Ok(Some(answer));
+    };
+    signal_group(&job, Info::kernel(SIGTTOU));
+    // Its shell may have ended between the look above and that send
+    // (k45-2, jobcheck64-test's check 12): `orphan_jobs` marks the word,
+    // then continues the job if a member is stopped - a SIGTTOU sent
+    // after that stopped it again, for ever, with nobody left to continue
+    // it. So the word is looked at again after the send: orphaned now,
+    // the job is continued here and decided again (ORPHANED, or another
+    // level). The fences (here and in `orphan_jobs`): each side's write -
+    // the stop, the mark - before its look at the other's.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if job.terminal.level().is_some_and(|level| level.orphaned) {
+        signal_group(&job, Info::kernel(abi::signal::SIGCONT));
+        return Ok(None);
+    }
+    // Stopped by its own call: held here, before the call returns. The
+    // way back from a system call (sysret, not an interrupt's) holds a
+    // stopped process only at its next interrupt, so it went on and
+    // asked again, and again - up to a tick, each ask another SIGTTOU to
+    // the job (k45-2: 18 asks seen in one stop).
+    while job_checkpoint() {}
+    Ok(Some(answer))
+}
+
+/// JOB_TERMINAL's SET (k45-2): `group`'s word at its terminal, set by
+/// `setter` - who is then the one whose end orphans it (`orphan_jobs`).
+pub fn job_terminal_set(setter: &Process, group: &Arc<kernel64::sched::Group>, word: u64) {
+    group.terminal.set(word, setter.pid);
+    let mut mine = setter.terminal_groups.lock();
+    // The list holds each job once, and none that is gone: a shell sets
+    // its jobs' words again and again, and runs for long.
+    mine.retain(|held| held.strong_count() > 0);
+    if !mine.iter().any(|held| core::ptr::eq(held.as_ptr(), Arc::as_ptr(group))) {
+        mine.push(Arc::downgrade(group));
+    }
+}
+
+/// `info`'s signal to every process of `group` - those whose group is
+/// it or inside it (k45-2: a job's programs, and the programs they
+/// started) - as POSIX's killpg. The list is read once: a process
+/// started into the group meanwhile is not sent it, as a fork after a
+/// killpg is not. Each send as `send_signal` (an exec's newest record).
+pub fn signal_group(group: &kernel64::sched::Group, info: abi::signal::Info) {
+    for process in all().iter().filter(|process| process.sched_group().is_in(group)) {
+        let _ = send_signal(process, info);
+    }
+}
+
+/// The end of `process` (K45, k45-2): every job group whose word it set
+/// - a shell's jobs - is orphaned: nobody is left to bring it in front
+/// or continue it, so a write or a change of settings from behind fails
+/// (`terminal_check`'s ORPHANED) instead of stopping for ever. And one
+/// with a member stopped is sent SIGHUP, then SIGCONT, as POSIX does to
+/// a process group orphaned with a stopped member: ended by default, or
+/// continued to find its terminal refused. Not for a group another
+/// process has set since (`job::Terminal::orphan`).
+fn orphan_jobs(process: &Process) {
+    use abi::signal::{Info, SIGCONT, SIGHUP};
+    let jobs: Vec<Arc<kernel64::sched::Group>> = core::mem::take(&mut *process.terminal_groups.lock()).into_iter().filter_map(|job| job.upgrade()).collect();
+    let jobs: Vec<Arc<kernel64::sched::Group>> = jobs.into_iter().filter(|job| job.terminal.orphan(process.pid)).collect();
+    if jobs.is_empty() {
+        return;
+    }
+    // The marks before the look at who is stopped: a CHECK that stopped
+    // a member after this look sees the mark (`job_terminal_look`'s
+    // fence) and continues the job itself.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let all = all();
+    for job in &jobs {
+        let members: Vec<&Arc<Process>> = all.iter().filter(|member| member.sched_group().is_in(job)).collect();
+        if members.iter().any(|member| member.job.stopped()) {
+            kprintln!("[process] {} {:?}: its job of {} processes, stopped, is orphaned: SIGHUP and SIGCONT (K45)", process.pid, process.name, members.len());
+            for member in &members {
+                let _ = send_signal(member, Info::kernel(SIGHUP));
+            }
+            for member in &members {
+                let _ = send_signal(member, Info::kernel(SIGCONT));
+            }
+        }
+    }
+}
+
 // ---- job control (K45) ----------------------------------------------
 //
 // A stop signal not caught (SIGSTOP always) stops the process: each of
@@ -3853,6 +4462,16 @@ pub fn take_signal() -> Option<(abi::signal::Info, u64)> {
     // Not on a thread that refuses them (SIGNALS_REFUSE): left pending
     // for the next of the process's other threads on its way back.
     if !crate::threads::takes_signals() {
+        return None;
+    }
+    // Nothing pending (nearly every return): no clone of the process's
+    // `Arc` and no lock of its infos, both on lines its other threads'
+    // CPUs write at their own returns (k252-wake-2). The bits change
+    // only under that lock: a signal whose bit is not seen here was sent
+    // after this look, as one sent after the lock was let go would have
+    // been, and is taken at the next return - the sender interrupts a
+    // thread running elsewhere.
+    if threads::with_current_process(|process| process.is_none_or(|process| process.signals_pending.load(Ordering::Acquire) == 0)) {
         return None;
     }
     let process = current()?;
@@ -4030,6 +4649,18 @@ fn user_pages<R>(pointer: u64, length: u64, write: bool, pager: bool, work: impl
             }
         }
     }
+    // The program's file pages (J29 part 2) brought in the same way: a
+    // string constant sent in a message, say. Only to read - they are
+    // never written.
+    if pager && !write && !process.file_pages.ranges.is_empty() {
+        for page in (pointer & !(PAGE_SIZE - 1)..end).step_by(PAGE_SIZE as usize) {
+            match file_fault(&process, page, false) {
+                Some(Fault::NoMemory) => return Err(Refused::NoFrame),
+                Some(Fault::Lost | Fault::NotOurs | Fault::OverLimit(..)) => return Err(Refused::Error(Error::BadAddress)),
+                _ => {}
+            }
+        }
+    }
     let mut shoot = false;
     let result = user_pages_locked(&process, pointer, end, write, &mut shoot, work);
     // A zero page written (K92): every CPU forgets it, after the locks.
@@ -4072,6 +4703,9 @@ fn user_page(process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut P
             // A paged object's page not in memory, when its pager was
             // not asked first (`writable_now`).
             Fault::NotOurs if is_paged(mappings, address) => return Err(Refused::Paged),
+            // One of the program's file pages not in memory (J29 part
+            // 2), when its pager was not asked first; read only.
+            Fault::NotOurs if !write && process.file_pages.find(address).is_some() => return Err(Refused::Paged),
             Fault::NotOurs => return Err(Refused::Error(Error::BadAddress)),
             // The call fails; the program is not ended here, in the
             // middle of a system call, whose callers may hold locks

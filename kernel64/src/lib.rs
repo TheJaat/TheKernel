@@ -84,6 +84,8 @@ pub mod throttle;
 pub mod hibernate;
 pub mod thermal;
 pub mod hangs;
+pub mod pnmi;
+pub mod sbsawdt;
 pub mod wdat;
 pub mod tpm2;
 pub mod netdebug;

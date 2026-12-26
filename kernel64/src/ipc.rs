@@ -1297,7 +1297,9 @@ pub fn duplicate(handle: Handle, rights: u64) -> Result<u64, Error> {
 /// changed.
 fn held_as(object: &Object, rights: Rights) -> Object {
     match object {
-        Object::Memory(memory) if !rights.contains(Rights(rights::READ)) && memory.pager().is_some_and(|paged| paged.swap) => {
+        // A clean object's too (J29 part 2): the file service supplies
+        // its pages through such a handle, which does not keep it alive.
+        Object::Memory(memory) if !rights.contains(Rights(rights::READ)) && memory.pager().is_some_and(|paged| paged.swap || paged.clean) => {
             Object::PagerMemory(Arc::downgrade(memory))
         }
         other => other.clone(),
@@ -1333,6 +1335,7 @@ pub fn ioports_enable(handle: Handle) -> Result<u64, Error> {
     if !map.allow(ports.clone()) {
         return Err(Error::InvalidArgument);
     }
+    process.granted_io_ports();
     // This process is running: load the change now, not at the next switch.
     arch::set_io_bitmap(&map);
     drop(map);
@@ -1497,7 +1500,9 @@ fn spawn_from(
                 Object::Memory(object) => Arc::clone(object),
                 _ => return Err(Error::WrongType),
             };
-            if !object.owned() || object.pager().is_some() || object.size() > abi::PROGRAM_IMAGE_MAX {
+            // A paged object only if clean (J29 part 2), or an alias of
+            // one: sealed, its pages read as they are touched.
+            if !object.owned() || (object.pager().is_some() && !object.is_clean()) || object.size() > abi::PROGRAM_IMAGE_MAX {
                 return Err(Error::InvalidArgument);
             }
             let program = name.ok_or(Error::InvalidArgument)?;
@@ -1553,6 +1558,9 @@ fn spawn_from(
     //    this process's own thread changes it, and it is here.
     let loaded = loaded.map_err(|error| match error {
         process::LoadError::Elf(_) => Error::NotExecutable,
+        // A paged program file's page that could not be read (J29 part
+        // 2): its pager's answer, or the wait cut short.
+        process::LoadError::Unread(error) => error,
         process::LoadError::OutOfMemory => Error::OutOfMemory,
         process::LoadError::OverLimit => {
             kprintln!(
@@ -1587,7 +1595,16 @@ fn spawn_from(
     let mut table = process.handles.lock();
     let handles: Vec<Handle> = pairs.iter().map(|&(h, _)| h).collect();
     let moved = table.remove_all(&handles, Rights(rights::TRANSFER), |_| true)?;
-    let given = moved.into_iter().zip(&pairs).map(|((object, _), &(_, wanted))| (object, wanted)).collect();
+    let mut given: Vec<(Object, Rights)> = moved.into_iter().zip(&pairs).map(|((object, _), &(_, wanted))| (object, wanted)).collect();
+    // The group it is put in (startup::GROUP, the last handle) is kept
+    // without WRITE (k100-weight-1): a program is never handed the power
+    // to weigh up the group it runs in against its fellows, whatever
+    // its starter asked for.
+    if argument & abi::startup::GROUP != 0 {
+        if let Some((_, held)) = given.last_mut() {
+            *held = Rights(held.0 & !rights::WRITE);
+        }
+    }
     // J57: made ready, parked, and handed to init to send back. TRANSFER
     // only: init passes it on; only the requester can use it. An exec is
     // never started stopped: its stopping is the debugger's at the old
@@ -1731,9 +1748,63 @@ pub fn sched_set(target: u64, id: u64, what: u64, value: u64) -> Result<u64, Err
             let (process, ceiling) = (sched_process(id, true)?, priority(value)?);
             process.set_sched_ceiling(ceiling);
         }
+        // SCHED_FIFO or SCHED_RR (K253, k45-k253-1): 1 or 0, nothing else.
+        // No ceiling to it: it orders a thread only among the threads of
+        // its own priority, which the ceiling already let it have.
+        (sched::THREAD, sched::FIFO) if value <= 1 => {
+            crate::threads::set_fifo(sched_thread(id)?, value == 1);
+        }
+        (sched::PROCESS, sched::FIFO) if value <= 1 => {
+            let process = sched_process(id, true)?;
+            process.set_sched_fifo(value == 1);
+            for thread in process.thread_ids() {
+                crate::threads::set_fifo(thread, value == 1);
+            }
+        }
         _ => return Err(Error::InvalidArgument),
     }
     Ok(0)
+}
+
+/// call::JOB_TERMINAL (K45's SIGTTOU, k45-k253-1, k45-2): a job's word
+/// at its terminal (abi::job_terminal), kept on its group of processes.
+/// SET and SIGNAL on a group handle with KILL - the shell's own copy of
+/// its job's group: the copies its programs are handed are made without
+/// KILL, so none of them can bring its job to the front or signal its
+/// job. GET on SELF or a process held with KILL (the words around it,
+/// together), or on a group (its own). CHECK on SELF: SIGTTOU sent as
+/// `kernel64::job::terminal_check` says, and its answer.
+pub fn job_terminal(handle: u64, op: u64, value: u64) -> Result<u64, Error> {
+    use abi::job_terminal::{CHECK, GET, SET, SIGNAL};
+    let me = me()?;
+    let own = handle == abi::signal::SELF;
+    let group = |handle: u64, wanted: u32| -> Result<Arc<kernel64::sched::Group>, Error> {
+        match me.handles.lock().get(handle as Handle, Rights(wanted))? {
+            Object::SchedGroup(group) => Ok(Arc::clone(group)),
+            _ => Err(Error::WrongType),
+        }
+    };
+    match op {
+        SET if !own && value & !abi::job_terminal::ALL == 0 => {
+            process::job_terminal_set(&me, &group(handle, rights::KILL)?, value);
+            Ok(0)
+        }
+        SIGNAL if !own && (1..=abi::signal::MAX).contains(&value) => {
+            process::signal_group(&*group(handle, rights::KILL)?, abi::signal::Info::user(value, me.pid));
+            Ok(0)
+        }
+        GET if own => Ok(me.job_terminal()),
+        GET => {
+            let object = me.handles.lock().get(handle as Handle, Rights(0))?.clone();
+            match object {
+                Object::SchedGroup(group) => Ok(group.terminal.word()),
+                Object::Process(_) => Ok(signal_target(&me, handle as Handle)?.job_terminal()),
+                _ => Err(Error::WrongType),
+            }
+        }
+        CHECK if own => process::job_terminal_check(&me, value),
+        _ => Err(Error::InvalidArgument),
+    }
 }
 
 /// call::SCHED_AFFINITY (K258): a thread's or a process's CPUs as a
@@ -1814,18 +1885,52 @@ pub fn sched_context_create(level: u64, capacity: u64, period: u64) -> Result<u6
 /// group. A group gives no more CPU than its parent's share: making one
 /// only splits what its maker could already have, so it needs no right
 /// but holding the parent.
+///
+/// WRITE (k100-weight-1: setting its weight, SCHED_GROUP_WEIGHT) only
+/// with a parent named: weighing the new group up takes only from its
+/// fellows in a group its maker holds, whose share the maker could
+/// already split as it liked (by starting more programs in it). Made
+/// beside its maker (`parent` 0), in a group the maker does not hold,
+/// it gets no WRITE: a weight there would take from the maker's fellows.
 pub fn sched_group_create(parent: Handle) -> Result<u64, Error> {
     let process = me()?;
-    let group = if parent == 0 {
-        process.sched_group().sibling()
+    let (group, weighable) = if parent == 0 {
+        (process.sched_group().sibling(), 0)
     } else {
         match process.handles.lock().get(parent, Rights(0))? {
-            Object::SchedGroup(parent) => kernel64::sched::Group::within(parent),
+            Object::SchedGroup(parent) => (kernel64::sched::Group::within(parent), rights::WRITE),
             _ => return Err(Error::WrongType),
         }
     };
-    let handle = process.handles.lock().insert(Object::SchedGroup(group), Rights(rights::DUPLICATE | rights::TRANSFER))?;
+    // KILL (k45-2): its maker's authority over the group's processes -
+    // JOB_TERMINAL's SET and SIGNAL, the shell's for its jobs. The copy
+    // a program is started in is made without it (the shell's, as each
+    // `duplicate` may drop rights), or holds a group around that program
+    // and its own children only (taaj's and libc's start: a group made
+    // for that one start).
+    let handle = process.handles.lock().insert(Object::SchedGroup(group), Rights(rights::DUPLICATE | rights::TRANSFER | rights::KILL | weighable))?;
     Ok(handle as u64)
+}
+
+/// call::SCHED_GROUP_WEIGHT (K100, k100-weight-1): the weight of the
+/// group `group` names - set (WRITE on the handle) or, with `weight` 0,
+/// read. Returns the weight it had.
+pub fn sched_group_weight(group: Handle, weight: u64) -> Result<u64, Error> {
+    if weight > abi::sched::WEIGHT_MAX {
+        return Err(Error::InvalidArgument);
+    }
+    let process = me()?;
+    let table = process.handles.lock();
+    let Object::SchedGroup(found) = table.get(group, Rights(0))? else { return Err(Error::WrongType) };
+    if weight == 0 {
+        return Ok(found.weight());
+    }
+    // The type first, then the right: a handle that is no group is
+    // WrongType, a group's without WRITE AccessDenied.
+    if !table.rights(group)?.contains(Rights(rights::WRITE)) {
+        return Err(Error::AccessDenied);
+    }
+    Ok(found.set_weight(weight))
 }
 
 /// call::SCHED_CONTEXT_BIND (K97): the calling thread takes on the
@@ -1858,6 +1963,8 @@ pub fn sched_get(target: u64, id: u64, what: u64) -> Result<u64, Error> {
         (sched::PROCESS, sched::PRIORITY) => Ok(sched::level(sched_process(id, false)?.sched_priority())),
         (sched::PROCESS, sched::AFFINITY) => Ok(sched_process(id, false)?.sched_affinity() & cpus_there()),
         (sched::PROCESS, sched::CEILING) => Ok(sched::level(sched_process(id, false)?.sched_ceiling())),
+        (sched::THREAD, sched::FIFO) => Ok(u64::from(crate::threads::fifo(sched_thread(id)?).ok_or(Error::NotFound)?)),
+        (sched::PROCESS, sched::FIFO) => Ok(u64::from(sched_process(id, false)?.sched_fifo())),
         _ => Err(Error::InvalidArgument),
     }
 }
@@ -2086,9 +2193,16 @@ pub fn memory_create(size: u64) -> Result<u64, Error> {
 
 /// MEMORY_PAGED (K88): a paged object, its pager asked through `channel`.
 pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<u64, Error> {
-    let known = abi::pager::SWAP | abi::pager::ZERO;
+    let known = abi::pager::SWAP | abi::pager::ZERO | abi::pager::CLEAN;
     // ZERO only with SWAP (K208): a clean object's pages are its pager's.
-    if size == 0 || size > abi::MEMORY_MAX || flags & !known != 0 || (flags & abi::pager::ZERO != 0 && flags & abi::pager::SWAP == 0) {
+    // CLEAN alone (J29 part 2).
+    let clean = flags & abi::pager::CLEAN != 0;
+    if size == 0
+        || size > abi::MEMORY_MAX
+        || flags & !known != 0
+        || (flags & abi::pager::ZERO != 0 && flags & abi::pager::SWAP == 0)
+        || (clean && flags != abi::pager::CLEAN)
+    {
         return Err(Error::InvalidArgument);
     }
     let process = me()?;
@@ -2100,9 +2214,15 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64) -> Result<
         return Err(Error::TooManyHandles);
     }
     let pages = size.div_ceil(kernel64::memory::addr::PAGE_SIZE);
-    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0, flags & abi::pager::ZERO != 0).ok_or(Error::OutOfMemory)?;
-    // Its pages are counted against its maker as they arrive.
-    object.charged_to(Arc::clone(&process.account));
+    let mut object = MemoryObject::paged(pages, pager, key, flags & abi::pager::SWAP != 0, flags & abi::pager::ZERO != 0, clean).ok_or(Error::OutOfMemory)?;
+    // Its pages are counted against its maker as they arrive - but a
+    // clean object's against nobody (J29 part 2): sealed, every page is
+    // as its pager gave it, and reclaim gives those back first (K89),
+    // whoever maps them; they are the file service's cache of a file,
+    // not its memory.
+    if !clean {
+        object.charged_to(Arc::clone(&process.account));
+    }
     object.made_at(process.sched_priority());
     let object = Arc::new(object);
     crate::reclaim::paged_made(&object);
@@ -2155,6 +2275,10 @@ pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {
         Object::Memory(object) => Arc::clone(object),
         _ => return Err(Error::WrongType),
     };
+    // An alias of a clean paged object (J29 part 2) maps that object:
+    // its pages, and its record of where it is mapped, are that one's -
+    // what an eviction takes them out of.
+    let object = MemoryObject::clean_of(&object).unwrap_or(object);
     process::map_memory(&object, writable, private)
 }
 
@@ -3550,6 +3674,9 @@ pub fn process_list(system: Handle, out: u64, capacity: u64) -> Result<u64, Erro
             threads: p.thread_count() as u64,
             handles: p.handles.lock().len() as u64,
             wakeups: p.wakeups(),
+            // Which group it is in (K100): a number to show, never the
+            // group itself - a group is reached only by a handle to it.
+            group: p.sched_group().outer_id(),
         };
         words.extend_from_slice(&entry.to_words());
     }

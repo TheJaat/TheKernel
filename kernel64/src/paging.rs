@@ -290,6 +290,9 @@ mod la {
 
 /// Whether `Format::native()` is five levels (K205).
 static FIVE_LEVELS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// Whether `Format::native()` is three levels: RISC-V's Sv39, on a hart
+/// without Sv48 (k169-sv39-1).
+static THREE_LEVELS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 /// Which CPU's entries to write, and the shape of its tree (K162).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -316,7 +319,8 @@ impl Format {
     pub const NATIVE: Format = if cfg!(target_arch = "aarch64") {
         Format::AArch64
     } else if cfg!(target_arch = "riscv64") {
-        // Sv48 (K169): the same 48-bit halves as x86's four levels.
+        // Sv48 (K169) where the hart has it; Sv39 otherwise, chosen at
+        // boot (`use_three_levels`, k169-sv39-1).
         Format::Sv48
     } else if cfg!(target_arch = "loongarch64") {
         Format::LoongArch
@@ -328,11 +332,26 @@ impl Format {
     /// levels once `use_five_levels` was called (K205) - the loader
     /// switched LA57 on, and the CPU walks every root as five levels.
     pub fn native() -> Format {
-        if FIVE_LEVELS.load(core::sync::atomic::Ordering::Relaxed) && Format::NATIVE == Format::X86_64 {
-            Format::X86_64La57
-        } else {
-            Format::NATIVE
+        use core::sync::atomic::Ordering::Relaxed;
+        Format::NATIVE.at_boot(FIVE_LEVELS.load(Relaxed), THREE_LEVELS.load(Relaxed))
+    }
+
+    /// The format a CPU of format `self` makes its trees in, once the
+    /// boot found five levels (x86's LA57) or three (RISC-V's Sv39 on a
+    /// hart without Sv48). Each applies only to its own CPU's format.
+    pub const fn at_boot(self, five: bool, three: bool) -> Format {
+        match self {
+            Format::X86_64 if five => Format::X86_64La57,
+            Format::Sv48 if three => Format::Sv39,
+            other => other,
         }
+    }
+
+    /// From now on `native()` is three levels (k169-sv39-1). Called once,
+    /// at boot, when entry.rs found the hart in Sv39 (it has no Sv48),
+    /// before any tree is made.
+    pub fn use_three_levels() {
+        THREE_LEVELS.store(true, core::sync::atomic::Ordering::Relaxed);
     }
 
     /// From now on `native()` is five levels. Called once, at boot, when
@@ -1683,6 +1702,18 @@ mod tests {
     }
 
     #[test]
+    fn the_shape_found_at_boot_changes_only_its_own_cpus_format() {
+        // k169-sv39-1: Sv39 on RISC-V without Sv48; LA57 on the PC.
+        assert_eq!(Format::Sv48.at_boot(false, true), Format::Sv39);
+        assert_eq!(Format::Sv48.at_boot(false, false), Format::Sv48);
+        assert_eq!(Format::X86_64.at_boot(true, false), Format::X86_64La57);
+        assert_eq!(Format::X86_64.at_boot(false, true), Format::X86_64, "three levels is RISC-V's alone");
+        assert_eq!(Format::Sv48.at_boot(true, false), Format::Sv48, "five levels is x86's alone");
+        assert_eq!(Format::AArch64.at_boot(true, true), Format::AArch64);
+        assert_eq!(Format::Sv48.at_boot(false, true).levels(), 3);
+    }
+
+    #[test]
     fn five_levels_split_57_bits() {
         let virt = VirtAddr::new(0xFF5A_C000_0000_0000);
         assert_eq!(Format::X86_64La57.index(virt, 5), 0x15A); // bits 56-48
@@ -1760,6 +1791,38 @@ mod tests {
             let read = tables.translate(virt).unwrap();
             assert_eq!(read.flags, asked | Flags::PRESENT, "asked for {asked:?}");
             assert_eq!(read.physical, PhysAddr::new(0x9000));
+        }
+    }
+
+    #[test]
+    fn riscvs_one_layout_maps_in_sv39_and_sv48_alike() {
+        // k169-sv39-1: the RISC-V kernel half's regions and a program's
+        // highest page, mapped and read back in both trees - the same
+        // addresses whichever mode the boot found.
+        use crate::riscv64::half;
+        let addresses = [
+            half::DIRECT_MAP,
+            half::HEAP_START + 0x1000,
+            half::STACKS_START + 0x2000,
+            half::MMIO_START,
+            half::SELFTEST_PAGE,
+            crate::riscv64::KERNEL_WINDOW + crate::riscv64::TEXT_OFFSET,
+            abi::user_space::SV39.stack_top - PAGE_SIZE,
+            crate::memory::user_layout::SV39.mapping_area.end - PAGE_SIZE,
+        ];
+        for format in [Format::Sv39, Format::Sv48] {
+            let (mut memory, mut tables) = setup_in(64, format);
+            for (n, &at) in addresses.iter().enumerate() {
+                let physical = PhysAddr::new(0x10_0000 + n as u64 * PAGE_SIZE);
+                tables.map(VirtAddr::new(at), physical, PageSize::Size4K, Flags::WRITABLE, &mut memory).unwrap();
+                assert_eq!(tables.translate(VirtAddr::new(at)).map(|t| t.physical), Some(physical), "{at:#x} in {format:?}");
+            }
+            // The kernel's in the upper half of the root, a program's in
+            // the lower - what new_user's copy of the kernel slots relies on.
+            for &at in &addresses {
+                let root = format.index(VirtAddr::new(at), format.levels());
+                assert_eq!(root >= format.entries() / 2, at >= half::START, "{at:#x} in {format:?}");
+            }
         }
     }
 

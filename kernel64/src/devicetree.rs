@@ -578,6 +578,10 @@ pub struct Machine<'a> {
     /// ARM's IOMMU, an SMMUv3 ("arm,smmu-v3", K221), if there is one:
     /// QEMU's `virt` with `iommu=smmuv3` puts one before its PCI bus.
     pub smmu: Option<Range>,
+    /// ARM's SBSA generic watchdog ("arm,sbsa-gwdt", K223): its control
+    /// frame, then its refresh frame - the binding's order, as Linux's
+    /// `sbsa_gwdt` reads them. QEMU's `sbsa-ref` has one; `virt` has not.
+    pub sbsa_watchdog: Option<(Range, Range)>,
     pub nodes: usize,
     pub deepest: usize,
     /// What only a RISC-V machine's tree says (K169): its timer's rate,
@@ -836,6 +840,10 @@ pub struct Riscv {
     /// (`siselect`, `sireg`, `stopei`), without which an IMSIC cannot be
     /// driven (rv-aia-1).
     pub ssaia: bool,
+    /// The first CPU's `mmu-type`, as the deepest paging mode the kernel
+    /// would use (`riscv,sv57` counts as Sv48): for the boot's log and as
+    /// a cross-check of entry.rs's probe, which decides (k169-sv39-1).
+    pub mmu: Option<crate::riscv64::Mode>,
     /// SiFive's test device ("sifive,test0"), QEMU `virt`'s way to switch
     /// the machine off or reset it when the firmware's is not used.
     pub test_device: Option<Range>,
@@ -1045,6 +1053,13 @@ impl<'a> Machine<'a> {
                 machine.its = node.reg().next().filter(|range| range.size > 0);
             }
 
+            if node.is_compatible("arm,sbsa-gwdt") && node.direct && machine.sbsa_watchdog.is_none() {
+                let mut frames = node.reg().filter(|range| range.size > 0);
+                if let (Some(control), Some(refresh)) = (frames.next(), frames.next()) {
+                    machine.sbsa_watchdog = Some((control, refresh));
+                }
+            }
+
             if node.is_compatible("arm,pl031") && node.direct && machine.rtc.is_none() {
                 machine.rtc = node.reg().next().filter(|range| range.size > 0);
             }
@@ -1073,6 +1088,7 @@ impl<'a> Machine<'a> {
                 let block = node.number("riscv,cbom-block-size").or_else(|| tree.find("/cpus").and_then(|cpus| cpus.number("riscv,cbom-block-size")));
                 machine.riscv.cbom_block = if has("zicbom") { crate::riscv64::cbom::block_size(block).unwrap_or(0) } else { 0 };
                 machine.riscv.ssaia = has("ssaia");
+                machine.riscv.mmu = node.text("mmu-type").and_then(|name| crate::riscv64::Mode::from_mmu_type(name.as_bytes()));
             }
             if node.name == "cpus" || node.name.starts_with("cpus@") {
                 if let Some(hz) = node.number("timebase-frequency") {
@@ -2213,6 +2229,39 @@ pub(crate) mod tests {
         assert_eq!(Machine::read(&Tree::new(VIRT_SMMU).unwrap()).riscv.iommu, None);
     }
 
+    /// ARM's SBSA generic watchdog (K223, k223-arm-1): as sbsa-ref places
+    /// it (control frame 0x5001_1000, refresh frame 0x5001_0000), the
+    /// control frame first as the binding has it. One with a single frame
+    /// is not one, and a disabled one is not used.
+    #[test]
+    fn the_sbsa_watchdogs_two_frames_are_found_in_the_bindings_order() {
+        let tree = |status: &str, frames: &[u32]| {
+            Builder::new()
+                .begin("")
+                .cells("#address-cells", &[1])
+                .cells("#size-cells", &[1])
+                .begin("watchdog@50011000")
+                .text("compatible", &["arm,sbsa-gwdt"])
+                .text("status", &[status])
+                .cells("reg", frames)
+                .end()
+                .end()
+                .blob()
+        };
+        let blob = tree("okay", &[0x5001_1000, 0x1000, 0x5001_0000, 0x1000]);
+        let machine = Machine::read(&Tree::new(&blob).unwrap());
+        assert_eq!(
+            machine.sbsa_watchdog,
+            Some((Range { start: 0x5001_1000, size: 0x1000 }, Range { start: 0x5001_0000, size: 0x1000 }))
+        );
+        let blob = tree("okay", &[0x5001_1000, 0x1000]);
+        assert_eq!(Machine::read(&Tree::new(&blob).unwrap()).sbsa_watchdog, None, "one frame");
+        let blob = tree("disabled", &[0x5001_1000, 0x1000, 0x5001_0000, 0x1000]);
+        assert_eq!(Machine::read(&Tree::new(&blob).unwrap()).sbsa_watchdog, None, "disabled");
+        // QEMU's virt has none.
+        assert_eq!(Machine::read(&Tree::new(VIRT).unwrap()).sbsa_watchdog, None);
+    }
+
     #[test]
     fn qemus_smmu_and_its_iommu_map_are_found() {
         let machine = Machine::read(&Tree::new(VIRT_SMMU).unwrap());
@@ -2404,6 +2453,7 @@ pub(crate) mod tests {
             .text("device_type", &["cpu"])
             .text("compatible", &["riscv"])
             .text("riscv,isa-extensions", &["i", "m", "a", "sstc", "zicsr"])
+            .text("mmu-type", &["riscv,sv39"])
             .cells("reg", &[0])
             .begin("interrupt-controller")
             .text("compatible", &["riscv,cpu-intc"])
@@ -2447,6 +2497,7 @@ pub(crate) mod tests {
         assert_eq!(machine.cpus(), [0, 1]);
         assert_eq!(machine.riscv.timebase_hz, Some(10_000_000));
         assert!(machine.riscv.sstc && !machine.riscv.svpbmt);
+        assert_eq!(machine.riscv.mmu, Some(crate::riscv64::Mode::Sv39), "cpu@0's mmu-type (k169-sv39-1)");
         let plic = machine.riscv.plic.unwrap();
         assert_eq!((plic.registers.start, plic.sources), (0xc00_0000, 95));
         // CPU 0's intc is phandle 3: its supervisor context is the

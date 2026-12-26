@@ -9,6 +9,10 @@
  *   schedbench split CPUS    only the wake split (below): for `trace -w`
  *                            to take its wakes apart with nothing else
  *                            waking (K252)
+ *   schedbench switch ROUNDS  only yield, yieldfp, handoff and pipe,
+ *                            ROUNDS times: the switch's cost before and
+ *                            after a change to it, interleaved boots
+ *                            (K254, k254-fpu-2)
  *   schedbench exit          returns at once: what "spawn" starts
  *   schedbench busy FROM TO [NICE]
  *                            waits until FROM, spins until TO (both in
@@ -21,6 +25,9 @@
  *   yield     two threads taking turns with sched_yield: the cost of a
  *             switch between two threads of one process (on one CPU each
  *             yield is a switch; on more, a yield may find nobody waiting)
+ *   yieldfp   (switch only) the same, each thread writing a vector register
+ *             between its yields: the switch saves what the thread
+ *             changed (XSAVEOPT's modified optimization skips nothing)
  *   gone      nanosleep of no time: a wait whose deadline is already
  *             gone when the kernel sees it - median and 99th centile of
  *             GONE, in ns (K254: answered at once, with no timer set)
@@ -153,6 +160,45 @@ static void bench_yield(void)
     pthread_join(other, NULL);
     long long took = now_ns() - start;
     printf("schedbench: yield %lld ns each (2 threads, %d yields each)\n", took / (2LL * YIELDS), YIELDS);
+}
+
+/* The same, each thread changing a vector register (XMM1, AArch64's v1) between yields (k254-fpu-2): with
+ * XSAVEOPT the plain yield's threads change no vector register, so their
+ * switch writes none; here every switch writes the SSE part. */
+#if defined(__x86_64__)
+#define CHANGE_VECTOR(v) __asm__ volatile("movq %0, %%xmm1" : : "r"((long)(v)) : "xmm1")
+#elif defined(__aarch64__)
+#define CHANGE_VECTOR(v) __asm__ volatile("fmov d1, %0" : : "r"((long)(v)) : "v1")
+#else
+#define CHANGE_VECTOR(v) ((void)(v))
+#endif
+
+static void *yielder_fp(void *unused)
+{
+    (void)unused;
+    while (!yield_go)
+        sched_yield();
+    for (long i = 0; i < YIELDS; i++) {
+        CHANGE_VECTOR(i + 1);
+        sched_yield();
+    }
+    return NULL;
+}
+
+static void bench_yield_fp(void)
+{
+    pthread_t other;
+    yield_go = 0;
+    pthread_create(&other, NULL, yielder_fp, NULL);
+    long long start = now_ns();
+    yield_go = 1;
+    for (long i = 0; i < YIELDS; i++) {
+        CHANGE_VECTOR(-i - 1);
+        sched_yield();
+    }
+    pthread_join(other, NULL);
+    long long took = now_ns() - start;
+    printf("schedbench: yieldfp %lld ns each (2 threads, %d yields each, a vector register changed)\n", took / (2LL * YIELDS), YIELDS);
 }
 
 /* ---- handoff: a turn passed through a mutex and a condition ----------- */
@@ -1225,6 +1271,15 @@ int main(int argc, char **argv)
         wake_split(atoi(argv[2]));
         return 0;
     }
+    if (argc >= 3 && strcmp(argv[1], "switch") == 0) {
+        for (int round = atoi(argv[2]); round > 0; round--) {
+            bench_yield();
+            bench_yield_fp();
+            bench_handoff();
+            bench_pipe();
+        }
+        return 0;
+    }
     if (argc >= 3 && strcmp(argv[1], "all") == 0) {
         long long cpu0 = cpu_ns(), start = now_ns();
         printf("schedbench: on %s CPUs\n", argv[2]);
@@ -1251,6 +1306,6 @@ int main(int argc, char **argv)
         printf("schedbench: done in %lld ms, %lld ms cpu\n", (now_ns() - start) / 1000000, (cpu_ns() - cpu0) / 1000000);
         return 0;
     }
-    printf("usage: schedbench all CPUS | split CPUS | exit | stamp | busy FROM TO [NICE] | load PATH [ARGS...]\n");
+    printf("usage: schedbench all CPUS | switch ROUNDS | split CPUS | exit | stamp | busy FROM TO [NICE] | load PATH [ARGS...]\n");
     return 2;
 }

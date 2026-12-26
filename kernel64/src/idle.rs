@@ -267,6 +267,50 @@ pub fn keep_tick(idle_ns: u64, timer: bool, tick_ns: u64) -> bool {
     !timer && idle_ns < tick_ns
 }
 
+/// The longest poll before a halt (K252, k252-wake-1), in ns: Linux's
+/// guest default (`guest_halt_poll_ns`, cpuidle-haltpoll). An idle
+/// longer than this is long: polling for it only burns the CPU.
+pub const POLL_MAX_NS: u64 = 200_000;
+/// The first window, once a short idle shows a poll would have caught
+/// its wake-up (Linux's `guest_halt_poll_grow_start`).
+pub const POLL_GROW_START_NS: u64 = 50_000;
+
+/// Whether idle CPUs poll before halting (K252, k252-wake-1): as asked
+/// on the command line (`idlepoll=on`/`off`), else only under KVM with
+/// its hint that each vCPU has a host CPU of its own (Linux's guest
+/// haltpoll's rule). Without the hint the host's CPUs are shared: a
+/// vCPU spinning in a poll competes with the host's other work, and
+/// measured on this PC's loaded host it made the wake-ups 2 ms apart
+/// slower (40-45 to 61-67 us) and gave one CPU millisecond tails, while
+/// it halved the pipe between two CPUs (the k252-wake-1 journal).
+pub fn halt_poll_wanted(asked: Option<bool>, kvm: bool, dedicated: bool) -> bool {
+    asked.unwrap_or(kvm && dedicated)
+}
+
+/// The next poll window of an idle CPU (K252, k252-wake-1), from its
+/// window `limit` and how long its last idle lasted in all, poll and
+/// halt (`idle_ns`). Linux's haltpoll governor's rule
+/// (`adjust_poll_limit`):
+/// - a short idle (at most `POLL_MAX_NS`) the window did not cover:
+///   a longer window would have caught its wake-up, so it doubles
+///   (from `POLL_GROW_START_NS` when smaller), up to `POLL_MAX_NS`;
+/// - a long idle: the poll was wasted, so it halves - to 0 in the end,
+///   for a CPU whose idles are all long (no poll at all: the power a
+///   poll costs is spent only where wake-ups come soon);
+/// - an idle the window covered (the poll caught it): unchanged.
+///
+/// So at most `POLL_MAX_NS` of spinning per idle, and a CPU that idles
+/// for long stops polling within a few idles.
+pub fn next_poll_limit(limit: u64, idle_ns: u64) -> u64 {
+    if idle_ns > POLL_MAX_NS {
+        limit / 2
+    } else if idle_ns > limit {
+        limit.saturating_mul(2).max(POLL_GROW_START_NS).min(POLL_MAX_NS)
+    } else {
+        limit
+    }
+}
+
 impl Default for Published {
     fn default() -> Self {
         Published::new()
@@ -354,6 +398,42 @@ mod tests {
         assert!(!keep_tick(TICK, false, TICK));
         assert!(!keep_tick(20_000, true, TICK));
         assert!(!keep_tick(u64::MAX, false, TICK));
+    }
+
+    /// k252-wake-1: asked wins; else KVM with its hint only.
+    #[test]
+    fn poll_by_default_only_on_dedicated_kvm_vcpus() {
+        assert!(halt_poll_wanted(None, true, true));
+        assert!(!halt_poll_wanted(None, true, false), "KVM sharing the host's CPUs");
+        assert!(!halt_poll_wanted(None, false, false), "a real PC, TCG, another hypervisor");
+        assert!(halt_poll_wanted(Some(true), false, false), "idlepoll=on anywhere");
+        assert!(!halt_poll_wanted(Some(false), true, true), "idlepoll=off");
+    }
+
+    /// k252-wake-1: the window grows from nothing on short idles it did
+    /// not cover, up to the cap; stays when it covered one; halves to 0
+    /// on long idles.
+    #[test]
+    fn the_poll_window_grows_on_short_idles_and_shrinks_on_long_ones() {
+        // No window, a 30 us idle: the first window.
+        assert_eq!(next_poll_limit(0, 30_000), POLL_GROW_START_NS);
+        // A 60 us idle the 50 us window missed: doubled.
+        assert_eq!(next_poll_limit(50_000, 60_000), 100_000);
+        // Capped.
+        assert_eq!(next_poll_limit(150_000, 180_000), POLL_MAX_NS);
+        assert_eq!(next_poll_limit(POLL_MAX_NS, POLL_MAX_NS), POLL_MAX_NS);
+        // Covered: unchanged.
+        assert_eq!(next_poll_limit(100_000, 20_000), 100_000);
+        assert_eq!(next_poll_limit(100_000, 100_000), 100_000);
+        // Long idles halve it, to nothing.
+        assert_eq!(next_poll_limit(POLL_MAX_NS, POLL_MAX_NS + 1), POLL_MAX_NS / 2);
+        let mut limit = POLL_MAX_NS;
+        for _ in 0..20 {
+            limit = next_poll_limit(limit, 2_000_000);
+        }
+        assert_eq!(limit, 0, "a CPU whose idles are all long stops polling");
+        // And stays at nothing while they are long.
+        assert_eq!(next_poll_limit(0, u64::MAX), 0);
     }
 
     fn bytes(entries: &[Entry]) -> std::vec::Vec<u8> {

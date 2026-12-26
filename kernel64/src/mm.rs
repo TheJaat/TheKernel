@@ -18,6 +18,10 @@
 //!        0xFFFF_C000_0000_0000  the kernel heap, growing upward
 //!        0xFFFF_D800_0000_0000  kernel thread stacks, each with a guard
 //!        0xFFFF_E000_0000_0000  device registers (MMIO), uncached
+//!                               (RISC-V's four regions are smaller, in
+//!                               Sv39's upper half from
+//!                               0xFFFF_FFC0_0000_0000: riscv64::half,
+//!                               k169-sv39-1)
 //!        0xFFFF_FFFF_8000_0000  the kernel image: code read+execute,
 //!                               rodata read-only, data read/write -
 //!                               and an unmapped guard page below the
@@ -62,16 +66,44 @@ const GIB: u64 = 1024 * MIB;
 
 /// Where the kernel is linked to run (linker.ld, linker-aarch64.ld).
 pub const KERNEL_WINDOW: u64 = 0xFFFF_FFFF_8000_0000;
-pub const DIRECT_MAP: u64 = 0xFFFF_8000_0000_0000;
-pub const HEAP_START: u64 = 0xFFFF_C000_0000_0000;
-/// Kernel thread stacks, one slot each (see KernelStack).
-pub const STACKS_START: u64 = 0xFFFF_D800_0000_0000;
-/// Device registers, mapped uncached, one after another.
-pub const MMIO_START: u64 = 0xFFFF_E000_0000_0000;
+pub use half::{DIRECT_MAP, HEAP_START, MMIO_START, STACKS_START};
+
+/// The kernel's half on the PC, AArch64 and LoongArch: 48-bit addresses.
+#[cfg(not(target_arch = "riscv64"))]
+mod half {
+    pub const DIRECT_MAP: u64 = 0xFFFF_8000_0000_0000;
+    pub const HEAP_START: u64 = 0xFFFF_C000_0000_0000;
+    /// Kernel thread stacks, one slot each (see KernelStack).
+    pub const STACKS_START: u64 = 0xFFFF_D800_0000_0000;
+    /// Device registers, mapped uncached, one after another.
+    pub const MMIO_START: u64 = 0xFFFF_E000_0000_0000;
+    /// Where each region's room ends: the next one's start.
+    pub const HEAP_ROOM: u64 = STACKS_START - HEAP_START;
+    pub const STACKS_ROOM: u64 = MMIO_START - STACKS_START;
+    pub const MMIO_ROOM: u64 = super::KERNEL_WINDOW - MMIO_START;
+}
+
+/// RISC-V 64's (k169-sv39-1): Sv39's 256 GiB upper half, the same under
+/// Sv48 - the user's choice of one layout for every RISC-V machine
+/// (kernel64::riscv64::half says where each region is, and tests it).
+#[cfg(target_arch = "riscv64")]
+mod half {
+    pub use kernel64::riscv64::half::{DIRECT_MAP, HEAP_START, MMIO_START, STACKS_START};
+    pub const HEAP_ROOM: u64 = kernel64::riscv64::half::HEAP_SIZE;
+    pub const STACKS_ROOM: u64 = kernel64::riscv64::half::STACKS_SIZE;
+    pub const MMIO_ROOM: u64 = kernel64::riscv64::half::MMIO_SIZE;
+}
+
 const MMIO_SIZE: u64 = GIB;
 const HEAP_INITIAL: u64 = MIB;
 const HEAP_GROWTH: u64 = MIB;
 const HEAP_MAX: u64 = 256 * MIB;
+
+// What each region uses fits the room its CPU's half gives it - RISC-V's
+// is far smaller than the PC's (k169-sv39-1).
+const _: () = assert!(HEAP_MAX <= half::HEAP_ROOM);
+const _: () = assert!(STACK_SLOTS * STACK_SLOT <= half::STACKS_ROOM);
+const _: () = assert!(MMIO_SIZE <= half::MMIO_ROOM);
 
 pub static FRAMES: IrqLock<Option<FrameAllocator>> = IrqLock::new(None);
 pub static TABLES: IrqLock<Option<PageTables>> = IrqLock::new(None);
@@ -79,6 +111,23 @@ static NO_EXECUTE: AtomicBool = AtomicBool::new(false);
 /// Physical address of the kernel's PML4 - the address space kernel
 /// threads run in.
 static KERNEL_ROOT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(0);
+
+/// The firmware's memory map as the loader gave it - (start, end,
+/// usable) - kept for `firmware_owns` (k217-kms-1: the IGD OpRegion is
+/// handed to its driver only if the map says the firmware keeps it).
+/// The first FIRMWARE_MAP_MAX regions; one past them is never trusted.
+const FIRMWARE_MAP_MAX: usize = 256;
+static FIRMWARE_MAP: IrqLock<([(u64, u64, bool); FIRMWARE_MAP_MAX], usize)> = IrqLock::new(([(0, 0, false); FIRMWARE_MAP_MAX], 0));
+
+/// Whether every byte of `range` is memory the firmware's map does not
+/// call usable (kernel64::display::firmware_owns): never RAM the
+/// allocator could hand out. False before `init`, and for a map longer
+/// than was kept.
+pub fn firmware_owns(range: Range<u64>) -> bool {
+    let map = FIRMWARE_MAP.lock();
+    let (regions, count) = (&map.0, map.1);
+    count > 0 && kernel64::display::firmware_owns(range, regions[..count].iter().copied())
+}
 
 /// A page of ordinary memory below 1 MiB that nothing uses, or 0 if
 /// there is none: where another CPU can be started (arch::smp). Found
@@ -474,6 +523,17 @@ pub fn pick_low_page(regions: &[MemoryRegion], still_read: &[Range<u64>]) {
 /// direct map and no other way.
 pub fn init(memory: &BootMemory) {
     let regions = memory.regions;
+    {
+        // Kept whole or not at all: a usable region left out could make
+        // RAM look like the firmware's.
+        let mut map = FIRMWARE_MAP.lock();
+        if regions.len() <= FIRMWARE_MAP_MAX {
+            for (slot, region) in map.0.iter_mut().zip(regions) {
+                *slot = (region.base, region.base.saturating_add(region.length), region.is_usable());
+            }
+            map.1 = regions.len();
+        }
+    }
     let usable = || regions.iter().filter(|r| r.is_usable()).map(|r| r.base..r.base + r.length);
     let unusable = || regions.iter().filter(|r| !r.is_usable()).map(|r| r.base..r.base + r.length);
     // What can be read and written before the switch, at its physical
@@ -788,7 +848,10 @@ static TRIM_WANTED: AtomicBool = AtomicBool::new(false);
 /// meanwhile - growing maps at the end, past the tail, so the two never
 /// meet; if it did grow, the tail stays a hole in the heap's addresses.
 pub fn trim_heap() -> usize {
-    if !TRIM_WANTED.swap(false, Ordering::Relaxed) {
+    // Read first, and swapped only when set (k252-wake-2): this runs at
+    // the end of every system call on every CPU, and the swap was a
+    // write to one line they all share - the next CPU's end missed it.
+    if !TRIM_WANTED.load(Ordering::Relaxed) || !TRIM_WANTED.swap(false, Ordering::Relaxed) {
         return 0;
     }
     // The CPUs' small blocks (K200) back to the heap first: one kept at

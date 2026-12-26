@@ -73,7 +73,9 @@ global_asm!(
     "    push r13",
     "    push r14",
     "    push r15",
-    // The FPU block below, as switch_context makes it (see there).
+    // The FPU block below, AREA bytes at the next 64 down, the stack
+    // pointer from before it in the word above (as switch_context made
+    // its block until k254-fpu-1).
     "    mov rax, rsp",
     "    mov rcx, [rip + {area}]",
     "    sub rsp, rcx",
@@ -95,8 +97,13 @@ global_asm!(
     "    mov edx, -1",
     // XSAVE is 0, 1 or 2 since sched-15 (night-b12's merge): with
     // XSAVEC (2) the block is AREA's compacted size, which xsave64's
-    // standard form could overrun - so the same form switch_context
-    // uses. xrstor64 below loads either.
+    // standard form could overrun - so the same form the switch
+    // uses. xrstor64 below loads either. With XSAVEOPT (3, k254-fpu-1)
+    // AREA is the standard size and xsave64 is right: not xsaveopt64,
+    // whose modified optimization trusts a block at a fixed address, and
+    // this one is stack. Its xrstor64 at the wake is a load from another
+    // address than any thread's block, so the hibernating thread's next
+    // xsaveopt64 (context::fp_leave) writes every part in use.
     "    cmp byte ptr [rip + {xsave}], 2",
     "    je 12f",
     "    xsave64 [rsp]",

@@ -8,6 +8,9 @@
  *   vector: threads: 8 threads x 300 switches, every YMM register kept
  *   vector: signals: 20 handlers that used AVX, the interrupted code's
  *           YMM registers kept
+ *   vector: mixed (AVX): 8 threads x 400 rounds (yield, sleep,
+ *           preempted, 20 yields), N signals in them, YMM MXCSR FCW kept
+ *   vector: mixed (SSE): ... XMM MXCSR FCW kept    on a CPU without AVX
  *
  * Each thread fills all sixteen YMM registers - both halves - with
  * values of its own, then yields and checks them, again and again: with
@@ -17,7 +20,21 @@
  * the other thread's. Then an asynchronous signal (SIGALRM) whose
  * handler fills the registers with its own values, while the code it
  * interrupted spins with its values in them: libc's signal entry must
- * keep the upper halves too. */
+ * keep the upper halves too.
+ *
+ * Then the mixed phase (k254-fpu-2): since k254-fpu-1 each thread's
+ * registers are in a block of its own, saved by XSAVEOPT, which writes
+ * only the parts changed since the block was loaded on that CPU - right
+ * only if nothing else writes the block and every CPU loads it before it
+ * saves to it. So 8 threads, on 4 CPUs, each with its own values in all
+ * sixteen vector registers, MXCSR (its rounding) and the x87 control
+ * word, held across a yield, a sleep of one tick (another CPU may take
+ * the thread when it wakes), or a spin long enough to be preempted by
+ * the tick - while SIGALRM comes every 2 ms to whichever of them runs,
+ * its handler putting its own values in all of them. Any mix-up of two
+ * threads' blocks, a save skipped that should not have been, or a load
+ * missed, shows as another thread's or the handler's values. On a CPU
+ * without AVX the same with the XMM registers (FXSAVE's path). */
 
 #include <pthread.h>
 #include <sched.h>
@@ -31,6 +48,10 @@
 #define THREADS 8
 #define ROUNDS 300
 #define SIGNALS 20
+#define MIXED_ROUNDS 400
+/* About 0.1-1 ms on KVM: often enough cut by the tick. */
+#define MIXED_SPINS 300000
+#define YIELDS_IN_A_ROW 20
 
 static void cpuid(unsigned leaf, unsigned *a, unsigned *b, unsigned *c, unsigned *d)
 {
@@ -116,12 +137,30 @@ static void *thread(void *argument)
 
 static volatile sig_atomic_t handled;
 
-__attribute__((target("avx"))) static void on_alarm(int signal)
+static int have_avx;
+/* Set in each mixed-phase worker: a handler that runs on one counts in
+ * `in_workers`. */
+static _Thread_local int worker;
+static int in_workers;
+
+/* Not built for AVX itself (on a CPU without it the compiler's own VEX
+ * code in it would be an invalid opcode): only `load` is. */
+static void on_alarm(int signal)
 {
     (void)signal;
     ymm_t theirs;
     pattern(&theirs, 999);
-    load(&theirs);
+    if (have_avx)
+        load(&theirs);
+    else
+        __asm__ volatile("movdqa 0(%0), %%xmm0\n movdqa 32(%0), %%xmm5\n movdqa 64(%0), %%xmm15\n" : : "r"(theirs.bytes) : "xmm0", "xmm5", "xmm15");
+    /* Round toward zero, and the x87's to single precision: not what
+     * any worker sets. */
+    uint32_t csr = 0x1F80 | (3u << 13);
+    uint16_t fcw = 0x007F;
+    __asm__ volatile("ldmxcsr %0\n fldcw %1" : : "m"(csr), "m"(fcw));
+    if (worker)
+        __atomic_fetch_add(&in_workers, 1, __ATOMIC_SEQ_CST);
     handled++;
 }
 
@@ -147,6 +186,165 @@ __attribute__((target("avx"))) static int spin_until_handled(const ymm_t *in, ym
     return handled != before;
 }
 
+/* The mixed phase's registers in and out: MXCSR and FCW in, the same
+ * out, and how long to spin. */
+typedef struct {
+    uint32_t mxcsr_in, fcw_in, mxcsr_out, fcw_out, spins;
+} csr_t;
+
+#define LOAD_YMM(p) "vmovdqa 0(" p "), %%ymm0\n vmovdqa 32(" p "), %%ymm1\n vmovdqa 64(" p "), %%ymm2\n vmovdqa 96(" p "), %%ymm3\n" \
+    "vmovdqa 128(" p "), %%ymm4\n vmovdqa 160(" p "), %%ymm5\n vmovdqa 192(" p "), %%ymm6\n vmovdqa 224(" p "), %%ymm7\n" \
+    "vmovdqa 256(" p "), %%ymm8\n vmovdqa 288(" p "), %%ymm9\n vmovdqa 320(" p "), %%ymm10\n vmovdqa 352(" p "), %%ymm11\n" \
+    "vmovdqa 384(" p "), %%ymm12\n vmovdqa 416(" p "), %%ymm13\n vmovdqa 448(" p "), %%ymm14\n vmovdqa 480(" p "), %%ymm15\n"
+#define STORE_YMM(p) "vmovdqa %%ymm0, 0(" p ")\n vmovdqa %%ymm1, 32(" p ")\n vmovdqa %%ymm2, 64(" p ")\n vmovdqa %%ymm3, 96(" p ")\n" \
+    "vmovdqa %%ymm4, 128(" p ")\n vmovdqa %%ymm5, 160(" p ")\n vmovdqa %%ymm6, 192(" p ")\n vmovdqa %%ymm7, 224(" p ")\n" \
+    "vmovdqa %%ymm8, 256(" p ")\n vmovdqa %%ymm9, 288(" p ")\n vmovdqa %%ymm10, 320(" p ")\n vmovdqa %%ymm11, 352(" p ")\n" \
+    "vmovdqa %%ymm12, 384(" p ")\n vmovdqa %%ymm13, 416(" p ")\n vmovdqa %%ymm14, 448(" p ")\n vmovdqa %%ymm15, 480(" p ")\n"
+/* SSE only: the XMM registers, each 32-byte row's lower half. */
+#define LOAD_XMM(p) "movdqa 0(" p "), %%xmm0\n movdqa 32(" p "), %%xmm1\n movdqa 64(" p "), %%xmm2\n movdqa 96(" p "), %%xmm3\n" \
+    "movdqa 128(" p "), %%xmm4\n movdqa 160(" p "), %%xmm5\n movdqa 192(" p "), %%xmm6\n movdqa 224(" p "), %%xmm7\n" \
+    "movdqa 256(" p "), %%xmm8\n movdqa 288(" p "), %%xmm9\n movdqa 320(" p "), %%xmm10\n movdqa 352(" p "), %%xmm11\n" \
+    "movdqa 384(" p "), %%xmm12\n movdqa 416(" p "), %%xmm13\n movdqa 448(" p "), %%xmm14\n movdqa 480(" p "), %%xmm15\n"
+#define STORE_XMM(p) "movdqa %%xmm0, 0(" p ")\n movdqa %%xmm1, 32(" p ")\n movdqa %%xmm2, 64(" p ")\n movdqa %%xmm3, 96(" p ")\n" \
+    "movdqa %%xmm4, 128(" p ")\n movdqa %%xmm5, 160(" p ")\n movdqa %%xmm6, 192(" p ")\n movdqa %%xmm7, 224(" p ")\n" \
+    "movdqa %%xmm8, 256(" p ")\n movdqa %%xmm9, 288(" p ")\n movdqa %%xmm10, 320(" p ")\n movdqa %%xmm11, 352(" p ")\n" \
+    "movdqa %%xmm12, 384(" p ")\n movdqa %%xmm13, 416(" p ")\n movdqa %%xmm14, 448(" p ")\n movdqa %%xmm15, 480(" p ")\n"
+/* Loads the registers, MXCSR and FCW; makes system call `number` with
+ * argument `argument` (rdi), or spins `c->spins` times if `number` is
+ * -1, or yields `c->spins` times in a row if it is -2; stores what they all hold after - one asm, nothing of the
+ * compiler's in between. The pointers stay in registers a system call
+ * keeps (every argument register is listed as clobbered). */
+#define ACROSS_BODY(LOAD, STORE) \
+    __asm__ volatile(LOAD("%1") \
+                     "ldmxcsr 0(%3)\n fldcw 4(%3)\n" \
+                     "cmp $-2, %0\n jne 4f\n" \
+                     "5: mov $2, %%eax\n syscall\n decl 16(%3)\n jnz 5b\n jmp 3f\n" \
+                     "4: cmp $-1, %0\n jne 1f\n" \
+                     "mov 16(%3), %%r8d\n 2: dec %%r8d\n jnz 2b\n jmp 3f\n" \
+                     "1: mov %4, %%rdi\n syscall\n" \
+                     "3:\n" STORE("%2") \
+                     "stmxcsr 8(%3)\n fnstcw 12(%3)\n" \
+                     : "+a"(number) \
+                     : "r"(in->bytes), "r"(out->bytes), "r"(c), "r"(argument) \
+                     : "rcx", "r11", "rdi", "rsi", "rdx", "r8", "r9", "r10", "cc", "memory", \
+                       "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8", "xmm9", \
+                       "xmm10", "xmm11", "xmm12", "xmm13", "xmm14", "xmm15")
+
+__attribute__((target("avx"))) static void across_avx(const ymm_t *in, ymm_t *out, csr_t *c, long number, long argument)
+{
+    ACROSS_BODY(LOAD_YMM, STORE_YMM);
+}
+
+static void across_sse(const ymm_t *in, ymm_t *out, csr_t *c, long number, long argument)
+{
+    ACROSS_BODY(LOAD_XMM, STORE_XMM);
+}
+
+/* abi::call's SLEEP: sleep(ticks). */
+#define CALL_SLEEP 3
+
+static int mixed_failures;
+
+static void *mixed_thread(void *argument)
+{
+    unsigned seed = (unsigned)(uintptr_t)argument;
+    worker = 1;
+    sigset_t alarm;
+    sigemptyset(&alarm);
+    sigaddset(&alarm, SIGALRM);
+    pthread_sigmask(SIG_UNBLOCK, &alarm, NULL);
+    ymm_t mine, after;
+    pattern(&mine, 100 + seed);
+    if (!have_avx) /* the upper halves are not compared: only XMM */
+        for (int r = 0; r < 16; r++)
+            memset(mine.bytes[r] + 16, 0, 16);
+    for (int i = 0; i < MIXED_ROUNDS; i++) {
+        /* Each thread its own rounding (MXCSR bits 13-14) and x87
+         * precision and rounding (FCW bits 8-11), never the handler's. */
+        csr_t c = {
+            .mxcsr_in = 0x1F80 | (((seed + i) % 3) << 13),
+            .fcw_in = 0x037F ^ ((((seed + i) % 3) + 1) << 10),
+            .spins = MIXED_SPINS,
+        };
+        long number;
+        switch ((seed + i) % 4) {
+        case 0: number = CALL_YIELD; break;
+        case 1: number = CALL_SLEEP; break;
+        case 2: number = -1; break;
+        default:
+            /* 20 yields with nothing changed between them: each arrival
+             * loads the block and the next leaving saves it with no
+             * register written since, so XSAVEOPT writes no part - the
+             * block must still hold them (a hand-made writer of the
+             * block after the load was seen by this, and only now and
+             * then by the others: a tick's exit to the hypervisor
+             * between load and save makes the save write everything). */
+            number = -2;
+            c.spins = YIELDS_IN_A_ROW;
+            break;
+        }
+        memset(&after, 0, sizeof after);
+        if (have_avx)
+            across_avx(&mine, &after, &c, number, 1);
+        else
+            across_sse(&mine, &after, &c, number, 1);
+        int bad = differ(&mine, &after, have_avx ? "mixed (AVX)" : "mixed (SSE)");
+        if (!bad && (c.mxcsr_out & 0xFFBF) != c.mxcsr_in) { /* bit 6 (DAZ) aside */
+            printf("vector: mixed: MXCSR 0x%x, not the thread's 0x%x\n", c.mxcsr_out, c.mxcsr_in);
+            bad = 1;
+        }
+        if (!bad && (c.fcw_out & 0x1F3F) != (c.fcw_in & 0x1F3F)) {
+            printf("vector: mixed: FCW 0x%x, not the thread's 0x%x\n", c.fcw_out, c.fcw_in);
+            bad = 1;
+        }
+        if (bad) {
+            printf("vector: mixed: thread %u, round %d (%s)\n", seed, i,
+                   number == CALL_YIELD ? "yield" : number == CALL_SLEEP ? "sleep" : number == -1 ? "preempted" : "20 yields");
+            __atomic_fetch_add(&mixed_failures, 1, __ATOMIC_SEQ_CST);
+            break;
+        }
+    }
+    return NULL;
+}
+
+/* The mixed phase: 0 if every thread kept its registers. */
+static int mixed(void)
+{
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = on_alarm;
+    sigaction(SIGALRM, &action, NULL);
+    /* Blocked here, so that the alarm goes to the workers (each
+     * unblocks it), not to this thread waiting in pthread_join. */
+    sigset_t alarm;
+    sigemptyset(&alarm);
+    sigaddset(&alarm, SIGALRM);
+    pthread_sigmask(SIG_BLOCK, &alarm, NULL);
+    struct itimerval every = {{0, 2000}, {0, 2000}};
+    setitimer(ITIMER_REAL, &every, NULL);
+    pthread_t threads[THREADS];
+    for (int i = 0; i < THREADS; i++)
+        if (pthread_create(&threads[i], NULL, mixed_thread, (void *)(uintptr_t)(i + 1)) != 0) {
+            printf("vector: pthread_create failed\n");
+            return 1;
+        }
+    for (int i = 0; i < THREADS; i++)
+        pthread_join(threads[i], NULL);
+    struct itimerval off = {{0, 0}, {0, 0}};
+    setitimer(ITIMER_REAL, &off, NULL);
+    pthread_sigmask(SIG_UNBLOCK, &alarm, NULL);
+    if (mixed_failures)
+        return 1;
+    int signals = __atomic_load_n(&in_workers, __ATOMIC_SEQ_CST);
+    if (signals == 0) {
+        printf("vector: mixed: no SIGALRM ran in a worker\n");
+        return 1;
+    }
+    printf("vector: mixed (%s): %d threads x %d rounds (yield, sleep, preempted, 20 yields), %d signals in them, %s MXCSR FCW kept\n",
+           have_avx ? "AVX" : "SSE", THREADS, MIXED_ROUNDS, signals, have_avx ? "YMM" : "XMM");
+    return 0;
+}
+
 int main(void)
 {
     unsigned a, b, c, d;
@@ -154,7 +352,7 @@ int main(void)
     int osxsave = (c >> 27) & 1, avx = (c >> 28) & 1;
     if (!osxsave || !avx) {
         printf("vector: no AVX here (OSXSAVE %d, AVX %d)\n", osxsave, avx);
-        return 0;
+        return mixed();
     }
     unsigned lo, hi;
     __asm__ volatile("xgetbv" : "=a"(lo), "=d"(hi) : "c"(0));
@@ -163,6 +361,7 @@ int main(void)
         return 1;
     }
     printf("vector: AVX on: XCR0 0x%x\n", lo);
+    have_avx = 1; /* the handler and the mixed phase use AVX */
 
     pthread_t threads[THREADS];
     for (int i = 0; i < THREADS; i++)
@@ -195,5 +394,5 @@ int main(void)
     struct itimerval off = {{0, 0}, {0, 0}};
     setitimer(ITIMER_REAL, &off, NULL);
     printf("vector: signals: %d handlers that used AVX, the interrupted code's YMM registers kept\n", SIGNALS);
-    return 0;
+    return mixed();
 }

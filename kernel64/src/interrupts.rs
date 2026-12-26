@@ -65,7 +65,7 @@ pub fn timer_tick() {
         crate::iommu::poll();
         // The card kept for debugging (K225): the host's questions
         // answered, and its MAC asked for while it is not known.
-        #[cfg(target_arch = "x86_64")]
+        #[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
         crate::netcons::poll();
         // Programs' output waits in a queue for an idle moment; on a
         // busy machine this is the only moment there is.
@@ -80,13 +80,20 @@ pub fn timer_tick() {
     crate::energies::on_tick(ticks());
 }
 
-/// How many times a CPU was interrupted by another to choose again.
-static POKES: AtomicU64 = AtomicU64::new(0);
+/// How many times each CPU was interrupted by another to choose again.
+/// A count of each CPU's own, on a line of its own (k252-wake-2): one
+/// count for all, each interrupt took its line from the CPU poked last,
+/// and the woken thread's way waited for the line.
+static POKES: [kernel64::smp::Padded<AtomicU64>; kernel64::smp::MAX_CPUS] =
+    [const { kernel64::smp::Padded::new(AtomicU64::new(0)) }; kernel64::smp::MAX_CPUS];
 
 /// A "choose again" interrupt arrived on this CPU. Nothing to do but
 /// count it: `interrupt_done` does the choosing.
 pub fn poked() {
-    POKES.fetch_add(1, Ordering::Relaxed);
+    // What the choice will read first, asked for now: the end of this
+    // interrupt goes on meanwhile (k252-wake-2).
+    crate::threads::prefetch_for_choice();
+    POKES[crate::arch::cpu()].fetch_add(1, Ordering::Relaxed);
     // The other end of a `POKE` (K252, `trace -w`).
     crate::tracing::point(abi::trace::kind::POKED, 0);
 }
@@ -95,7 +102,7 @@ pub fn poked() {
 /// wake-ups by a watched line that needed none (mwait-poll-1) - so
 /// `selftest::wakeups`'s count of CPUs told means the same either way.
 pub fn pokes() -> u64 {
-    POKES.load(Ordering::Relaxed) + POLLED.load(Ordering::Relaxed)
+    POKES.iter().map(|count| count.load(Ordering::Relaxed)).sum::<u64>() + POLLED.load(Ordering::Relaxed)
 }
 
 /// Wake-ups that needed no interrupt (mwait-poll-1): `count` CPUs

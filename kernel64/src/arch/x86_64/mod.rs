@@ -2,6 +2,7 @@
 
 mod apic;
 pub use apic::pv_eoi_off_here;
+pub use apic::under_kvm;
 mod controller;
 pub mod cmos;
 pub mod context;
@@ -15,7 +16,7 @@ pub mod pci;
 mod pic;
 mod pit;
 pub mod platform;
-mod port;
+pub mod port;
 #[cfg(feature = "gdb-stub")]
 pub mod gdb;
 mod serial;

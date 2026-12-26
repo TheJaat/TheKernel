@@ -200,8 +200,14 @@ steps="$steps alt-tab next:focus:,window,1 alt-tab alt-f4 next:closed,by,its,clo
 # program mapping itself is gone through by the click above, nothing
 # typed). Each line looked for is one not seen before: a `see` takes any
 # earlier line.
-steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:fileman,-,chosen,fileman backspace backspace see:settings,-,chosen,terminal"
-steps="$steps $(keys 'zz') see:nothing,-,chosen,none backspace backspace down see:settings,-,chosen,counter esc see:menu,closed"
+# The disk has two packages with menu entries: notes' (k275-capi-1) and
+# pcounter's "Package counter" (put-menu-package, j99-system-1). The
+# empty search's list ends "settings" or "settings, Notes, Package
+# counter" (the entries from /system/apps after the system's five,
+# sorted by name), if /system/apps was read by then: only the end of the
+# line is looked for.
+steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:fileman,-,chosen,fileman backspace backspace see:,-,chosen,terminal"
+steps="$steps $(keys 'zz') see:nothing,-,chosen,none backspace backspace down see:,-,chosen,counter esc see:menu,closed"
 # Moving and resizing the terminal by keys (K127): there and back again,
 # so the clicks after this find it where they did before.
 # Keypad Enter ends it: the script's "ret" waits for a shell line. Each
@@ -329,10 +335,21 @@ steps="$steps alt-tab next:focus:,window,6 shift-equal next:[counter],key,+"
 # started nowhere before in this boot, so its lines here are new ones (a
 # `see` takes any earlier line; there is no wait for only the next).
 steps="$steps ctrl-esc see:menu,opened $(keys 'calc') see:calc,-,chosen,calc ret see:menu:,start,calc see:[calc],window"
+# A package's program from the menu (j99-system-1, J99 with K275): the
+# package pcounter (put-menu-package) carries bin/pcounter, a copy of
+# counter, and its menu entry "Package counter". Ctrl+Escape, "pack",
+# Enter: the terminal's shell starts pcounter from /system/bin - not in
+# / or /bin - its bytes checked against its package's signed hash, and
+# given "windows" by its package's manifest, so its window opens. After
+# calc, and before view: view runs in the foreground, and the shell takes
+# the panel's request only when it is back at its prompt (the first run
+# waited for ever behind it). Alt+Tab below still goes round from the
+# highest window, now pcounter's, to counter (6) and the terminal (7).
+steps="$steps ctrl-esc see:menu,opened $(keys 'pack') see:chosen,Package,counter ret see:menu:,start,pcounter next:[counter],window"
 # A wallpaper (K231, desktop-13), after that - it changes every desktop
 # pixel the checks above count on. x86_64 only: the picture is the web
 # site's (put-site), which only that disk has. Alt+Tab goes to the next
-# window by number, round from calc (8, the highest) to counter (6),
+# window by number, round from the highest (pcounter's, 9) to counter (6),
 # then the terminal - 7 since the display's crash above, not 1 (night-b8:
 # one Alt+Tab had `view ...` typed into counter).
 # view's `w` gives the display its picture, `W` takes it away. Each wait
@@ -343,6 +360,57 @@ if [ "$ARCH" = x86_64 ]; then
     steps="$steps $(keys 'w') see:[display],wallpaper,64x32 !screendump,$LOG.wall-1.ppm !screendump,$LOG.wall-1b.ppm"
     steps="$steps shift-w see:[display],wallpaper:,none !screendump,$LOG.wall-2.ppm !screendump,$LOG.wall-2b.ppm"
 fi
+
+# A C program's window (K275, k275-capi-1): notes, written in C on
+# libtaajui (taaj/ui.h), started from the panel menu - its entry,
+# apps/notes.entry, is the notes package's (the Makefile's put-notes:
+# the program in /bin, its entry in a package in use), so this is also
+# k275-menu-1's path for an installed app's entry: /system/apps read as
+# the menu opens, the search finding "Notes", Enter starting it.
+# Windows open 32 pixels apart after the display's restart (calc at
+# (200, 150), then pcounter's (j99-system-1) at (232, 182)): notes,
+# 520x340, at (296, 246) on the PC (after view), (264, 214) on AArch64;
+# its content 1 right and 23 down. Its first
+# focus is the list of notes; Tab, then "shop" and Enter in the title
+# field make a third note and move to its text; "milk", Enter, "eggs"
+# there. Keypad Enter: "ret" is the script's for a shell line. The
+# sketch, a drawing area at (216, 252) of the content (notes says so,
+# and gui::ui's host test lays the same window out), pressed at
+# (100, 40) of it: marked magenta there. Ctrl+S, which no widget takes,
+# goes to the window's KEY handler: the notes' titles. Two pictures
+# (the frame may follow its log line), then Escape closes it.
+if [ "$ARCH" = aarch64 ]; then NOTES_X=264; NOTES_Y=214; else NOTES_X=296; NOTES_Y=246; fi
+SKETCH_X=$((NOTES_X + 1 + 216))
+SKETCH_Y=$((NOTES_Y + 23 + 252))
+# On the PC, view (above) still holds the terminal's shell, which the
+# menu's start goes through: Escape ends it first.
+[ "$ARCH" = x86_64 ] && steps="$steps esc see:[view],closed"
+steps="$steps ctrl-esc see:menu,opened $(keys 'notes') see:\"notes\":,Notes,-,chosen,Notes ret see:menu:,start,notes see:[notes],window,open"
+steps="$steps tab $(keys 'shop') kp_enter see:[notes],new,note,3:,shop"
+steps="$steps $(keys 'milk') kp_enter $(keys 'eggs') see:[notes],note,3,has,2,lines,and,8,chars"
+# The PC's arrow is in the middle again since the display's crash (go
+# above still counts from where it was before: its first run here
+# clicked at (386, 402), not on the sketch).
+[ "$ARCH" = x86_64 ] && X=512 && Y=384
+go $((SKETCH_X + 100)) $((SKETCH_Y + 40)); steps="$steps $MOVES $(click) see:[notes],sketch,pressed,at,x,100,y,40"
+steps="$steps ctrl-s see:[notes],3,notes:,Welcome,/,Ideas,/,shop see:[notes],kept,3,notes !screendump,$LOG.notes.ppm !screendump,$LOG.notes-b.ppm"
+# Copy and paste in C (k275-capi-2): the text view still has the focus
+# (the sketch takes none). Ctrl+A selects note 3's "milk\neggs", which
+# Ctrl+Shift+C hands the display (9 bytes); Shift+Tab three times to the
+# title field (Delete, New, then it), Ctrl+Shift+V there - one line, the
+# line end a space - and Enter: note 4 is "milk eggs". Then the window's
+# own handlers: Shift+Tab four times to the list (from note 4's text),
+# Up to note 3, Ctrl+Shift+C copies its text through the window's COPY
+# handler, Ctrl+Shift+V makes note 5 of it (PASTE), and Ctrl+Shift+X
+# cuts note 5 (CUT: copied, then deleted). Ctrl+S then lists four.
+# Each wait is next: - "copied 9 bytes", "pasted 9 bytes" and "note 3:
+# shop" (in "new note 3: shop") are in the log from earlier steps.
+steps="$steps ctrl-a ctrl-shift-c next:copied,9,bytes,from,window"
+steps="$steps shift-tab shift-tab shift-tab ctrl-shift-v next:pasted,9,bytes,into,window kp_enter next:[notes],new,note,4:,milk,eggs"
+steps="$steps shift-tab shift-tab shift-tab shift-tab up next:[notes],note,3:,shop ctrl-shift-c next:[notes],copied,note,3:,9,bytes"
+steps="$steps ctrl-shift-v next:[notes],pasted,9,bytes,as,note,5 ctrl-shift-x next:[notes],deleted,note,5:,Pasted,5"
+steps="$steps ctrl-s next:[notes],4,notes:,Welcome,/,Ideas,/,shop,/,milk,eggs next:[notes],kept,4,notes"
+steps="$steps esc see:[notes],closed"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -554,9 +622,23 @@ said '\[term\] window [0-9]+: every move of the pointer no longer asked for' "th
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] menu search "fm": fileman - chosen fileman' "typing in the open menu did not search its programs (K233)"
 said '\[display\] menu search "zz": nothing - chosen none' "a search that matches nothing did not say so (K233)"
-said '\[display\] menu search "": terminal, counter, calc, fileman, settings - chosen counter' "Down did not choose the next program in the menu (K233)"
+# Notes and Package counter, the notes package's entry (k275-capi-1)
+# and pcounter's (j99-system-1), after the system's five - if the menu
+# had read /system/apps by then: a read not answered in a fifth of a
+# second leaves the five until a later opening. Both come from the same
+# read, so both or neither.
+said '\[display\] menu search "": terminal, counter, calc, fileman, settings(, Notes, Package counter)? - chosen counter' "Down did not choose the next program in the menu (K233), or the packages' entries were not after the system's (K275)"
 said '\[display\] menu: start calc, asked of the terminal' "Enter in the menu's search did not start the program it found (K233)"
 said '\[calc\] window [0-9]+ open' "calc's window did not open after Enter in the menu's search (K233)"
+# A package's program from the menu (j99-system-1): its entry read from
+# /system/apps, the program started from /system/bin, signed by its
+# package, and given the windows its package's manifest names.
+said '\[display\] menu: 7 entries, 2 from /system/apps' "the menu did not read the packages' entries (notes', pcounter's) from /system/apps (K275)"
+said '\[display\] menu search "pack": Package counter - chosen Package counter' "the menu's search did not find the package's entry"
+said '\[display\] menu: start pcounter, asked of the terminal' "Enter on the package's entry did not ask for pcounter"
+said '\[shell\] pcounter: /system/bin/pcounter, signed by its package' "the shell did not start pcounter from /system/bin, signed by its package (J99)"
+grep -aq '\[shell\] pcounter is not signed' "$LOG" && fail "pcounter was started with no names: $(grep -a '\[shell\] pcounter is not signed' "$LOG" | head -1)"
+sed -n '/menu: start pcounter/,$p' "$LOG" | grep -aqE '\[counter\] window [0-9]+ open' || fail "pcounter's window did not open: its package's manifest's windows were not given (J99)"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 # The pictures: the clock in the band (navy digits on amber), the
@@ -698,6 +780,47 @@ if back > 30000:
 ' "$LOG.wall-0.ppm" "$LOG.wall-0b.ppm" "$LOG.wall-1.ppm" "$LOG.wall-1b.ppm" "$LOG.wall-2.ppm" "$LOG.wall-2b.ppm" || fail "the wallpaper was not drawn, or not taken away (K231)"
 fi
 
+# notes, the C program on libtaajui (k275-capi-1): every step said, and
+# the sketch on the screen - the mark where it was pressed (3 pixels up
+# and left of the pointer's tip, clear of the arrow), a bar for the first
+# line ("milk": 4 characters, 32 pixels), the paper away from both.
+said '\[display\] menu: [0-9]+ entries, 2 from /system/apps' "the notes package's menu entry was not read from /system/apps (k275-menu-1, k275-capi-1)"
+said '\[display\] menu search "notes": Notes - chosen Notes' "the menu's search did not find the notes package's entry (k275-capi-1)"
+said '\[display\] menu: start notes' "the menu did not start notes from its package's entry (k275-capi-1)"
+said "\\[display\\] window [0-9]+ \"notes\" opened, 520x340 at \\($NOTES_X, $NOTES_Y\\)" "notes' window did not open where expected (K275)"
+said '\[notes\] libtaajui 1\.1' "notes did not start, or not on libtaajui 1.1 (K275)"
+said '\[notes\] window open, 520x340; sketch at \(216, 252\) 296x80' "notes' sketch is not where the test presses it (K275)"
+said '\[notes\] new note 3: shop' "Enter in notes' title field made no note (K275)"
+said '\[notes\] note 3 has 2 lines and 8 chars' "what was typed did not reach notes' text (K275)"
+said '\[notes\] sketch pressed at x 100 y 40' "the press on notes' sketch did not reach it, in its own place (K275)"
+said '\[notes\] 3 notes: Welcome / Ideas / shop' "Ctrl+S did not reach notes' window (K275)"
+said '\[notes\] kept 3 notes' "notes' timer did not run (K275)"
+# Copy and paste (k275-capi-2): the text view's selection copied by the
+# widget itself, pasted into the entry as one line, then the window's
+# COPY, PASTE and CUT handlers (taaj_ui_clipboard_offer_text and
+# _paste_text).
+said '\[display\] copied 9 bytes from window [0-9]+ "notes"' "notes' text view did not answer Ctrl+Shift+C with its selection (k275-capi-2)"
+said '\[notes\] new note 4: milk eggs' "the paste did not reach notes' title field as one line (k275-capi-2)"
+said '\[notes\] copied note 3: 9 bytes' "notes' window COPY handler did not offer the note (k275-capi-2)"
+said '\[notes\] pasted 9 bytes as note 5' "notes' window PASTE handler did not read the paste (k275-capi-2)"
+said '\[notes\] cut note 5: 9 bytes' "notes' window CUT handler did not offer the note (k275-capi-2)"
+said '\[notes\] deleted note 5: Pasted 5' "notes' cut did not take the note out (k275-capi-2)"
+said '\[notes\] 4 notes: Welcome / Ideas / shop / milk eggs' "notes' notes after the copies and pastes are not as made (k275-capi-2)"
+grep -aq '\[notes\] could not copy' "$LOG" && fail "notes: $(grep -a '\[notes\] could not copy' "$LOG" | head -1)"
+said '\[notes\] window closed' "notes' window was not destroyed by Escape (K275)"
+said '\[notes\] closed \(ok\)' "notes did not end cleanly (K275)"
+grep -aq '\[notes\].*FAILED' "$LOG" && fail "notes: $(grep -a '\[notes\].*FAILED' "$LOG" | head -1)"
+grep -aq 'libtaajui panic' "$LOG" && fail "libtaajui panicked: $(grep -a 'libtaajui panic' "$LOG" | head -1)"
+notes_pixels() {
+    python3 -I "$HERE/check-pixels.py" "$1" \
+        "$((SKETCH_X + 97)),$((SKETCH_Y + 37))=FF00FF:the mark where the sketch was pressed" \
+        "$((SKETCH_X + 20)),$((SKETCH_Y + 10))=4CAF50:the bar of the note's first line" \
+        "$((SKETCH_X + 280)),$((SKETCH_Y + 70))=16324F:the sketch's paper"
+}
+notes_pixels "$LOG.notes.ppm" > "$LOG.notes.check" 2>&1 || notes_pixels "$LOG.notes-b.ppm" > "$LOG.notes.check" 2>&1 ||
+    fail "notes' sketch is not on the screen as it drew it (K275): $(cat "$LOG.notes.check")"
+echo "notes: $(grep -ac '\[notes\]' "$LOG") lines, its sketch on the screen as drawn"
+
 # The input method (K234), the software rasteriser's demo (K230) and the
 # reader of local pages (K235), on x86_64 (the state machine is the same
 # on both, and tested on the host): `ime pinyin &` gives the display its
@@ -711,7 +834,7 @@ fi
 if [ "$ARCH" = x86_64 ]; then
     IME="$LOG.ime"
     echo "Booting again to type Chinese through the input method (log: $IME)..."
-    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:cannot,read,https://www.thejat.in/ tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to right see:forward,to q see:[browse],quit $(keys 'browse /www/look/index.html') ret see:with,a,look,-,TheTaaJ !mouse_move,0,0 !screendump,$IME.look.ppm q $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed $(keys 'zhuai') spc see:[ime],committed,\"拽\" ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'gldemo scene 60') ret see~~:[gldemo],scene:,60,frames $(keys 'gldemo text 20') ret see~~:[gldemo],text: $(keys 'calendar 2026 2') ret see:starts,on,Sunday pgdn see:March,2026: right right ret see:2026-03-02,chosen left left see:February,2026:,28,days ret see:2026-02-28,chosen esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done t spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed $(keys 'kill 1') ret ~ $(keys 'ime devanagari') spc shift-7 ret see:devanagari,in,window $(keys 'echo') spc ctrl-spc $(keys 'namaste') spc see:नमस्ते ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,न $(keys 'kill 1') ret $(keys 'ime hangul kana') spc shift-7 ret see:hangul,in,window $(keys 'echo') spc ctrl-spc $(keys 'wnd') f9 4 see:[ime],committed,\"衆\" $(keys 'rk') f8 see:[ime],kana,now $(keys 'ka') spc see:[ime],committed,\"か\" $(keys 'nihon') 1 see:[ime],committed,\"日本\" $(keys 'chuu') 1 see:[ime],committed,\"中\" ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,衆가か日本中 ~" \
+    DISK="$DISK" SMP=1 KEYS="see:[shell],ready $(keys 'browse /www/index.html') ret see:[browse],/www/index.html: tab ret see:cannot,read,https://www.thejat.in/ tab see:link,2: ret see:[browse],/www/about/index.html: backspace see:back,to right see:forward,to q see:[browse],quit $(keys 'browse /www/look/index.html') ret see:with,a,look,-,TheTaaJ !mouse_move,0,0 !screendump,$IME.look.ppm q $(keys 'ime pinyin') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on $(keys 'nihao') spc see:[ime],committed $(keys 'zhuai') spc see:[ime],committed,\"拽\" ctrl-spc see:[ime],off ret see:[shell],line: $(keys 'gldemo 120') ret see~~:[gldemo],done $(keys 'gldemo scene 60') ret see~~:[gldemo],scene:,60,frames $(keys 'gldemo text 20') ret see~~:[gldemo],text: $(keys 'calendar 2026 2') ret see:starts,on,Sunday pgdn see:March,2026: right right ret see:2026-03-02,chosen left left see:February,2026:,28,days ret see:2026-02-28,chosen esc see:[calendar],closed $(keys 'clock timer 2') ret see:timer,of,2,s,started see:[clock],the,timer,of,2,s,is,done t spc see:stopwatch,started spc see:stopwatch,stopped esc see:[clock],closed $(keys 'kill 1') ret ~ $(keys 'ime devanagari') spc shift-7 ret see:devanagari,in,window $(keys 'echo') spc ctrl-spc $(keys 'namaste') spc see:नमस्ते ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,न $(keys 'kill 1') ret $(keys 'ime hangul kana tamil') spc shift-7 ret see:hangul,in,window $(keys 'echo') spc ctrl-spc $(keys 'wnd') f9 4 see:[ime],committed,\"衆\" $(keys 'gksrnr') see:[ime],committed,\"한\" $(keys 'rk') f8 see:[ime],kana,now $(keys 'ka') spc see:[ime],committed,\"か\" $(keys 'nihon') 1 see:[ime],committed,\"日本\" $(keys 'watashiha') 1 see:[ime],committed,\"私\" spc see:[ime],committed,\"は\" $(keys 'chuu') 1 see:[ime],committed,\"中\" f8 see:[ime],tamil,now $(keys 'vaNakkam') spc see:[ime],committed,\"வணக்கம்,\" ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,衆한국가か日本私は中வண ~" \
         "$HERE/qemu-boot.sh" "$IMAGE" "$IME" 60
     LOG=$IME
     said '\[display\] window [0-9]+ is the input method: Ctrl\+Space turns it on' "ime did not become the display's input method"
@@ -738,7 +861,8 @@ if [ "$ARCH" = x86_64 ]; then
     # 가, F8 commits it and turns to kana, "ka" and space commit か;
     # then (ime-6) "nihon" offers 1.日本 and the digit commits it;
     # Ctrl+Space off and Enter runs "echo 衆가か日本中" (衆 and 中 from the
-    # big dictionary, k234-2).
+    # big dictionary, k234-2) - since k234-ime-2 with 한국, 私は and,
+    # from a third method, Tamil's வணக்கம் among them.
     # Job 1 is known, not guessed: the shell numbers a job one more than
     # the highest in use, and pinyin's job 1 was reported stopped (at the
     # prompt after its kill) before `ime devanagari &` ran - so
@@ -749,8 +873,8 @@ if [ "$ARCH" = x86_64 ]; then
     grep -aqF '[1] ime devanagari' "$LOG" || fail "ime devanagari was not job 1: kill 1 would not end it"
     grep -aqF '[1] killed  ime devanagari' "$LOG" || fail "kill 1 did not end ime devanagari"
     grep -aqF 'kill: no job' "$LOG" && fail "a kill found no such job"
-    grep -aqF '[1] ime hangul kana' "$LOG" || fail "ime hangul kana did not start as job 1, devanagari's ended"
-    said '\[ime\] hangul in window [0-9]+: Ctrl\+Space to turn it on, F8 for kana' "ime hangul kana did not start with both methods"
+    grep -aqF '[1] ime hangul kana tamil' "$LOG" || fail "ime hangul kana tamil did not start as job 1, devanagari's ended"
+    said '\[ime\] hangul in window [0-9]+: Ctrl\+Space to turn it on, F8 for kana tamil' "ime hangul kana tamil did not start with its three methods"
     [ "$(grep -ac '\[display\] window [0-9]* is the input method' "$LOG")" -ge 3 ] || fail "ime hangul kana did not become the display's input method after devanagari's ended"
     grep -aqF '[ime] committed "가" before turning to kana' "$LOG" || fail "F8 did not commit the Hangul composed before turning to kana"
     said '\[ime\] kana now' "F8 did not turn ime to kana"
@@ -762,13 +886,29 @@ if [ "$ARCH" = x86_64 ]; then
     grep -aqF '[ime] committed "拽"' "$LOG" || fail "pinyin did not offer the dictionary's 拽 for \"zhuai\""
     grep -aqF '[ime] committed "衆"' "$LOG" || fail "Hangul's F9 did not offer the hanja of 중 (4: 衆)"
     grep -aqF '[ime] committed "中"' "$LOG" || fail "kana did not offer the dictionary's 中 for \"chuu\""
-    grep -aqF '[shell] line: "echo 衆가か日本中"' "$LOG" || fail "the shell did not get \"echo 衆가か日本中\" from the two methods, one after the other"
+    # k234-ime-2: a Korean word, 한국 ("gksrnr": 한 committed as the
+    # ㄱ of the next syllable is typed, 국 by the ㄱ of "rk"); a phrase a
+    # word at a time ("watashiha": 1 commits 私 and leaves "ha", which
+    # space commits as は); and a third method, Tamil, by F8 after kana:
+    # "vaNakkam" and space commit வணக்கம் (its last consonant's virama,
+    # its doubled k joined) - the shell logs the virama (U+0BCD) escaped.
+    grep -aqF '[ime] committed "한"' "$LOG" || fail "Hangul did not commit 한 as the next syllable began (\"gksrnr\")"
+    grep -aqF '[ime] committed "국"' "$LOG" || fail "Hangul did not commit 국 as the next syllable began"
+    grep -aqF '[ime] committed "私"' "$LOG" || fail "kana's 1 did not commit 私, the first word of \"watashiha\" (k234-ime-2)"
+    grep -aqF '[ime] committed "は"' "$LOG" || fail "kana's space did not commit は, the rest of \"watashiha\""
+    said '\[ime\] tamil now' "F8 did not turn ime from kana to tamil"
+    grep -aqF '[ime] committed "வணக்கம் "' "$LOG" || fail "the Tamil input method did not make வணக்கம் of \"vaNakkam\""
+    grep -aqF '[shell] line: "echo 衆한국가か日本私は中வணக\u{bcd}கம\u{bcd} "' "$LOG" || fail "the shell did not get \"echo 衆한국가か日本私は中வணக்கம் \" from the three methods, one after the other"
     # The software rasteriser (K230) in a window: gldemo's turning cube,
     # 120 frames - twelve triangles each; in perspective one to three
     # faces show, so how many are culled varies (gl-1's bug 3). Its speed
     # is printed, not checked (KVM and TCG differ tenfold).
     said '\[gldemo\] window [0-9]+ open, 320x240' "gldemo did not open its window"
     said '\[gldemo\] 120 frames, 320x240: [0-9]+ us a frame drawn, [0-9]+ frames a second shown; 720 triangles, [0-9]+ culled, [1-9][0-9]* pixels written' "gldemo did not draw its 120 frames"
+    # Paced by the display's answers to its frame requests
+    # (window-frames-1, taaj::window's present): the display said it
+    # showed some of them, and how long from present to screen.
+    said '\[gldemo\] 120 frames, 320x240: .*; the display: [1-9][0-9]* shown, [0-9]+ us present to screen' "the display did not answer gldemo's frame requests"
     grep -ao '\[gldemo\] [0-9]* frames.*' "$LOG" | sed 's/^/  /'
     # gl-2's second demo: the scene through GL ES 2's API with a program
     # of its own - 52 triangles a frame, the grate's holes discarded

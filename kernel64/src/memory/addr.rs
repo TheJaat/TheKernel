@@ -25,7 +25,9 @@ pub const PAGE_SIZE: u64 = 4096;
 compile_error!("one page size: pages-16k or pages-64k, not both");
 #[cfg(all(target_os = "none", not(target_arch = "aarch64"), any(feature = "pages-16k", feature = "pages-64k")))]
 compile_error!("bigger pages are AArch64's: an x86_64 page is 4 KiB");
-const _: () = assert!(PAGE_SIZE >= abi::PAGE_SIZE_MIN && PAGE_SIZE.is_power_of_two());
+// Within what programs take as a page (`abi::page_size_from`, K161): a
+// bigger one would be read by every program as PAGE_SIZE_MIN.
+const _: () = assert!(PAGE_SIZE >= abi::PAGE_SIZE_MIN && PAGE_SIZE <= abi::PAGE_SIZE_MAX && PAGE_SIZE.is_power_of_two());
 
 /// A big page (K90, K91): what one entry of the table above the last
 /// maps - a table is one page of 8-byte entries, so `PAGE_SIZE / 8`

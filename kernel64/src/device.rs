@@ -56,8 +56,11 @@ pub struct Device {
     /// entry's line (K79: an MSI-X device may have several). For good -
     /// a restarted driver is given the same ones again.
     interrupts: SpinLock<Vec<(u64, u16, &'static InterruptLine)>>,
-    /// DMA pages given for it so far, at most op::DMA_DEVICE_PAGES_MAX.
-    dma_pages: AtomicU64,
+    /// DMA pages given for it and alive now, at most
+    /// op::DMA_DEVICE_PAGES_MAX: each memory object gives its pages back
+    /// as it goes (`DmaGrant`, k221-rest-1; before, never - a driver that
+    /// asked again at each restart ran the budget out).
+    dma_pages: Arc<AtomicU64>,
     /// A display controller's screens' pages alive now (K232,
     /// DMA_PIECES), at most op::SCREENS_PAGES_MAX: each memory object
     /// gives its pages back when it is freed (`ScreensGrant`), so a
@@ -89,19 +92,48 @@ pub struct Device {
 struct ScreensGrant {
     budget: Arc<AtomicU64>,
     pages: u64,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     address: kernel64::pci::Address,
-    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     runs: Vec<(u64, u64)>,
 }
 
 impl Drop for ScreensGrant {
     fn drop(&mut self) {
         // The device's view first (it reaches the frames no more once
-        // this returns), then the budget.
-        #[cfg(target_arch = "x86_64")]
+        // this returns), then the budget. On every architecture with an
+        // IOMMU (k221-rest-1: this was the PC's only, from before the
+        // SMMU and RISC-V's units shared `iommu`).
         for &(physical, run) in &self.runs {
-            crate::iommu::unmap(self.address, physical, run);
+            crate::iommu::unmap_own(self.address, physical, run);
+        }
+        self.budget.fetch_sub(self.pages, Ordering::AcqRel);
+    }
+}
+
+/// A PCI function's DMA memory (`Device::dma`) as it goes (k221-rest-1):
+/// taken out of the device's IOMMU domain before its frames go back to
+/// the system, and its pages given back to the device's budget.
+///
+/// Why: the memory is mapped for the device one to one when it is made.
+/// Left mapped after it is freed, the frames - soon another program's,
+/// or the kernel's - would stay in reach of the device, and of whichever
+/// driver holds it next: exactly what the IOMMU is there to stop. init
+/// keeps its drivers' DMA memory for good (a restarted driver is given
+/// the same), so this is for memory a driver asks for itself and drops,
+/// as a restarted driver does when it asks again.
+struct DmaGrant {
+    budget: Arc<AtomicU64>,
+    pages: u64,
+    address: Option<kernel64::pci::Address>,
+    physical: u64,
+}
+
+impl Drop for DmaGrant {
+    fn drop(&mut self) {
+        // The device's view first, as for the screens: once `unmap`
+        // returns (the unit's cached translations flushed) it reaches
+        // the frames no more, and only then are they freed.
+        if let Some(address) = self.address {
+            crate::iommu::unmap_own(address, self.physical, self.pages);
         }
         self.budget.fetch_sub(self.pages, Ordering::AcqRel);
     }
@@ -191,7 +223,7 @@ impl Device {
             bus,
             coherent,
             interrupts: SpinLock::new(Vec::new()),
-            dma_pages: AtomicU64::new(0),
+            dma_pages: Arc::new(AtomicU64::new(0)),
             screen_pages: Arc::new(AtomicU64::new(0)),
             decoding: AtomicBool::new(false),
             master: SpinLock::new(Weak::new()),
@@ -290,15 +322,20 @@ impl Device {
             // (Every frame of it, whatever the run.)
             uncached_for_device(&mut memory, runs[0].0, pages);
         }
-        #[cfg(target_arch = "x86_64")]
+        // In the device's IOMMU domain on every architecture that has
+        // one (k221-rest-1: the SMMU and RISC-V's too, as `dma` does -
+        // before, a GPU behind them could not reach its screens).
+        // Only the runs mapped are taken back when the memory goes: one
+        // `map_own` refused (k221-rest-1) left nothing of its own there.
+        let mut held = Vec::new();
+        held.try_reserve_exact(runs.len()).map_err(|_| Error::OutOfMemory)?;
         for &(physical, run) in &runs {
-            if !crate::iommu::map_own(address, physical, run) {
+            if crate::iommu::map_own(address, physical, run) {
+                held.push((physical, run));
+            } else {
                 kprintln!("[iommu] {address}: its screens' memory could not be mapped for it");
             }
         }
-        let mut held = Vec::new();
-        held.try_reserve_exact(runs.len()).map_err(|_| Error::OutOfMemory)?;
-        held.extend_from_slice(&runs);
         memory.hold_until_freed(alloc::boxed::Box::new(ScreensGrant { budget: Arc::clone(&self.screen_pages), pages, address, runs: held }));
         Ok((memory, runs))
     }
@@ -352,11 +389,16 @@ impl Device {
             #[allow(unreachable_patterns)] // the PC has no other kind
             _ => None,
         };
-        if let Some(address) = function {
-            if !crate::iommu::map_own(address, physical, pages) {
+        // Taken back as it goes only if mapped (k221-rest-1): a refused
+        // `map_own` left nothing of its own in the domain.
+        let mapped = function.filter(|&address| {
+            let mapped = crate::iommu::map_own(address, physical, pages);
+            if !mapped {
                 kprintln!("[iommu] {address}: its DMA memory could not be mapped for it");
             }
-        }
+            mapped
+        });
+        memory.hold_until_freed(alloc::boxed::Box::new(DmaGrant { budget: Arc::clone(&self.dma_pages), pages, address: mapped, physical }));
         Ok((memory, physical))
     }
 }
@@ -532,7 +574,7 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         _ => return Err(Error::WrongType),
     };
     if process.handles.lock().room() == 0
-        && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER | op::DMA_MAP | op::DMA_PIECES | op::CONFIG_WINDOW)
+        && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER | op::DMA_MAP | op::DMA_PIECES | op::CONFIG_WINDOW | op::OPREGION)
     {
         return Err(Error::TooManyHandles);
     }
@@ -624,6 +666,15 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         // A device's own handle writes no configuration space: only a
         // window does.
         op::CONFIG_WRITE => Err(Error::AccessDenied),
+        // Intel's built-in graphics' OpRegion (k217-kms-1): the firmware's
+        // memory its driver reads the VBT from - given with the device,
+        // as its BARs are, and nothing else of the firmware's.
+        op::OPREGION => match device.bus {
+            Bus::Pci(_) => insert(crate::devices::opregion(&device)?),
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            Bus::Mmio { .. } => Err(Error::NotFound),
+            Bus::Fixed { .. } => Err(Error::NotFound),
+        },
         op::ROUTE => match device.bus {
             Bus::Pci(_) => device.set_route(argument).map(|()| 0),
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]

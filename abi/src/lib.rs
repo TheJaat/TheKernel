@@ -858,6 +858,21 @@ pub mod call {
     /// armed again, nothing taken. (107: 106 is THROTTLE_STATES, on
     /// tstates-apply-1, K157.)
     pub const PORT_REPLY_RECEIVE: u64 = 107;
+    /// SCHED_GROUP_WEIGHT(group, weight) -> the weight it had (K100,
+    /// k100-weight-1): a group's weight, as Linux's cgroup `cpu.weight`:
+    /// the groups in one parent share its share in proportion to their
+    /// weights, sched::WEIGHT_DEFAULT (100) each unless set.
+    /// `weight` sched::WEIGHT_MIN to WEIGHT_MAX sets it, and needs WRITE
+    /// on the group's handle; 0 only reads it (no right needed).
+    /// InvalidArgument past WEIGHT_MAX, WrongType for a handle that is
+    /// not a group. WRITE is given only to the maker of a group inside a
+    /// group it holds (SCHED_GROUP_CREATE with a parent): it only shares
+    /// out a share it already holds the handle of. Never to a group
+    /// made beside its maker, nor to one handed over at a start
+    /// (startup::GROUP): a program cannot weigh itself up against its
+    /// fellows. 108: after 106 (THROTTLE_STATES) and 107
+    /// (PORT_REPLY_RECEIVE); 109 is JOB_TERMINAL.
+    pub const SCHED_GROUP_WEIGHT: u64 = 108;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -980,7 +995,119 @@ pub mod call {
     /// cannot go stale (TheJat-WSL's review of fuzz-stops-1, mail 250:
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
-    pub const LAST: u64 = PORT_REPLY_RECEIVE;
+    /// (JOB_TERMINAL, 109; SCHED_GROUP_WEIGHT, k100-weight-1, is 108.)
+    pub const LAST: u64 = JOB_TERMINAL;
+    /// job_terminal(handle, op, value) (K45, k45-k253-1, k45-2): a job's
+    /// place at its terminal, which its shell keeps on the job's group of
+    /// processes - `job_terminal`'s module says each op. SET and SIGNAL
+    /// on a group handle (call::SCHED_GROUP_CREATE's) with KILL: the
+    /// shell's own copy of its job's group, never the copies its
+    /// programs are handed (made without KILL), so a program does not
+    /// bring itself to the front; GET on SELF, a process or a group;
+    /// CHECK on SELF only, before the program writes to its terminal or
+    /// changes its settings: SIGTTOU as POSIX's terminal driver sends it.
+    /// 109: after 108, SCHED_GROUP_WEIGHT (k100-weight-1).
+    pub const JOB_TERMINAL: u64 = 109;
+}
+
+/// call::JOB_TERMINAL (K45's SIGTTOU, k45-k253-1; on groups since
+/// k45-2). TheTaaJ has no process groups and no terminal driver that
+/// knows a foreground group (k45-ttin-1's decision: the job is the
+/// group, and the shell, which started its programs, is the one who
+/// knows which job is in front). The job is the kernel's group of
+/// processes the shell makes for each line (K100's SCHED_GROUP_CREATE):
+/// every program of the line starts in it, and every program one of
+/// them starts - a pipeline's, a script's, `make`'s compilers - in a
+/// group inside it. So the shell writes the job's group a word, once:
+/// BACKGROUND while the job is not in front, TOSTOP while `stty tostop`
+/// is on - and it holds for every member, now and later. The program's
+/// own library asks (CHECK) before it writes to the terminal or changes
+/// its settings, and the kernel sends SIGTTOU as POSIX's driver would,
+/// to the whole job: for a write only with TOSTOP, for a change of
+/// settings always - unless the program ignores SIGTTOU, or blocks it
+/// (libc says that, as it keeps the mask; the kernel's own hold too),
+/// when the write or the change goes ahead and nothing is sent. A job
+/// whose shell has ended is orphaned: nobody could continue it, so
+/// instead of stopping it the call answers ORPHANED (POSIX's EIO).
+///
+/// Groups inside groups (a shell started by a shell's job, its own jobs
+/// inside): a member is behind if any group with a word around it says
+/// so, and its write stops if any of them says BACKGROUND with TOSTOP -
+/// so no program escapes its job by making a group of its own, and an
+/// inner shell's background job is behind even while the outer job is
+/// in front, as on Unix.
+pub mod job_terminal {
+    /// The ops.
+    pub const SET: u64 = 0;
+    pub const GET: u64 = 1;
+    pub const CHECK: u64 = 2;
+    /// SIGNAL (k45-2): `value`, a signal, sent to every process of the
+    /// group - its programs, and the programs they started (POSIX's
+    /// killpg): the shell's `fg` and `bg` continue a stopped grandchild
+    /// with it, whom it holds no handle to.
+    pub const SIGNAL: u64 = 3;
+    /// The word's bits.
+    pub const BACKGROUND: u64 = 1;
+    pub const TOSTOP: u64 = 2;
+    pub const ALL: u64 = BACKGROUND | TOSTOP;
+    /// CHECK's `value`: what the program is about to do.
+    pub const OUTPUT: u64 = 0;
+    pub const SETTINGS: u64 = 1;
+    /// CHECK's answers.
+    /// Go ahead: in front, or a write with TOSTOP off, or SIGTTOU ignored
+    /// or held.
+    pub const GO: u64 = 0;
+    /// It was stopped by SIGTTOU and has been continued since: ask
+    /// again (POSIX's write is tried again, and stops again while the
+    /// job is still behind).
+    pub const STOPPED: u64 = 1;
+    /// SIGTTOU was sent and is caught by a handler: the handler runs on
+    /// the way back. Nothing stopped.
+    pub const CAUGHT: u64 = 2;
+    /// The job is behind and its shell has ended (k45-2): nobody could
+    /// continue it, so nothing is sent and the write or the change fails
+    /// - POSIX's EIO for an orphaned process group.
+    pub const ORPHANED: u64 = 3;
+
+    /// Whether a program whose word is `word` must be sent SIGTTOU for
+    /// `what` (OUTPUT or SETTINGS): POSIX's rule - a background job's
+    /// write only under `tostop`, its change of the terminal's settings
+    /// always. None for a `what` that is neither.
+    pub fn must_stop(word: u64, what: u64) -> Option<bool> {
+        let behind = word & BACKGROUND != 0;
+        match what {
+            OUTPUT => Some(behind && word & TOSTOP != 0),
+            SETTINGS => Some(behind),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn posix_rule_for_sigttou() {
+            assert_eq!(must_stop(0, OUTPUT), Some(false), "in front: writes");
+            assert_eq!(must_stop(TOSTOP, OUTPUT), Some(false), "in front with tostop: writes");
+            assert_eq!(must_stop(BACKGROUND, OUTPUT), Some(false), "behind, tostop off: writes (POSIX's default)");
+            assert_eq!(must_stop(BACKGROUND | TOSTOP, OUTPUT), Some(true), "behind with tostop: stopped");
+            assert_eq!(must_stop(BACKGROUND, SETTINGS), Some(true), "behind: a change of settings stops, tostop or not");
+            assert_eq!(must_stop(TOSTOP, SETTINGS), Some(false), "in front: changes them");
+            assert_eq!(must_stop(BACKGROUND, 7), None);
+        }
+
+        #[test]
+        fn the_answers_are_apart() {
+            let answers = [GO, STOPPED, CAUGHT, ORPHANED];
+            let ops = [SET, GET, CHECK, SIGNAL];
+            for list in [answers, ops] {
+                for (i, a) in list.iter().enumerate() {
+                    assert!(list[i + 1..].iter().all(|b| b != a), "{list:?}: two the same");
+                }
+            }
+        }
+    }
 }
 
 /// OBJECT_WAIT_UNLESS's request (wait-unless-1): its words, in order.
@@ -1028,6 +1155,34 @@ mod last_call_test {
         assert!(numbers.len() > 90, "only {} calls read: the parse is wrong", numbers.len());
         let highest = numbers.iter().copied().max().unwrap();
         assert_eq!(super::call::LAST, highest, "a call numbered {highest} exists: raise call::LAST to it");
+    }
+
+    /// k100-weight-1: no two calls share a number - SCHED_GROUP_WEIGHT
+    /// took 108 beside two branches' 106 and 107, so this catches a
+    /// merge that numbers two alike - and a group's weight
+    /// range is Linux's cpu.weight's, its default inside it, and its
+    /// widest fits the 32 bits above a group's count in the kernel.
+    #[test]
+    fn calls_have_numbers_of_their_own_and_weights_their_range() {
+        let source = include_str!("lib.rs");
+        let start = source.find("\npub mod call {").expect("the call module");
+        let body = &source[start..];
+        let body = &body[..body.find("\n}\n").expect("the call module's end")];
+        extern crate std;
+        let mut seen = std::collections::BTreeMap::new();
+        for line in body.lines() {
+            let Some(rest) = line.trim().strip_prefix("pub const ") else { continue };
+            let Some((name, value)) = rest.split_once(": u64 = ") else { continue };
+            if let Ok(n) = value.trim_end_matches(';').parse::<u64>() {
+                if let Some(other) = seen.insert(n, name) {
+                    panic!("calls {other} and {name} are both {n}");
+                }
+            }
+        }
+        assert_eq!(seen.get(&108), Some(&"SCHED_GROUP_WEIGHT"));
+        use super::sched::{WEIGHT_DEFAULT, WEIGHT_MAX, WEIGHT_MIN};
+        assert_eq!((WEIGHT_MIN, WEIGHT_DEFAULT, WEIGHT_MAX), (1, 100, 10000));
+        const { assert!(WEIGHT_MAX < 1 << 31) };
     }
 }
 
@@ -1265,6 +1420,16 @@ pub mod pager {
     pub const FORGET: u8 = 3;
     /// The most pages one FORGET names: two bytes each, 4096 bytes.
     pub const FORGET_PAGES_MAX: usize = 2048;
+    /// MEMORY_PAGED's flag, alone (J29 part 2): a clean object - a file's
+    /// bytes as they were when it was made, which its pager gives again
+    /// whenever a page is asked for (the file service keeps the version
+    /// it was made from). Sealed from the start (J58): no writable
+    /// mapping of it is ever made, so every page is as its pager gave it,
+    /// and a program may be started from it, its read-only pages read in
+    /// only when first touched. Its pages are counted against nobody:
+    /// reclaim (K89) can always give them back, and the pager fill them
+    /// again. Never with SWAP or ZERO.
+    pub const CLEAN: u64 = 4;
     /// A message's bytes before a STORE's page.
     pub const HEADER: usize = 17;
     /// MEMORY_SUPPLY's fourth word, for a page a SWAP object's pager
@@ -1429,6 +1594,15 @@ pub mod sched {
     pub const CEILING: u64 = 2;
     /// SCHED_GET only, target THREAD, id 0: the calling thread's number.
     pub const THREAD_ID: u64 = 3;
+    /// Whether a real-time thread runs first-in first-out (1) or round
+    /// robin (0, the default) among the threads of its priority (K253,
+    /// k45-k253-1): SCHED_FIFO's thread keeps its CPU at the end of a
+    /// slice when only its equals wait, SCHED_RR's gives it to the one
+    /// that waited longest. Set for a thread, or a process (every thread
+    /// of it and those it makes), by whoever may set its priority; no
+    /// ceiling to it - it orders a thread only among its equals. Nothing
+    /// to a thread outside the real-time class. Read back as set.
+    pub const FIFO: u64 = 4;
 
     /// call::SCHED_AFFINITY's `op` (K258).
     pub const AFFINITY_GET: u64 = 0;
@@ -1436,6 +1610,13 @@ pub mod sched {
     /// The most bytes call::SCHED_AFFINITY reads or writes: one bit for
     /// each CPU the kernel can have (256).
     pub const AFFINITY_BYTES: u64 = 32;
+
+    /// A group's weight (call::SCHED_GROUP_WEIGHT, K100): Linux's cgroup
+    /// `cpu.weight`'s default and range. Two groups of weight 200 and 100
+    /// in one parent get two thirds and one third of its share.
+    pub const WEIGHT_DEFAULT: u64 = 100;
+    pub const WEIGHT_MIN: u64 = 1;
+    pub const WEIGHT_MAX: u64 = 10000;
 
     pub const HIGHEST: i64 = -20;
     pub const LOWEST: i64 = 19;
@@ -1508,11 +1689,50 @@ pub mod sched {
         }
     }
 
-    /// The policy a kernel priority reads back as: the real-time class
-    /// is SCHED_RR (its threads take turns each slice, K253), the rest
-    /// SCHED_OTHER.
-    pub fn policy_of(priority: i64) -> i32 {
-        if posix(priority).is_some() { SCHED_RR } else { SCHED_OTHER }
+    /// The policy a kernel priority and FIFO flag read back as: the
+    /// real-time class is SCHED_FIFO with the flag (no turns among
+    /// equals), SCHED_RR without it (they take turns each slice, K253);
+    /// the rest SCHED_OTHER, whatever the flag. So what
+    /// sched_setscheduler set is what sched_getscheduler says
+    /// (k45-k253-1; until then SCHED_FIFO read back as SCHED_RR).
+    pub fn policy_of(priority: i64, fifo: bool) -> i32 {
+        match posix(priority) {
+            Some(_) if fifo => SCHED_FIFO,
+            Some(_) => SCHED_RR,
+            None => SCHED_OTHER,
+        }
+    }
+
+    /// The FIFO flag `policy` gives (SCHED_SET of FIFO): set for
+    /// SCHED_FIFO only.
+    pub fn fifo_of(policy: i32) -> bool {
+        policy == SCHED_FIFO
+    }
+
+    /// Sets a policy's two kernel words through `set` (SCHED_SET's
+    /// `what` and `value`) so that a failure leaves the policy as it was
+    /// (k45-2; TheJat-WSL's review, mail 449): the priority first - the
+    /// one a ceiling refuses, refused before anything changed - then the
+    /// FIFO flag; and if the flag is refused, the priority it had (`was`,
+    /// a level) put back. Not one step for a program watching between
+    /// the two calls: it may see the new priority with the old flag - the
+    /// flag only orders a thread among its equals, so for one slice at
+    /// most. libc's sched_setscheduler and sched_setparam.
+    pub fn set_policy_words<E>(was: u64, level: u64, fifo: bool, mut set: impl FnMut(u64, u64) -> Result<(), E>) -> Result<(), E> {
+        set(PRIORITY, level)?;
+        if let Err(error) = set(FIFO, u64::from(fifo)) {
+            let _ = set(PRIORITY, was);
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    /// What a started program is given before its first instruction:
+    /// a priority, and the FIFO flag with it.
+    #[derive(Debug, PartialEq, Eq, Clone, Copy)]
+    pub struct Given {
+        pub priority: i64,
+        pub fifo: bool,
     }
 
     /// Whether a process whose ceiling is `ceiling` may give `priority`
@@ -1523,18 +1743,32 @@ pub mod sched {
         priority >= ceiling
     }
 
-    /// The priority a program posix_spawn starts must be given before
-    /// its first instruction, from the attributes' flags
-    /// (POSIX_SPAWN_SETSCHEDULER `scheduler`, POSIX_SPAWN_SETSCHEDPARAM
-    /// `param`), its policy and `sched_priority` (`posix`), and the
-    /// caller's own priority (`caller`). POSIX: SETSCHEDULER gives the
-    /// attributes' policy and priority; SETSCHEDPARAM alone the
-    /// attributes' priority in the caller's policy. A new process starts
-    /// at DEFAULT (the kernel's `Process`), so that is `current` for
-    /// SETSCHEDULER - and Ok(None) when the answer is DEFAULT too:
-    /// nothing to give, the start as without the flags.
-    /// Err(InvalidArgument) for a policy or priority that is no use
-    /// (posix_spawn's EINVAL).
+    /// The priority (and FIFO flag) a program posix_spawn starts must
+    /// be given before its first instruction, from the attributes'
+    /// flags (POSIX_SPAWN_SETSCHEDULER `scheduler`,
+    /// POSIX_SPAWN_SETSCHEDPARAM `param`), its policy and
+    /// `sched_priority` (`posix`), and the caller's own priority and
+    /// flag (`caller`, `caller_fifo`: its process's). POSIX:
+    /// SETSCHEDULER gives the attributes' policy and priority;
+    /// SETSCHEDPARAM alone the attributes' priority in the caller's
+    /// policy; neither flag, the caller's policy and priority - the
+    /// child inherits them. A new process starts at DEFAULT (the
+    /// kernel's `Process`), so that is `current` for SETSCHEDULER - and
+    /// Ok(None) when the answer is DEFAULT too: nothing to give, the
+    /// start as without the flags. Err(InvalidArgument) for a policy or
+    /// priority that is no use (posix_spawn's EINVAL).
+    ///
+    /// Neither flag (k45-k253-1): a fair caller's priority, its nice,
+    /// the kernel gives the child already (it takes the priority of
+    /// whoever made its image, K190 - libc does, at its priority now),
+    /// so Ok(None) - no stopped start for it. A real-time caller's the
+    /// kernel does not: it clamps the inherited priority to the child's
+    /// ceiling, DEFAULT, so that the shell, which init runs at -5, does
+    /// not start everything in real time (its programs are not started
+    /// by posix_spawn). A C program that is in real time and starts one
+    /// is another matter: POSIX's child inherits, so it is given the
+    /// caller's priority and FIFO flag - within the caller's ceiling,
+    /// as any priority it gives (libc asks it, `spawn_level`).
     ///
     /// SETSCHEDPARAM alone from a SCHED_OTHER caller (spawn-sched-2):
     /// the child keeps the caller's nice, as on Linux - glibc's child
@@ -1544,13 +1778,16 @@ pub mod sched {
     /// and a niced caller's child is given that nice (`for_policy`'s
     /// "keeps a nice"); a real-time caller's priority is not a nice and
     /// `for_policy` ignores it for the real-time policies.
-    pub fn spawned(scheduler: bool, param: bool, policy: i32, posix: i64, caller: i64) -> Result<Option<i64>, super::Error> {
+    pub fn spawned(scheduler: bool, param: bool, policy: i32, posix: i64, caller: i64, caller_fifo: bool) -> Result<Option<Given>, super::Error> {
         if !scheduler && !param {
-            return Ok(None);
+            let realtime = self::posix(caller).is_some();
+            return Ok(realtime.then_some(Given { priority: caller, fifo: caller_fifo }));
         }
-        let (policy, current) = if scheduler { (policy, DEFAULT) } else { (policy_of(caller), caller) };
+        let (policy, current) = if scheduler { (policy, DEFAULT) } else { (policy_of(caller, caller_fifo), caller) };
         let priority = for_policy(policy, posix, current).ok_or(super::Error::InvalidArgument)?;
-        Ok((priority != DEFAULT).then_some(priority))
+        // The flag only where it means something: in the real-time class.
+        let fifo = fifo_of(policy) && self::posix(priority).is_some();
+        Ok((priority != DEFAULT || fifo).then_some(Given { priority, fifo }))
     }
 
     #[cfg(test)]
@@ -1567,41 +1804,92 @@ pub mod sched {
             assert_eq!(for_policy(SCHED_FIFO, 0, 0), None);
             assert_eq!(for_policy(SCHED_RR, 100, 0), None);
             assert_eq!(for_policy(3, 0, 0), None, "SCHED_BATCH and the rest are unknown here");
-            assert_eq!(policy_of(-1), SCHED_RR);
-            assert_eq!(policy_of(0), SCHED_OTHER);
-            assert_eq!(policy_of(LOWEST), SCHED_OTHER);
+            assert_eq!(policy_of(-1, false), SCHED_RR);
+            assert_eq!(policy_of(0, false), SCHED_OTHER);
+            assert_eq!(policy_of(LOWEST, false), SCHED_OTHER);
+            // k45-k253-1: SCHED_FIFO reads back as itself.
+            assert_eq!(policy_of(-1, true), SCHED_FIFO, "SCHED_FIFO reads back as set");
+            assert_eq!(policy_of(HIGHEST, true), SCHED_FIFO);
+            assert_eq!(policy_of(0, true), SCHED_OTHER, "the flag means nothing outside real time");
+            assert!(fifo_of(SCHED_FIFO) && !fifo_of(SCHED_RR) && !fifo_of(SCHED_OTHER));
+        }
+
+        fn given(priority: i64) -> Option<Given> {
+            Some(Given { priority, fifo: false })
         }
 
         #[test]
         fn posix_spawn_scheduling_attributes() {
-            // Neither flag: nothing given, whatever the attributes hold.
-            assert_eq!(spawned(false, false, 77, 500, -10), Ok(None));
             // SETSCHEDULER: the attributes' policy and priority.
-            assert_eq!(spawned(true, false, SCHED_RR, 50, DEFAULT), Ok(realtime(50)));
-            assert_eq!(spawned(true, true, SCHED_FIFO, 1, DEFAULT), Ok(Some(REALTIME_LEAST)));
+            assert_eq!(spawned(true, false, SCHED_RR, 50, DEFAULT, false), Ok(realtime(50).and_then(given)));
+            assert_eq!(spawned(true, true, SCHED_FIFO, 1, DEFAULT, false), Ok(Some(Given { priority: REALTIME_LEAST, fifo: true })));
             // SCHED_OTHER 0 is what a new process has anyway: no stop.
-            assert_eq!(spawned(true, false, SCHED_OTHER, 0, -10), Ok(None));
+            assert_eq!(spawned(true, false, SCHED_OTHER, 0, -10, true), Ok(None));
             // From a real-time caller too: SETSCHEDULER is the attributes' policy, not the caller's.
-            assert_eq!(spawned(true, true, SCHED_OTHER, 0, HIGHEST), Ok(None));
-            assert_eq!(spawned(true, false, SCHED_OTHER, 5, DEFAULT), Err(crate::Error::InvalidArgument));
-            assert_eq!(spawned(true, false, 9, 0, DEFAULT), Err(crate::Error::InvalidArgument));
-            assert_eq!(spawned(true, false, SCHED_RR, 0, DEFAULT), Err(crate::Error::InvalidArgument));
+            assert_eq!(spawned(true, true, SCHED_OTHER, 0, HIGHEST, false), Ok(None));
+            assert_eq!(spawned(true, false, SCHED_OTHER, 5, DEFAULT, false), Err(crate::Error::InvalidArgument));
+            assert_eq!(spawned(true, false, 9, 0, DEFAULT, false), Err(crate::Error::InvalidArgument));
+            assert_eq!(spawned(true, false, SCHED_RR, 0, DEFAULT, false), Err(crate::Error::InvalidArgument));
             // SETSCHEDPARAM alone: the caller's policy, the attributes' priority
             // (the attributes' policy is not looked at).
-            assert_eq!(spawned(false, true, SCHED_RR, 0, DEFAULT), Ok(None), "a SCHED_OTHER caller: 0 is right");
-            assert_eq!(spawned(false, true, SCHED_RR, 50, 10), Err(crate::Error::InvalidArgument), "and 50 is not");
-            assert_eq!(spawned(false, true, SCHED_OTHER, 50, -3), Ok(realtime(50)), "a real-time caller: 50 is");
-            assert_eq!(spawned(false, true, SCHED_OTHER, 0, -3), Err(crate::Error::InvalidArgument), "and 0 is not");
+            assert_eq!(spawned(false, true, SCHED_RR, 0, DEFAULT, false), Ok(None), "a SCHED_OTHER caller: 0 is right");
+            assert_eq!(spawned(false, true, SCHED_RR, 50, 10, false), Err(crate::Error::InvalidArgument), "and 50 is not");
+            assert_eq!(spawned(false, true, SCHED_OTHER, 50, -3, false), Ok(realtime(50).and_then(given)), "a real-time caller: 50 is");
+            assert_eq!(spawned(false, true, SCHED_OTHER, 0, -3, false), Err(crate::Error::InvalidArgument), "and 0 is not");
+            // k45-k253-1: a SCHED_FIFO caller's policy is SCHED_FIFO.
+            assert_eq!(
+                spawned(false, true, SCHED_RR, 50, -3, true),
+                Ok(Some(Given { priority: realtime(50).unwrap(), fifo: true })),
+                "SETSCHEDPARAM alone from a SCHED_FIFO caller: SCHED_FIFO"
+            );
             // spawn-sched-2: SETSCHEDPARAM 0 alone from a niced SCHED_OTHER
             // caller keeps its nice, as Linux's sched_setparam in the child;
             // a non-zero priority stays EINVAL. SETSCHEDULER is unchanged:
-            // the attributes' SCHED_OTHER 0 is the default, whatever the
-            // caller's nice (Linux keeps the nice there too, as for a start
-            // with no flag: the inheriting item, spawn-sched-2's journal).
-            assert_eq!(spawned(false, true, SCHED_OTHER, 0, 5), Ok(Some(5)), "a niced caller's child keeps nice 5");
-            assert_eq!(spawned(false, true, SCHED_RR, 0, LOWEST), Ok(Some(LOWEST)), "the attributes' policy is not looked at");
-            assert_eq!(spawned(false, true, SCHED_OTHER, 1, 5), Err(crate::Error::InvalidArgument), "SCHED_OTHER takes 0 only");
-            assert_eq!(spawned(true, true, SCHED_OTHER, 0, 5), Ok(None), "SETSCHEDULER: the attributes' SCHED_OTHER 0");
+            // the attributes' SCHED_OTHER 0 is the default, and the kernel
+            // gives the child its starter's nice (K190), as Linux keeps it.
+            assert_eq!(spawned(false, true, SCHED_OTHER, 0, 5, false), Ok(given(5)), "a niced caller's child keeps nice 5");
+            assert_eq!(spawned(false, true, SCHED_RR, 0, LOWEST, false), Ok(given(LOWEST)), "the attributes' policy is not looked at");
+            assert_eq!(spawned(false, true, SCHED_OTHER, 1, 5, false), Err(crate::Error::InvalidArgument), "SCHED_OTHER takes 0 only");
+            assert_eq!(spawned(true, true, SCHED_OTHER, 0, 5, false), Ok(None), "SETSCHEDULER: the attributes' SCHED_OTHER 0");
+        }
+
+        #[test]
+        fn a_refused_policy_changes_nothing() {
+            // k45-2 (mail 449's nit): set_policy's two words, failure-atomic.
+            let run = |refuse: u64| {
+                let mut words = [7u64, 0u64]; // PRIORITY's level, FIFO
+                let mut calls = 0;
+                let result = set_policy_words(7, 3, true, |what, value| {
+                    calls += 1;
+                    if what == refuse && calls <= 2 {
+                        return Err(what);
+                    }
+                    words[if what == PRIORITY { 0 } else { 1 }] = value;
+                    Ok(())
+                });
+                (result, words)
+            };
+            assert_eq!(run(99), (Ok(()), [3, 1]), "both set");
+            assert_eq!(run(PRIORITY), (Err(PRIORITY), [7, 0]), "the priority refused: nothing changed, the flag not tried");
+            assert_eq!(run(FIFO), (Err(FIFO), [7, 0]), "the flag refused: the priority put back");
+        }
+
+        #[test]
+        fn a_started_program_inherits_its_starters_policy() {
+            // k45-k253-1: neither flag, whatever the attributes hold - the
+            // caller's policy and priority (POSIX's inheritance).
+            assert_eq!(spawned(false, false, 77, 500, -10, false), Ok(given(-10)), "a SCHED_RR caller's child is SCHED_RR at its priority");
+            assert_eq!(
+                spawned(false, false, SCHED_OTHER, 0, REALTIME_LEAST, true),
+                Ok(Some(Given { priority: REALTIME_LEAST, fifo: true })),
+                "a SCHED_FIFO caller's child is SCHED_FIFO"
+            );
+            assert_eq!(spawned(false, false, SCHED_RR, 50, HIGHEST, true), Ok(Some(Given { priority: HIGHEST, fifo: true })));
+            // A fair caller's priority the kernel gives already (K190):
+            // nothing to give, no stopped start.
+            assert_eq!(spawned(false, false, SCHED_FIFO, 50, DEFAULT, false), Ok(None));
+            assert_eq!(spawned(false, false, SCHED_FIFO, 50, 7, false), Ok(None), "a niced caller: the kernel's inheritance");
+            assert_eq!(spawned(false, false, SCHED_FIFO, 50, LOWEST, true), Ok(None), "the flag outside real time is nothing to give");
         }
 
         #[test]
@@ -1661,9 +1949,14 @@ pub const SIGNAL_STACK_MIN: u64 = 4096;
 /// A program's main stack (the kernel's elf.rs and process.rs; libc's
 /// pthread_getattr_np reads it from here): it ends just below `TOP`, and
 /// is `DEFAULT` bytes, or what the program's PT_GNU_STACK header asks
-/// for - at least `MIN` and at most `MAX`, rounded up to whole pages.
+/// for - at least `MIN` and at most `MAX`, rounded up to whole pages:
+/// `size` rounds to the smallest page; the kernel and libc then round
+/// that up to the machine's page (k161-pagesize-2).
 pub mod stack {
-    pub const TOP: u64 = 0x0000_7FFF_FFFF_0000;
+    /// `user_space::NATIVE.stack_top`: 128 TiB less 64 KiB on the PC,
+    /// AArch64 and LoongArch; 256 GiB less 64 KiB on RISC-V 64
+    /// (k169-sv39-1).
+    pub const TOP: u64 = crate::user_space::NATIVE.stack_top;
     /// The least stack a program gets when it asks for one: 64 KiB.
     pub const MIN: u64 = 64 << 10;
     /// The stack a program gets when it does not ask: 8 MiB, as on Linux.
@@ -2181,7 +2474,8 @@ pub mod startup {
     /// file is not there, how it should have been called. It is a
     /// second output so that it can go somewhere else: when the result
     /// is sent to a file or to another program, the complaint still
-    /// reaches whoever is watching. For now it is always the screen.
+    /// reaches whoever is watching. It is the screen unless
+    /// ERROR_ELSEWHERE says otherwise.
     pub const STDERR: u64 = 1 << 5;
     /// Not a handle: standard input is the keyboard - a person, typing.
     /// The program gets a channel for its input as always (STDIN), but
@@ -2226,6 +2520,14 @@ pub mod startup {
     /// whose grants are plain handles (no flags) finds them where they
     /// always were, and the group after them.
     pub const GROUP: u64 = 1 << 10;
+    /// No handle: standard error (STDERR) is not the screen but a file
+    /// or another program - the shell's `2> FILE`, or `2>&1` with the
+    /// output so sent (J82, j82-shell-1). The runtime then writes it as
+    /// it writes any output that is not the screen: it waits for room
+    /// and never drops what is written (a file must not have holes), it
+    /// does not copy it to the kernel's log, and it is not a terminal.
+    /// Without the flag standard error is the screen, as it always was.
+    pub const ERROR_ELSEWHERE: u64 = 1 << 11;
     /// The program was started by an exec (J57, PROCESS_EXEC): it took
     /// the place of the program before, with the same pid. Two words of
     /// that program's are at the top of its stack, `EXEC_WORDS` bytes
@@ -3229,6 +3531,45 @@ pub const RESERVE_MAX: u64 = 64 << 30;
 /// run time (`call::PAGE_SIZE`, K161): it may be bigger (AArch64's 16
 /// and 64 KiB pages).
 pub const PAGE_SIZE_MIN: u64 = 4096;
+/// The largest page of any CPU TheTaaJ runs on: AArch64's 64 KiB
+/// granule (K161, K205). What is laid out so that no two things share a
+/// page of any size (imaged's libraries) is this far apart.
+pub const PAGE_SIZE_MAX: u64 = 64 << 10;
+
+/// The page size a program takes from `call::PAGE_SIZE`'s raw answer
+/// (K161): the kernel's, if it is one a page can be - a power of two
+/// from PAGE_SIZE_MIN to PAGE_SIZE_MAX; PAGE_SIZE_MIN for a kernel older
+/// than the call (UnknownCall) or any other answer. The one place a
+/// program's runtime reads it (`taaj::page_size`), so that libc's
+/// sysconf, getpagesize and AT_PAGESZ and every rounding to a page
+/// agree, and none is ever 0 or not a power of two (a mask of `size -
+/// 1` would then be wrong).
+pub fn page_size_from(raw: u64) -> u64 {
+    match decode(raw) {
+        Ok(size) if size.is_power_of_two() && (PAGE_SIZE_MIN..=PAGE_SIZE_MAX).contains(&size) => size,
+        _ => PAGE_SIZE_MIN,
+    }
+}
+
+#[cfg(test)]
+mod page_size_tests {
+    use super::{encode, page_size_from, Error, PAGE_SIZE_MAX, PAGE_SIZE_MIN};
+
+    /// Each page size a kernel may run with is taken as it is; an older
+    /// kernel, an error or a size no page can be is PAGE_SIZE_MIN.
+    #[test]
+    fn the_kernels_answer_or_the_smallest() {
+        for size in [4096, 16 << 10, 64 << 10] {
+            assert_eq!(page_size_from(encode(Ok(size))), size, "{size}");
+        }
+        assert_eq!(PAGE_SIZE_MAX, 64 << 10);
+        assert_eq!(page_size_from(encode(Err(Error::UnknownCall))), PAGE_SIZE_MIN, "a kernel without the call");
+        assert_eq!(page_size_from(encode(Err(Error::InvalidArgument))), PAGE_SIZE_MIN);
+        for nonsense in [0, 1, 2048, 4097, 12 << 10, 128 << 10, 1 << 40, i64::MAX as u64] {
+            assert_eq!(page_size_from(encode(Ok(nonsense))), PAGE_SIZE_MIN, "{nonsense}");
+        }
+    }
+}
 
 /// Most handles one process may hold.
 pub const HANDLES_MAX: usize = 1024;
@@ -3324,8 +3665,85 @@ pub fn decode(raw: u64) -> Result<u64, Error> {
 /// Most bytes one debug_write may carry.
 pub const DEBUG_WRITE_MAX: u64 = 4096;
 
-/// The highest user address + 1: the lower half of the address space.
-pub const USER_END: u64 = 0x0000_8000_0000_0000;
+/// The highest user address + 1: the lower half of the address space -
+/// `user_space::WIDE`'s on x86-64, AArch64 and LoongArch, and
+/// `user_space::SV39`'s on RISC-V 64 (k169-sv39-1).
+pub const USER_END: u64 = user_space::NATIVE.end;
+
+/// The shape of a program's half of the address space, per CPU (K169,
+/// k169-sv39-1). Both are here, whatever the build is for, so that the
+/// host's tests check the RISC-V numbers too.
+pub mod user_space {
+    /// Where a program's half ends and where its main stack ends.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Shape {
+        /// The highest user address + 1.
+        pub end: u64,
+        /// The main stack ends just below this (`stack::TOP`).
+        pub stack_top: u64,
+    }
+
+    /// 47 bits, 128 TiB: the lower half of four-level tables - x86-64's,
+    /// AArch64's (TTBR0, 48-bit), LoongArch's.
+    pub const WIDE: Shape = Shape { end: 0x0000_8000_0000_0000, stack_top: 0x0000_7FFF_FFFF_0000 };
+
+    /// 38 bits, 256 GiB: the lower half of Sv39, the one paging mode
+    /// every RV64 hart with an MMU has. The user's choice (2026-12-24,
+    /// k169-2's journal, option (a)): one layout for every RISC-V 64
+    /// machine, so a program sees the same addresses whether the kernel
+    /// found Sv39 or Sv48 at boot. Under Sv48 the root's entry 0 alone
+    /// holds it; boards whose cores lack Sv48 (SiFive's U74, T-Head's
+    /// C906 and C910) run the same programs unchanged.
+    pub const SV39: Shape = Shape { end: 0x0000_0040_0000_0000, stack_top: 0x0000_003F_FFFF_0000 };
+
+    /// The shape of the CPU this is built for.
+    pub const NATIVE: Shape = if cfg!(target_arch = "riscv64") { SV39 } else { WIDE };
+
+    // Checked in every build, for whatever CPU (the host's tests run on a
+    // PC only): RISC-V 64 has the 256 GiB half, every other CPU the
+    // numbers it had before k169-sv39-1.
+    const _: () = assert!(if cfg!(target_arch = "riscv64") {
+        crate::USER_END == 0x0000_0040_0000_0000 && crate::stack::TOP == 0x0000_003F_FFFF_0000
+    } else {
+        crate::USER_END == 0x0000_8000_0000_0000 && crate::stack::TOP == 0x0000_7FFF_FFFF_0000
+    });
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn the_wide_shape_is_what_it_always_was() {
+            // x86-64, AArch64 and LoongArch must not move (k169-sv39-1
+            // changes RISC-V only): the numbers before it, written out.
+            assert_eq!(WIDE.end, 0x0000_8000_0000_0000);
+            assert_eq!(WIDE.stack_top, 0x0000_7FFF_FFFF_0000);
+            if !cfg!(target_arch = "riscv64") {
+                assert_eq!(crate::USER_END, 0x0000_8000_0000_0000);
+                assert_eq!(crate::stack::TOP, 0x0000_7FFF_FFFF_0000);
+            }
+        }
+
+        #[test]
+        fn every_riscv_user_address_fits_sv39s_lower_half() {
+            // Sv39: bits 63-39 copy bit 38; the lower half is bit 38 clear.
+            assert_eq!(SV39.end, 1 << 38);
+            assert!(SV39.stack_top < SV39.end && (SV39.end - 1) >> 38 == 0);
+        }
+
+        #[test]
+        fn each_stack_ends_one_unmapped_page_group_below_the_end() {
+            // 64 KiB below the end, as on the PC: room for the largest
+            // page size (AArch64's 64 KiB, K205) between the stack and
+            // the end.
+            for shape in [WIDE, SV39] {
+                assert_eq!(shape.end - shape.stack_top, 64 << 10, "{shape:?}");
+                assert_eq!(shape.stack_top % (64 << 10), 0, "{shape:?}");
+                assert!(shape.stack_top - super::super::stack::MAX > 0, "{shape:?}");
+            }
+        }
+    }
+}
 
 /// Exit code the kernel records for a process it killed for a fault.
 pub const KILLED: i64 = -1000;
@@ -3617,6 +4035,16 @@ pub mod display {
     /// shell (`display mousekeys on|off`), a window's Setting, or the
     /// keyboard itself: Shift+Alt+NumLock.
     pub const MOUSE_KEYS: u8 = 31;
+
+    /// Two bytes follow (K232, desktop-k232-1): an output (0 to 3, the
+    /// GPU's scanout order; 0 the one monitor of any other screen) and
+    /// its scale - 1 to 3 chosen by hand, or 0, automatic: the one its
+    /// size calls for (`gui::screen::scale`). The desktop is laid out
+    /// again, each window drawing at its monitor's new scale if its
+    /// program can. From the shell: `display scale N|auto [OUTPUT]`.
+    /// 32: every number below is taken on every branch (checked
+    /// 2026-12-25).
+    pub const SCALE: u8 = 32;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
@@ -4113,15 +4541,24 @@ pub struct ProcessEntry {
     /// wake-up costs power - a CPU brought out of its idle state -
     /// beyond its CPU time).
     pub wakeups: u64,
+    /// The scheduling group it is in (K100, k100-proc-group-1): the
+    /// number of the group its own share sits in - the job, or the
+    /// group its starter handed it (`startup::GROUP`) - so that the
+    /// processes sharing one share show the same number. 0: in none,
+    /// at the top among the sessions. A number to show only: a group is
+    /// reached through a handle, never through this. Added as the last
+    /// word (WORDS 9 -> 10), as `wakeups` was: every program that asks
+    /// for the list is built with the kernel.
+    pub group: u64,
 }
 
 impl ProcessEntry {
-    pub const WORDS: usize = 9;
+    pub const WORDS: usize = 10;
     const RUNNING: u64 = i64::MIN as u64;
 
     pub fn to_words(&self) -> [u64; Self::WORDS] {
         let name = |half: usize| u64::from_le_bytes(self.name[half * 8..half * 8 + 8].try_into().unwrap());
-        [self.pid, name(0), name(1), self.exit_code.map_or(Self::RUNNING, |c| c as u64), self.cpu_ns, self.memory, self.threads, self.handles, self.wakeups]
+        [self.pid, name(0), name(1), self.exit_code.map_or(Self::RUNNING, |c| c as u64), self.cpu_ns, self.memory, self.threads, self.handles, self.wakeups, self.group]
     }
 
     pub fn from_words(w: [u64; Self::WORDS]) -> ProcessEntry {
@@ -4137,6 +4574,7 @@ impl ProcessEntry {
             threads: w[6],
             handles: w[7],
             wakeups: w[8],
+            group: w[9],
         }
     }
 
@@ -4403,6 +4841,27 @@ pub mod device {
     /// window, and on a device handle: a device's own handle writes no
     /// configuration space (its driver's registers are its BARs). 14.
     pub const CONFIG_WRITE: u64 = 14;
+    /// Intel's built-in graphics only (k217-kms-1): its IGD OpRegion -
+    /// the memory through which the firmware tells the graphics driver
+    /// its outputs (the VBT, at 0x400) and asks it for the backlight -
+    /// as a memory object: the whole pages holding the
+    /// `OPREGION_SIZE` bytes at the physical address the firmware wrote
+    /// in the function's ASLS register (configuration 0xFC), mapped
+    /// cached (it is firmware memory, not registers). The driver reads
+    /// ASLS itself (CONFIG_READ) for where in the first page the region
+    /// starts. Only if every byte of those pages is memory the
+    /// firmware's map does not call usable - so an ASLS pointing into
+    /// RAM gives nobody the kernel's or another program's pages.
+    /// NotFound for a device that is not an Intel display controller
+    /// (vendor 0x8086, class 3) or whose ASLS is 0 or all ones;
+    /// AccessDenied for a region overlapping usable memory. `argument`
+    /// and `out` are not used. 19, not 15: TheJat-WSL's k172-3 (s390x)
+    /// took 15-18 for CHANNEL_START, CHANNEL_STATUS, CHANNEL_NOTIFY and
+    /// CONSOLE_READ first, so both stack without a clash (mail 565).
+    pub const OPREGION: u64 = 19;
+    /// The IGD OpRegion's size: 8 KiB (its header's own size field and
+    /// the ACPI tables' `OperationRegion` say so on every machine).
+    pub const OPREGION_SIZE: u64 = 0x2000;
 
     /// The kinds of interrupt.
     pub const MSIX: u64 = 1;
@@ -4901,7 +5360,7 @@ pub struct MmioDeviceInfo {
     pub version: u32,
     /// Where the registers are in physical memory, and how many bytes.
     /// The registers handle maps whole pages, so in the mapping they
-    /// begin `registers % 4096` bytes in.
+    /// begin `offset_in_page(page_size)` bytes in.
     pub registers: u64,
     pub registers_size: u32,
     /// As in `PciDeviceInfo`.
@@ -4915,9 +5374,16 @@ pub struct MmioDeviceInfo {
 impl MmioDeviceInfo {
     pub const SIZE: usize = 37;
 
-    /// Where the registers begin in a mapping of the registers handle.
-    pub const fn offset_in_page(&self) -> usize {
-        (self.registers % 4096) as usize
+    /// Where the registers begin in a mapping of the registers handle:
+    /// the kernel maps the machine's page they are in, so the offset is
+    /// in that page - `page_size` is the program's `taaj::page_size()`.
+    /// It was `% 4096`: with 16 KiB pages QEMU's virt places at
+    /// 0xa003e00 are 0x3e00 into their page, not 0xe00, and blk read
+    /// another place's registers (k161-pagesize-2). A `page_size` that
+    /// is no power of two is the smallest page's (`page_size_from`'s rule).
+    pub const fn offset_in_page(&self, page_size: u64) -> usize {
+        let page = if page_size.is_power_of_two() { page_size } else { PAGE_SIZE_MIN };
+        (self.registers & (page - 1)) as usize
     }
 
     pub fn to_bytes(&self) -> [u8; Self::SIZE] {
@@ -6097,8 +6563,278 @@ pub mod audio {
     /// driver; the audio service passes it on. (Drivers from before it:
     /// BAD_REQUEST.) Said by the `soundlag` command.
     pub const LATENCY: u8 = 12;
+    /// Is there a device to play on now (K240, k240-switch-1)? Asked by
+    /// the audio service, about once a second, of a card whose device
+    /// comes and goes: a USB speaker's `usbaudio`, a Bluetooth headset's
+    /// "bluetooth.audio". Reply payload: one byte, 1 if there is, 0 if
+    /// not. A driver from before it answers BAD_REQUEST, which the
+    /// service takes as "there" - its START then says if it is not.
+    pub const PRESENT: u8 = 13;
+    /// The audio service's cards (K240, k240-switch-1; the service's
+    /// alone, a driver answers BAD_REQUEST): reply payload a `Cards` -
+    /// every card it was given, whether each is there, which one the
+    /// sound goes to, and the choice (`CHOOSE`).
+    pub const CARDS: u8 = 14;
+    /// The card the sound goes to (K240, k240-switch-1; the service's
+    /// alone): `[CHOOSE, follow, NAME...]` - NAME a card's name
+    /// (`card_name_ok`), or none for automatic (the first card there,
+    /// in the order init gave them: the built-in ones first). `follow`
+    /// 1: a card plugged in later takes the sound over; 0, it does not
+    /// unless it is the one chosen. What is playing moves to the card at
+    /// once, with a gap of a few milliseconds; a chosen card that is not
+    /// there is still chosen, and takes the sound once it comes. The
+    /// choice is kept by `volumed` from settingsd's `audio.output`
+    /// (`KEPT_OUTPUT`), not by the service.
+    pub const CHOOSE: u8 = 15;
 
-    /// LATENCY's answer. Times in microseconds.
+    /// What init sends on the audio service's cards channel (K240,
+    /// k240-switch-1), one message a card: `[kind, NAME...]` and one
+    /// handle, the card's requests (abi::audio, a driver's). `kind`
+    /// CARD_BUILT_IN (a PCI or memory-mapped card: there while the
+    /// machine is) or CARD_REMOVABLE (asked PRESENT).
+    pub const CARD_BUILT_IN: u8 = 0;
+    pub const CARD_REMOVABLE: u8 = 1;
+
+    /// A card's flags in a `Cards`: there now; the sound goes to it;
+    /// it can come and go.
+    pub const CARD_PRESENT: u8 = 1;
+    pub const CARD_PLAYING: u8 = 2;
+    pub const CARD_IS_REMOVABLE: u8 = 4;
+    /// The longest card name, and the most cards a `Cards` holds.
+    pub const CARD_NAME_MAX: usize = 24;
+    pub const CARDS_MAX: usize = 8;
+
+    /// A card's name as the service, the setting and `sound` take it:
+    /// 1 to CARD_NAME_MAX bytes of a-z, 0-9, '.', '-' and '_', and not
+    /// "auto" (the setting's word for no choice).
+    pub fn card_name_ok(name: &[u8]) -> bool {
+        (1..=CARD_NAME_MAX).contains(&name.len())
+            && name != b"auto"
+            && name.iter().all(|&b| b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'.' | b'-' | b'_'))
+    }
+
+    /// CARDS's answer, read: `[follow, n, CHOSEN (n bytes)]` and then a
+    /// card at a time `[flags, n, NAME (n bytes)]` - at most CARDS_MAX,
+    /// to the end of the payload. CHOSEN empty: automatic.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Cards<'a> {
+        pub follow: bool,
+        pub chosen: &'a str,
+        entries: &'a [u8],
+    }
+
+    impl<'a> Cards<'a> {
+        /// Read untrusted (the service is another program): the flag 0
+        /// or 1, CHOSEN empty or a card name, every card a card name
+        /// with only the three flags, at most one playing, at most
+        /// CARDS_MAX, and nothing left over.
+        pub fn decode(bytes: &'a [u8]) -> Option<Cards<'a>> {
+            let (&follow, rest) = bytes.split_first()?;
+            let (&n, rest) = rest.split_first()?;
+            if follow > 1 || rest.len() < usize::from(n) {
+                return None;
+            }
+            let (chosen, entries) = rest.split_at(usize::from(n));
+            if !chosen.is_empty() && !card_name_ok(chosen) {
+                return None;
+            }
+            let cards = Cards { follow: follow == 1, chosen: core::str::from_utf8(chosen).ok()?, entries };
+            let (mut count, mut playing, mut at) = (0, 0, 0);
+            while at < entries.len() {
+                let (flags, name, next) = Cards::entry(entries, at)?;
+                if flags & !(CARD_PRESENT | CARD_PLAYING | CARD_IS_REMOVABLE) != 0 || !card_name_ok(name.as_bytes()) {
+                    return None;
+                }
+                count += 1;
+                playing += usize::from(flags & CARD_PLAYING != 0);
+                at = next;
+            }
+            (count <= CARDS_MAX && playing <= 1).then_some(cards)
+        }
+
+        /// The card at `at`: its flags, its name, and where the next is.
+        fn entry(entries: &'a [u8], at: usize) -> Option<(u8, &'a str, usize)> {
+            let flags = *entries.get(at)?;
+            let n = usize::from(*entries.get(at + 1)?);
+            let name = entries.get(at + 2..at + 2 + n)?;
+            Some((flags, core::str::from_utf8(name).ok()?, at + 2 + n))
+        }
+
+        /// The cards, in the service's order: (flags, name).
+        pub fn iter(&self) -> impl Iterator<Item = (u8, &'a str)> + 'a {
+            let entries = self.entries;
+            let mut at = 0;
+            core::iter::from_fn(move || {
+                let (flags, name, next) = Cards::entry(entries, at)?;
+                at = next;
+                Some((flags, name))
+            })
+        }
+
+        /// Writes the start of an answer (`follow`, `chosen`) into
+        /// `out`; its length, or None if it does not fit or `chosen` is
+        /// not empty nor a name.
+        pub fn encode_head(follow: bool, chosen: &str, out: &mut [u8]) -> Option<usize> {
+            if !chosen.is_empty() && !card_name_ok(chosen.as_bytes()) {
+                return None;
+            }
+            let length = 2 + chosen.len();
+            let out = out.get_mut(..length)?;
+            out[0] = u8::from(follow);
+            out[1] = chosen.len() as u8;
+            out[2..].copy_from_slice(chosen.as_bytes());
+            Some(length)
+        }
+
+        /// Writes one card into `out`; its length, or None.
+        pub fn encode_card(flags: u8, name: &str, out: &mut [u8]) -> Option<usize> {
+            if !card_name_ok(name.as_bytes()) {
+                return None;
+            }
+            let length = 2 + name.len();
+            let out = out.get_mut(..length)?;
+            out[0] = flags;
+            out[1] = name.len() as u8;
+            out[2..].copy_from_slice(name.as_bytes());
+            Some(length)
+        }
+    }
+
+    /// The setting the card the sound goes to is kept in (K240,
+    /// k240-switch-1): settingsd's `audio.output` - `auto` or a card's
+    /// name, and ` follow` after it if a card plugged in later takes the
+    /// sound over. Written by `sound`, read and watched by `volumed`,
+    /// which puts it on the audio service (CHOOSE).
+    pub const KEPT_OUTPUT: &str = "audio.output";
+
+    /// `audio.output`'s value read: `(card, follow)`, the card None for
+    /// `auto`. Read untrusted, as `parse_kept_volume`: a name
+    /// (`card_name_ok`) or `auto`, alone or with ` follow` after one
+    /// space, nothing else.
+    pub fn parse_kept_output(text: &str) -> Option<(Option<&str>, bool)> {
+        let (card, follow) = match text.split_once(' ') {
+            Some((card, "follow")) => (card, true),
+            Some(_) => return None,
+            None => (text, false),
+        };
+        match card {
+            "auto" => Some((None, follow)),
+            _ if card_name_ok(card.as_bytes()) => Some((Some(card), follow)),
+            _ => None,
+        }
+    }
+
+    /// The value written for `(card, follow)`: `parse_kept_output` reads
+    /// it back. None if the card is not a name.
+    pub fn kept_output<'a>(card: Option<&str>, follow: bool, out: &'a mut [u8; CARD_NAME_MAX + 7]) -> Option<&'a str> {
+        let card = card.unwrap_or("auto");
+        if card != "auto" && !card_name_ok(card.as_bytes()) {
+            return None;
+        }
+        let mut n = card.len();
+        out[..n].copy_from_slice(card.as_bytes());
+        if follow {
+            out[n..n + 7].copy_from_slice(b" follow");
+            n += 7;
+        }
+        core::str::from_utf8(&out[..n]).ok()
+    }
+
+    #[cfg(test)]
+    mod cards_tests {
+        use super::*;
+
+        fn answer(follow: bool, chosen: &str, cards: &[(u8, &str)], out: &mut [u8; 512]) -> usize {
+            let mut n = Cards::encode_head(follow, chosen, out).unwrap();
+            for &(flags, name) in cards {
+                n += Cards::encode_card(flags, name, &mut out[n..]).unwrap();
+            }
+            n
+        }
+
+        #[test]
+        fn cards_are_read_back_as_written() {
+            let mut out = [0u8; 512];
+            let list = [(CARD_PRESENT | CARD_PLAYING, "hda"), (CARD_IS_REMOVABLE, "usbaudio"), (CARD_PRESENT | CARD_IS_REMOVABLE, "bluetooth.audio")];
+            let n = answer(true, "usbaudio", &list, &mut out);
+            let cards = Cards::decode(&out[..n]).unwrap();
+            assert!(cards.follow);
+            assert_eq!(cards.chosen, "usbaudio");
+            assert!(cards.iter().eq(list.iter().copied()));
+            assert_eq!(&out[..6], &[1, 8, b'u', b's', b'b', b'a']);
+            let n = answer(false, "", &[], &mut out);
+            let none = Cards::decode(&out[..n]).unwrap();
+            assert_eq!((none.follow, none.chosen, none.iter().count()), (false, "", 0));
+        }
+
+        #[test]
+        fn what_is_not_cards_is_refused() {
+            let mut out = [0u8; 512];
+            let n = answer(false, "hda", &[(CARD_PRESENT | CARD_PLAYING, "hda"), (CARD_PRESENT, "usbaudio")], &mut out);
+            let good = &out[..n];
+            assert!(Cards::decode(good).is_some());
+            assert_eq!(Cards::decode(&[]), None, "empty");
+            assert_eq!(Cards::decode(&good[..1]), None, "no chosen length");
+            assert_eq!(Cards::decode(&good[..n - 1]), None, "a name cut short");
+            let mut bad = good.to_vec();
+            bad[0] = 2;
+            assert_eq!(Cards::decode(&bad), None, "follow is 0 or 1");
+            let mut bad = good.to_vec();
+            bad[5] = 0x10;
+            assert_eq!(Cards::decode(&bad), None, "an unknown flag");
+            let mut bad = good.to_vec();
+            bad[5] |= CARD_PLAYING;
+            bad[10] |= CARD_PLAYING;
+            assert_eq!(Cards::decode(&bad), None, "two playing");
+            let mut bad = good.to_vec();
+            bad[2] = b'H';
+            assert_eq!(Cards::decode(&bad), None, "a chosen that is not a name");
+            let mut bad = good.to_vec();
+            bad[7] = b' ';
+            assert_eq!(Cards::decode(&bad), None, "a card that is not a name");
+            let nine: [(u8, &str); 9] = [(0, "a"), (0, "b"), (0, "c"), (0, "d"), (0, "e"), (0, "f"), (0, "g"), (0, "h"), (0, "i")];
+            let n = answer(false, "", &nine, &mut out);
+            assert_eq!(Cards::decode(&out[..n]), None, "more than CARDS_MAX");
+            let n = answer(false, "", &nine[..8], &mut out);
+            assert!(Cards::decode(&out[..n]).is_some(), "CARDS_MAX");
+            assert_eq!(Cards::encode_head(false, "auto", &mut out), None);
+            assert_eq!(Cards::encode_card(0, "", &mut out), None);
+            assert_eq!(Cards::encode_card(0, "hda", &mut out[..4]), None, "no room");
+        }
+
+        #[test]
+        fn card_names() {
+            for good in ["hda", "usbaudio", "bluetooth.audio", "virtio-sound", "a", "x_1", "abcdefghijklmnopqrstuvwx"] {
+                assert!(card_name_ok(good.as_bytes()), "{good}");
+            }
+            for bad in ["", "auto", "HDA", "usb audio", "a/b", "abcdefghijklmnopqrstuvwxy", "é"] {
+                assert!(!card_name_ok(bad.as_bytes()), "{bad}");
+            }
+        }
+
+        #[test]
+        fn a_kept_output_is_read_back_as_written() {
+            let mut out = [0u8; CARD_NAME_MAX + 7];
+            for card in [None, Some("hda"), Some("bluetooth.audio"), Some("abcdefghijklmnopqrstuvwx")] {
+                for follow in [false, true] {
+                    let text = kept_output(card, follow, &mut out).unwrap();
+                    assert_eq!(parse_kept_output(text), Some((card, follow)), "{text}");
+                }
+            }
+            assert_eq!(kept_output(None, true, &mut out), Some("auto follow"));
+            assert_eq!(kept_output(Some("usbaudio"), false, &mut out), Some("usbaudio"));
+            assert_eq!(kept_output(Some("Bad"), false, &mut out), None);
+        }
+
+        #[test]
+        fn anything_else_is_not_an_output() {
+            for text in ["", " ", "auto ", " auto", "hda  follow", "hda Follow", "hda follow x", "HDA", "a b", "auto auto"] {
+                assert_eq!(parse_kept_output(text), None, "{text:?}");
+            }
+            assert_eq!(parse_kept_output("auto"), Some((None, false)));
+            assert_eq!(parse_kept_output("hda follow"), Some((Some("hda"), true)));
+        }
+    }
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
     pub struct Latency {
         /// A sound is playing now: the numbers are of it; else of the
@@ -7240,8 +7976,10 @@ mod tests {
         let mut name = [0u8; 16];
         name[..7].copy_from_slice(b"cprimes");
         for exit_code in [None, Some(0), Some(-1), Some(i64::MAX)] {
-            let entry = super::ProcessEntry { pid: 42, name, exit_code, cpu_ns: 1_234_567_890, memory: 3 << 20, threads: 4, handles: 9, wakeups: 77 };
+            let entry = super::ProcessEntry { pid: 42, name, exit_code, cpu_ns: 1_234_567_890, memory: 3 << 20, threads: 4, handles: 9, wakeups: 77, group: 31 };
             assert_eq!(super::ProcessEntry::from_words(entry.to_words()), entry);
+            // The group is the last word, after wakeups (added last).
+            assert_eq!(entry.to_words()[9], 31);
         }
         assert_eq!(super::ProcessEntry::default().name(), "");
     }
@@ -7779,7 +8517,16 @@ mod tests {
         };
         let bytes = info.to_bytes();
         assert_eq!(MmioDeviceInfo::from_bytes(&bytes), Some(info));
-        assert_eq!(info.offset_in_page(), 0xe00);
+        assert_eq!(info.offset_in_page(4096), 0xe00);
+        // In the machine's page: 16 and 64 KiB (k161-pagesize-2).
+        assert_eq!(info.offset_in_page(16384), 0x3e00);
+        assert_eq!(info.offset_in_page(65536), 0x3e00);
+        let high = MmioDeviceInfo { registers: 0x0a01_7200, ..info };
+        assert_eq!(high.offset_in_page(4096), 0x200);
+        assert_eq!(high.offset_in_page(16384), 0x3200);
+        assert_eq!(high.offset_in_page(65536), 0x7200);
+        assert_eq!(high.offset_in_page(0), 0x200);
+        assert_eq!(high.offset_in_page(12288), 0x200);
         // A wrong length is no description at all - and a PCI one is a
         // wrong length, which is how a driver tells the two apart.
         assert_eq!(MmioDeviceInfo::from_bytes(&bytes[..36]), None);

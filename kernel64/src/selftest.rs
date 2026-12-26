@@ -12,7 +12,7 @@ use alloc::sync::Arc;
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
-use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, BIG_PAGE_ORDER, BIG_PAGE_SIZE};
+use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, BIG_PAGE_ORDER, BIG_PAGE_SIZE, PAGE_SIZE};
 use kernel64::paging::{Flags, PageSize};
 
 use crate::arch::{self, mmu};
@@ -100,7 +100,7 @@ fn composed() {
 }
 
 fn frames() {
-    mm::with_memory(|_, frames| {
+    let tried = mm::with_memory(|_, frames| {
         let before = frames.free_frames();
         let a = frames.allocate().expect("no free frame");
         let b = frames.allocate().expect("no free frame");
@@ -112,12 +112,20 @@ fn frames() {
         // A block for a 2 MiB page (K90): on its own boundary, and given
         // back whole.
         let blocks = frames.free_blocks();
-        // (32 or 512 MiB with AArch64's bigger pages: K205.)
+        // (32 or 512 MiB with AArch64's bigger pages: K205.) With 64
+        // KiB pages a machine of 512 MiB has less free memory than one
+        // big page - the kernel is in the only 512 MiB block there is -
+        // so none can be had, and that is no fault: not tried, said so
+        // (k161-pagesize-2: such a boot panicked here). With more free
+        // memory than a big page, one must still be found.
         let order = BIG_PAGE_ORDER as usize;
-        let big = frames.allocate_block(order).expect("no free block for a big page");
-        assert_eq!(big.as_u64() % BIG_PAGE_SIZE, 0, "a big page's block off its boundary");
-        frames.free_block(big, order);
-        assert_eq!(frames.free_blocks(), blocks, "a block given back did not join its buddies again");
+        let tried = (frames.free_frames() as u64).saturating_mul(PAGE_SIZE) >= BIG_PAGE_SIZE;
+        if tried {
+            let big = frames.allocate_block(order).expect("no free block for a big page");
+            assert_eq!(big.as_u64() % BIG_PAGE_SIZE, 0, "a big page's block off its boundary");
+            frames.free_block(big, order);
+            assert_eq!(frames.free_blocks(), blocks, "a block given back did not join its buddies again");
+        }
 
         // The kernel's own memory must never be handed out: first
         // page, last page, and the page under the boot stack (not
@@ -127,8 +135,16 @@ fn frames() {
             let physical = PhysAddr::new(mmu::kernel_physical(address));
             assert!(!frames.is_free(physical), "the kernel's page at {address:#x} is free memory");
         }
+        tried
     });
-    kprintln!("[selftest] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free");
+    if tried {
+        kprintln!("[selftest] frames: allocate, free, a 2 MiB block and back; the kernel's own are not free");
+    } else {
+        kprintln!(
+            "[selftest] frames: allocate, free; the kernel's own are not free; less free memory than one big page ({} MiB): no block for one tried",
+            BIG_PAGE_SIZE >> 20
+        );
+    }
 }
 
 /// The frame allocator hands out the lowest blocks first, so nothing
@@ -153,8 +169,9 @@ fn top_of_memory() {
     kprintln!("[selftest] top of memory: the highest free frame, at {:#x}, written and read back", frame.as_u64());
 }
 
-/// An address nothing else uses.
-const TEST_PAGE: u64 = 0xFFFF_D000_0000_0000;
+/// An address nothing else uses: between the heap and the stacks; on
+/// RISC-V in its smaller half's heap room (k169-sv39-1).
+const TEST_PAGE: u64 = if cfg!(target_arch = "riscv64") { kernel64::riscv64::half::SELFTEST_PAGE } else { 0xFFFF_D000_0000_0000 };
 
 fn paging() {
     mm::with_memory(|tables, frames| {

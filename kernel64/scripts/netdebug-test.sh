@@ -4,32 +4,41 @@
 # the kernel keeps the Intel card for itself and sends its log to the host
 # as UDP - the boot's lines, and a stopping kernel's last words.
 #
-#   usage: netdebug-test.sh ISO_DIR BUILD_DIR
+#   usage: netdebug-test.sh ISO_DIR BUILD_DIR [cards]
 #
 # Two boots under UEFI (the command line is the loader's menu.cfg), each
 # with QEMU's user network on an e1000: 10.0.2.2 is the host, whose UDP
 # port PORT is tools/netdebug.py here.
 #   1. the usual kernel, and a virtio card besides: the e1000 is kept by
 #      the kernel and not handed to init, init gets the virtio card, and
-#      the host receives the boot's lines, the same as the serial port's
+#      the host receives the boot's lines, the same as the serial port's -
+#      those said before the card was up too, from the kernel's first,
+#      marked "[late] " and before the rest (k225-netdebug-1,
+#      netdebug-early.py)
 #   2. the fault-ud kernel (an invalid opcode in the kernel): the host
 #      receives the CPU exception's last words
 #   3. the gdb-stub kernel (netdebug-2): it waits for gdb on the card's UDP
 #      port 6667 (forwarded by QEMU); gdb, through tools/netdebug.py --gdb,
 #      reads registers, the stack and memory, stops at a breakpoint in
 #      devices::offer, and detaches - and the boot goes on to the end
+# With "cards" (netdebug-cards64-test, k225-netdebug-1), instead: one
+# short boot for each other card the kernel can keep - the 82574L
+# (QEMU's e1000e), an RTL8139, a modern virtio card and a legacy one -
+# each the machine's only card, each until the host has the card's line
+# and the boot's first lines before it.
 # The Makefile gives KERNEL_SIGN and KERNEL_KEY: the second kernel is
 # signed, as the loader wants under Secure Boot.
 set -eu
 SOURCE=$1
 BUILD=$2
+MODE=${3:-}
 HERE=$(cd "$(dirname "$0")" && pwd)
 KERNEL_DIR=$(cd "$HERE/.." && pwd)
 TOOLS=$(cd "$HERE/../../../tools" && pwd)
 MKISO=${MKISO:-$TOOLS/mkiso/target/release/mkiso}
 KERNEL_SIGN=${KERNEL_SIGN:?the Makefile gives KERNEL_SIGN}
 KERNEL_KEY=${KERNEL_KEY:?the Makefile gives KERNEL_KEY}
-OUT=$BUILD/netdebug64
+OUT=$BUILD/netdebug64${MODE:+-$MODE}
 CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
 VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
 LIMIT=1500
@@ -67,7 +76,10 @@ iso() {
 }
 
 # run NAME UNTIL [QEMU options]: one boot, the host listening, until the
-# serial log has UNTIL; then the host's end gets two seconds more.
+# serial log has UNTIL; then the host's end gets two seconds more - or,
+# with HOST_UNTIL, up to 30 until what it received has that. The card
+# kept is DEBUG_CARD (QEMU's device; an e1000 if not given); the CD is
+# NAME's, or ISO's if given.
 run() {
     name=$1
     until=$2
@@ -85,8 +97,8 @@ run() {
     "$HERE/boot-slots.sh" 1 qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -machine q35 \
         -drive if=pflash,format=raw,unit=0,readonly=on,file=$CODE \
         -drive if=pflash,format=raw,unit=1,file=$OUT/vars.fd \
-        -cdrom "$OUT/$name.iso" -boot d -m 512M -smp 2 -display none -no-reboot \
-        -netdev "user,id=debug${DEBUG_NET:+,$DEBUG_NET}" -device e1000,netdev=debug "$@" \
+        -cdrom "$OUT/${ISO:-$name}.iso" -boot d -m 512M -smp 2 -display none -no-reboot \
+        -netdev "user,id=debug${DEBUG_NET:+,$DEBUG_NET}" -device "${DEBUG_CARD:-e1000},netdev=debug" "$@" \
         -serial "file:$log" -monitor "unix:$monitor,server,nowait" > "$OUT/$name.qemu" 2>&1 &
     qemu=$!
     waited=0
@@ -102,6 +114,10 @@ run() {
         [ ! -e "$log" ] || waited=$((waited + 1))
     done
     sleep 2
+    if [ -n "${HOST_UNTIL:-}" ]; then
+        waited=0
+        until tr -d '\r' < "$OUT/$name.host" 2> /dev/null | grep -aqE "$HOST_UNTIL" || [ $waited -ge 300 ]; do sleep 0.1; waited=$((waited + 1)); done
+    fi
     echo quit | nc -U -N "$monitor" > /dev/null 2>&1 || kill $qemu 2> /dev/null || true
     wait $qemu 2> /dev/null || true
     kill $host 2> /dev/null || true
@@ -112,6 +128,28 @@ run() {
 }
 serial() { grep -aqE "$2" "$OUT/$1.log.text" || fail "$1: $3"; }
 host() { grep -aqE "$2" "$OUT/$1.host.text" || fail "$1: $3 (the host received $(wc -c < "$OUT/$1.host.text") bytes)"; }
+
+if [ "$MODE" = cards ]; then
+    iso boot
+    # card NAME QEMU_DEVICE MODEL: the machine's only card, kept by the
+    # kernel; the host has its line, and the boot's start before it.
+    card() {
+        ISO=boot DEBUG_CARD=$2 HOST_UNTIL='^\[netdebug\] .* kept by the kernel' \
+            run "$1" '\[netdebug\] .* kept by the kernel|\[netdebug\] .* not used|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED'
+        grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/$1.log.text" && fail "$1: the kernel stopped"
+        serial "$1" '\[netdebug\] [0-9a-f:.]+ '"$3"' kept by the kernel, [0-9a-f:]{17} at 10\.0\.2\.15: the log goes to 10\.0\.2\.2:'"$PORT"' too' "the kernel did not take the $3 ($(grep -a '\[netdebug\]' "$OUT/$1.log.text" | head -1))"
+        host "$1" '^\[netdebug\] .* kept by the kernel' "the card's own line did not reach the host"
+        early=$(python3 -I "$HERE/netdebug-early.py" "$OUT/$1.log.text" "$OUT/$1.host.text") || fail "$1: $early"
+        echo "netdebug-test: $1 ($3): $early"
+    }
+    card e1000e e1000e 82574L
+    card rtl8139 rtl8139 RTL8139
+    card virtio virtio-net-pci 'virtio-net \(modern\)'
+    card legacy virtio-net-pci,disable-modern=on 'virtio-net \(legacy\)'
+    rm -f "$OUT"/*.iso "$OUT/vars.fd"
+    echo "the log over the network on each other card: the 82574L, the RTL8139, a modern and a legacy virtio card each kept by the kernel, the boot's first lines and the card's own received by the host"
+    exit 0
+fi
 
 # 1. The usual kernel.
 iso boot
@@ -156,6 +194,10 @@ if [ -n "$missing" ]; then
     echo "netdebug-test: $count of $total kernel lines not the host's - the kernel said so ($lost)"
 fi
 [ "$total" -ge 20 ] || fail "boot: only $total kernel lines to compare"
+# And those before it (k225-netdebug-1): kept from the kernel's first
+# line, sent first once the host answered, each marked late.
+early=$(python3 -I "$HERE/netdebug-early.py" "$OUT/boot.log.text" "$OUT/boot.host.text") || fail "boot: $early"
+echo "netdebug-test: the boot's start: $early"
 
 # 2. A kernel that stops: its last words to the host.
 iso ud fault-ud
@@ -198,4 +240,4 @@ grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/gdb.log.text
 host gdb '^\[gdb\] going on' "the log after gdb did not reach the host"
 
 rm -f "$OUT"/*.iso "$OUT/vars.fd"
-echo "the log over the network: the card kept by the kernel, $total kernel lines of the boot and a CPU exception's last words received by the host as the serial port has them; gdb over the same card: registers, the stack, memory, a breakpoint, detached, the boot finished"
+echo "the log over the network: the card kept by the kernel, the boot's first lines ($early), $total kernel lines of the boot and a CPU exception's last words received by the host as the serial port has them; gdb over the same card: registers, the stack, memory, a breakpoint, detached, the boot finished"

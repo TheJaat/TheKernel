@@ -51,7 +51,7 @@ mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
-#[cfg(target_arch = "x86_64")]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
 mod netcons;
 mod lastboot;
 mod efi;
@@ -246,6 +246,8 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // Threads: the code running now becomes thread 1, "boot"; thread 0
     // is the idle thread.
     threads::init();
+    // Before any CPU idles in the scheduler's loop (K252, k252-wake-1).
+    threads::decide_halt_poll();
     // Still on one CPU: these checks are about taking turns, and turns
     // are only taken where there is one CPU to share.
     if selftest::full() {
@@ -629,6 +631,11 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             start_clock(machine.rtc.and_then(arch::pl031_seconds), "the PL031", &mut seed);
             arch::enable_interrupts();
             selftest::timer();
+            // The card kept for debugging over the network (K225,
+            // netdebug-aarch64-1), as on a PC: after the clock (its
+            // waits) and the SMMU's tables (its DMA), before the PCI
+            // functions are handed to init.
+            netcons::start(machine.command_line.get());
             arch::selftest_interrupts();
 
             // The other CPUs, if the machine has any: woken, shown to
@@ -687,6 +694,9 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         }
         None => {
             kprintln!("[irq] the device tree describes no interrupt controller this kernel knows: no interrupts, no threads");
+            // No card without the clock's interrupts: the boot's first
+            // lines stop being kept for one (k225-netdebug-1).
+            netcons::start(None);
             false
         }
     };
@@ -866,9 +876,19 @@ pub(crate) fn start_init(
         (Object::System, Rights(abi::rights::ALL | abi::rights::POWER)),
     ];
     alarms::start();
+    // ARM's SBSA generic watchdog, if the tree has one (k223-arm-1).
+    #[cfg(target_arch = "aarch64")]
+    arch::watchdog::find(machine);
     // Every CPU is up and the clock runs: from now, a CPU that hangs is
     // found, and the hardware watchdog is fed (K223).
     watchdog::start();
+    // The test of K223 on AArch64 (k223-arm-1, `fault-hang`): a CPU other
+    // than 0 hangs at its next tick, its interrupts off - found by CPU
+    // 0's beat, where it was told by the dump's pseudo-NMI; or, with
+    // `fault-hang-all`, every CPU at once - found by the timer's
+    // pseudo-NMI. There is no reset on `virt`: the machine stays stopped.
+    #[cfg(all(target_arch = "aarch64", feature = "fault-hang"))]
+    watchdog::hang_soon();
     // A system process (K45): never stopped by job control, and the
     // one that may start init as one.
     let (keeper, _) = process::spawn_system("keeper", programs::KEEPER, handles).expect("starting keeper");
@@ -1270,6 +1290,15 @@ fn options(line: &str) {
         watchdog::nmi_off();
         kprintln!("  nmi_watchdog=0: no performance-counter NMI watches for a hang of every CPU at once (K223)");
     }
+    // Pseudo-NMIs off (k223-arm-1): AArch64 masks interrupts by PSTATE.I
+    // again, as on a GICv2 - for a GIC whose priorities misbehave. The
+    // NMI watchdog, the stop and the dump then reach no CPU stuck with
+    // its interrupts off.
+    #[cfg(target_arch = "aarch64")]
+    if line.split_ascii_whitespace().any(|word| word == "pseudo_nmi=0") {
+        arch::pnmi::turn_off();
+        kprintln!("  pseudo_nmi=0: interrupts masked by PSTATE.I; no NMI reaches a CPU with its interrupts off (K223)");
+    }
     if line.split_ascii_whitespace().any(|word| word == "selftest=quick") {
         selftest::set_quick();
         kprintln!("  self-tests: the quick ones only (selftest=quick, K259)");
@@ -1283,6 +1312,9 @@ fn options(line: &str) {
         match word {
             "apic=x2apic" => arch::platform::ask_for_apic_mode(true),
             "apic=xapic" => arch::platform::ask_for_apic_mode(false),
+            // Idle CPUs' poll before the halt (K252, k252-wake-1).
+            "idlepoll=on" => threads::ask_for_halt_poll(true),
+            "idlepoll=off" => threads::ask_for_halt_poll(false),
             _ => {}
         }
     }

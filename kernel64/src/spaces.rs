@@ -156,9 +156,34 @@ pub fn enter(cpu: usize, space: &Space) -> (u16, bool) {
 }
 
 /// Counts for the boot's report: switches that kept the TLB, and those
-/// that forgot.
-pub static KEPT: AtomicU64 = AtomicU64::new(0);
-pub static FORGOT: AtomicU64 = AtomicU64::new(0);
+/// that forgot - each CPU's own, on a line of its own (k252-wake-2): two
+/// counts for all, every CPU's switch to another process took their
+/// line from the CPU that switched last.
+struct Counts {
+    kept: AtomicU64,
+    forgot: AtomicU64,
+}
+static COUNTS: [kernel64::smp::Padded<Counts>; MAX_CPUS] =
+    [const { kernel64::smp::Padded::new(Counts { kept: AtomicU64::new(0), forgot: AtomicU64::new(0) }) }; MAX_CPUS];
+
+/// A switch on `cpu` to a process's tables, which kept the TLB's
+/// entries under its tag or forgot them.
+pub fn count_switch(cpu: usize, forgot: bool) {
+    if let Some(counts) = COUNTS.get(cpu) {
+        let counter = if forgot { &counts.forgot } else { &counts.kept };
+        counter.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// Switches that kept the TLB, on every CPU.
+pub fn kept() -> u64 {
+    COUNTS.iter().map(|counts| counts.kept.load(Ordering::Relaxed)).sum()
+}
+
+/// Switches that forgot it, on every CPU.
+pub fn forgot() -> u64 {
+    COUNTS.iter().map(|counts| counts.forgot.load(Ordering::Relaxed)).sum()
+}
 
 /// Tags not given to a space now: for the selftest's "nothing leaked".
 pub fn free_tags() -> u32 {

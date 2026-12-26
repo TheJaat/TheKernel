@@ -358,15 +358,25 @@ boot() {
     # with bigger pages (K205); the frames are counted in it.
     page=$((${PAGE_KIB:-4} * 1024))
     top=$((0x40000000 + free * 1048576 - 65536 - page))
-    # Free: what the tree gives, less the kernel's image (the programs
-    # it starts are in it) and the bitmap - under 16 MiB. (Under 4 until
-    # TheTaaJ's K115 added the terminal, `term`, to the programs: the
-    # image passed 4 MiB, and the reserved-high boot found 6123 MiB free
-    # where 6124 to 6127 were allowed. Under 8 until K25 made every
-    # program a static PIE, its relocations in its file: the image grew
-    # by 128 KiB, and that boot found 6119 MiB where 6120 to 6127 were.
-    # K36's IPv6 took it 64 KiB lower again, inside the 16.)
-    need "$log" "\[memory\] [0-9]+ frames free of $(((mib + 1024) * 1048576 / page)) \(($(seq -s '|' $((free - 16)) $((free - 1)))) MiB\), bitmap [0-9]+ KiB at 0x4"
+    # Free: what the tree gives, less what the kernel keeps out of the
+    # allocator - its image as loaded (the programs it starts are in
+    # it), the device tree, the frames' bitmap, the crash record's 64
+    # KiB - and up to 2 MiB more: the first page tables, a reservation
+    # below the image (`reserved`'s 64 KiB), each piece rounded to pages
+    # of up to 64 KiB. The first three are read, not guessed: the
+    # image's size from its header (the bytes it needs in memory), the
+    # tree's and the bitmap's from what the kernel said of them.
+    # (A fixed 16 MiB until stack-mak-1, after 4 and 8: each was passed
+    # as the image grew - K115's terminal, K25's PIE programs, and the
+    # stack of 2026-12-25, whose image of 13.7 MiB with a QEMU-made tree
+    # of 2 MiB left `reserved` 479 MiB free where 480 to 495 were
+    # allowed. The boots with a 1 MiB tree had 1 MiB to spare.)
+    image_bytes=$(od -A n -t u8 -j 16 -N 8 "$OUT/${IMAGE:-Image}" | tr -d ' \n')
+    tree_bytes=$(grep -aoE '^\[tree\] device tree at 0x[0-9a-f]+: [0-9]+ bytes' "$log" | head -1 | sed -E 's/.*: ([0-9]+) bytes/\1/')
+    bitmap_kib=$(grep -aoE '^\[memory\] [0-9]+ frames free of [0-9]+ \([0-9]+ MiB\), bitmap [0-9]+ KiB' "$log" | head -1 | sed -E 's/.*bitmap ([0-9]+) KiB/\1/')
+    kept_bytes=$((image_bytes + ${tree_bytes:-0} + ${bitmap_kib:-0} * 1024 + 65536 + 2 * 1048576))
+    least=$(((free * 1048576 - kept_bytes) / 1048576))
+    need "$log" "\[memory\] [0-9]+ frames free of $(((mib + 1024) * 1048576 / page)) \(($(seq -s '|' $least $((free - 1)))) MiB\), bitmap [0-9]+ KiB at 0x4"
     need "$log" "\[memory\] own page tables at 0x[0-9a-f]+: direct map 0xffff800000000000, NX on"
     need "$log" "\[memory\] heap at 0xffffc00000000000, 1024 KiB to start"
     need "$log" "\[tree\] read again through the direct map: the same [0-9]+ nodes, in memory kept out of the allocator"

@@ -99,21 +99,25 @@ pub fn keep_iommu(device: &pci::Device, size: u64) -> Option<u64> {
 
 /// The kernel keeps `device` for itself (K225: the network card for
 /// debugging): never handed to init, never a driver's bus master. Its
-/// decoding and bus mastering on, for the kernel's own use; where its
-/// registers are (BAR 0) and how big, if that BAR is memory.
-#[cfg(target_arch = "x86_64")]
-pub fn keep(device: &pci::Device) -> Option<(u64, u64)> {
+/// decoding - memory, and ports if it has any - and bus mastering on, for the kernel's
+/// own use, its pin interrupt off (it is polled); its BARs, each as the
+/// CPU reaches it: on AArch64 a BAR no firmware placed is placed here,
+/// as for a driver (`size_bars`). Every BAR, not only BAR 0
+/// (k225-netdebug-1): an RTL8139's registers are in BAR 1, a modern
+/// virtio card's wherever its capabilities say, a legacy one's are
+/// ports.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+pub fn keep(device: &pci::Device) -> [Option<Bar>; 6] {
     GATE.lock().keep(device.address);
     let mut config = Config;
     let bars = size_bars(&mut config, device);
     BARS.lock().push((device.address, bars));
-    let registers = match bars[0] {
-        Some(Bar::Memory { base, size, .. }) => (base, size),
-        _ => return None,
-    };
+    // Ports decoded only where a port BAR has a place (size_bars gives
+    // None for one it could not place): never at an address nobody gave.
+    let ports = if bars.iter().any(|bar| matches!(bar, Some(Bar::Io { .. }))) { pci::COMMAND_IO } else { 0 };
     let command = pci::command(&mut config, device.address);
-    pci::set_command(&mut config, device.address, command | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE);
-    Some(registers)
+    pci::set_command(&mut config, device.address, command | ports | pci::COMMAND_MEMORY | pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE);
+    bars
 }
 
 /// The IOMMU is set up and translating, or will not be used: drivers'
@@ -243,7 +247,7 @@ fn say_display(config: &mut Config, d: &pci::Device, bars: &[Option<Bar>; 6]) {
         let _ = write!(stolen, "; stolen memory {} at {base:#x}, GTT {}", Size(bytes), Size(gtt));
     }
     kprintln!(
-        "[gpu] {} {:04x}:{:04x}: {}{generation}{memory}{stolen} - the firmware's framebuffer is used, no driver changes modes yet",
+        "[gpu] {} {:04x}:{:04x}: {}{generation}{memory}{stolen} - the firmware's framebuffer is used until a driver sets a mode",
         d.address, d.vendor, d.device, card.family
     );
 }
@@ -472,6 +476,37 @@ pub fn bar(device: &Device, n: u64) -> Result<(Object, BarInfo), Error> {
     decode(device, &mut config, address);
     Ok(handed)
 }
+
+/// abi::device::OPREGION (k217-kms-1): Intel's built-in graphics' IGD
+/// OpRegion, the firmware's memory its driver reads the VBT from - the
+/// pages ASLS (configuration 0xFC) points at, if the firmware's map
+/// keeps them (`mm::firmware_owns`). Mapped cached: memory, not
+/// registers (the firmware and the driver take turns through its
+/// mailboxes, never at once).
+pub fn opregion(device: &Device) -> Result<Object, Error> {
+    let address = pci_address(device).ok_or(Error::NotFound)?;
+    let mut config = Config;
+    let (vendor, _) = pci::ids(&mut config, address);
+    // Class 3 (display controller): the byte at 0x0B.
+    let class = config.read8(address, 0x0B);
+    if vendor != kernel64::display::INTEL || class != 0x03 {
+        return Err(Error::NotFound);
+    }
+    let asls = config.read32(address, ASLS);
+    let pages = kernel64::display::opregion_pages(asls, op::OPREGION_SIZE, kernel64::memory::addr::PAGE_SIZE).ok_or(Error::NotFound)?;
+    if !mm::firmware_owns(pages.clone()) {
+        kprintln!("[gpu] {address}: the OpRegion at {asls:#x} is not memory the firmware keeps - not given");
+        return Err(Error::AccessDenied);
+    }
+    kprintln!("[gpu] {address}: its OpRegion ({asls:#x}, {} KiB) given to its driver", op::OPREGION_SIZE >> 10);
+    let memory = MemoryObject::device(pages.start, pages.end - pages.start, Flags::NONE);
+    Ok(Object::Memory(Arc::new(memory)))
+}
+
+/// Intel's ASLS register (configuration 0xFC): the OpRegion's physical
+/// address, written by the firmware (Intel's "IGD OpRegion / Software
+/// SCI" specification).
+const ASLS: u8 = 0xFC;
 
 /// Decoding of its registers on, no pin interrupts - the first time a
 /// BAR or an interrupt is asked for. Not DMA: that is `bus_master`'s,

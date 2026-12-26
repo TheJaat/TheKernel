@@ -204,6 +204,127 @@ pub mod pmu {
     pub fn period_ms(period: u64, tsc_hz: u64) -> u64 {
         if tsc_hz == 0 { 0 } else { (u128::from(period) * 1000 / u128::from(tsc_hz)) as u64 }
     }
+
+    /// Which counter the NMI watchdog uses, and how (nmi-watchdog-1 for
+    /// Intel, k223-arm-1 for AMD): the MSRs, the event, the width, how
+    /// far it may be set, and what global control there is.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Counter {
+        /// The event select MSR (Intel's IA32_PERFEVTSEL0, AMD's PERF_CTL0).
+        pub control: u32,
+        /// The count MSR (IA32_PMC0, PERF_CTR0).
+        pub counter: u32,
+        /// What `control` is set to: cycles, everywhere, an interrupt on
+        /// overflow, counting.
+        pub event: u64,
+        pub width: u8,
+        /// The longest period it can be set to (`period`).
+        pub longest: u64,
+        pub global: Global,
+    }
+
+    /// Global control and overflow status, beside each counter's own.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Global {
+        /// Intel version 1, or AMD before PerfMonV2: none - the counter's
+        /// enable bit and its top bit are all there is.
+        None,
+        /// Intel version 2 or later: IA32_PERF_GLOBAL_CTRL (0x38F) bit 0
+        /// must be set too, and IA32_PERF_GLOBAL_OVF_CTRL (0x390) bit 0
+        /// clears the overflow.
+        Intel,
+        /// AMD's PerfMonV2 (CPUID 0x80000022 EAX bit 0, Zen 4 on):
+        /// PerfCntrGlobalCtl (0xC0000301) bit 0 must be set too, and
+        /// PerfCntrGlobalStatusClr (0xC0000302) bit 0 clears the overflow.
+        Amd,
+    }
+
+    impl Global {
+        /// The control MSR and the status-clear MSR, if there are any.
+        pub fn registers(self) -> Option<(u32, u32)> {
+            match self {
+                Global::None => None,
+                Global::Intel => Some((0x38F, 0x390)),
+                Global::Amd => Some((amd::GLOBAL_CONTROL, amd::GLOBAL_STATUS_CLEAR)),
+            }
+        }
+    }
+
+    /// Intel's architectural counter 0, as leaf 0xA described it.
+    pub fn intel(arch: Arch) -> Counter {
+        Counter {
+            control: 0x186,
+            counter: 0xC1,
+            event: CYCLES_EVENT,
+            width: arch.width,
+            longest: longest(arch.width),
+            global: if arch.version >= 2 { Global::Intel } else { Global::None },
+        }
+    }
+
+    /// The same for counters written at their full width (AMD's): any
+    /// count short of the top bit.
+    fn longest_full(width: u8) -> u64 {
+        1u64.checked_shl(u32::from(width) - 1).unwrap_or(u64::MAX) - 1
+    }
+
+    /// `period` for a `Counter`: within what that counter can be set to.
+    pub fn period_for(counter: &Counter, tsc_hz: u64, ms: u64) -> u64 {
+        let wanted = u128::from(tsc_hz) * u128::from(ms) / 1000;
+        (u64::try_from(wanted).unwrap_or(u64::MAX)).clamp(1, counter.longest)
+    }
+
+    /// AMD's core performance counters (AMD64 APM vol. 2, 13.2; the BKDGs
+    /// and PPRs for each family). No CPUID leaf 0xA: leaf 0x8000_0001's
+    /// ECX bit 23 (PerfCtrExtCore, family 15h on) says six counters at
+    /// 0xC0010200 onwards, control and count interleaved; without it, the
+    /// four legacy ones (K7's), controls at 0xC0010000 and counts at
+    /// 0xC0010004. Both 48 bits wide, written whole (no sign extension
+    /// as Intel's legacy alias has). The event is 0x76, "CPU clocks not
+    /// halted" - Linux's `amd_perfmon_event_map` for cycles.
+    pub mod amd {
+        use super::{Counter, Global};
+
+        pub const LEGACY_CONTROL: u32 = 0xC001_0000;
+        pub const LEGACY_COUNTER: u32 = 0xC001_0004;
+        pub const CORE_CONTROL: u32 = 0xC001_0200;
+        pub const CORE_COUNTER: u32 = 0xC001_0201;
+        pub const GLOBAL_CONTROL: u32 = 0xC000_0301;
+        pub const GLOBAL_STATUS_CLEAR: u32 = 0xC000_0302;
+        /// Event 0x76, user (16) and kernel (17), interrupt (20), on (22):
+        /// the same bits as Intel's event select.
+        pub const CYCLES_EVENT: u64 = 0x76 | 1 << 16 | 1 << 17 | 1 << 20 | 1 << 22;
+        pub const WIDTH: u8 = 48;
+        /// CPUID 0x8000_0001 ECX: PerfCtrExtCore.
+        pub const PERF_CTR_EXT_CORE: u32 = 1 << 23;
+
+        /// CPUID leaf 0's vendor (EBX, EDX, ECX) is AMD's, or Hygon's
+        /// (whose Dhyana is a Zen, with Zen's counters).
+        pub fn is_amd(ebx: u32, edx: u32, ecx: u32) -> bool {
+            let mut name = [0u8; 12];
+            name[..4].copy_from_slice(&ebx.to_le_bytes());
+            name[4..8].copy_from_slice(&edx.to_le_bytes());
+            name[8..].copy_from_slice(&ecx.to_le_bytes());
+            &name == b"AuthenticAMD" || &name == b"HygonGenuine"
+        }
+
+        /// The counter to use: `max_extended` is leaf 0x8000_0000's EAX,
+        /// `ext_ecx` leaf 0x8000_0001's ECX, `perfmon_eax` leaf
+        /// 0x8000_0022's EAX (read only if `max_extended` reaches it).
+        pub fn choose(max_extended: u32, ext_ecx: u32, perfmon_eax: u32) -> Counter {
+            let core = max_extended >= 0x8000_0001 && ext_ecx & PERF_CTR_EXT_CORE != 0;
+            let v2 = max_extended >= 0x8000_0022 && perfmon_eax & 1 != 0;
+            let (control, counter) = if core { (CORE_CONTROL, CORE_COUNTER) } else { (LEGACY_CONTROL, LEGACY_COUNTER) };
+            Counter {
+                control,
+                counter,
+                event: CYCLES_EVENT,
+                width: WIDTH,
+                longest: super::longest_full(WIDTH),
+                global: if v2 { Global::Amd } else { Global::None },
+            }
+        }
+    }
 }
 
 /// Each CPU's last sign of life, as the kernel keeps it (the binary's
@@ -489,6 +610,53 @@ mod tests {
         assert_eq!(pmu::CYCLES_EVENT & 0xFF, 0x3C);
         assert_eq!(pmu::CYCLES_EVENT >> 8 & 0xFF, 0, "umask 0");
         assert_eq!(pmu::CYCLES_EVENT, 0x0053_003C);
+    }
+
+    #[test]
+    fn amds_counters_are_chosen_by_what_cpuid_says() {
+        use pmu::{amd, Global};
+        // "AuthenticAMD" as leaf 0 gives it: EBX "Auth", EDX "enti", ECX "cAMD".
+        assert!(amd::is_amd(0x6874_7541, 0x6974_6E65, 0x444D_4163));
+        assert!(amd::is_amd(0x6F67_7948, 0x6E65_476E, 0x656E_6975), "HygonGenuine");
+        assert!(!amd::is_amd(0x756E_6547, 0x4965_6E69, 0x6C65_746E), "GenuineIntel");
+        // Zen 3 (no PerfMonV2): the core counters, no global control.
+        let zen3 = amd::choose(0x8000_0021, amd::PERF_CTR_EXT_CORE, 0);
+        assert_eq!((zen3.control, zen3.counter, zen3.global), (0xC001_0200, 0xC001_0201, Global::None));
+        // Zen 4: and PerfMonV2's global control.
+        let zen4 = amd::choose(0x8000_0028, amd::PERF_CTR_EXT_CORE, 1);
+        assert_eq!((zen4.control, zen4.counter, zen4.global), (0xC001_0200, 0xC001_0201, Global::Amd));
+        assert_eq!(Global::Amd.registers(), Some((0xC000_0301, 0xC000_0302)));
+        // A K8, or KVM offering only the legacy four: K7's MSRs.
+        let k8 = amd::choose(0x8000_0018, 0, 0);
+        assert_eq!((k8.control, k8.counter, k8.global), (0xC001_0000, 0xC001_0004, Global::None));
+        // Leaf 0x8000_0022 past the maximum: its EAX means nothing.
+        assert_eq!(amd::choose(0x8000_0021, amd::PERF_CTR_EXT_CORE, 1).global, Global::None);
+        // Leaf 0x8000_0001 past the maximum: its ECX means nothing.
+        assert_eq!(amd::choose(0x8000_0000, amd::PERF_CTR_EXT_CORE, 0).control, amd::LEGACY_CONTROL);
+        // Cycles not halted, everywhere, interrupting, on.
+        assert_eq!(amd::CYCLES_EVENT, 0x0053_0076);
+    }
+
+    #[test]
+    fn amds_full_width_counters_take_the_whole_period() {
+        use pmu::amd;
+        let zen = amd::choose(0x8000_0021, amd::PERF_CTR_EXT_CORE, 0);
+        // 3 GHz, 2 s: 6e9, past Intel's legacy cap, whole here.
+        assert_eq!(pmu::period_for(&zen, 3_000_000_000, pmu::NMI_MS), 6_000_000_000);
+        assert_eq!(pmu::period_for(&zen, u64::MAX, u64::MAX), (1 << 47) - 1, "under the top bit");
+        assert_eq!(pmu::period_for(&zen, 0, pmu::NMI_MS), 1);
+        // And it overflows after it, as Intel's.
+        let period = 6_000_000_000;
+        let start = pmu::preload(period, zen.width);
+        assert!(!pmu::overflowed(start, zen.width));
+        assert!(!pmu::overflowed((start + period - 1) & ((1 << 48) - 1), zen.width));
+        assert!(pmu::overflowed((start + period) & ((1 << 48) - 1), zen.width));
+        // Intel's choice is unchanged: the legacy cap, its global by version.
+        let intel = pmu::intel(pmu::Arch { version: 2, width: 48 });
+        assert_eq!((intel.control, intel.counter, intel.event), (0x186, 0xC1, pmu::CYCLES_EVENT));
+        assert_eq!(pmu::period_for(&intel, 3_000_000_000, pmu::NMI_MS), pmu::LEGACY_MAX);
+        assert_eq!(intel.global, pmu::Global::Intel);
+        assert_eq!(pmu::intel(pmu::Arch { version: 1, width: 40 }).global, pmu::Global::None);
     }
 
     #[test]

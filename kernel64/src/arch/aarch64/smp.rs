@@ -23,7 +23,7 @@ use core::arch::asm;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use kernel64::devicetree::{FirmwareCall, Machine};
-use kernel64::gic::{SOFTWARE_RESCHEDULE, SOFTWARE_STOP};
+use kernel64::gic::{SOFTWARE_DUMP, SOFTWARE_RESCHEDULE, SOFTWARE_STOP};
 use kernel64::psci;
 use kernel64::smp::MAX_CPUS;
 use kernel64::sync::SpinLock;
@@ -435,11 +435,34 @@ pub fn poke(cpus: kernel64::smp::CpuSet) {
     }
 }
 
-/// The state dump (K222): AArch64 has no NMI to ask the other CPUs
-/// with (pseudo-NMIs through the GIC's priorities are a project of
-/// their own); they are not asked, and the dump says so.
+/// The state dump (K222): the other CPUs asked by a pseudo-NMI
+/// (k223-arm-1) - the "dump" software interrupt, at a priority the
+/// kernel's "interrupts off" lets through - so one stuck with its
+/// interrupts off still answers, as x86's NMI does. Without pseudo-NMIs
+/// (a GICv2, `pseudo_nmi=0`) they are not asked, and the dump says so.
 pub fn nmi_others_for_dump() -> bool {
-    false
+    if !super::pnmi::on() {
+        return false;
+    }
+    let this = super::cpu();
+    let running = OTHERS.load(Ordering::Acquire) + 1;
+    for (cpu, mpidr) in MPIDRS.iter().enumerate().take(running) {
+        if cpu != this {
+            gic::send(cpu, mpidr.load(Ordering::Relaxed), SOFTWARE_DUMP);
+        }
+    }
+    true
+}
+
+/// The software interrupts this CPU takes from the others: enabled at
+/// each start (a CPU switched off loses them). The dump's only with
+/// pseudo-NMIs, the only way it is sent.
+pub fn enable_software_interrupts() {
+    gic::enable(SOFTWARE_RESCHEDULE);
+    gic::enable(SOFTWARE_STOP);
+    if super::pnmi::on() {
+        gic::enable(SOFTWARE_DUMP);
+    }
 }
 
 /// Tells every other CPU to stop, for good. Does not wait for them.
@@ -506,9 +529,8 @@ extern "C" fn secondary_main(index: u64) -> ! {
     // SAFETY: once, here, interrupts off, the controller's part for
     // this CPU set up above.
     unsafe { timer::start_here() };
-    // The two interrupts other CPUs send this one.
-    gic::enable(SOFTWARE_RESCHEDULE);
-    gic::enable(SOFTWARE_STOP);
+    // The interrupts other CPUs send this one.
+    enable_software_interrupts();
     IDLING.fetch_add(1, Ordering::Release);
     // Interrupts are still off; the idle loop turns them on as it
     // waits, and the first timer tick may already bring a thread.
@@ -617,8 +639,7 @@ fn come_back(cpu: usize) -> ! {
     // SAFETY: as at the first start: interrupts off, the controller's
     // part for this CPU set up again by `init_here`.
     unsafe { timer::start_here() };
-    gic::enable(SOFTWARE_RESCHEDULE);
-    gic::enable(SOFTWARE_STOP);
+    enable_software_interrupts();
     BACK[cpu].store(true, Ordering::Release);
     crate::threads::run_idle()
 }

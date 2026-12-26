@@ -75,9 +75,14 @@ for boot in $BOOTS; do
         *) fail "no screen named $boot" "$LOG" ;;
     esac
     log="$LOG.$boot"
+    # A virtio GPU's 2560x1440 is doubled by hand (desktop-k232-2): its
+    # scale is its dpi's now, and QEMU's EDID says 100 - 1. Doubled as
+    # before, its numbers stay comparable with the earlier runs'.
+    boot_steps=$steps
+    [ "$boot" = gpu-2560 ] && boot_steps="$(keys 'display scale 2 0') ret see:output,0:,scale,2 $steps"
     cp "$DISK" "$log.disk" || fail "cannot copy the disk" "$log"
     echo "Booting x86_64 (${TAAJ_ACCEL:-tcg}) with a ${width}x$height screen, $boot, for the composition benchmark (log: $log)..."
-    DISK="$log.disk" SMP=2 KEYS="$steps" QEMU_ARGS="$args" "$HERE/qemu-boot.sh" "$IMAGE" "$log" 600
+    DISK="$log.disk" SMP=2 KEYS="$boot_steps" QEMU_ARGS="$args" "$HERE/qemu-boot.sh" "$IMAGE" "$log" 600
     rm -f "$log.disk"
 
     grep -aEq "\\[display\\] compose-bench: a ${width}x$height screen, the desktop [0-9]+x[0-9]+ \\(each pixel [0-9]x[0-9]\\), 4 windows" "$log" \
