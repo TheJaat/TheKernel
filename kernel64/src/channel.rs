@@ -729,8 +729,12 @@ mod tests {
     fn a_stream_s_joins_and_parts_leave_no_copy_unwiped() {
         let mut bytes = Bytes::reserved(4).unwrap();
         assert!(bytes.push(b"\x01abc"));
+        let before = ZEROED.load(core::sync::atomic::Ordering::Relaxed);
         assert!(bytes.grow_to(16));
         assert!(bytes.capacity() >= 16);
+        // The old block's four bytes wiped as it was freed (TheJat-WSL's
+        // check in ecdsa-keyd-1's version of this merge).
+        assert!(ZEROED.load(core::sync::atomic::Ordering::Relaxed) - before >= 4, "the old copy wiped");
         assert!(bytes.push(b"defgh"));
         assert_eq!(&bytes[..], b"\x01abcdefgh");
         bytes.cut(1, 5);
