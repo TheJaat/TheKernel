@@ -266,7 +266,11 @@ PY
 # third boot its journal proposed; it replaces chooser-session-1's second
 # boot, which played a user by writing /var/session). A second boot of
 # the same disk, now with users: ann's home has a file of hers.
-#   - bob logs in and starts `edit` from his shell - through init
+#   - bob logs in; his shell's `fs stall 1 packages`, `fs stall 1 dev`
+#     and `fs stall 1 tmp` are refused - no session stops or holds a
+#     service all wait on (k275-chooser-1, the last check): none of the
+#     three says it was asked to stall.
+#   - bob starts `edit` from his shell - through init
 #     (TheJat-WSL's point 1): its window comes through his session's
 #     door, and its Ctrl+O goes to his session's chooser, never the
 #     machine's. Up to the top, "ann", Enter, "secret.txt", Enter: his
@@ -291,6 +295,9 @@ printf "bob's own\n" > "$LOG.mine"
 "$TFSTOOL" put "$DISK" home/bob/mine.txt "$LOG.mine" > /dev/null || fail "cannot put bob's file"
 ASK='next~~:[login],ready'
 steps="$ASK $(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,another,terminal"
+for service in packages dev tmp; do
+    steps="$steps $(keys "fs stall 1 $service") ret next:[shell],ran,\"fs,stall,1,$service\""
+done
 steps="$steps $(keys 'edit &') ret see:[edit],window ctrl-o see:[chooser],choice,1,for,window"
 steps="$steps backspace ~ $(keys 'ann') ret ~ $(keys 'secret.txt') ret ~ esc see:[chooser],choice,1:,cancelled"
 steps="$steps ctrl-o see:[chooser],choice,2,for,window $(keys 'mine.txt') ret see:[edit],opened,mine.txt"
@@ -312,6 +319,12 @@ user_logged '^\[login\] user 1001 logged in$' "bob did not log in"
 user_logged "^\[login\] user 1001's session is the display's session 1, with its own file chooser$" "bob's session was not registered with the display"
 user_logged '\[display\] session 1 registered' "the display did not register bob's session"
 user_logged '\[chooser\] ready \(for a session, through its files only\)' "bob's session's chooser did not start"
+for service in packages dev tmp; do
+    user_logged "^\[shell\] ran \"fs stall 1 $service\"\$" "bob's shell did not run fs stall 1 $service"
+done
+# (From bob's log-in on: the kernel's selftest stalls its own fs before.)
+sed -n '/^\[login\] user 1001 logged in$/,$p' "$LOG.user.text" | grep -aE '\[[a-z]+\] asked to stall' \
+    && fail "a user's session stalled a service it was given ($LOG.user)"
 # TheJat-WSL's point 1: a program bob started through init opened its
 # window through his session's door, and its choice went to his chooser.
 user_logged '\[display\] window [0-9]+ asks for a file to open: passed to the file chooser of session 1$' "edit's Ctrl+O did not go to bob's session's chooser"
