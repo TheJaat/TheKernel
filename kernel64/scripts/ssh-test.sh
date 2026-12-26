@@ -44,6 +44,11 @@
 #                       ecdsa-sha2-nistp256: its key's signature checked
 #                       (-v names it), taken with accept-new; and the
 #                       ECDSA user key let in (sshd's log says ECDSA)
+#   ssh -v -i id_ed25519 -p PORT5 -o UserKnownHostsFile=known_hosts
+#       USER@10.0.2.2 echo known ecdsa
+#                       a fifth sshd with both host keys, known_hosts
+#                       holding its ECDSA line alone: ssh asks for the
+#                       type it knows first, and is let in
 
 set -u
 ARCH=$1
@@ -150,6 +155,13 @@ sshd rekey "$rekey_port" host "RekeyLimit 32K" "LogLevel DEBUG"
 # A fourth, with an ECDSA P-256 host key alone (ssh-ecdsa-1).
 ecdsa_port=$(free_port)
 sshd ecdsa "$ecdsa_port" host_ecdsa "HostKeyAlgorithms ecdsa-sha2-nistp256"
+# A fifth, with both host keys, known_hosts on the disk holding its
+# ECDSA line alone: ssh must ask for the type it knows first (as
+# OpenSSH does), or it is shown the Ed25519 key and refuses it as
+# changed (ssh-ecdsa-1's review).
+both_port=$(free_port)
+sshd both "$both_port" host_ecdsa "HostKey $WORK/host"
+echo "[10.0.2.2]:$both_port $(cut -d' ' -f1-2 "$WORK/host_ecdsa.pub")" >> "$WORK/known_hosts"
 # What it sends, as a script: typed at the machine, a command's quotes,
 # pipe and > did not reach its shell in this test. Zeros: the console
 # shows nothing for them, where 300 KB of text took it a while.
@@ -167,6 +179,7 @@ $(keys "ssh -i id_ed25519 -p $changed_port -o UserKnownHostsFile=known_hosts -o 
 $(keys "ssh -v -i id_ed25519 -p $rekey_port -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new $user@10.0.2.2 sh $WORK/bulk") ret ~~ \
 $(keys "ssh -y -i id_ecdsa") ret ~ \
 $(keys "ssh -v -i id_ecdsa -p $ecdsa_port -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new $user@10.0.2.2 echo ecdsa ran") ret ~~ \
+$(keys "ssh -v -i id_ed25519 -p $both_port -o UserKnownHostsFile=known_hosts $user@10.0.2.2 echo known ecdsa") ret ~~ \
 $(keys 'echo ssh checked') ret ~"
 NETDEV="user,id=n0"
 
@@ -207,5 +220,7 @@ said "^ssh: added \[10\.0\.2\.2\]:$ecdsa_port's key \($(echo "$ecdsa_host_print"
 said "host key $(echo "$ecdsa_host_print" | sed 's/[+.]/\\&/g') checked" "ssh -v did not check the ECDSA host key's signature"
 said '^ecdsa ran' "the command over the ECDSA host key and user key did not run"
 grep -q 'Accepted publickey for .* ECDSA SHA256:' "$LOG.ecdsa" || { cat "$LOG.ecdsa"; fail "sshd did not accept the ECDSA user key"; }
+said '^known ecdsa' "ssh did not ask the fifth sshd for the host key type known_hosts holds (its ECDSA key)"
+grep -q 'Accepted publickey for .* ED25519 SHA256:' "$LOG.both" || { cat "$LOG.both"; fail "the fifth sshd did not let the user in"; }
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG" && fail "the machine faulted"
-echo "ssh: the machine's ssh ran commands on sshd, its key checked both ways; $((exchanges - 1)) new key exchanges sshd asked for, every byte through them; an ECDSA P-256 host key and user key"
+echo "ssh: the machine's ssh ran commands on sshd, its key checked both ways; $((exchanges - 1)) new key exchanges sshd asked for, every byte through them; an ECDSA P-256 host key and user key; the host key type known_hosts holds asked for first"
