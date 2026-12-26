@@ -86,8 +86,10 @@ const HEAP_MAX: u64 = WINDOWS.heap_size;
 
 // The 64-bit kernels' places, as they were before the windows were made
 // per width: a change to any of them is a change to every 64-bit boot.
-// (Not RISC-V's: its half is Sv39's, k169-sv39-1, checked below.)
-#[cfg(all(target_pointer_width = "64", not(target_arch = "riscv64")))]
+// (Not RISC-V's: its half is Sv39's, k169-sv39-1, checked below.
+// MIPS64's, K173, are `windows::WMIPS`: the same low 48 bits; SPARC64's
+// `windows::WSPARC`, the image's window below 4 GiB.)
+#[cfg(all(target_pointer_width = "64", not(any(target_arch = "riscv64", target_arch = "mips64", target_arch = "sparc64"))))]
 const _: () = assert!(
     KERNEL_WINDOW == 0xFFFF_FFFF_8000_0000
         && DIRECT_MAP == 0xFFFF_8000_0000_0000
@@ -378,6 +380,13 @@ impl FrameSource for LockedFrames {
     fn free_frame(&mut self, frame: PhysAddr) {
         with_frames(|frames| frames.free(frame));
     }
+    // A table of several frames (s390x's, K172).
+    fn allocate_block_of(&mut self, order: u32) -> Option<PhysAddr> {
+        with_frames(|frames| frames.allocate_block(order as usize))
+    }
+    fn free_block_of(&mut self, first: PhysAddr, order: u32) {
+        with_frames(|frames| frames.free_block(first, order as usize));
+    }
 }
 
 extern "C" {
@@ -437,6 +446,15 @@ pub fn with_memory<R>(f: impl FnOnce(&mut PageTables, &mut FrameAllocator) -> R)
 /// global, never executable - and never the boot stack's guard page,
 /// which on 32 bits is in the direct map with the image.
 fn map_direct(tables: &mut PageTables, frames: &mut FrameAllocator, range: Range<u64>) {
+    // MIPS64 (K173): the direct map is xkphys, which the CPU never
+    // translates - and its address's low 48 bits are the physical
+    // address, so entries for it would land in the tree's low half,
+    // where address 0 and programs' addresses are walked.
+    // SPARC64 (K173): the miss handler makes the direct map's TTEs from
+    // the address alone (arch/sparc64/entry.rs), no tables.
+    if cfg!(any(target_arch = "mips64", target_arch = "sparc64")) {
+        return;
+    }
     let flags = Flags::WRITABLE | Flags::GLOBAL | no_execute();
     WINDOWS.map_direct(tables, frames, range, flags, kernel_layout().stack_guard);
 }

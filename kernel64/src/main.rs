@@ -32,9 +32,16 @@
 #![cfg_attr(target_arch = "riscv64", allow(dead_code, unused_imports, unused_variables))]
 // LoongArch64 (K170) is at its first step: one CPU, no programs.
 #![cfg_attr(target_arch = "loongarch64", allow(dead_code, unused_imports, unused_variables))]
+// MIPS64 (K173) likewise; and MIPS's `asm!` is not stable yet.
+#![cfg_attr(target_arch = "mips64", allow(dead_code, unused_imports, unused_variables))]
+#![cfg_attr(target_arch = "mips64", feature(asm_experimental_arch))]
+#![cfg_attr(target_arch = "sparc64", allow(dead_code, unused_imports, unused_variables))]
+#![cfg_attr(target_arch = "sparc64", feature(asm_experimental_arch))]
 // i686 (K175) is at its first slice (k175-5a): the CPU's tables and the
 // console, no memory manager yet - most of the shared modules unused.
 #![cfg_attr(target_arch = "x86", allow(dead_code, unused_imports, unused_variables))]
+// s390x (K172) likewise: one CPU, no devices.
+#![cfg_attr(target_arch = "s390x", allow(dead_code, unused_imports, unused_variables))]
 
 // Box, Vec, String and friends - backed by the heap in mm.rs.
 extern crate alloc;
@@ -81,8 +88,14 @@ mod mmio_devices;
 mod boot_riscv64;
 #[cfg(target_arch = "loongarch64")]
 mod boot_loongarch64;
+#[cfg(target_arch = "mips64")]
+mod boot_mips64;
+#[cfg(target_arch = "sparc64")]
+mod boot_sparc64;
 #[cfg(target_arch = "x86")]
 mod boot_i686;
+#[cfg(target_arch = "s390x")]
+mod boot_s390x;
 mod programs;
 mod random;
 mod selftest;
@@ -789,8 +802,10 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
 /// serial port with an interrupt.
 /// The same on RISC-V (K169, rv-devices-2), whose `virt` has a 16550
 /// where AArch64's has a PL011 (`serial` drives either); its screen is
-/// ramfb too (rv-screen-1), and its power the SBI's.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+/// ramfb too (rv-screen-1), and its power the SBI's. And on MIPS64
+/// (k173-4): Malta's 16550 (on the i8259 pair's line 4), no screen, no
+/// power handle yet.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "mips64"))]
 pub(crate) fn start_init(
     machine: &kernel64::devicetree::Machine,
     screen: Option<(abi::FramebufferInfo, memory_object::MemoryObject)>,
@@ -1686,5 +1701,11 @@ const _: &[u8] = include_bytes!("../linker-aarch64.ld");
 const _: &[u8] = include_bytes!("../linker-riscv64.ld");
 #[cfg(target_arch = "loongarch64")]
 const _: &[u8] = include_bytes!("../linker-loongarch64.ld");
+#[cfg(target_arch = "mips64")]
+const _: &[u8] = include_bytes!("../linker-mips64el.ld");
+#[cfg(target_arch = "sparc64")]
+const _: &[u8] = include_bytes!("../linker-sparc64.ld");
 #[cfg(target_arch = "x86")]
 const _: &[u8] = include_bytes!("../linker-i686.ld");
+#[cfg(target_arch = "s390x")]
+const _: &[u8] = include_bytes!("../linker-s390x.ld");

@@ -310,7 +310,7 @@ pub fn suspend(handle: kernel64::cap::Handle, types: u64, out: u64) -> Result<u6
         match result {
             Ok(slept) => {
                 kprintln!("[acpi] suspend: awake after {slept} s; interrupts, timer and PCI put back");
-                crate::process::copy_to_user(out, &slept.to_le_bytes())?;
+                crate::process::copy_to_user(out, &slept.to_ne_bytes())?;
                 Ok(abi::hibernate::RESUMED)
             }
             Err(why) => {
@@ -383,7 +383,7 @@ pub fn offer(to_init: &Object) {
 /// Only returns if nothing switched the machine off: `system_power`
 /// halts this hart then. LoongArch (K170) the same, though nothing
 /// hands out a power handle there yet.
-#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64"))]
+#[cfg(any(target_arch = "riscv64", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "s390x"))]
 fn firmware_power(reset: bool) -> Result<u64, abi::Error> {
     kprintln!("[sbi] {}", if reset { "reset" } else { "off" });
     crate::console::drain(); // as above

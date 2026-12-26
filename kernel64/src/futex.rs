@@ -288,7 +288,7 @@ impl kernel64::robust::Memory for ProgramMemory {
             return None;
         }
         let bytes = process::copy_from_user(at, 8).ok()?;
-        Some(u64::from_le_bytes(bytes.try_into().ok()?))
+        Some(u64::from_ne_bytes(bytes.try_into().ok()?))
     }
 
     fn update(&mut self, at: u64, change: &mut dyn FnMut(u32) -> Option<u32>) -> Option<u32> {

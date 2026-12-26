@@ -58,9 +58,24 @@ fn words() -> [u64; 2] {
     [1, 0]
 }
 
+/// MIPS64 (K173): Linux gives MIPS programs no AT_HWCAP bits a
+/// release-2 core has (they name release 6, MSA, CRC and the like).
+#[cfg(any(target_arch = "mips64", target_arch = "sparc64"))]
+fn words() -> [u64; 2] {
+    [0, 0]
+}
+
 /// i686 (K175): nothing said yet - Linux's i386 AT_HWCAP is CPUID 1's
 /// edx, which the kernel reads with the rest of the CPU in k175-5b-2.
 #[cfg(target_arch = "x86")]
 fn words() -> [u64; 2] {
     [0, 0]
+}
+
+/// s390x: Linux's HWCAP_S390 bits for what every program here is built
+/// for (z10, k172-1): ZARCH (2), STFLE (4), LDISP (16), EIMM (32), and
+/// HIGH_GPRS (512) - the 64-bit registers are whole. No vectors.
+#[cfg(target_arch = "s390x")]
+fn words() -> [u64; 2] {
+    [2 | 4 | 16 | 32 | 512, 0]
 }

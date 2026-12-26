@@ -723,7 +723,7 @@ pub fn call(handle: Handle, operation: u64, a: u64, b: u64, c: u64) -> Result<u6
                 };
                 if let Some((number, stop)) = found {
                     let words = stop.to_words();
-                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_le_bytes()).collect();
+                    let bytes: Vec<u8> = words.iter().flat_map(|w| w.to_ne_bytes()).collect();
                     process::copy_to_user(b, &bytes)?;
                     return Ok(number);
                 }
@@ -760,13 +760,13 @@ pub fn call(handle: Handle, operation: u64, a: u64, b: u64, c: u64) -> Result<u6
         }
         op::IMAGES => {
             let biases = process::image_biases(&target);
-            let words: Vec<u8> = biases.iter().take(c as usize).flat_map(|bias| bias.to_le_bytes()).collect();
+            let words: Vec<u8> = biases.iter().take(c as usize).flat_map(|bias| bias.to_ne_bytes()).collect();
             process::copy_to_user(b, &words)?;
             Ok(biases.len() as u64)
         }
         op::THREADS => {
             let ids = target.thread_ids();
-            let words: Vec<u8> = ids.iter().take(c as usize).flat_map(|id| id.to_le_bytes()).collect();
+            let words: Vec<u8> = ids.iter().take(c as usize).flat_map(|id| id.to_ne_bytes()).collect();
             process::copy_to_user(b, &words)?;
             Ok(ids.len() as u64)
         }

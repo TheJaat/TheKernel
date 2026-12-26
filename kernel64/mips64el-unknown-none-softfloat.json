@@ -1,0 +1,27 @@
+{
+  "abi": "abi64",
+  "arch": "mips64",
+  "cpu": "mips64r2",
+  "crt-objects-fallback": "false",
+  "data-layout": "e-m:e-i8:8:32-i16:16:32-i64:64-i128:128-n32:64-S128",
+  "disable-redzone": true,
+  "features": "+mips64r2,+soft-float,+noabicalls",
+  "linker": "rust-lld",
+  "linker-flavor": "gnu-lld",
+  "llvm-abiname": "n64",
+  "llvm-args": [
+    "-mno-check-zero-division",
+    "-mips-ssection-threshold=0"
+  ],
+  "llvm-target": "mips64el-unknown-none-elf",
+  "max-atomic-width": 64,
+  "metadata": {
+    "description": "TheTaaJ's kernel on MIPS64 little-endian (K173): n64, MIPS64 release 2, soft float, no abicalls, linked in ckseg0 (32-bit symbols)",
+    "host_tools": false,
+    "std": false,
+    "tier": 3
+  },
+  "panic-strategy": "abort",
+  "relocation-model": "static",
+  "target-pointer-width": 64
+}

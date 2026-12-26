@@ -43,6 +43,24 @@ macro_rules! program {
     };
 }
 
+/// MIPS64 (K173): every program, as on RISC-V (k173-4: init and the
+/// services, for the shell) - from the MIPS build's own target directory
+/// (the Makefile's MIPS64EL_CARGO), built by `kernel-mips64el` before
+/// the kernel. But the debugger's stepee, which is not built for MIPS
+/// (its _start and breakpoint are per CPU): empty, as on LoongArch.
+#[cfg(target_arch = "mips64")]
+macro_rules! mips_program {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/mips64el-cc/mips64el-unknown-none/release/", $name))
+    };
+}
+
+#[cfg(target_arch = "mips64")]
+macro_rules! program {
+    ("stepee") => { &[] };
+    ($name:literal) => { mips_program!($name) };
+}
+
 /// i686 (K175, k175-5b-2): every program, as on RISC-V - from the i686
 /// build's own target directory, built by `make user-i686` (which
 /// `kernel-i686` runs first) for targets/i686-unknown-none-hardfloat.json.
@@ -57,10 +75,36 @@ macro_rules! program {
     };
 }
 
+/// s390x (K172, k172-2): every program `make user-s390x` builds (k172-1),
+/// from its own target directory - but `debug` and `stepee`, which are
+/// not built for s390x yet (no s390x half of the debugger, K142): empty,
+/// as LoongArch's.
+#[cfg(target_arch = "s390x")]
+macro_rules! program {
+    ("debug") => {
+        &[]
+    };
+    ("stepee") => {
+        &[]
+    };
+    ($name:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/s390x-cc/s390x-unknown-none/release/", $name))
+    };
+}
+
 /// LoongArch64 (K170): no program is built for it yet (the port
 /// contract's step 6), so each is empty - not an ELF file, which the
 /// loader refuses - and nothing is started (boot_loongarch64.rs).
 #[cfg(target_arch = "loongarch64")]
+macro_rules! program {
+    ($name:literal) => {
+        &[]
+    };
+}
+
+/// SPARC64 (K173): none yet - programs are k173-5's - so each is empty,
+/// as on LoongArch, and nothing is started (boot_sparc64.rs).
+#[cfg(target_arch = "sparc64")]
 macro_rules! program {
     ($name:literal) => {
         &[]
@@ -302,6 +346,34 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
 /// LoongArch64 (K170): none yet.
 #[cfg(target_arch = "loongarch64")]
 pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
+
+/// SPARC64 (K173): none yet (k173-5).
+#[cfg(target_arch = "sparc64")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
+
+/// MIPS64's first programs (K173): AArch64's checks.
+#[cfg(target_arch = "mips64")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+    ("regs", REGS, 0),
+];
+
+/// s390x's first programs (K172, k172-2): AArch64's checks but `regs`
+/// (whose registers are each CPU's own, and have no s390x half yet).
+#[cfg(target_arch = "s390x")]
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+];
 
 /// i686 (K175, k175-5b-2): AArch64's checks but `regs` (not written for
 /// i686), with `gs`, whose i686 case says there is no `swapgs` to test
