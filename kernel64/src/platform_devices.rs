@@ -54,9 +54,27 @@ struct Memory {
     /// A list cut short (`note_cut`): what.
     cut: Option<&'static str>,
     kernel: Range<u64>,
+    /// Every region of the map that is RAM (`MemoryRegion::is_ram`),
+    /// whatever kind, on every machine: what no PCI BAR may be in
+    /// (followups-1; `ranges` leaves out a PC's ACPI memory and the
+    /// loader's). Kept on past the map's own overflow; `ram_cut` if
+    /// these too were too many.
+    ram: [Range<u64>; MEMORY_MAX],
+    ram_count: usize,
+    ram_cut: bool,
 }
-static MEMORY: SpinLock<Memory> =
-    SpinLock::new(Memory { ranges: [const { 0..0 }; MEMORY_MAX], count: 0, map: [const { (0..0, false) }; MEMORY_MAX], map_count: 0, overflow: false, cut: None, kernel: 0..0 });
+static MEMORY: SpinLock<Memory> = SpinLock::new(Memory {
+    ranges: [const { 0..0 }; MEMORY_MAX],
+    count: 0,
+    map: [const { (0..0, false) }; MEMORY_MAX],
+    map_count: 0,
+    overflow: false,
+    cut: None,
+    kernel: 0..0,
+    ram: [const { 0..0 }; MEMORY_MAX],
+    ram_count: 0,
+    ram_cut: false,
+});
 
 /// Where only reserved memory and the map's holes may be given: a PC,
 /// whose map says what is the firmware's (review of platform-dev-1).
@@ -136,10 +154,22 @@ pub fn note_memory(regions: &[kernel64::bootinfo::MemoryRegion], kernel: Range<u
     let mut memory = MEMORY.lock();
     memory.kernel = kernel;
     for region in regions {
+        if region.is_ram() && region.length > 0 {
+            let at = memory.ram_count;
+            if at == MEMORY_MAX {
+                memory.ram_cut = true;
+            } else {
+                memory.ram[at] = range(region.base, region.length);
+                memory.ram_count += 1;
+            }
+        }
+        if memory.overflow {
+            continue;
+        }
         let at = memory.map_count;
         if at == MEMORY_MAX {
             memory.overflow = true;
-            return;
+            continue;
         }
         memory.map[at] = (range(region.base, region.length), region.kind == MEMORY_RESERVED);
         memory.map_count += 1;
@@ -157,6 +187,20 @@ pub fn note_memory(regions: &[kernel64::bootinfo::MemoryRegion], kernel: Range<u
 pub fn usable_memory() -> Vec<Range<u64>> {
     let memory = MEMORY.lock();
     memory.ranges[..memory.count].to_vec()
+}
+
+/// The RAM the firmware's map names, of every kind (`MemoryRegion::is_ram`),
+/// and the kernel's image: what no PCI BAR may be in (devices.rs
+/// `believed`; followups-1 - `usable_memory` leaves out a PC's ACPI
+/// memory and the loader's). The bool: the list is whole (false if the
+/// map had more RAM regions than kept - the caller says so).
+pub fn ram() -> (Vec<Range<u64>>, bool) {
+    let memory = MEMORY.lock();
+    let mut ram = memory.ram[..memory.ram_count].to_vec();
+    if !memory.kernel.is_empty() {
+        ram.push(memory.kernel.clone());
+    }
+    (ram, !memory.ram_cut)
 }
 
 /// The firmware's runtime regions (UEFI's code, data and the devices

@@ -293,7 +293,8 @@ pub fn bridge_windows(config: &mut impl ConfigSpace, address: Address) -> Vec<Ra
 }
 
 /// Why a memory BAR, as the CPU sees it (`range`), cannot be believed:
-/// any byte of it in memory the firmware's map calls usable, or past
+/// any byte of it in RAM (`memory`: the firmware's map's RAM of every
+/// kind, `MemoryRegion::is_ram`; followups-1), or past
 /// this machine's addresses (`limit`) - a lying device, or firmware,
 /// whose BAR would give a driver the kernel's memory, or an alias of it
 /// (the third review of platform-dev-1). None: it can.
@@ -301,7 +302,7 @@ pub fn bar_lie(range: &Range<u64>, memory: &[Range<u64>], limit: u64) -> Option<
     if range.end > limit || range.end < range.start {
         Some("past this machine's physical addresses")
     } else if memory.iter().any(|m| m.start < range.end && range.start < m.end) {
-        Some("in memory the firmware's map calls usable")
+        Some("in RAM the firmware's map names")
     } else {
         None
     }
@@ -1415,12 +1416,41 @@ mod tests {
         let memory = [0..0xA_0000, 0x10_0000..0x8000_0000];
         let limit = 1 << 39;
         assert_eq!(bar_lie(&(0xFEB0_0000..0xFEB0_1000), &memory, limit), None);
-        assert_eq!(bar_lie(&(0x7FFF_F000..0x8000_1000), &memory, limit), Some("in memory the firmware's map calls usable"));
-        assert_eq!(bar_lie(&(0x9_F000..0xA_0000), &memory, limit), Some("in memory the firmware's map calls usable"));
+        assert_eq!(bar_lie(&(0x7FFF_F000..0x8000_1000), &memory, limit), Some("in RAM the firmware's map names"));
+        assert_eq!(bar_lie(&(0x9_F000..0xA_0000), &memory, limit), Some("in RAM the firmware's map names"));
         assert_eq!(bar_lie(&(0xA_0000..0xC_0000), &memory, limit), None, "the legacy hole");
         assert_eq!(bar_lie(&(limit - 0x1000..limit), &memory, limit), None);
         assert_eq!(bar_lie(&(limit - 0x1000..limit + 0x1000), &memory, limit), Some("past this machine's physical addresses"));
         assert_eq!(bar_lie(&(1 << 52..(1 << 52) + 0x1000), &memory, limit), Some("past this machine's physical addresses"));
+    }
+
+    /// followups-1: a BAR over RAM at its start, at its end, inside it,
+    /// or around it is refused; one that only touches RAM on either side
+    /// is not. A 64-bit BAR above 4 GiB likewise; one whose end wraps is
+    /// past the machine.
+    #[test]
+    fn a_bar_overlapping_ram_anywhere_is_refused_and_one_beside_it_is_not() {
+        const RAM: Option<&str> = Some("in RAM the firmware's map names");
+        let memory = [0x10_0000..0x8000_0000, 0x1_0000_0000..0x2_4000_0000];
+        let limit = 1 << 46;
+        let check = |start: u64, end: u64| bar_lie(&(start..end), &memory, limit);
+        // RAM 0x10_0000..0x8000_0000.
+        assert_eq!(check(0x7FFF_F000, 0x8000_1000), RAM, "its start in RAM's end");
+        assert_eq!(check(0xF_F000, 0x10_1000), RAM, "its end in RAM's start");
+        assert_eq!(check(0x20_0000, 0x20_1000), RAM, "inside");
+        assert_eq!(check(0x10_0000, 0x8000_0000), RAM, "the same");
+        assert_eq!(check(0, 0x9000_0000), RAM, "around");
+        assert_eq!(check(0x8000_0000, 0x8000_1000), None, "beside its end");
+        assert_eq!(check(0xF_F000, 0x10_0000), None, "beside its start");
+        // A 64-bit BAR, RAM above 4 GiB.
+        assert_eq!(check(0x2_3FFF_0000, 0x2_4001_0000), RAM, "64-bit: its start in RAM");
+        assert_eq!(check(0xF000_0000, 0x1_0000_1000), RAM, "64-bit: its end in RAM");
+        assert_eq!(check(0x2_4000_0000, 0x2_8000_0000), None, "64-bit: beside");
+        assert_eq!(check(0x80_0000_0000, 0x80_1000_0000), None, "64-bit: far above it");
+        // A size that wraps the end round (base + size past 2^64).
+        let base = 0xFFFF_FFFF_F000_0000u64;
+        assert_eq!(check(base, base.wrapping_add(0x2000_0000)), Some("past this machine's physical addresses"));
+        assert_eq!(check(0x20_0000, 0x20_0000), RAM, "an empty one at an address in RAM: not believed either");
     }
 
     #[test]

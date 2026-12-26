@@ -202,6 +202,20 @@ impl MemoryRegion {
         self.kind == MEMORY_USABLE
     }
 
+    /// Whether the region is RAM - memory, whatever it is used for now -
+    /// so that no device's registers may be there (followups-1: a PCI
+    /// BAR there is not believed, devices.rs `believed`): usable, the
+    /// loader's (the kernel's image, the boot info), ACPI's reclaimable
+    /// tables and its NVS (both RAM the firmware wrote), RAM marked bad,
+    /// and a confidential VM's not yet accepted. Not "reserved" nor the
+    /// firmware's own (EfiReservedMemoryType): firmware puts devices'
+    /// registers there, legitimately (an ECAM, a chipset's). Nor an
+    /// NVDIMM's or memory set aside for a purpose: memory behind a
+    /// controller of its own, which a careful loader alone tells apart.
+    pub fn is_ram(&self) -> bool {
+        matches!(self.kind, MEMORY_USABLE | MEMORY_LOADER | MEMORY_ACPI_RECLAIMABLE | MEMORY_ACPI_NVS | MEMORY_BAD | MEMORY_UNACCEPTED)
+    }
+
     pub fn kind_name(&self) -> &'static str {
         match self.kind {
             MEMORY_USABLE => "usable",
@@ -474,6 +488,19 @@ mod tests {
         b[1] = length;
         b[2..2 + id.len()].copy_from_slice(id);
         b
+    }
+
+    /// RAM, whatever it holds now, against what firmware may put
+    /// devices' registers in (followups-1).
+    #[test]
+    fn ram_is_every_kind_of_memory_but_the_reserved_and_the_set_aside() {
+        let ram = |kind| MemoryRegion::new(0, 4096, kind).is_ram();
+        for kind in [MEMORY_USABLE, MEMORY_LOADER, MEMORY_ACPI_RECLAIMABLE, MEMORY_ACPI_NVS, MEMORY_BAD, MEMORY_UNACCEPTED] {
+            assert!(ram(kind), "{}", MemoryRegion::new(0, 0, kind).kind_name());
+        }
+        for kind in [MEMORY_RESERVED, MEMORY_FIRMWARE, MEMORY_PERSISTENT, MEMORY_SOFT_RESERVED, 0, 11, u32::MAX] {
+            assert!(!ram(kind), "{}", MemoryRegion::new(0, 0, kind).kind_name());
+        }
     }
 
     #[test]

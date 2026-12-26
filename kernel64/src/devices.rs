@@ -381,12 +381,22 @@ fn note_other_ranges(config: &mut Config, device: &pci::Device) {
     OTHER_RANGES.lock().extend(cpu);
 }
 
+/// `believed` has said the RAM list is cut short: said once.
+static RAM_CUT_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
 /// A memory BAR the kernel will not believe (`pci::bar_lie`): said, and
 /// dropped - its driver is not given it, so never the memory it names.
+/// Against all RAM the firmware's map names (followups-1: usable, the
+/// loader's, ACPI's reclaimable and NVS, ...; `platform_devices::ram`),
+/// not memory it calls reserved, where firmware puts devices' registers.
 fn believed(device: &pci::Device, index: u8, bar: Bar) -> Option<Bar> {
     if let Bar::Memory { base, size, .. } = bar {
         let range = base..base.wrapping_add(size);
-        if let Some(why) = pci::bar_lie(&range, &crate::platform_devices::usable_memory(), crate::platform_devices::address_limit()) {
+        let (ram, whole) = crate::platform_devices::ram();
+        if !whole && !RAM_CUT_SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
+            kprintln!("[pci] the firmware's map has more RAM regions than kept: a BAR in the rest of it is not caught");
+        }
+        if let Some(why) = pci::bar_lie(&range, &ram, crate::platform_devices::address_limit()) {
             kprintln!("[pci] {}: BAR {index} at {base:#x} ({size:#x} bytes) is {why}: not believed, not given", device.address);
             return None;
         }
