@@ -4361,6 +4361,14 @@ pub mod device {
     ///   own frames (LAPIC, I/O APIC; GIC, ITS, v2m; PLIC, APLIC,
     ///   IMSIC), or a device the kernel drives itself (its serial port,
     ///   clock, fw_cfg, IOMMU, a PCI host's windows);
+    /// - on a PC, any page outside 0xFEC00000 to 4 GiB (where its
+    ///   firmware-only devices are), an ACPI table's, the memory the SRAT
+    ///   names, any the loader's map covers and does not call reserved
+    ///   (persistent, unaccepted, soft-reserved, the firmware's own), a
+    ///   CRB TPM's buffers; and every ask if the loader's map is cut short
+    ///   or too old to say those kinds, or a table the kernel reads for
+    ///   these could not be read (the third review of platform-dev-1);
+    /// - after PLATFORM_SEAL, anything not granted before it;
     /// - an interrupt another holder has (a line already routed, a PCI
     ///   function's route, another grant's, a virtio place's), or one
     ///   of the kernel's: the timer's, the IPIs', the GIC's maintenance
@@ -4383,6 +4391,14 @@ pub mod device {
     pub const PLATFORM: u64 = 20;
     /// PLATFORM's argument on a PC: the ask is a `PlatformAsk` at `out`.
     pub const PLATFORM_ACPI: u64 = u64::MAX;
+    /// PLATFORM's argument to seal (platform-dev-1's third review): from
+    /// then on, for every holder of a platform handle, no new device is
+    /// granted - a node or range not granted before is AccessDenied -
+    /// while one asked again exactly as granted is still the same device
+    /// (a restarted power's). Answers 0 and no handle; sealing again
+    /// changes nothing. init seals once the boot is done; there is no
+    /// unsealing.
+    pub const PLATFORM_SEAL: u64 = u64::MAX - 1;
     /// The largest platform range: 16 MiB. A GPIO or I2C controller has
     /// a page or a few; anything bigger is not a controller's registers.
     pub const PLATFORM_SIZE_MAX: u64 = 16 << 20;

@@ -55,6 +55,10 @@ pub enum Refusal {
     /// The firmware's runtime code and data, and what it reaches (UEFI's
     /// runtime regions: the loader calls them reserved).
     FirmwareRuntime,
+    /// The pages of an ACPI table - the RSDP, the root table, every
+    /// table it lists, the DSDT and the FACS - wherever the map puts
+    /// them (the third review of platform-dev-1).
+    AcpiTable,
     /// The kernel's own pages.
     KernelPages,
     /// A PCI function's BAR, or a PCI host's window of them.
@@ -75,6 +79,11 @@ pub enum Refusal {
     /// in another node's: two devices' registers in one page (the
     /// review of platform-dev-1).
     SharedPage,
+    /// Outside where this machine's firmware-only devices are (a PC's
+    /// 0xFEC00000 to 4 GiB, `PC_PLACE`): below it the PCI hole and
+    /// memory, above it memory and 64-bit BARs - nothing a platform
+    /// device's registers are in (the third review of platform-dev-1).
+    Placement,
     /// A line no interrupt controller here has.
     NoSuchLine,
     /// A line the kernel keeps: the timer's, the IPIs', the GIC's
@@ -96,6 +105,7 @@ impl Refusal {
             Refusal::UsableMemory => "memory the firmware's map calls usable",
             Refusal::FirmwareMemory => "memory the firmware's map covers and does not call reserved",
             Refusal::FirmwareRuntime => "the firmware's runtime code, data or devices",
+            Refusal::AcpiTable => "an ACPI table's pages",
             Refusal::KernelPages => "the kernel's own pages",
             Refusal::PciBar => "a PCI BAR or a PCI host's window",
             Refusal::Granted => "another platform device's pages",
@@ -104,6 +114,7 @@ impl Refusal {
             Refusal::InterruptController => "an interrupt controller's frame",
             Refusal::KernelDevice => "a device the kernel drives itself",
             Refusal::SharedPage => "a page another device's registers are in too",
+            Refusal::Placement => "outside where this machine's platform devices are (a PC's 0xfec00000 to 4 GiB)",
             Refusal::NoSuchLine => "an interrupt no controller here has",
             Refusal::KernelLine => "one of the kernel's interrupts (timer, IPI, private, ISA)",
             Refusal::LineHeld => "an interrupt another holder has",
@@ -111,7 +122,7 @@ impl Refusal {
     }
 
     /// Every refusal, for the self-test's count.
-    pub const ALL: [Refusal; 18] = [
+    pub const ALL: [Refusal; 20] = [
         Refusal::Malformed,
         Refusal::Unaligned,
         Refusal::BeyondAddress,
@@ -119,6 +130,7 @@ impl Refusal {
         Refusal::UsableMemory,
         Refusal::FirmwareMemory,
         Refusal::FirmwareRuntime,
+        Refusal::AcpiTable,
         Refusal::KernelPages,
         Refusal::PciBar,
         Refusal::Granted,
@@ -127,6 +139,7 @@ impl Refusal {
         Refusal::InterruptController,
         Refusal::KernelDevice,
         Refusal::SharedPage,
+        Refusal::Placement,
         Refusal::NoSuchLine,
         Refusal::KernelLine,
         Refusal::LineHeld,
@@ -158,8 +171,13 @@ pub struct Facts<'a> {
     /// ranges and its holes may be given (x86); None where a tree names
     /// the devices.
     pub map: Option<&'a [MapEntry]>,
+    /// Where a platform device's registers may be at all (a PC's
+    /// `PC_PLACE`); None where a tree names the devices.
+    pub place: Option<&'a [Range<u64>]>,
     /// UEFI's runtime regions.
     pub firmware: &'a [Range<u64>],
+    /// The ACPI tables' pages.
+    pub acpi_tables: &'a [Range<u64>],
     pub usable: &'a [Range<u64>],
     pub kernel: &'a [Range<u64>],
     pub bars: &'a [Range<u64>],
@@ -199,10 +217,11 @@ pub fn check(ask: &Ask, facts: &Facts<'_>) -> Result<Range<u64>, Refusal> {
         return Err(Refusal::BeyondAddress);
     }
     let range = ask.start..end;
-    let rules: [(&[Range<u64>], Refusal); 10] = [
+    let rules: [(&[Range<u64>], Refusal); 11] = [
         (facts.kernel, Refusal::KernelPages),
         (facts.usable, Refusal::UsableMemory),
         (facts.firmware, Refusal::FirmwareRuntime),
+        (facts.acpi_tables, Refusal::AcpiTable),
         (facts.bars, Refusal::PciBar),
         (facts.granted, Refusal::Granted),
         (facts.tpm, Refusal::Tpm),
@@ -225,6 +244,14 @@ pub fn check(ask: &Ask, facts: &Facts<'_>) -> Result<Range<u64>, Refusal> {
             }
         }
     }
+    // Last of the range rules, so that what is refused for a reason of
+    // its own (memory, a BAR) is said as such: anywhere else outside the
+    // place.
+    if let Some(place) = facts.place {
+        if !place.iter().any(|p| p.start <= range.start && range.end <= p.end) {
+            return Err(Refusal::Placement);
+        }
+    }
     let granted_bytes = facts.granted.iter().map(|r| r.end.saturating_sub(r.start)).fold(0u64, u64::saturating_add);
     if facts.granted.len() >= GRANTS_MAX || granted_bytes.saturating_add(ask.size) > GRANTED_BYTES_MAX {
         return Err(Refusal::TooMany);
@@ -241,6 +268,25 @@ pub fn check(ask: &Ask, facts: &Facts<'_>) -> Result<Range<u64>, Refusal> {
         }
     }
     Ok(range)
+}
+
+/// What an ask finds among the grants made, by the key each was asked
+/// as (a node's number, or the very same range and line): the grant made
+/// for it - asked again, the same device - or, once the platform handle
+/// is sealed, nothing more; else a new one may be checked.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Found {
+    Given(usize),
+    Sealed,
+    New,
+}
+
+pub fn find_grant<K: PartialEq>(keys: impl IntoIterator<Item = K>, key: &K, sealed: bool) -> Found {
+    match keys.into_iter().position(|k| k == *key) {
+        Some(at) => Found::Given(at),
+        None if sealed => Found::Sealed,
+        None => Found::New,
+    }
 }
 
 /// Whether a GIC line is the kernel's: every SGI (0-15, the IPIs) and
@@ -276,6 +322,45 @@ pub fn x86_address_limit(maxphyaddr: u8, encryption: Option<(u8, u8)>, keyid_bit
     }
     bits = bits.saturating_sub(u32::from(keyid_bits)).max(32);
     1u64 << bits
+}
+
+/// Where a PC's devices that only the firmware names may be (the third
+/// review of platform-dev-1): 0xFEC00000 to 4 GiB - the I/O APIC, HPET,
+/// TPM, LAPIC, the chipset's own (an AMD FCH's GPIO and I2C), the
+/// flash. Below it are memory and the PCI hole, where TOLUD (Intel's
+/// 0:0.0) or TOM (AMD's) start; above 4 GiB, memory up to TOUUD or TOM2
+/// and 64-bit BARs past it: nothing outside this place is given, so
+/// none of those need reading. (Intel's GPIO communities, in P2SB's
+/// SBREG below 0xFEC00000, are not given while SBREG is unknown.)
+pub const PC_PLACE: Range<u64> = 0xFEC0_0000..0x1_0000_0000;
+
+/// The command and response buffers of a CRB TPM, from its control area's
+/// first 0x30 bytes (TCG's PC Client Platform TPM Profile: command size
+/// at 0x18, its address at 0x1C and 0x20, response size at 0x24, its
+/// address at 0x28): the TPM's, never a platform device's (the third
+/// review of platform-dev-1). A buffer of no size, or at 0, is none.
+pub const CRB_CONTROL_SIZE: usize = 0x30;
+pub fn crb_buffers(control: &[u8; CRB_CONTROL_SIZE]) -> alloc::vec::Vec<Range<u64>> {
+    let u32_at = |at: usize| u32::from_le_bytes([control[at], control[at + 1], control[at + 2], control[at + 3]]);
+    let command = (u64::from(u32_at(0x1C)) | u64::from(u32_at(0x20)) << 32, u64::from(u32_at(0x18)));
+    let response = (u64::from(u32_at(0x28)) | u64::from(u32_at(0x2C)) << 32, u64::from(u32_at(0x24)));
+    [command, response].into_iter().filter(|&(at, size)| at != 0 && size != 0).map(|(at, size)| at..at.saturating_add(size)).collect()
+}
+
+/// TPM2's start method (at 48) is the CRB interface's - every method but
+/// the FIFO one (6) has a control area - and its control area (at 40).
+pub fn tpm2_crb_control(table: &[u8]) -> Option<u64> {
+    const START_FIFO: u32 = 6;
+    let method = u32::from_le_bytes(table.get(48..52)?.try_into().ok()?);
+    let control = u64::from_le_bytes(table.get(40..48)?.try_into().ok()?);
+    (method != START_FIFO && control != 0).then_some(control)
+}
+
+/// An MCFG's windows (`mcfg_ranges`), or None for a table that is not
+/// whole entries after its 44 bytes: a table that cannot be read whole
+/// refuses every ask (the third review: fail closed).
+pub fn mcfg_ranges_checked(table: &[u8]) -> Option<alloc::vec::Vec<Range<u64>>> {
+    (table.len() >= 44 && (table.len() - 44) % 16 == 0).then(|| mcfg_ranges(table))
 }
 
 /// The PCIe configuration windows an MCFG names: one per entry, from its
@@ -367,8 +452,10 @@ mod tests {
             page: PAGE,
             size_max: 16 << 20,
             address_limit: 1 << 46,
+            place: None,
             map: None,
             firmware: &[],
+            acpi_tables: &[],
             usable: &w.usable,
             kernel: &w.kernel,
             bars: &w.bars,
@@ -387,6 +474,18 @@ mod tests {
 
     fn ask(start: u64, size: u64, line: Option<u32>) -> Ask {
         Ask { start, size, line: line.map(|number| Line { number, level: true, active_low: true }) }
+    }
+
+    /// The third review: after the seal no new key is granted, and one
+    /// granted before is found again (power started again after it).
+    #[test]
+    fn once_sealed_only_what_was_granted_is_found_again() {
+        let keys = [3u32, 7, 9];
+        assert_eq!(find_grant(keys, &7, false), Found::Given(1));
+        assert_eq!(find_grant(keys, &7, true), Found::Given(1), "granted before the seal: the same device");
+        assert_eq!(find_grant(keys, &8, false), Found::New);
+        assert_eq!(find_grant(keys, &8, true), Found::Sealed);
+        assert_eq!(find_grant([0u32; 0], &1, true), Found::Sealed);
     }
 
     #[test]
@@ -435,8 +534,10 @@ mod tests {
             page: PAGE,
             size_max: 16 << 20,
             address_limit: 1 << 46,
+            place: None,
             map: None,
             firmware: &[],
+            acpi_tables: &[],
             usable: &w.usable[..1],
             kernel: &[],
             bars: &[],
@@ -547,8 +648,10 @@ mod tests {
                 page: PAGE,
                 size_max: 16 << 20,
                 address_limit: 1 << 46,
+                place: None,
                 map: None,
                 firmware: &[],
+                acpi_tables: &[],
                 usable: &w.usable,
                 kernel: &w.kernel,
                 bars: &[],
@@ -577,9 +680,10 @@ mod tests {
         map: alloc::vec::Vec<MapEntry>,
         usable: alloc::vec::Vec<Range<u64>>,
         firmware: [Range<u64>; 2],
+        acpi_tables: [Range<u64>; 2],
         kernel: [Range<u64>; 1],
         bars: [Range<u64>; 1],
-        tpm: [Range<u64>; 2],
+        tpm: [Range<u64>; 3],
         controllers: [Range<u64>; 2],
         kernel_devices: [Range<u64>; 6],
     }
@@ -606,9 +710,13 @@ mod tests {
             usable: map.iter().filter(|e| !e.reserved).filter(|e| [0, 0x10_0000, 0x80_8000, 0x1_0000_0000].contains(&e.range.start)).map(|e| e.range.clone()).collect(),
             map,
             firmware: [0x7E40_0000..0x7E50_0000, 0x7E60_0000..0x7E70_0000],
+            // A table in the ACPI memory, and a FACS where some firmware
+            // puts it: in reserved memory, in the place.
+            acpi_tables: [0x7E80_0000..0x7E80_0100, 0xFEF0_0040..0xFEF0_0080],
             kernel: [0x100_0000..0x140_0000],
             bars: [0xC000_0000..0xC100_0000],
-            tpm: [TPM_PLACE, 0x7F80_0000..0x7F80_1000],
+            // And a CRB TPM's command and response buffers.
+            tpm: [TPM_PLACE, 0x7F80_0000..0x7F80_1000, 0xFEF8_0000..0xFEF8_1000],
             controllers: [0xFEC0_0000..0xFEC0_1000, 0xFEE0_0000..0xFEE0_1000],
             // ECAM, HPET, VT-d's unit, AMD-Vi's, WDAT's register, the
             // console's framebuffer.
@@ -623,8 +731,10 @@ mod tests {
             page: PAGE,
             size_max: 16 << 20,
             address_limit: 1 << 39,
+            place: Some(&[PC_PLACE]),
             map: Some(&o.map),
             firmware: &o.firmware,
+            acpi_tables: &o.acpi_tables,
             usable: &o.usable,
             kernel: &o.kernel,
             bars: &o.bars,
@@ -665,17 +775,60 @@ mod tests {
             (0xFEE0_0000, Refusal::InterruptController),
             (0xFED4_4000, Refusal::Tpm),                // locality 4
             (0x7F80_0000, Refusal::Tpm),                // a CRB control area
+            (0xFEF8_0000, Refusal::Tpm),                // a CRB buffer
             (0x110_0000, Refusal::KernelPages),
             (0xC000_0000, Refusal::PciBar),
             (0x2_0000_0000 << 8, Refusal::BeyondAddress),
+            (0xFEF0_0000, Refusal::AcpiTable),          // the FACS, in reserved memory
+            // The third review: nothing outside 0xFEC00000-4 GiB - reserved
+            // memory nothing else names, the PCI hole, a hole above
+            // memory - nor a range reaching out of it.
+            (0x7F10_0000, Refusal::Placement),
+            (0xE000_0000, Refusal::Placement),
+            (0xFEBF_F000 - 0x10_0000, Refusal::Placement),
+            (0x2_0000_0000, Refusal::Placement),
         ] {
             with_ovmf(&o, |f| assert_eq!(check(&ask(start, PAGE, None), f), Err(refusal), "{start:#x}"));
         }
-        // Given: a hole (an AMD GPIO controller's page), reserved memory
-        // nothing else names, and a hole above memory.
-        for start in [0xFED8_1000, 0x7F10_0000, 0xFFC0_0000, 0x2_0000_0000] {
+        // The ACPI memory's table: its memory, said first.
+        with_ovmf(&o, |f| assert_eq!(check(&ask(0x7E80_0000, PAGE, None), f), Err(Refusal::FirmwareMemory)));
+        // Given: a hole in the place (an AMD GPIO controller's page), the
+        // flash's reserved memory, and the place's last page.
+        for start in [0xFED8_1000, 0xFFC0_0000, 0xFFFF_F000, 0xFEF0_1000] {
             with_ovmf(&o, |f| assert!(check(&ask(start, PAGE, None), f).is_ok(), "{start:#x}"));
         }
+    }
+
+    /// The third review: a CRB TPM's buffers, from its control area; the
+    /// FIFO interface has none; an MCFG not made of whole entries is not
+    /// read.
+    #[test]
+    fn a_crb_tpms_buffers_and_a_whole_mcfg_are_read() {
+        let mut control = [0u8; CRB_CONTROL_SIZE];
+        control[0x18..0x1C].copy_from_slice(&0xF80u32.to_le_bytes());
+        control[0x1C..0x20].copy_from_slice(&0xFED4_0080u32.to_le_bytes());
+        control[0x20..0x24].copy_from_slice(&1u32.to_le_bytes());
+        control[0x24..0x28].copy_from_slice(&0x1000u32.to_le_bytes());
+        control[0x28..0x30].copy_from_slice(&0x9_8765_4000u64.to_le_bytes());
+        assert_eq!(crb_buffers(&control), [0x1_FED4_0080..0x1_FED4_1000, 0x9_8765_4000..0x9_8765_5000]);
+        control[0x24..0x28].fill(0);
+        assert_eq!(crb_buffers(&control), [0x1_FED4_0080..0x1_FED4_1000], "a response buffer of no size");
+        assert!(crb_buffers(&[0; CRB_CONTROL_SIZE]).is_empty());
+        let tpm2 = |control: u64, method: u32| {
+            let mut t = alloc::vec![0u8; 52];
+            t[40..48].copy_from_slice(&control.to_le_bytes());
+            t[48..52].copy_from_slice(&method.to_le_bytes());
+            t
+        };
+        assert_eq!(tpm2_crb_control(&tpm2(0xFED4_0040, 7)), Some(0xFED4_0040));
+        assert_eq!(tpm2_crb_control(&tpm2(0x7F80_0000, 2)), Some(0x7F80_0000), "ACPI start: an AMD fTPM's");
+        assert_eq!(tpm2_crb_control(&tpm2(0xFED4_0000, 6)), None, "FIFO");
+        assert_eq!(tpm2_crb_control(&tpm2(0, 7)), None);
+        assert_eq!(tpm2_crb_control(&tpm2(0xFED4_0040, 7)[..50]), None, "short");
+        assert_eq!(mcfg_ranges_checked(&[0u8; 44 + 16]).map(|r| r.len()), Some(0), "an entry at 0: none");
+        assert_eq!(mcfg_ranges_checked(&[0u8; 44]), Some(alloc::vec![]));
+        assert_eq!(mcfg_ranges_checked(&[0u8; 44 + 15]), None);
+        assert_eq!(mcfg_ranges_checked(&[0u8; 40]), None);
     }
 
     #[test]
@@ -717,8 +870,10 @@ mod tests {
                 page: PAGE,
                 size_max: 16 << 20,
                 address_limit: 1 << 46,
+                place: None,
                 map: None,
                 firmware: &[],
+                acpi_tables: &[],
                 usable: &w.usable,
                 kernel: &w.kernel,
                 bars: &w.bars,

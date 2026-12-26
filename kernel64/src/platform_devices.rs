@@ -70,6 +70,12 @@ const MAP_ALLOWS: bool = cfg!(target_arch = "x86_64");
 /// virtio places and the serial port; the PC's SCI.
 struct Kept {
     firmware: Vec<Range<u64>>,
+    /// A PC's ACPI tables' pages, and the memory its SRAT names (the
+    /// third review of platform-dev-1).
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    acpi_tables: Vec<Range<u64>>,
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    srat_memory: Vec<Range<u64>>,
     #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
     sci: Option<u32>,
     tpm: Vec<Range<u64>>,
@@ -84,7 +90,7 @@ struct Kept {
     #[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
     sources: u32,
 }
-static KEPT: SpinLock<Kept> = SpinLock::new(Kept { firmware: Vec::new(), sci: None, tpm: Vec::new(), controllers: Vec::new(), kernel_devices: Vec::new(), windows: Vec::new(), lines: Vec::new(), sources: 0 });
+static KEPT: SpinLock<Kept> = SpinLock::new(Kept { firmware: Vec::new(), acpi_tables: Vec::new(), srat_memory: Vec::new(), sci: None, tpm: Vec::new(), controllers: Vec::new(), kernel_devices: Vec::new(), windows: Vec::new(), lines: Vec::new(), sources: 0 });
 
 /// The tree's nodes, as sent to init: PLATFORM's node numbers index it.
 static NODES: SpinLock<Vec<PlatformNode>> = SpinLock::new(Vec::new());
@@ -104,6 +110,12 @@ struct Grant {
     device: Arc<Device>,
 }
 static GRANTS: SpinLock<Vec<Grant>> = SpinLock::new(Vec::new());
+
+/// Sealed (PLATFORM_SEAL, by init once the boot is done): no new grant,
+/// for any holder; the grants made stay, found again by their keys.
+/// Read and set under GRANTS' lock, so no ask checked before the seal
+/// is granted after it.
+static SEALED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
 fn range(start: u64, size: u64) -> Range<u64> {
     start..start.saturating_add(size)
@@ -132,6 +144,13 @@ pub fn note_memory(regions: &[kernel64::bootinfo::MemoryRegion], kernel: Range<u
     }
 }
 
+/// The memory the firmware's map calls usable (on a tree's machine also
+/// ACPI's): what no PCI BAR may be in (devices.rs, platform-dev-1).
+pub fn usable_memory() -> Vec<Range<u64>> {
+    let memory = MEMORY.lock();
+    memory.ranges[..memory.count].to_vec()
+}
+
 /// The firmware's runtime regions (UEFI's code, data and the devices
 /// its services reach), which the loader's map calls reserved.
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
@@ -139,11 +158,13 @@ pub fn note_firmware(regions: &[kernel64::bootinfo::MemoryRegion]) {
     KEPT.lock().firmware.extend(regions.iter().map(|r| range(r.base, r.length)));
 }
 
-/// A list the facts come from was cut short by its keeper - the BIOS
-/// loader's 64 map entries, the 64 runtime regions kept: what was left
-/// out would be a hole, or a reserved range, and given. Every ask is
-/// then refused, as for a map too long to keep (fail closed; the review
-/// of platform-dev-1).
+/// The facts cannot be trusted, and why: a list they come from was cut
+/// short by its keeper (the loader's map, the 64 runtime regions kept),
+/// so what was left out would be a hole, or a reserved range, and
+/// given; a loader too old to tell persistent or the firmware's memory
+/// from a device's; a table that could not be read. Every ask is then
+/// refused, as for a map too long to keep (fail closed; the reviews of
+/// platform-dev-1).
 #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
 pub fn note_cut(what: &'static str) {
     MEMORY.lock().cut = Some(what);
@@ -151,52 +172,113 @@ pub fn note_cut(what: &'static str) {
 
 /// A PC's devices the kernel itself drives or the firmware keeps, from
 /// ACPI's tables, and its console's framebuffer: never a platform
-/// device's. Once, at boot, before `offer`. A table that cannot be read
-/// names nothing; one that says a thing in I/O space names nothing here.
+/// device's. Once, at boot, before `offer`. A table that names a thing
+/// in I/O space names nothing here. Any table these come from that is
+/// there but cannot be read or parsed - or no ACPI at all - and every
+/// ask is refused (the third review of platform-dev-1: fail closed).
 #[cfg(target_arch = "x86_64")]
 pub fn note_pc(rsdp: u64, framebuffer: Option<Range<u64>>) {
-    use kernel64::acpi::{Acpi, Fadt};
-    let memory = crate::mm::DirectMap;
-    let mut devices: Vec<Range<u64>> = framebuffer.into_iter().collect();
-    let mut tpm2 = None;
-    let mut sci = None;
-    if let Ok(acpi) = Acpi::new(&memory, rsdp) {
-        for table in acpi.find_all(&memory, b"MCFG") {
-            devices.extend(rules::mcfg_ranges(&table.bytes));
+    match read_pc(rsdp, framebuffer) {
+        Ok(facts) => {
+            let mut kept = KEPT.lock();
+            kept.kernel_devices.extend(facts.devices);
+            kept.tpm.extend(facts.tpm);
+            kept.acpi_tables.extend(facts.acpi_tables);
+            kept.srat_memory.extend(facts.srat_memory);
+            kept.sci = facts.sci;
         }
-        devices.extend(acpi.find_all(&memory, b"HPET").iter().filter_map(|t| rules::hpet_range(&t.bytes)));
-        if let Ok(dmar) = acpi.find(&memory, b"DMAR").and_then(|t| kernel64::vtd::Dmar::parse(&t)) {
-            // A unit's registers: 4 KiB in VT-d 1, up to 64 KiB since.
-            devices.extend(dmar.units.iter().map(|u| range(u.registers & !(PAGE - 1), 0x1_0000)));
-        }
-        if let Ok(ivrs) = acpi.find(&memory, b"IVRS").and_then(|t| kernel64::amdvi::Ivrs::parse(&t)) {
-            // An AMD-Vi unit's: 16 KiB, 512 KiB with its extensions.
-            devices.extend(ivrs.units.iter().map(|u| range(u.registers & !(PAGE - 1), 0x8_0000)));
-        }
-        if let Ok(table) = acpi.find(&memory, b"WDAT") {
-            if let Ok(wdat) = kernel64::wdat::Wdat::parse(&table.bytes, |_, _| false) {
-                devices.extend(
-                    wdat.instructions
-                        .iter()
-                        .filter(|i| i.register.space == kernel64::wdat::Space::Memory)
-                        .map(|i| range(i.register.address & !(PAGE - 1), PAGE)),
-                );
-            }
-        }
-        tpm2 = acpi.find(&memory, b"TPM2").ok();
-
-        if let Ok(fadt) = acpi.find(&memory, b"FACP").and_then(|t| Fadt::parse(&t)) {
-            // An ISA IRQ's number below 16, where the MADT routes it.
-            let irq = u32::from(fadt.sci);
-            sci = Some(if irq < 16 { crate::arch::platform::isa_gsi(irq as u8).unwrap_or(irq) } else { irq });
-        }
+        Err(why) => note_cut(why),
     }
-    let mut kept = KEPT.lock();
-    kept.kernel_devices.extend(devices);
-    kept.tpm.extend(rules::pc_tpm(tpm2.as_ref().map(|t| &t.bytes[..])));
-    kept.sci = sci;
 }
 
+/// What `note_pc` reads.
+#[cfg(target_arch = "x86_64")]
+struct PcFacts {
+    devices: Vec<Range<u64>>,
+    tpm: Vec<Range<u64>>,
+    acpi_tables: Vec<Range<u64>>,
+    srat_memory: Vec<Range<u64>>,
+    sci: Option<u32>,
+}
+
+#[cfg(target_arch = "x86_64")]
+fn read_pc(rsdp: u64, framebuffer: Option<Range<u64>>) -> Result<PcFacts, &'static str> {
+    use kernel64::acpi::{Acpi, Fadt, Table};
+    let memory = crate::mm::DirectMap;
+    let acpi = Acpi::new(&memory, rsdp).map_err(|_| "ACPI's root tables could not be read")?;
+    // Every table of `signature`, each read whole and checked.
+    let each = |signature: &[u8; 4], why: &'static str| -> Result<Vec<Table>, &'static str> { acpi.find_each(&memory, signature).into_iter().collect::<Result<Vec<_>, _>>().map_err(|_| why) };
+    let mut devices: Vec<Range<u64>> = framebuffer.into_iter().collect();
+    for table in each(b"MCFG", "ACPI's MCFG could not be read")? {
+        devices.extend(rules::mcfg_ranges_checked(&table.bytes).ok_or("ACPI's MCFG could not be read")?);
+    }
+    devices.extend(each(b"HPET", "ACPI's HPET could not be read")?.iter().filter_map(|t| rules::hpet_range(&t.bytes)));
+    for table in each(b"DMAR", "ACPI's DMAR could not be read")? {
+        let dmar = kernel64::vtd::Dmar::parse(&table).map_err(|_| "ACPI's DMAR could not be read")?;
+        // A unit's registers: 4 KiB in VT-d 1, up to 64 KiB since.
+        devices.extend(dmar.units.iter().map(|u| range(u.registers & !(PAGE - 1), 0x1_0000)));
+    }
+    for table in each(b"IVRS", "ACPI's IVRS could not be read")? {
+        let ivrs = kernel64::amdvi::Ivrs::parse(&table).map_err(|_| "ACPI's IVRS could not be read")?;
+        // An AMD-Vi unit's: 16 KiB, 512 KiB with its extensions.
+        devices.extend(ivrs.units.iter().map(|u| range(u.registers & !(PAGE - 1), 0x8_0000)));
+    }
+    for table in each(b"WDAT", "ACPI's WDAT could not be read")? {
+        let wdat = kernel64::wdat::Wdat::parse(&table.bytes, |_, _| false).map_err(|_| "ACPI's WDAT could not be read")?;
+        devices.extend(wdat.instructions.iter().filter(|i| i.register.space == kernel64::wdat::Space::Memory).map(|i| range(i.register.address & !(PAGE - 1), PAGE)));
+    }
+    // The TPM: its whole place, a CRB TPM's control area and, read from
+    // that, its command and response buffers.
+    let tpm2 = each(b"TPM2", "ACPI's TPM2 could not be read")?.into_iter().next();
+    let mut tpm = rules::pc_tpm(tpm2.as_ref().map(|t| &t.bytes[..]));
+    if let Some(control) = tpm2.as_ref().and_then(|t| rules::tpm2_crb_control(&t.bytes)) {
+        tpm.extend(rules::crb_buffers(&read_crb_control(control).ok_or("the TPM's CRB control area could not be read")?));
+    }
+    // Memory the SRAT names, whatever the loader's map says.
+    let mut srat_memory = Vec::new();
+    for table in each(b"SRAT", "ACPI's SRAT could not be read")? {
+        let srat = kernel64::topology::Srat::parse(&table.bytes).ok_or("ACPI's SRAT could not be read")?;
+        srat_memory.extend(srat.memory.iter().map(|&(base, length, _)| range(base, length)));
+    }
+    // Every table's own pages: the RSDP, the root, each table it lists,
+    // the DSDT and the FACS.
+    let fadt = match acpi.find(&memory, b"FACP") {
+        Ok(table) => Some(Fadt::parse(&table).map_err(|_| "ACPI's FADT could not be read")?),
+        Err(kernel64::acpi::AcpiError::NotFound(_)) => None,
+        Err(_) => return Err("ACPI's FADT could not be read"),
+    };
+    let also = fadt.as_ref().map_or([0, 0], |f| [f.dsdt, f.facs]);
+    let acpi_tables = acpi.table_ranges(&memory, &also).ok_or("an ACPI table's length could not be read")?;
+    // The SCI: an ISA IRQ's number below 16, where the MADT routes it.
+    let sci = fadt.map(|fadt| {
+        let irq = u32::from(fadt.sci);
+        if irq < 16 { crate::arch::platform::isa_gsi(irq as u8).unwrap_or(irq) } else { irq }
+    });
+    Ok(PcFacts { devices, tpm, acpi_tables, srat_memory, sci })
+}
+
+/// A CRB TPM's control area's first bytes, through the direct map if it
+/// is memory, else mapped as device registers.
+#[cfg(target_arch = "x86_64")]
+fn read_crb_control(at: u64) -> Option<[u8; rules::CRB_CONTROL_SIZE]> {
+    use kernel64::acpi::PhysicalMemory;
+    let mut control = [0u8; rules::CRB_CONTROL_SIZE];
+    if crate::mm::DirectMap.read(at, &mut control) {
+        return Some(control);
+    }
+    if at % 4 != 0 {
+        return None;
+    }
+    let mapped = crate::mm::try_map_mmio(at, rules::CRB_CONTROL_SIZE as u64)?;
+    for (n, word) in control.chunks_exact_mut(4).enumerate() {
+        // SAFETY: the control area, just mapped uncached, 4-aligned; read
+        // a 32-bit register at a time, as the interface asks (none of
+        // these has a side effect when read).
+        let value = unsafe { core::ptr::read_volatile((mapped + 4 * n as u64) as *const u32) };
+        word.copy_from_slice(&value.to_le_bytes());
+    }
+    Some(control)
+}
 
 /// tpm.rs: the TPM's registers, tpmd's.
 pub fn note_tpm(start: u64, size: u64) {
@@ -305,7 +387,7 @@ fn line_held(_number: u32) -> bool {
 /// (CPUID, less encryption's bits); on the others what a page table's
 /// entry holds (AArch64's 48 bits; RISC-V's 44-bit page number), a
 /// tree's nodes being the kernel's own reading anyway.
-fn address_limit() -> u64 {
+pub fn address_limit() -> u64 {
     #[cfg(target_arch = "x86_64")]
     return crate::arch::platform::address_limit();
     #[cfg(target_arch = "riscv64")]
@@ -321,8 +403,10 @@ fn address_limit() -> u64 {
 #[derive(Clone)]
 struct Gathered {
     address_limit: u64,
+    place: Option<Vec<Range<u64>>>,
     map: Option<Vec<MapEntry>>,
     firmware: Vec<Range<u64>>,
+    acpi_tables: Vec<Range<u64>>,
     usable: Vec<Range<u64>>,
     kernel: Vec<Range<u64>>,
     bars: Vec<Range<u64>>,
@@ -348,10 +432,14 @@ fn gather(grants: &[Grant]) -> Gathered {
     let kept = KEPT.lock();
     let mut bars = crate::devices::bar_ranges();
     bars.extend(kept.windows.iter().cloned());
+    let mut usable = usable;
+    usable.extend(kept.srat_memory.iter().cloned());
     Gathered {
         address_limit: address_limit(),
+        place: MAP_ALLOWS.then(|| alloc::vec![rules::PC_PLACE]),
         map,
         firmware: kept.firmware.clone(),
+        acpi_tables: kept.acpi_tables.clone(),
         usable,
         kernel,
         bars,
@@ -375,8 +463,10 @@ fn check_with(ask: &Ask, g: &Gathered) -> Result<Range<u64>, Refusal> {
             page: PAGE,
             size_max: op::PLATFORM_SIZE_MAX,
             address_limit: g.address_limit,
+            place: g.place.as_deref(),
             map: g.map.as_deref(),
             firmware: &g.firmware,
+            acpi_tables: &g.acpi_tables,
             usable: &g.usable,
             kernel: &g.kernel,
             bars: &g.bars,
@@ -438,10 +528,16 @@ fn ask(argument: u64, acpi: Option<PlatformAsk>, who: &str) -> Result<Arc<Device
         Key::Node(number) => neighbours(number as usize),
         Key::Acpi(_) => Vec::new(),
     };
-    // Held throughout: two asks for one range at once make one grant.
+    // Held throughout: two asks for one range at once make one grant,
+    // and none is made once sealed.
     let mut grants = GRANTS.lock();
-    if let Some(grant) = grants.iter().find(|g| g.key == key) {
-        return Ok(Arc::clone(&grant.device));
+    match rules::find_grant(grants.iter().map(|g| g.key), &key, SEALED.load(core::sync::atomic::Ordering::Relaxed)) {
+        rules::Found::Given(at) => return Ok(Arc::clone(&grants[at].device)),
+        rules::Found::Sealed => {
+            kprintln!("[platform] {name} ({:#x}, {:#x} bytes) asked by {who}: refused - sealed: no new platform device after the boot", asked.start, asked.size);
+            return Err(Error::AccessDenied);
+        }
+        rules::Found::New => {}
     }
     let mut gathered = gather(&grants);
     gathered.neighbours = others;
@@ -467,10 +563,24 @@ fn ask(argument: u64, acpi: Option<PlatformAsk>, who: &str) -> Result<Arc<Device
     }
 }
 
+/// PLATFORM_SEAL: no new grant from now on (under GRANTS' lock: an ask
+/// already past its check is granted before the seal, any other after
+/// it is refused).
+fn seal(who: &str) {
+    let grants = GRANTS.lock();
+    if !SEALED.swap(true, core::sync::atomic::Ordering::Relaxed) {
+        kprintln!("[platform] sealed by {who}: {} platform device(s) granted, no new one from now on", grants.len());
+    }
+}
+
 /// call::DEVICE on a platform handle: PLATFORM alone.
 pub fn call(process: &crate::process::Process, which: u64, argument: u64, out: u64) -> Result<u64, Error> {
     if which != op::PLATFORM {
         return Err(Error::WrongType);
+    }
+    if argument == op::PLATFORM_SEAL {
+        seal(&alloc::format!("{} ({})", process.name, process.pid));
+        return Ok(0);
     }
     if process.handles.lock().room() == 0 {
         return Err(Error::TooManyHandles);
@@ -583,7 +693,7 @@ pub fn offer(to_init: &Object) {
 /// through `ask` itself.
 fn selftest() -> Result<String, String> {
     if let Some(what) = MEMORY.lock().cut {
-        return Ok(alloc::format!("not run - {what} may have been cut short, so every ask is refused"));
+        return Ok(alloc::format!("not run - {what}, so every ask is refused"));
     }
     let grants = GRANTS.lock();
     let before = grants.len();
@@ -599,6 +709,7 @@ fn selftest() -> Result<String, String> {
         .iter()
         .chain(&not_reserved)
         .chain(&g.firmware)
+        .chain(&g.acpi_tables)
         .chain(&g.kernel)
         .chain(&g.bars)
         .chain(&g.granted)
@@ -611,10 +722,19 @@ fn selftest() -> Result<String, String> {
     let stretch = 20 * PAGE;
     let mut candidates: Vec<u64> = facts.iter().filter_map(|r| r.end.checked_add(PAGE << 8)).map(|end| end.next_multiple_of(PAGE << 8)).collect();
     candidates.push(PAGE << 16);
+    candidates.extend(g.place.iter().flatten().map(|p| p.start));
     candidates.sort_unstable();
-    let Some(free) = candidates.into_iter().find(|&at| at + stretch <= (1 << 39).min(g.address_limit) && !facts.iter().any(|r| r.start < at + stretch && at < r.end)) else {
-        return Err(String::from("no free 20 pages below 2^39 to test with"));
+    let clear = |at: u64, size: u64| at + size <= (1 << 39).min(g.address_limit) && !facts.iter().any(|r| r.start < at + size && at < r.end);
+    let placed = |at: u64, size: u64| g.place.as_ref().is_none_or(|place| place.iter().any(|p| p.start <= at && at + size <= p.end));
+    // Where a stretch may be given; and (a PC) a page no fact covers,
+    // outside the place.
+    let Some(free) = candidates.iter().copied().find(|&at| clear(at, stretch) && placed(at, stretch)) else {
+        return Err(String::from("no free 20 pages below 2^39, where platform devices are, to test with"));
     };
+    let outside = candidates.iter().copied().find(|&at| clear(at, PAGE) && !placed(at, PAGE));
+    if g.place.is_some() && outside.is_none() {
+        return Err(String::from("no free page outside where platform devices are, to test with"));
+    }
     let mut stand_ins = 0;
     // Each kind's page: the first of its ranges that is refused for that
     // reason - another fact may come first (a framebuffer that is a PCI
@@ -635,12 +755,13 @@ fn selftest() -> Result<String, String> {
     let kernel_device = pick(&mut g, |g| &mut g.kernel_devices, Refusal::KernelDevice, free + 10 * PAGE);
     let controller = pick(&mut g, |g| &mut g.controllers, Refusal::InterruptController, free + 12 * PAGE);
     let firmware = pick(&mut g, |g| &mut g.firmware, Refusal::FirmwareRuntime, free + 14 * PAGE);
+    let acpi_table = pick(&mut g, |g| &mut g.acpi_tables, Refusal::AcpiTable, free + 18 * PAGE);
     let neighbour = pick(&mut g, |g| &mut g.neighbours, Refusal::SharedPage, free + 17 * PAGE);
     // Memory the map covers and does not call reserved, other than
     // usable: ACPI's, the loader's (a PC's map alone says).
     // Its first page, where no other fact is (the kernel's image is in
     // the loader's memory, say).
-    let other_facts: Vec<Range<u64>> = g.usable.iter().chain(&g.kernel).chain(&g.firmware).chain(&g.bars).chain(&g.granted).chain(&g.tpm).chain(&g.opregion).chain(&g.controllers).chain(&g.kernel_devices).cloned().collect();
+    let other_facts: Vec<Range<u64>> = g.usable.iter().chain(&g.kernel).chain(&g.firmware).chain(&g.acpi_tables).chain(&g.bars).chain(&g.granted).chain(&g.tpm).chain(&g.opregion).chain(&g.controllers).chain(&g.kernel_devices).cloned().collect();
     let firmware_memory = g.map.as_ref().map(|map| {
         map.iter()
             .filter(|e| !e.reserved)
@@ -688,6 +809,7 @@ fn selftest() -> Result<String, String> {
         (page(g.address_limit | kernel), Refusal::BeyondAddress),
         (page(g.address_limit), Refusal::BeyondAddress),
         (page(firmware), Refusal::FirmwareRuntime),
+        (page(acpi_table), Refusal::AcpiTable),
         (page(usable), Refusal::UsableMemory),
         (page(kernel), Refusal::KernelPages),
         (page(bar), Refusal::PciBar),
@@ -702,6 +824,9 @@ fn selftest() -> Result<String, String> {
     ];
     if let Some(at) = firmware_memory {
         cases.push((page(at), Refusal::FirmwareMemory));
+    }
+    if let Some(at) = outside.filter(|_| g.place.is_some()) {
+        cases.push((page(at), Refusal::Placement));
     }
     // Every locality of the PC's TPM, whether or not TPM2 named one -
     // unless the firmware's runtime regions take the page in (refused
@@ -732,7 +857,7 @@ fn selftest() -> Result<String, String> {
     }
     cases.push((too_many, Refusal::TooMany));
     let counted = cases.iter().map(|(_, r)| *r).collect::<Vec<_>>();
-    let untestable = |r: Refusal| (r == Refusal::KernelLine && kernel_line.is_none()) || (r == Refusal::FirmwareMemory && firmware_memory.is_none());
+    let untestable = |r: Refusal| (r == Refusal::KernelLine && kernel_line.is_none()) || (r == Refusal::FirmwareMemory && firmware_memory.is_none()) || (r == Refusal::Placement && g.place.is_none());
     if Refusal::ALL.iter().any(|&r| !counted.contains(&r) && !untestable(r)) {
         return Err(String::from("a refusal is not tested"));
     }

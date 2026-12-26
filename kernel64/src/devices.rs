@@ -61,6 +61,12 @@ const BAR_MAX: u64 = 256 << 20;
 /// see - so it is done once, before any driver runs).
 static BARS: kernel64::sync::SpinLock<Vec<(Address, [Option<Bar>; 6])>> = kernel64::sync::SpinLock::new(Vec::new());
 
+/// What else on the buses answers memory cycles, enumerated but not a
+/// BAR of a function handed out: PCI-to-PCI bridges' windows and
+/// expansion ROMs (platform-dev-1: no platform device may be given
+/// them). CPU addresses.
+static OTHER_RANGES: kernel64::sync::SpinLock<Vec<core::ops::Range<u64>>> = kernel64::sync::SpinLock::new(Vec::new());
+
 /// Every function handed out, as found, with its device - for
 /// `machine_info`'s list of them and their drivers (K227).
 static OFFERED: kernel64::sync::SpinLock<Vec<(PciDeviceInfo, Arc<Device>)>> = kernel64::sync::SpinLock::new(Vec::new());
@@ -147,6 +153,7 @@ pub fn offer(to_init: &Object) {
             kprintln!("[pci] {}: kept by the kernel (its IOMMU, or its card for debugging), not handed to init", d.address);
             continue;
         }
+        note_other_ranges(&mut config, d);
         let bars = size_bars(&mut config, d);
         if d.class == 0x03 {
             say_display(&mut config, d, &bars);
@@ -242,6 +249,35 @@ fn say_display(config: &mut Config, d: &pci::Device, bars: &[Option<Bar>; 6]) {
     );
 }
 
+/// A bridge's windows and a function's expansion ROM, as the CPU sees
+/// them, into OTHER_RANGES. A range the CPU cannot reach is left out:
+/// nothing a platform device could be given answers there.
+fn note_other_ranges(config: &mut Config, device: &pci::Device) {
+    let mut found = Vec::new();
+    if device.header_type & 0x7F == 1 {
+        found.extend(pci::bridge_windows(config, device.address));
+    }
+    found.extend(pci::rom_bar(config, device.address, device.header_type));
+    let cpu = found.into_iter().filter_map(|r| {
+        let start = bus::to_cpu(r.start)?;
+        Some(start..start.saturating_add(r.end - r.start))
+    });
+    OTHER_RANGES.lock().extend(cpu);
+}
+
+/// A memory BAR the kernel will not believe (`pci::bar_lie`): said, and
+/// dropped - its driver is not given it, so never the memory it names.
+fn believed(device: &pci::Device, index: u8, bar: Bar) -> Option<Bar> {
+    if let Bar::Memory { base, size, .. } = bar {
+        let range = base..base.wrapping_add(size);
+        if let Some(why) = pci::bar_lie(&range, &crate::platform_devices::usable_memory(), crate::platform_devices::address_limit()) {
+            kprintln!("[pci] {}: BAR {index} at {base:#x} ({size:#x} bytes) is {why}: not believed, not given", device.address);
+            return None;
+        }
+    }
+    Some(bar)
+}
+
 /// Every BAR of an ordinary device (header type 0); a bridge's are the
 /// bus's, not a driver's, and it gets none. A 64-bit memory BAR takes
 /// two slots: the second is not one of its own. A memory BAR's base is
@@ -275,7 +311,8 @@ fn size_bars(config: &mut Config, device: &pci::Device) -> [Option<Bar>; 6] {
                 Bar::Io { base: at as _, size }
             }),
             other => other,
-        };
+        }
+        .and_then(|bar| believed(device, index, bar));
         index += if wide { 2 } else { 1 };
     }
     bars
@@ -285,13 +322,15 @@ fn size_bars(config: &mut Config, device: &pci::Device) -> [Option<Bar>; 6] {
 /// Every memory BAR of every function handed out (platform-dev-1: a
 /// platform device's pages may overlap none).
 pub fn bar_ranges() -> Vec<core::ops::Range<u64>> {
-    BARS.lock()
+    let mut ranges: Vec<core::ops::Range<u64>> = BARS.lock()
         .iter()
         .flat_map(|(_, bars)| bars.iter().filter_map(|bar| match *bar {
             Some(Bar::Memory { base, size, .. }) if size > 0 => Some(base..base.saturating_add(size)),
             _ => None,
         }))
-        .collect()
+        .collect();
+    ranges.extend(OTHER_RANGES.lock().iter().cloned());
+    ranges
 }
 
 /// Each Intel display controller's OpRegion, the whole pages its ASLS
@@ -591,7 +630,7 @@ fn msix_to_new_line(config: &mut Config, address: Address, index: u16) -> Option
     let (line, message_address, message_data) = crate::arch::interrupt_controller().message(usize::from(index), address.requester())?;
 
     // The table: in the BAR's memory, device registers, uncached.
-    let table = mm::map_mmio(base + u64::from(msix.table_offset) + entry, pci::MSIX_ENTRY_SIZE) as *mut u32;
+    let table = mm::try_map_mmio(base + u64::from(msix.table_offset) + entry, pci::MSIX_ENTRY_SIZE)? as *mut u32;
     // SAFETY: entry `index` of the table, just mapped; volatile, as for
     // any device register. The vector control word last: it unmasks.
     // (Turning MSI-X on again for a second entry changes nothing.)

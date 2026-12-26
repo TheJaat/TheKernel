@@ -23,6 +23,7 @@
 //! what SATA controllers commonly have. The kernel sets up either.
 
 use alloc::vec::Vec;
+use core::ops::Range;
 
 /// Bus, device (0-31) and function (0-7): where a function is.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
@@ -230,6 +231,80 @@ pub fn bar(config: &mut impl ConfigSpace, address: Address, index: u8) -> Option
     };
     set_command(config, address, saved_command);
     result.filter(|bar| !matches!(bar, Bar::Io { size: 0, .. } | Bar::Memory { size: 0, .. }))
+}
+
+/// A function's expansion ROM BAR: an ordinary function's at 0x30, a
+/// bridge's at 0x38.
+const ROM_BAR: u8 = 0x30;
+const BRIDGE_ROM_BAR: u8 = 0x38;
+/// The ROM BAR's address, bits 31:11 (bit 0 enables it; written 0 while
+/// sizing).
+const ROM_ADDRESS: u32 = 0xFFFF_F800;
+
+/// Where the firmware placed a function's expansion ROM (bus addresses),
+/// if it did (platform-dev-1: no platform device may be given its
+/// pages). Sized as a BAR is - all ones written, read back, the original
+/// put back - with the enable bit clear and memory decoding off
+/// meanwhile, so the ROM never answers at the all-ones address.
+pub fn rom_bar(config: &mut impl ConfigSpace, address: Address, header_type: u8) -> Option<Range<u64>> {
+    let offset = match header_type & 0x7F {
+        0 => ROM_BAR,
+        1 => BRIDGE_ROM_BAR,
+        _ => return None,
+    };
+    let original = config.read32(address, offset);
+    if original & ROM_ADDRESS == 0 {
+        return None;
+    }
+    let saved_command = command(config, address);
+    set_command(config, address, saved_command & !(COMMAND_IO | COMMAND_MEMORY));
+    config.write32(address, offset, ROM_ADDRESS);
+    let mask = config.read32(address, offset) & ROM_ADDRESS;
+    config.write32(address, offset, original);
+    set_command(config, address, saved_command);
+    if mask == 0 {
+        return None;
+    }
+    let base = u64::from(original & ROM_ADDRESS);
+    Some(base..base + u64::from((!mask).wrapping_add(1)))
+}
+
+/// A PCI-to-PCI bridge's memory windows (bus addresses): the memory
+/// one and the prefetchable one (its upper halves if 64-bit), each if
+/// open - its base not above its limit (platform-dev-1: the devices
+/// behind it answer there, enumerated or not).
+pub fn bridge_windows(config: &mut impl ConfigSpace, address: Address) -> Vec<Range<u64>> {
+    let mut windows = Vec::new();
+    let memory = config.read32(address, BRIDGE_MEMORY);
+    let (base, limit) = (u64::from(memory & 0xFFF0) << 16, u64::from(memory & 0xFFF0_0000) | (BRIDGE_GRANULE - 1));
+    if base <= limit {
+        windows.push(base..limit + 1);
+    }
+    let prefetch = config.read32(address, BRIDGE_PREFETCH);
+    let (mut base, mut limit) = (u64::from(prefetch & 0xFFF0) << 16, u64::from(prefetch & 0xFFF0_0000) | (BRIDGE_GRANULE - 1));
+    if prefetch & 0xF == 1 {
+        base |= u64::from(config.read32(address, BRIDGE_PREFETCH_BASE_HIGH)) << 32;
+        limit |= u64::from(config.read32(address, BRIDGE_PREFETCH_LIMIT_HIGH)) << 32;
+    }
+    if base <= limit {
+        windows.push(base..limit.saturating_add(1));
+    }
+    windows
+}
+
+/// Why a memory BAR, as the CPU sees it (`range`), cannot be believed:
+/// any byte of it in memory the firmware's map calls usable, or past
+/// this machine's addresses (`limit`) - a lying device, or firmware,
+/// whose BAR would give a driver the kernel's memory, or an alias of it
+/// (the third review of platform-dev-1). None: it can.
+pub fn bar_lie(range: &Range<u64>, memory: &[Range<u64>], limit: u64) -> Option<&'static str> {
+    if range.end > limit || range.end < range.start {
+        Some("past this machine's physical addresses")
+    } else if memory.iter().any(|m| m.start < range.end && range.start < m.end) {
+        Some("in memory the firmware's map calls usable")
+    } else {
+        None
+    }
 }
 
 /// Points memory BAR `index` at `base` (on the bus), both halves of a
@@ -1044,6 +1119,66 @@ mod tests {
     use super::*;
     use std::collections::BTreeMap;
 
+    /// platform-dev-1's third review: an expansion ROM the firmware
+    /// placed is found and sized, decoding put back as it was; one not
+    /// placed, or none, is not there.
+    #[test]
+    fn an_expansion_rom_is_found_where_the_firmware_placed_it() {
+        let mut bus = Bus::default();
+        let a = at(0, 3, 0);
+        let mut f = device(0x1000, 0);
+        f.rom = 0x1_0000;
+        f.words[12] = 0xFEB4_0000; // placed, not enabled
+        f.words[1] = u32::from(COMMAND_MEMORY);
+        bus.0.insert(a, f);
+        assert_eq!(rom_bar(&mut bus, a, 0), Some(0xFEB4_0000..0xFEB5_0000));
+        assert_eq!(bus.read32(a, ROM_BAR), 0xFEB4_0000, "the ROM BAR put back");
+        assert_eq!(command(&mut bus, a), COMMAND_MEMORY, "decoding put back");
+        // Enabled: the same range.
+        bus.0.get_mut(&a).unwrap().words[12] = 0xFEB4_0001;
+        assert_eq!(rom_bar(&mut bus, a, 0), Some(0xFEB4_0000..0xFEB5_0000));
+        assert_eq!(bus.read32(a, ROM_BAR), 0xFEB4_0001);
+        // Not placed; no ROM at all; a header type of neither kind.
+        bus.0.get_mut(&a).unwrap().words[12] = 0;
+        assert_eq!(rom_bar(&mut bus, a, 0), None);
+        let b = at(0, 4, 0);
+        bus.0.insert(b, device(0x1000, 0));
+        assert_eq!(rom_bar(&mut bus, b, 0), None);
+        assert_eq!(rom_bar(&mut bus, b, 2), None);
+    }
+
+    #[test]
+    fn a_bridges_open_windows_are_its_memory_and_prefetchable_ones() {
+        let mut bus = Bus::default();
+        let a = at(0, 1, 0);
+        bus.0.insert(a, bridge());
+        // Memory 0xFE000000-0xFE1FFFFF; prefetchable 64-bit
+        // 0x8_0000_0000-0x8_000F_FFFF.
+        bus.write32(a, BRIDGE_MEMORY, 0xFE10_FE00);
+        bus.write32(a, BRIDGE_PREFETCH, 0x0001_0001);
+        bus.write32(a, BRIDGE_PREFETCH_BASE_HIGH, 8);
+        bus.write32(a, BRIDGE_PREFETCH_LIMIT_HIGH, 8);
+        assert_eq!(bridge_windows(&mut bus, a), [0xFE00_0000..0xFE20_0000, 0x8_0000_0000..0x8_0010_0000]);
+        // Closed (base above limit), and a 32-bit prefetchable one: its
+        // upper halves not read.
+        bus.write32(a, BRIDGE_MEMORY, 0x0000_FFF0);
+        bus.write32(a, BRIDGE_PREFETCH, 0xC000_C000);
+        assert_eq!(bridge_windows(&mut bus, a), [0xC000_0000..0xC010_0000]);
+    }
+
+    #[test]
+    fn a_bar_in_usable_memory_or_past_the_machine_is_not_believed() {
+        let memory = [0..0xA_0000, 0x10_0000..0x8000_0000];
+        let limit = 1 << 39;
+        assert_eq!(bar_lie(&(0xFEB0_0000..0xFEB0_1000), &memory, limit), None);
+        assert_eq!(bar_lie(&(0x7FFF_F000..0x8000_1000), &memory, limit), Some("in memory the firmware's map calls usable"));
+        assert_eq!(bar_lie(&(0x9_F000..0xA_0000), &memory, limit), Some("in memory the firmware's map calls usable"));
+        assert_eq!(bar_lie(&(0xA_0000..0xC_0000), &memory, limit), None, "the legacy hole");
+        assert_eq!(bar_lie(&(limit - 0x1000..limit), &memory, limit), None);
+        assert_eq!(bar_lie(&(limit - 0x1000..limit + 0x1000), &memory, limit), Some("past this machine's physical addresses"));
+        assert_eq!(bar_lie(&(1 << 52..(1 << 52) + 0x1000), &memory, limit), Some("past this machine's physical addresses"));
+    }
+
     #[test]
     fn the_ids_are_read_from_the_function_s_configuration() {
         let mut bus = Bus::default();
@@ -1060,6 +1195,8 @@ mod tests {
         /// Size of each BAR slot's region (0 = unused); for a 64-bit BAR,
         /// slot n holds the size and slot n+1 the marker u64::MAX.
         sizes: [u64; 6],
+        /// Its expansion ROM's size (0 = none: the ROM BAR reads 0).
+        rom: u32,
     }
 
     #[derive(Default)]
@@ -1102,6 +1239,8 @@ mod tests {
                     let flags = f.words[word] & flags_mask;
                     f.words[word] = if size == 0 { 0 } else { (value & mask as u32) | flags };
                 }
+                // An ordinary function's ROM BAR: its size's bits stick.
+                12 if last_bar == 9 => f.words[12] = if f.rom == 0 { 0 } else { value & ((!(f.rom - 1) & ROM_ADDRESS) | 1) },
                 _ => f.words[word] = value,
             }
         }
@@ -1112,7 +1251,7 @@ mod tests {
         words[0] = u32::from(device) << 16 | u32::from(vendor);
         words[2] = class << 8;
         words[3] = if multi { 0x80 << 16 } else { 0 };
-        Function { words, sizes: [0; 6] }
+        Function { words, sizes: [0; 6], rom: 0 }
     }
 
     fn at(bus: u8, device: u8, function: u8) -> Address {

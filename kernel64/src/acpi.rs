@@ -115,6 +115,9 @@ pub struct Acpi {
     pub revision: u8,
     pub oem: [u8; 6],
     tables: Vec<u64>,
+    /// The RSDP's bytes and the root table's, where they are.
+    rsdp: core::ops::Range<u64>,
+    root: core::ops::Range<u64>,
 }
 
 impl Acpi {
@@ -156,7 +159,9 @@ impl Acpi {
             .chunks_exact(entry_size)
             .map(|entry| if entry_size == 8 { u64_at(entry, 0) } else { u64::from(u32_at(entry, 0)) })
             .collect();
-        Ok(Acpi { revision, oem, tables })
+        let rsdp_length = if revision >= 2 { 36 } else { 20 };
+        let root_range = root..root + root_table.bytes.len() as u64;
+        Ok(Acpi { revision, oem, tables, rsdp: rsdp..rsdp + rsdp_length, root: root_range })
     }
 
     /// The signatures of every table the root lists (unreadable ones
@@ -181,6 +186,39 @@ impl Acpi {
             })
             .filter_map(|&address| read_table(memory, address).ok())
             .collect()
+    }
+
+    /// Every table the root lists with this signature, each read and
+    /// checked - an error where one could not be: for a reader that must
+    /// know a table is there but unreadable (platform-dev-1's third
+    /// review: such a table refuses every platform device).
+    pub fn find_each(&self, memory: &impl PhysicalMemory, signature: &[u8; 4]) -> Vec<Result<Table, AcpiError>> {
+        self.tables
+            .iter()
+            .filter(|&&address| {
+                let mut found = [0u8; 4];
+                memory.read(address, &mut found) && &found == signature
+            })
+            .map(|&address| read_table(memory, address))
+            .collect()
+    }
+
+    /// Where every table is (platform-dev-1's third review: none is a
+    /// platform device's): the RSDP, the root table, each table the root
+    /// lists, and each of `also` (the DSDT and the FACS, from the FADT;
+    /// 0 for none) - each by the length its header says (at 4, the FACS's
+    /// too). None if one's length cannot be read.
+    pub fn table_ranges(&self, memory: &impl PhysicalMemory, also: &[u64]) -> Option<Vec<core::ops::Range<u64>>> {
+        let mut ranges = alloc::vec![self.rsdp.clone(), self.root.clone()];
+        for &address in self.tables.iter().chain(also).filter(|&&address| address != 0) {
+            let mut header = [0u8; 8];
+            if !memory.read(address, &mut header) {
+                return None;
+            }
+            let length = u64::from(u32_at(&header, 4)).max(header.len() as u64);
+            ranges.push(address..address.checked_add(length)?);
+        }
+        Some(ranges)
     }
 
     /// The first table with this signature.
@@ -632,6 +670,30 @@ mod tests {
             assert_eq!(acpi.find(&memory, b"APIC").unwrap().address, 0x300);
             assert_eq!(acpi.find(&memory, b"FACP").err(), Some(AcpiError::NotFound(*b"FACP")));
         }
+    }
+
+    /// platform-dev-1's third review: every table's pages, the RSDP's and
+    /// the root's among them; a table there but unreadable is an error,
+    /// not "none".
+    #[test]
+    fn every_tables_place_is_known_and_an_unreadable_one_is_said() {
+        for (revision, rsdp_length) in [(0, 20), (2, 36)] {
+            let memory = machine(revision);
+            let acpi = Acpi::new(&memory, 0).unwrap();
+            let madt_length = qemu_madt().len() as u64;
+            let root_length = HEADER_LENGTH as u64 + if revision >= 2 { 16 } else { 8 };
+            assert_eq!(acpi.table_ranges(&memory, &[]), Some(vec![0..rsdp_length, 0x100..0x100 + root_length, 0x200..0x200 + 56, 0x300..0x300 + madt_length]));
+            // The FADT's DSDT and FACS (here the HPET's bytes stand in), 0
+            // for none.
+            assert_eq!(acpi.table_ranges(&memory, &[0x200, 0]).unwrap().len(), 5);
+            assert_eq!(acpi.table_ranges(&memory, &[0x10_0000]), None, "a length that cannot be read");
+            assert_eq!(acpi.find_each(&memory, b"APIC").len(), 1);
+            assert!(acpi.find_each(&memory, b"FACP").is_empty(), "none: no error");
+        }
+        let mut memory = machine(2);
+        memory.0[0x300 + 40] ^= 0xFF;
+        let acpi = Acpi::new(&memory, 0).unwrap();
+        assert!(matches!(acpi.find_each(&memory, b"APIC").as_slice(), [Err(AcpiError::BadChecksum(0x300))]));
     }
 
     #[test]
