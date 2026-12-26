@@ -134,6 +134,17 @@ const _: () = assert!(SLICE_NS == SLICE * 10_000_000, "the slice's nanoseconds a
 /// The same, in the unit of virtual time: microseconds of a nice-0
 /// thread's running.
 const SLICE_V: u64 = SLICE_NS / 1000;
+/// The most of one count of a thread's running (`account`) that its
+/// fair share is charged: a slice (churn-hang-1). A running thread is
+/// counted at every tick and switch - its CPU's ticks stop only while
+/// it idles - so more than that since the last count is time the
+/// machine did not run: a busy host stopped it. Charged in full, a stop
+/// put the thread that ran into it that far ahead of every thread made
+/// after it, and choice by deadline made it wait while each of them ran
+/// as long - a second's stop and 100 threads yielding to each other at
+/// the thread self-test's gate were 100 s, a boot that never finished.
+/// Charged a slice, it waits as after any slice of its own.
+const MOST_COUNTED: u64 = SLICE_NS;
 
 /// Priorities: lower is more important, as with `nice`.
 pub type Priority = i8;
@@ -242,6 +253,13 @@ struct Rec {
     /// running it (`account`), and set (`place`) only while it is on no
     /// CPU and in no queue, under its settings.
     vruntime: AtomicU64,
+    /// What `account` could not yet add to `vruntime`: the part of a
+    /// microsecond (scaled by the weight) its counts left over
+    /// (churn-hang-1). Kept by the CPU running it, as `vruntime` is.
+    /// Dropped, a thread that runs for less than a microsecond at a
+    /// time - a switch under KVM takes 0.35 us - had its virtual time
+    /// grow by none of it.
+    vrest: AtomicU64,
     /// The group whose share it is part of (K100): its process's. None
     /// for the kernel's own threads, and in most host tests.
     group: Option<Arc<Group>>,
@@ -261,6 +279,7 @@ impl Rec {
             rq: AtomicUsize::new(NOWHERE),
             settings: SpinLock::new(settings),
             vruntime: AtomicU64::new(0),
+            vrest: AtomicU64::new(0),
             group,
         })
     }
@@ -288,6 +307,7 @@ impl Rec {
             rq: AtomicUsize::new(cpu),
             settings: SpinLock::new(settings),
             vruntime: AtomicU64::new(0),
+            vrest: AtomicU64::new(0),
             group: None,
         })
     }
@@ -1391,7 +1411,18 @@ impl Scheduler {
         }
         let many = l.current.group.as_ref().map_or(1, |g| g.scale());
         let weight = u64::from(crate::policy::weight(l.priority));
-        let more = ns.saturating_mul(u64::from(crate::policy::NICE_0)).saturating_mul(many) / (weight * 1000);
+        let ns = ns.min(MOST_COUNTED);
+        // In microseconds, the part of one left over kept for the next
+        // count: rounded down each time, the self-test's 100 yielding
+        // threads, switching every 0.35 us, gained 1/26 of the time
+        // they ran, and a thread a slice ahead of them waited 26 times
+        // as long (churn-hang-1). The rest is below `per` whatever
+        // the weight was when it was left (a nice value changed since
+        // is at most one microsecond off).
+        let per = weight * 1000;
+        let scaled = ns.saturating_mul(u64::from(crate::policy::NICE_0)).saturating_mul(many).saturating_add(l.current.vrest.load(SeqCst));
+        let more = scaled / per;
+        l.current.vrest.store(scaled % per, SeqCst);
         let v = l.current.vruntime.fetch_add(more, SeqCst) + more;
         let this = &self.cpus[cpu];
         this.floor_running.store(v, SeqCst);
@@ -6177,6 +6208,89 @@ mod tests {
         assert_eq!(s.pick_next_yielding(0), None, "a thread alone left its CPU for the idle thread");
         s.add_with(3, 0, LOWEST, ANY_CPU);
         assert_eq!(s.pick_next_yielding(0), None, "a yield gave the CPU to a background thread");
+    }
+
+    /// churn-hang-1: a host that stops the machine while a fair thread
+    /// runs does not make that thread wait for ever after. The stop came
+    /// to `account` as time the thread ran - a second, at its next tick -
+    /// and every thread made since started where the others were
+    /// (`reference`), a second behind it. Choice is by deadline, so it
+    /// waited until each of them had run that second: the thread
+    /// self-test's 100 threads, yielding at a gate the stopped thread
+    /// was to open, took 100 s of yields (the boots that stopped after
+    /// "a thread that never yields was preempted"). A thread is charged
+    /// a slice at most between two counts (`MOST_COUNTED`): it waits as
+    /// after any slice, then. And the waiting threads' turns count, the
+    /// part of a microsecond each left over kept (`Rec::vrest`): rounded
+    /// down, turns of 0.35 us counted nothing, and a thread one slice
+    /// ahead of them waited without end.
+    #[test]
+    fn a_host_stop_is_not_charged_as_time_the_thread_ran() {
+        const WAITING: u64 = 50;
+        const YIELD_NS: u64 = 50_000;
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 0, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        s.account(0, 1_000_000);
+        for id in 2..2 + WAITING {
+            s.add_with(id, 0, 0, ANY_CPU);
+        }
+        s.take_reschedule(0);
+        // The host stops the machine for a second; the tick after it
+        // counts the second, and the slice is over.
+        s.account(0, 1_000_000_000);
+        assert!(s.pick_next(0).is_some(), "the thread kept its CPU past its slice");
+        // The others yield to each other, 50 us each, until it runs
+        // again: as long as each running a slice or two, not a second.
+        let most = (WAITING + 1) * 2 * SLICE_NS;
+        let mut waited = 0;
+        while s.current(0) != 1 {
+            assert!(waited <= most, "the stopped thread waited over {} ms for {WAITING} yielding threads", most / 1_000_000);
+            s.pick_next_charging(0, true, Some(YIELD_NS));
+            waited += YIELD_NS;
+        }
+        // Yields of 0.35 us, as KVM switches kernel threads, after the
+        // thread ran a whole slice (no stop at all): each yield counts.
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 0, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        for id in 2..2 + WAITING {
+            s.add_with(id, 0, 0, ANY_CPU);
+        }
+        s.take_reschedule(0);
+        s.account(0, SLICE_NS);
+        assert!(s.pick_next(0).is_some(), "the thread kept its CPU past its slice");
+        const SWITCH_NS: u64 = 350;
+        let most = (WAITING + 1) * 2 * SLICE_NS;
+        let mut waited = 0;
+        while s.current(0) != 1 {
+            assert!(waited <= most, "a thread a slice ahead waited over {} ms for {WAITING} threads yielding every {SWITCH_NS} ns: their yields were not counted", most / 1_000_000);
+            s.pick_next_charging(0, true, Some(SWITCH_NS));
+            waited += SWITCH_NS;
+        }
+        // An ordinary long count - a tick late, interrupts off for a
+        // while - is still counted in full up to the slice.
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 0, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        let v = |s: &Scheduler| s.rec(1).map(|r| r.vruntime.load(SeqCst)).unwrap();
+        let before = v(&s);
+        s.account(0, SLICE_NS);
+        assert_eq!(v(&s) - before, SLICE_V, "a slice's run was not counted in full");
+        s.account(0, 3 * SLICE_NS);
+        assert_eq!(v(&s) - before, 2 * SLICE_V, "more than a slice counted at once");
+        // Counts of under a microsecond add up, at any fair weight.
+        for priority in [0, 5, 18] {
+            let s = Scheduler::new(IDLE);
+            s.add_with(1, 0, priority, ANY_CPU);
+            assert_eq!(next(&s), 1);
+            let before = v(&s);
+            for _ in 0..10_000 {
+                s.account(0, 350);
+            }
+            let expected = 3_500_000 * u64::from(crate::policy::NICE_0) / (u64::from(crate::policy::weight(priority)) * 1000);
+            assert_eq!(v(&s) - before, expected, "10000 counts of 350 ns at nice {priority}");
+        }
     }
 
     /// K254 (sched-34): the time counted inside the choice is counted as

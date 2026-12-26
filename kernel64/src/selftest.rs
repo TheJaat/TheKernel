@@ -533,6 +533,55 @@ pub fn threads() {
     }
     assert!(slept <= 7, "sleep(5) took {slept} ticks, three times over");
 
+    // What a fair thread is charged (churn-hang-1), checked on a
+    // scheduler of the test's own, not this one. A thread that a
+    // one-second host stop came into gets the CPU back as after any
+    // slice of its own, once the threads made meanwhile have had theirs
+    // - not after each of them has run the second. Charged in full, and
+    // with the yielding threads' turns of under a microsecond counted
+    // as nothing, it kept this thread from opening the churn's gate
+    // below for longer than a boot's time limit.
+    {
+        const WAITING: u64 = 10;
+        const YIELD_NS: u64 = 1_000_000;
+        let model = kernel64::sched::Scheduler::with_running(0, 1);
+        for id in 2..2 + WAITING {
+            model.add_with(id, 0, kernel64::sched::DEFAULT, kernel64::sched::ANY_CPU);
+        }
+        model.take_reschedule(0);
+        model.account(0, 1_000_000_000);
+        assert!(model.pick_next(0).is_some(), "the scheduler's model: a thread kept its CPU past its slice");
+        let most = (WAITING + 1) * 2 * abi::sched::SLICE_NS;
+        let mut waited = 0;
+        while model.current(0) != 1 {
+            assert!(waited <= most, "a thread stopped by the host for 1 s waited over {} ms for {WAITING} yielding threads: the stop was charged as its running", most / 1_000_000);
+            model.pick_next_charging(0, true, Some(YIELD_NS));
+            waited += YIELD_NS;
+        }
+        kprintln!("[selftest] threads: a 1 s host stop charged as a slice at most - the thread it stopped ran again after {} ms of {WAITING} others' turns", waited / 1_000_000);
+        // And turns of under a microsecond count: a thread a slice ahead
+        // of three that yield every 0.9 us gets the CPU back once they
+        // have run a slice each. Rounded down to whole microseconds,
+        // their turns counted nothing, and it waited for ever.
+        const FEW: u64 = 3;
+        const TURN_NS: u64 = 900;
+        let model = kernel64::sched::Scheduler::with_running(0, 1);
+        for id in 2..2 + FEW {
+            model.add_with(id, 0, kernel64::sched::DEFAULT, kernel64::sched::ANY_CPU);
+        }
+        model.take_reschedule(0);
+        model.account(0, abi::sched::SLICE_NS);
+        assert!(model.pick_next(0).is_some(), "the scheduler's model: a thread kept its CPU past its slice");
+        let most = (FEW + 1) * 2 * abi::sched::SLICE_NS;
+        let mut waited = 0;
+        while model.current(0) != 1 {
+            assert!(waited <= most, "a thread a slice ahead waited over {} ms for {FEW} threads yielding every {TURN_NS} ns: turns under a microsecond were not counted", most / 1_000_000);
+            model.pick_next_charging(0, true, Some(TURN_NS));
+            waited += TURN_NS;
+        }
+        kprintln!("[selftest] threads: turns of {TURN_NS} ns counted - a thread a slice ahead ran again after {} ms of {FEW} others' turns", waited / 1_000_000);
+    }
+
     // 4. Churn: 100 threads come and go. Their stacks must be recycled -
     // no growth in slots or frames after the first round.
     //
