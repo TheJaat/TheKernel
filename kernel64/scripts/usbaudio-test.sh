@@ -48,7 +48,11 @@ open(sys.argv[1], "wb").write(b"RIFF" + struct.pack("<I", 4 + len(chunks)) + b"W
 PY
 "$TFSTOOL" put "$DISK" tone.wav "$LOG.tone.wav" > /dev/null || fail "cannot put the WAV file on the disk"
 rm -f "$LOG.wav" "$LOG.tones"
-typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'echo == end ==') ret ~"
+# Last, after the checked sounds (audio-k239-k242-1): five clicks paced
+# to 5 ms, each saying how far ahead of the speaker it was sent - K239's
+# delay on this card (audioextra64-test measures the HD Audio card's
+# against its recording).
+typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'play tone.wav') ret ~~ $(keys 'echo == end ==') ret ~ $(keys 'soundlag click 5 5') ret see~~:soundlag:,5,click ~ $(keys 'soundlag position 2000') ret see~~:soundlag:,position: ~"
 echo "Booting x86_64 with a USB speaker, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-audiodev wav,id=snd0,path=$LOG.wav -device qemu-xhci,id=xhci -device usb-audio,audiodev=snd0,bus=xhci.0"
 KEYS="$typed" DISK="$DISK" QEMU_ARGS="$SOUND" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
@@ -73,9 +77,12 @@ grep -aE '\[usbaudio\].*(given up|not used|not driven|could not)' "$LOG.text" &&
 # Each sound to its last byte, in the mixer's 48 kHz stereo, 8 bytes a
 # frame: 500 ms, 300 ms, and the file's 5512 frames at 22.05 kHz made
 # 11999 (ceil(5512 * 48000 / 22050)).
-played=$(grep -aoE '\[usbaudio\] played [0-9]+ bytes' "$LOG.text" | grep -aEo '[0-9]+' | tr '\n' ' ')
+# The first three: the clicks' stream is a fourth.
+played=$(grep -aoE '\[usbaudio\] played [0-9]+ bytes' "$LOG.text" | head -n 3 | grep -aEo '[0-9]+' | tr '\n' ' ')
 [ "$played" = "192000 115200 95992 " ] || fail "usbaudio played $played bytes, not 192000 115200 95992"
-leads=$(grep -aoE 'ahead of the speaker [0-9]+ to [0-9]+ ms, [0-9]+ on average; lead [0-9]+ ms, [0-9]+ underrun\(s\), [0-9]+ missed' "$LOG.text")
+leads=$(grep -aoE 'ahead of the speaker [0-9]+ to [0-9]+ ms, [0-9]+ on average; lead [0-9]+ ms, [0-9]+ underrun\(s\), [0-9]+ missed' "$LOG.text" | head -n 3)
+clicks=$(grep -aoE 'soundlag: 5 click\(s\), paced to 5 ms: .*' "$LOG.text")
+[ -n "$clicks" ] || fail "soundlag click 5 5 did not end"
 MISSED=$(printf '%s\n' "$leads" | awk '{ printf "%s%s", sep, $17; sep = "/" }')
 # No batch answered with an error: each sound's last batch is padded to
 # whole packets (QEMU's usb-audio takes only packets of its nominal
@@ -121,3 +128,12 @@ ok = len(tones) == 3 and all(abs(t[0] - w[0]) <= 0.05 * w[0] and abs(t[1] - w[1]
 sys.exit(0 if ok else 1)
 PY
 echo "usbaudio-test: every sound heard; ahead of the speaker on average (ms): $AHEAD; underruns: $UNDERRUNS; batches missed: $MISSED"
+echo "usbaudio-test: K239's delay, $clicks"
+# And POSITION (audio-k239-k242-1, vplay's clock): this card's count of
+# a 2 s stream at 44.1 kHz never goes back, and after the drain is all
+# 88200 frames written. (Against the clock it is bounded on the HD
+# Audio card only, by audioextra64-test; here it is said.)
+position=$(grep -aoE 'soundlag: position: [0-9]+ reading.*' "$LOG.text" | tail -n 1)
+[ -n "$position" ] || fail "soundlag position did not end"
+echo "$position" | grep -qE 'back 0 time\(s\); at the end (8820[01]|88199) of 88200 frame' || fail "POSITION went back, or did not count the frames played: $position"
+echo "usbaudio-test: POSITION, $position"

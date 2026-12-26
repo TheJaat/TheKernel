@@ -31,7 +31,10 @@ keys() {
 }
 [ -f "$DISK" ] || fail "no test disk at $DISK"
 rm -f "$LOG.wav" "$LOG.tones"
-typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'echo == end ==') ret ~"
+# Last, after the checked tones (audio-k239-k242-1): five clicks paced
+# to 5 ms, each saying how far ahead of the device it was sent - K239's
+# delay on the virtio sound card.
+typed="$(keys 'beep') ret ~~ $(keys 'beep 1000 300') ret ~~ $(keys 'echo == end ==') ret ~ $(keys 'soundlag click 5 5') ret see~~:soundlag:,5,click ~ $(keys 'soundlag position 2000') ret see~~:soundlag:,position: ~"
 echo "Booting AArch64 with a virtio sound card, its sound written to $LOG.wav (log: $LOG)..."
 SOUND="-global virtio-mmio.force-legacy=false -audiodev wav,id=snd0,path=$LOG.wav -device virtio-sound-device,audiodev=snd0"
 KEYS="$typed" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 $SOUND" \
@@ -69,4 +72,15 @@ if len(got) != 2 or not (near(got[0][1], 440) and near(got[1][1], 1000)):
 PY
 grep -a "^\[vsound\]" "$LOG.text" | cut -c1-110
 sed 's/^/  /' "$LOG.tones"
+clicks=$(grep -aoE 'soundlag: 5 click\(s\), paced to 5 ms: .*' "$LOG.text")
+[ -n "$clicks" ] || fail "soundlag click 5 5 did not end"
+echo "aarch64-sound-test: K239's delay, $clicks"
+# And POSITION (audio-k239-k242-1, vplay's clock): this card's count of
+# a 2 s stream at 44.1 kHz never goes back, and after the drain is all
+# 88200 frames written. (Against the clock it is bounded on the HD
+# Audio card only, by audioextra64-test; here it is said.)
+position=$(grep -aoE 'soundlag: position: [0-9]+ reading.*' "$LOG.text" | tail -n 1)
+[ -n "$position" ] || fail "soundlag position did not end"
+echo "$position" | grep -qE 'back 0 time\(s\); at the end (8820[01]|88199) of 88200 frame' || fail "POSITION went back, or did not count the frames played: $position"
+echo "aarch64-sound-test: POSITION, $position"
 echo "aarch64-sound-test: two tones played through vsound, measured in QEMU's recording"
