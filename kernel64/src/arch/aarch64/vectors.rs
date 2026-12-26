@@ -510,14 +510,17 @@ extern "C" fn exception(vector: u64, frame: &mut Frame) {
     let synchronous = vector.is_multiple_of(4);
 
     // The kernel's own `brk` or step with gdb attached (K225,
-    // k225-rest-1): gdb's, until it lets the kernel go on.
+    // k225-rest-1): gdb's, until it lets the kernel go on. A `brk` that
+    // is not gdb's goes on below, as without gdb (k225-rest-2).
     #[cfg(feature = "gdb-stub")]
     if vector == FROM_KERNEL
         && matches!(syndrome.class(), Syndrome::BREAKPOINT | Syndrome::SOFTWARE_STEP_CURRENT)
         && super::gdb::attached()
     {
-        super::gdb::enter(frame, syndrome.class() == Syndrome::BREAKPOINT);
-        return;
+        let brk = (syndrome.class() == Syndrome::BREAKPOINT).then_some((syndrome.details() & 0xffff) as u16);
+        if super::gdb::enter(frame, brk) {
+            return;
+        }
     }
 
     if synchronous && syndrome.class() == Syndrome::BREAKPOINT {

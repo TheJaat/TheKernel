@@ -50,10 +50,15 @@
 //! virtio-mmio place likewise, by its own word in the tree. Its gdb stub
 //! since k225-rest-1 (arch/aarch64/gdb.rs), over the card only.
 //!
-//! On RISC-V too (k225-rest-1): the same, with no coherence check -
-//! RISC-V's devices see the caches unless a machine says otherwise, as
-//! the kernel's own DMA assumes (`arch::dma_sync` is a fence), and
-//! QEMU's `virt` does not write "dma-coherent" on its virtio places.
+//! On RISC-V too (k225-rest-1): the same, the rule the other way round
+//! (k225-rest-2, `netdebug::sees_caches`) - RISC-V's devices see the
+//! caches unless the tree says "dma-noncoherent", as the kernel's own
+//! DMA assumes (`arch::dma_sync` is a fence), and QEMU's `virt` writes
+//! neither word on its virtio places.
+//!
+//! A PCI card refused, or whose start failed, leaves the way open to a
+//! virtio-mmio one (k225-rest-2). One whose start failed is given back
+//! whole (`Claim`): to init, its pages freed.
 //!
 //! Not yet: a real PC's I219 or RTL8168 (neither is in QEMU), Realtek's
 //! revisions that need a PHY firmware, a gdb stub on RISC-V.
@@ -63,7 +68,6 @@ mod vnet;
 
 use alloc::boxed::Box;
 use alloc::string::String;
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
@@ -207,18 +211,75 @@ fn spin(nanoseconds: u64) {
     }
 }
 
-/// Memory for a card's rings and buffers: `bytes`, whole pages side by
-/// side, zeroed, reachable by `device` through the IOMMU if there is one
-/// (at the same address: the card is given physical addresses). Where
-/// it is mapped here, and its physical address.
-fn dma(device: &Device, bytes: usize) -> Result<(*mut u8, u64), &'static str> {
-    let (base, physical, pages) = pages_for(bytes)?;
-    // Through the IOMMU, if there is one: the card reaches these pages
-    // and nothing else (no unit: true, untranslated).
-    if !crate::iommu::attach(device.address) || !crate::iommu::map_own(device.address, physical, pages as u64) {
-        return Err("the IOMMU gave the card no room");
+/// A PCI card being started (k225-rest-2): kept from init, and the
+/// pages it was given. If the start fails - this is dropped without
+/// `keep` - all of it goes back: the card's bus mastering off, the
+/// pages out of its IOMMU domain and freed, the card handed to init as
+/// if never kept. Before, a card whose start failed stayed the kernel's,
+/// its pages lost, and init's driver could not have it.
+struct Claim<'a> {
+    device: &'a Device,
+    /// (physical address, pages, mapped in the IOMMU) of each `dma`.
+    pages: Vec<(u64, usize, bool)>,
+    kept: bool,
+}
+
+impl<'a> Claim<'a> {
+    /// The card kept from init: its BARs as the CPU reaches them.
+    fn new(device: &'a Device) -> (Claim<'a>, [Option<Bar>; 6]) {
+        let bars = crate::devices::keep(device);
+        (Claim { device, pages: Vec::new(), kept: false }, bars)
     }
-    Ok((base, physical))
+
+    /// Memory for the card's rings and buffers: `bytes`, whole pages side
+    /// by side, zeroed, reachable by the card through the IOMMU if there
+    /// is one (at the same address: the card is given physical
+    /// addresses). Where it is mapped here, and its physical address.
+    fn dma(&mut self, bytes: usize) -> Result<(*mut u8, u64), &'static str> {
+        let (base, physical, pages) = pages_for(bytes)?;
+        self.pages.push((physical, pages, false));
+        // Through the IOMMU, if there is one: the card reaches these
+        // pages and nothing else (no unit: true, untranslated).
+        let address = self.device.address;
+        if !crate::iommu::attach(address) || !crate::iommu::map_own(address, physical, pages as u64) {
+            return Err("the IOMMU gave the card no room");
+        }
+        if let Some(last) = self.pages.last_mut() {
+            last.2 = true;
+        }
+        Ok((base, physical))
+    }
+
+    /// The card started: kept for good.
+    fn keep(mut self) {
+        self.kept = true;
+    }
+}
+
+impl Drop for Claim<'_> {
+    fn drop(&mut self) {
+        if self.kept {
+            return;
+        }
+        // The card first: it reaches nothing from here on.
+        crate::devices::release(self.device);
+        for &(physical, pages, mapped) in &self.pages {
+            if mapped {
+                // Its translations dropped and its writes drained.
+                crate::iommu::unmap(self.device.address, physical, pages as u64);
+            }
+            free_pages(physical, pages);
+        }
+    }
+}
+
+/// Gives back `pages_for`'s pages.
+fn free_pages(physical: u64, pages: usize) {
+    crate::mm::with_frames(|frames| {
+        for n in 0..pages as u64 {
+            frames.free(kernel64::memory::addr::PhysAddr::new(physical + n * PAGE_SIZE));
+        }
+    });
 }
 
 /// `bytes` of zeroed pages side by side: where mapped, where in memory,
@@ -298,11 +359,25 @@ fn kind(device: &Device) -> Option<(Kind, &'static str)> {
 
 /// The card started: the kept card, its model as said, its MAC.
 fn open(device: &Device, kind: Kind, model: &'static str) -> Result<(Box<dyn Wire>, &'static str, [u8; 6]), String> {
-    let bars = crate::devices::keep(device);
+    let (mut claim, bars) = Claim::new(device);
+    let opened = open_kept(&mut claim, &bars, kind, model);
+    // A test kernel's: a start that fails at its very end, the card set
+    // up and its pages given (netdebug-cards64-test's failed boot).
+    #[cfg(feature = "netdebug-fail-start")]
+    let opened = opened.and_then(|_| Err(String::from("the start failed on purpose (netdebug-fail-start, a test kernel's)")));
+    let opened = opened?;
+    claim.keep();
+    Ok(opened)
+}
+
+/// `open`'s part once the card is kept: on an error `claim` gives it all
+/// back.
+fn open_kept(claim: &mut Claim, bars: &[Option<Bar>; 6], kind: Kind, model: &'static str) -> Result<(Box<dyn Wire>, &'static str, [u8; 6]), String> {
+    let device = claim.device;
     match kind {
         Kind::Intel => {
             let (base, size) = mapped(bars[0]).ok_or("its registers (BAR 0) are not memory")?;
-            let (memory, physical) = dma(device, e1000::layout::NEEDED)?;
+            let (memory, physical) = claim.dma(e1000::layout::NEEDED)?;
             let bus = Registers { base, size };
             // SAFETY: the pages above, which only the card and this module use.
             let dma = unsafe { e1000::Dma::new(memory, physical, e1000::layout::NEEDED) };
@@ -325,7 +400,7 @@ fn open(device: &Device, kind: Kind, model: &'static str) -> Result<(Box<dyn Wir
             let (_, family) = pch::i219(device.vendor, device.device).ok_or("not an I219")?;
             // The flash's registers are the MAC's too, past its own.
             let (base, size) = mapped(bars[0]).filter(|&(_, size)| size >= pch::reg::FDATA0 + 4).ok_or("its registers (BAR 0) are not memory, or too few for the flash's")?;
-            let (memory, physical) = dma(device, e1000::layout::NEEDED)?;
+            let (memory, physical) = claim.dma(e1000::layout::NEEDED)?;
             let mut bus = Registers { base, size };
             // SAFETY: the pages above, which only the card and this module use.
             let mut dma = unsafe { e1000::Dma::new(memory, physical, e1000::layout::NEEDED) };
@@ -354,7 +429,7 @@ fn open(device: &Device, kind: Kind, model: &'static str) -> Result<(Box<dyn Wir
             // puts them elsewhere, its first memory BAR.
             let registers = bars[2].filter(|bar| matches!(bar, Bar::Memory { .. })).or_else(|| bars.iter().flatten().copied().find(|bar| matches!(bar, Bar::Memory { .. })));
             let (base, size) = mapped(registers).filter(|&(_, size)| size > rtl8168::reg::LAST).ok_or("its registers (BAR 2) are not memory")?;
-            let (memory, physical) = dma(device, rtl8168::layout::NEEDED)?;
+            let (memory, physical) = claim.dma(rtl8168::layout::NEEDED)?;
             // SAFETY: the pages above, which only the card and this module use.
             let dma = unsafe { rtl8168::Dma::new(memory, physical, rtl8168::layout::NEEDED) };
             let card = rtl8168::Card::start(Realtek { base, size }, dma).map_err(|why| alloc::format!("{why}"))?;
@@ -363,7 +438,7 @@ fn open(device: &Device, kind: Kind, model: &'static str) -> Result<(Box<dyn Wir
         }
         Kind::Realtek => {
             let (base, size) = mapped(bars[1]).ok_or("its registers (BAR 1) are not memory")?;
-            let (memory, physical) = dma(device, rtl8139::NEEDED)?;
+            let (memory, physical) = claim.dma(rtl8139::NEEDED)?;
             // SAFETY: the registers just mapped, and the pages above,
             // which only the card and this module use.
             let card = unsafe { rtl8139::Card::start(base, size, memory, physical)? };
@@ -371,9 +446,9 @@ fn open(device: &Device, kind: Kind, model: &'static str) -> Result<(Box<dyn Wir
             Ok((Box::new(card), model, mac))
         }
         Kind::Virtio => {
-            let (memory, physical) = dma(device, vnet::NEEDED)?;
+            let (memory, physical) = claim.dma(vnet::NEEDED)?;
             // SAFETY: the pages above, which only the card and this module use.
-            let (card, which) = unsafe { vnet::Card::start(device, &bars, memory, physical)? };
+            let (card, which) = unsafe { vnet::Card::start(device, bars, memory, physical)? };
             let mac = card.address;
             Ok((Box::new(card), which, mac))
         }
@@ -491,29 +566,55 @@ fn zeroed_boot() -> Box<Boot> {
 /// The card netdebug= asks for, started; None (and why, said) if there
 /// is none it can use.
 fn start_card(options: netdebug::Options) -> Option<(Box<Net>, Kept)> {
+    if let Some(kept) = start_pci(options) {
+        return Some(kept);
+    }
+    // No PCI card it could use: a virtio card in one of the tree's
+    // places, if there is one (k225-rest-1) - also when the PCI card
+    // was refused or did not start (k225-rest-2).
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    if let Some(kept) = start_mmio(options) {
+        return Some(kept);
+    }
+    kprintln!("[netdebug] no network card the kernel can use (Intel 82540EM, 82545EM, 82543GC, 82574L, I219; Realtek RTL8111/8168, RTL8139; virtio): the log stays on the serial port");
+    None
+}
+
+/// What the CPU's devices are when the tree says neither "dma-coherent"
+/// nor "dma-noncoherent" (`netdebug::sees_caches`): not on AArch64, yes
+/// on RISC-V.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+const COHERENT_BY_DEFAULT: bool = cfg!(target_arch = "riscv64");
+
+/// Why a bus or place was found not to see the caches, as the tree says
+/// it: on AArch64 by not saying "dma-coherent", on RISC-V by saying
+/// "dma-noncoherent".
+const NOT_SEEN: &str = if cfg!(target_arch = "riscv64") { "dma-noncoherent" } else { "no dma-coherent" };
+
+/// Whether the PCI bus's cards see the CPUs' caches.
+fn pci_sees_caches() -> bool {
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    return netdebug::sees_caches(COHERENT_BY_DEFAULT, crate::arch::pci::coherent(), crate::arch::pci::noncoherent());
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "riscv64")))]
+    crate::arch::pci::coherent()
+}
+
+/// The best PCI card the kernel can drive, started; None (why said) if
+/// there is none or it did not start.
+fn start_pci(options: netdebug::Options) -> Option<(Box<Net>, Kept)> {
     let mut config = crate::arch::pci::Config;
     let devices = crate::arch::pci::scan(&mut config);
-    let Some((device, kind, model)) = devices.iter().filter_map(|d| kind(d).map(|(kind, model)| (d, kind, model))).min_by_key(|&(_, kind, _)| kind) else {
-        // No PCI card: a virtio card in one of the tree's places, if
-        // there is one (k225-rest-1).
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
-        if let Some(kept) = start_mmio(options) {
-            return Some(kept);
-        }
-        kprintln!("[netdebug] no network card the kernel can drive (Intel 82540EM, 82545EM, 82543GC, 82574L, I219; Realtek RTL8111/8168, RTL8139; virtio): the log stays on the serial port");
-        return None;
-    };
+    let (device, kind, model) = devices.iter().filter_map(|d| kind(d).map(|(kind, model)| (d, kind, model))).min_by_key(|&(_, kind, _)| kind)?;
     // The rings are cached memory (below): a card that does not see the
     // CPUs' caches would read old descriptors and write under the caches.
-    #[cfg(target_arch = "aarch64")]
-    if !crate::arch::pci::coherent() {
-        kprintln!("[netdebug] {} {model}: the PCI bus does not see the caches (no dma-coherent) - not used", device.address);
+    if !pci_sees_caches() {
+        kprintln!("[netdebug] {} {model}: the PCI bus does not see the caches ({NOT_SEEN}) - not used", device.address);
         return None;
     }
     let (card, model, mac) = match open(device, kind, model) {
         Ok(opened) => opened,
         Err(why) => {
-            kprintln!("[netdebug] {} {model}: {why} - not used", device.address);
+            kprintln!("[netdebug] {} {model}: {why} - not used, given back to init", device.address);
             return None;
         }
     };
@@ -537,6 +638,8 @@ struct Place {
     size: u64,
     mapped: u64,
     coherent: bool,
+    /// "dma-noncoherent" said (k225-rest-2).
+    noncoherent: bool,
 }
 
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
@@ -553,7 +656,7 @@ pub fn places(found: &[crate::mmio_devices::Found]) {
     places.clear();
     for device in found.iter().filter(|device| device.identity.device == virtio::mmio::DEVICE_NETWORK) {
         let slot = &device.slot;
-        places.push(Place { start: slot.registers.start, size: slot.registers.size, mapped: device.mapped, coherent: slot.coherent });
+        places.push(Place { start: slot.registers.start, size: slot.registers.size, mapped: device.mapped, coherent: slot.coherent, noncoherent: slot.noncoherent });
     }
 }
 
@@ -571,24 +674,32 @@ fn start_mmio(options: netdebug::Options) -> Option<(Box<Net>, Kept)> {
     let place = PLACES.lock().first().copied()?;
     let at = alloc::format!("{:#x}", place.start);
     // As a PCI bus's: cached rings need a card that sees the caches.
-    // RISC-V's devices do unless the machine says (see the top).
-    if cfg!(target_arch = "aarch64") && !place.coherent {
-        kprintln!("[netdebug] {at} virtio-net: its place does not see the caches (no dma-coherent) - not used");
+    // RISC-V's devices do unless the tree says not (see the top).
+    if !netdebug::sees_caches(COHERENT_BY_DEFAULT, place.coherent, place.noncoherent) {
+        kprintln!("[netdebug] {at} virtio-net: its place does not see the caches ({NOT_SEEN}) - not used");
         return None;
     }
-    let started = pages_for(vnet::NEEDED).and_then(|(memory, physical, _)| {
-        // SAFETY: the place's registers, mapped by mmio_devices::find
-        // for good, `size` bytes; the pages just allocated, the card's
-        // and this module's alone.
-        unsafe { vnet::Card::start_mmio(place.mapped as *mut u8, place.size, memory, physical) }
-    });
-    match started {
+    let (memory, physical, pages) = match pages_for(vnet::NEEDED) {
+        Ok(got) => got,
+        Err(why) => {
+            kprintln!("[netdebug] {at} virtio-net: {why} - not used");
+            return None;
+        }
+    };
+    // SAFETY: the place's registers, mapped by mmio_devices::find for
+    // good, `size` bytes; the pages just allocated, the card's and this
+    // module's alone.
+    match unsafe { vnet::Card::start_mmio(place.mapped as *mut u8, place.size, memory, physical) } {
         Ok((card, which)) => {
             KEPT_PLACE.store(place.start, Ordering::Release);
             let mac = card.address;
             Some(made(Box::new(card), at, which, mac, options))
         }
         Err(why) => {
+            // Reset - it drops the queues it was given and does no more
+            // DMA - before its pages go back (k225-rest-2). Init gets it.
+            crate::mmio_devices::reset(place.mapped);
+            free_pages(physical, pages);
             kprintln!("[netdebug] {at} virtio-net: {why} - not used");
             None
         }

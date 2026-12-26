@@ -328,3 +328,15 @@ fn an_empty_start_sends_nothing() {
     learnt_with(&mut link, &mut wire);
     assert!(wire.frames.is_empty());
 }
+
+#[test]
+fn rings_go_in_cached_memory_only_where_the_card_sees_the_caches() {
+    // AArch64: only when the tree says so.
+    assert!(!sees_caches(false, false, false), "AArch64, nothing said");
+    assert!(sees_caches(false, true, false), "AArch64, dma-coherent");
+    assert!(!sees_caches(false, false, true), "AArch64, dma-noncoherent");
+    // RISC-V: unless the tree says otherwise.
+    assert!(sees_caches(true, false, false), "RISC-V, nothing said");
+    assert!(!sees_caches(true, false, true), "RISC-V, dma-noncoherent");
+    assert!(sees_caches(true, true, false), "RISC-V, dma-coherent");
+}

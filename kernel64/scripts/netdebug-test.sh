@@ -6,7 +6,7 @@
 #
 #   usage: netdebug-test.sh ISO_DIR BUILD_DIR [cards]
 #
-# Two boots under UEFI (the command line is the loader's menu.cfg), each
+# Four boots under UEFI (the command line is the loader's menu.cfg), each
 # with QEMU's user network on an e1000: 10.0.2.2 is the host, whose UDP
 # port PORT is tools/netdebug.py here.
 #   1. the usual kernel, and a virtio card besides: the e1000 is kept by
@@ -21,6 +21,10 @@
 #      port 6667 (forwarded by QEMU); gdb, through tools/netdebug.py --gdb,
 #      reads registers, the stack and memory, stops at a breakpoint in
 #      devices::offer, and detaches - and the boot goes on to the end
+#   4. the same kernel under Secure Boot (k225-rest-2): OVMF's snakeoil
+#      firmware, whose keys are enrolled and Secure Boot on, and the
+#      loader signed with its key (sbsign) - the kernel asks the firmware,
+#      says it will not wait for gdb, and boots to the end
 # With "cards" (netdebug-cards64-test, k225-netdebug-1), instead: one
 # short boot for each other card the kernel can keep - the 82574L
 # (QEMU's e1000e), an RTL8139, a modern virtio card and a legacy one -
@@ -28,7 +32,8 @@
 # and the boot's first lines before it. And (k225-rest-1) the 82574L
 # again with a kernel built with netdebug-i219-rings: set up with the
 # I219's rings (e1000::pch::rings), the part of an I219's start QEMU,
-# which has no I219, can run.
+# which has no I219, can run. And (k225-rest-2) the e1000 with a kernel
+# built with netdebug-fail-start: its start fails, and init gets it.
 # The Makefile gives KERNEL_SIGN and KERNEL_KEY: the second kernel is
 # signed, as the loader wants under Secure Boot.
 set -eu
@@ -44,6 +49,10 @@ KERNEL_KEY=${KERNEL_KEY:?the Makefile gives KERNEL_KEY}
 OUT=$BUILD/netdebug64${MODE:+-$MODE}
 CODE=/usr/share/OVMF/OVMF_CODE_4M.fd
 VARS=/usr/share/OVMF/OVMF_VARS_4M.fd
+# Secure Boot on, Debian's snakeoil keys enrolled (boot 4).
+SECURE_CODE=/usr/share/OVMF/OVMF_CODE_4M.snakeoil.fd
+SECURE_VARS=/usr/share/OVMF/OVMF_VARS_4M.snakeoil.fd
+SNAKEOIL=/usr/share/ovmf/PkKek-1-snakeoil
 LIMIT=1500
 
 fail() { echo "FAIL: $1 (logs: $OUT/*.log)"; exit 1; }
@@ -74,6 +83,18 @@ iso() {
     fi
     printf '# netdebug-test.sh\ntimeout 0\nentry TheTaaJ | \\kernel\\kernel.elf | %s\n' "$LINE" > "$OUT/menu.cfg"
     mcopy -o -i "$OUT/iso/efiboot.img" "$OUT/menu.cfg" ::/kernel/menu.cfg
+    # SIGN_LOADER: the loader signed for the snakeoil firmware (boot 4).
+    if [ -n "${SIGN_LOADER:-}" ]; then
+        mcopy -o -i "$OUT/iso/efiboot.img" ::/EFI/BOOT/BOOTX64.EFI "$OUT/loader.efi"
+        # The key's pass phrase is Debian's published "snakeoil" (the
+        # ovmf package's README.Debian): a test key, nobody's secret.
+        openssl pkey -in "$SNAKEOIL.key" -passin pass:snakeoil -out "$OUT/snakeoil.key" 2> "$OUT/sbsign.err" \
+            || fail "the snakeoil key could not be read: $(cat "$OUT/sbsign.err")"
+        sbsign --key "$OUT/snakeoil.key" --cert "$SNAKEOIL.pem" --output "$OUT/loader.signed" "$OUT/loader.efi" 2> "$OUT/sbsign.err" \
+            || fail "the loader could not be signed: $(cat "$OUT/sbsign.err")"
+        mcopy -o -i "$OUT/iso/efiboot.img" "$OUT/loader.signed" ::/EFI/BOOT/BOOTX64.EFI
+        rm -f "$OUT/loader.efi" "$OUT/loader.signed" "$OUT/snakeoil.key"
+    fi
     "$MKISO" -b stage1.bin -e efiboot.img -o "$OUT/$1.iso" "$OUT/iso" > /dev/null
     rm -rf "$OUT/iso" "$OUT/kernel.elf" "$OUT/kernel.elf.sig"
 }
@@ -96,9 +117,11 @@ run() {
     waited=0
     until [ -e "$OUT/ready" ] || [ $waited -gt 50 ]; do sleep 0.1; waited=$((waited + 1)); done
     [ -e "$OUT/ready" ] || fail "$name: the host's end did not start"
-    cp "$VARS" "$OUT/vars.fd"
+    # FIRMWARE=secure: Secure Boot on (boot 4).
+    if [ "${FIRMWARE:-}" = secure ]; then code=$SECURE_CODE; vars=$SECURE_VARS; else code=$CODE; vars=$VARS; fi
+    cp "$vars" "$OUT/vars.fd"
     "$HERE/boot-slots.sh" 1 qemu-system-x86_64 -accel "${TAAJ_ACCEL:-tcg}" -machine q35 \
-        -drive if=pflash,format=raw,unit=0,readonly=on,file=$CODE \
+        -drive if=pflash,format=raw,unit=0,readonly=on,file=$code \
         -drive if=pflash,format=raw,unit=1,file=$OUT/vars.fd \
         -cdrom "$OUT/${ISO:-$name}.iso" -boot d -m 512M -smp 2 -display none -no-reboot \
         -netdev "user,id=debug${DEBUG_NET:+,$DEBUG_NET}" -device "${DEBUG_CARD:-e1000},netdev=debug" "$@" \
@@ -152,8 +175,19 @@ if [ "$MODE" = cards ]; then
     iso i219 netdebug-i219-rings
     CARD_ISO=i219 card i219-rings e1000e "82574L \\(the I219's rings\\)"
     rm -rf "$KERNEL_DIR/target/netdebug-i219-rings"
+    # A card whose start fails (k225-rest-2, a kernel built with
+    # netdebug-fail-start): let go again, its pages freed - init gets it,
+    # and its driver brings the network up on it.
+    iso failed netdebug-fail-start
+    ISO=failed run failed '^\[net\] this machine is|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED'
+    grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/failed.log.text" && fail "failed: the kernel stopped"
+    serial failed '\[netdebug\] [0-9a-f:.]+ 82540EM: the start failed on purpose .* - not used, given back to init' "the kernel did not say the card was given back ($(grep -a '\[netdebug\]' "$OUT/failed.log.text" | head -1))"
+    grep -aE '\[pci\] [0-9a-f:.]+: kept by the kernel' "$OUT/failed.log.text" && fail "failed: the card was still kept from init"
+    serial failed '^\[e1000\] Intel 82540EM at ' "init's driver did not get the card given back"
+    serial failed '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the card given back"
+    rm -rf "$KERNEL_DIR/target/netdebug-fail-start"
     rm -f "$OUT"/*.iso "$OUT/vars.fd"
-    echo "the log over the network on each other card: the 82574L, the RTL8139, a modern and a legacy virtio card each kept by the kernel, and the 82574L on the I219's rings; the boot's first lines and the card's own received by the host"
+    echo "the log over the network on each other card: the 82574L, the RTL8139, a modern and a legacy virtio card each kept by the kernel, and the 82574L on the I219's rings; the boot's first lines and the card's own received by the host; a card whose start failed given back to init, which drove it"
     exit 0
 fi
 
@@ -222,6 +256,7 @@ DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.
 GDB_COMMANDS="-ex 'target remote 127.0.0.1:$TCP' -ex 'info registers rip rsp' -ex 'bt 4' -ex 'x/2xg \$rsp' -ex 'set language c' -ex \"break *'kernel64::devices::offer'\" -ex 'continue' -ex 'info registers rip' -ex 'bt 3' -ex 'detach'" \
     run gdb '\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED'
 gdbout() { grep -aEq "$1" "$OUT/gdb.gdb" || fail "gdb: $2 (gdb said: $(tail -3 "$OUT/gdb.gdb" | tr '\n' ' '))"; }
+serial gdb '^\[gdb\] Secure Boot: (off|the firmware has none)$' "the kernel did not ask the firmware about Secure Boot (k225-rest-2)"
 serial gdb '^\[gdb\] waiting for gdb over the network' "the kernel did not wait for gdb over the network"
 # K135: the kernel runs at a random 2 MiB step up, and says how far
 # before it waits for gdb; no line, not moved. The breakpoint above is
@@ -245,5 +280,17 @@ grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/gdb.log.text
 # And the log while gdb had it: the lines kept meanwhile reached the host.
 host gdb '^\[gdb\] going on' "the log after gdb did not reach the host"
 
+# 4. The gdb-stub kernel under Secure Boot (k225-rest-2): it does not wait.
+for need in "$SECURE_CODE" "$SECURE_VARS" "$SNAKEOIL.key" "$SNAKEOIL.pem"; do
+    [ -f "$need" ] || fail "no $need (Secure Boot's test firmware and key: sudo apt install ovmf)"
+done
+command -v sbsign > /dev/null || fail "sbsign is not installed (sudo apt install sbsigntool)"
+SIGN_LOADER=yes iso secure gdb-stub
+FIRMWARE=secure run secure '\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[gdb\] waiting for gdb'
+serial secure '^\[gdb\] Secure Boot is on, or the firmware would not say \(Value\(1, 1\)\): a kernel built with the gdb stub does not wait for gdb here' "the kernel did not refuse to wait for gdb under Secure Boot"
+grep -aq '^\[gdb\] waiting for gdb' "$OUT/secure.log.text" && fail "secure: the kernel waited for gdb under Secure Boot"
+serial secure '^\[kernel\] idle' "the boot did not finish under Secure Boot"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/secure.log.text" && fail "secure: the kernel stopped"
+
 rm -f "$OUT"/*.iso "$OUT/vars.fd"
-echo "the log over the network: the card kept by the kernel, the boot's first lines ($early), $total kernel lines of the boot and a CPU exception's last words received by the host as the serial port has them; gdb over the same card: registers, the stack, memory, a breakpoint, detached, the boot finished"
+echo "the log over the network: the card kept by the kernel, the boot's first lines ($early), $total kernel lines of the boot and a CPU exception's last words received by the host as the serial port has them; gdb over the same card: registers, the stack, memory, a breakpoint, detached, the boot finished; under Secure Boot the gdb-stub kernel did not wait"

@@ -115,6 +115,23 @@ pub fn keep(device: &pci::Device) -> [Option<Bar>; 6] {
     bars
 }
 
+/// The kernel lets go of `device`, kept by `keep` (k225-rest-2: its
+/// card for debugging, whose start failed): its bus mastering off first,
+/// so that nothing it was given can be reached by it once the caller
+/// frees that, then given back to init as any other function. Its BARs
+/// stay where `keep` placed them; init's list sizes them again.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+pub fn release(device: &pci::Device) {
+    let mut config = Config;
+    let command = pci::command(&mut config, device.address);
+    pci::set_command(&mut config, device.address, command & !(pci::COMMAND_BUS_MASTER | pci::COMMAND_INTX_DISABLE));
+    // Read back: the write has reached the function before the caller
+    // frees its memory.
+    let _ = pci::command(&mut config, device.address);
+    BARS.lock().retain(|(at, _)| *at != device.address);
+    GATE.lock().release(device.address);
+}
+
 /// The IOMMU is set up and translating, or will not be used: drivers'
 /// bus mastering may go on (iommu.rs).
 pub fn iommu_decided() {

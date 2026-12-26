@@ -1604,8 +1604,8 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
     #[cfg(all(target_arch = "aarch64", feature = "gdb-stub"))]
     if arch::gdb::attached() {
         kprintln!("[gdb] the kernel panicked: stopped for gdb");
-        // SAFETY: a breakpoint: the exception handler takes it to gdb.
-        unsafe { core::arch::asm!("brk #0") };
+        // The stub's own `brk` (k225-rest-2): gdb's to see.
+        arch::gdb::stop();
     }
     // The crash-record test (K188): the machine is reset, so that the
     // next boot - in the same memory - finds these last words.

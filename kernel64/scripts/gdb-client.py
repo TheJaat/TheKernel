@@ -9,14 +9,18 @@ tools/netdebug.py --gdb (a TCP port), and checks each answer:
   1. qSupported: the stub offers its target description, which is read in
      pieces (qXfer:features:read) and names org.gnu.gdb.aarch64.core
   2. '?': stopped (S05); 'g': 268 bytes - x0-x30, sp, pc, cpsr - with pc in
-     the kernel, just past the `brk #0` the boot waits at (read back with
-     'm'), and sp's memory readable
+     the kernel, just past the stub's own `brk #0x4744` the boot waits at
+     (read back with 'm'), and sp's memory readable; a packet longer than
+     PacketSize is refused ('-'), a write of sp too (E14: the stub cannot
+     carry it back; k225-rest-2)
   3. qOffsets: how far the kernel was moved; BREAK_ADDRESS (as linked) plus
-     that gets a breakpoint (Z0, kind 4), which 'm' does not show
+     that gets a breakpoint (Z0, kind 4), which 'm' does not show; two
+     bytes on, none (E14: not an instruction's address; k225-rest-2)
   4. 'c': the kernel runs on and stops there (S05, pc the breakpoint's)
   5. the breakpoint removed (z0); 'P' writes x9 (a scratch register at a
      function's first instruction) and 'p' reads it back; 's' steps one
-     instruction: pc four bytes on
+     instruction: pc four bytes on, and cpsr's masks and step bit as they
+     were at the breakpoint (k225-rest-2)
   6. 'D': detached, the kernel goes on
 Each step prints a line; the first failure exits 1 with what was answered.
 """
@@ -88,6 +92,14 @@ class Remote:
                 break
         return self.packet() if answer else None
 
+    def once(self, data):
+        """Sends `data` once; the stub's '+' or '-'."""
+        self.sock.sendall(b"$" + data + b"#" + b"%02x" % (sum(data) % 256))
+        while True:
+            b = self.byte()
+            if b in (b"+", b"-"):
+                return b.decode()
+
 
 def registers(hex_text):
     raw = bytes.fromhex(hex_text)
@@ -126,10 +138,16 @@ def main():
     x, sp, pc, cpsr = registers(remote.ask("g"))
     check(pc >> 48 == 0xFFFF, "pc is not in the kernel", hex(pc))
     before = remote.ask(f"m{pc - 4:x},4")
-    check(before == "000020d4", "the instruction before pc is not the boot's brk #0", before)
+    # brk #0x4744: 0xd4200000 | 0x4744 << 5, little-endian.
+    check(before == "80e828d4", "the instruction before pc is not the stub's brk #0x4744", before)
     stack = remote.ask(f"m{sp:x},10")
     check(len(stack) == 32 and stack != "E14", "the stack's memory is not readable", stack)
-    print(f"gdb-client: stopped at boot: pc {pc:#x} past its brk #0, sp {sp:#x}, cpsr {cpsr:#x}, x30 {x[30]:#x}; 16 bytes of the stack read")
+    print(f"gdb-client: stopped at boot: pc {pc:#x} past its brk #0x4744, sp {sp:#x}, cpsr {cpsr:#x}, x30 {x[30]:#x}; 16 bytes of the stack read")
+    # k225-rest-2: what the stub must refuse.
+    check(remote.once(b"m" + b"0" * 5000) == "-", "a packet longer than PacketSize was taken", "+")
+    check(remote.ask(f"P1f={(sp + 16).to_bytes(8, 'little').hex()}") == "E14", "a write of sp was acknowledged", "")
+    check(remote.ask("p1f") == sp.to_bytes(8, "little").hex(), "sp changed", "")
+    print("gdb-client: a packet past PacketSize refused; a write of sp refused, sp as it was")
 
     offsets = remote.ask("qOffsets")
     check(offsets.startswith("Text="), "no offsets", offsets)
@@ -137,6 +155,8 @@ def main():
     address = linked + slide
     original = remote.ask(f"m{address:x},4")
     check(len(original) == 8 and original != "E14", "the breakpoint's place is not readable", original)
+    check(remote.ask(f"Z0,{address + 2:x},4") == "E14", "a breakpoint was set half-way into an instruction", "")
+    check(remote.ask(f"m{address:x},4") == original, "the refused breakpoint wrote something", "")
     check(remote.ask(f"Z0,{address:x},4") == "OK", "the breakpoint was not set", "")
     shown = remote.ask(f"m{address:x},4")
     check(shown == original, "a read shows the brk, not what it hid", shown)
@@ -146,6 +166,7 @@ def main():
     stop = remote.packet()
     check(stop == "S05", "the kernel did not stop again", stop)
     x, sp, pc, cpsr = registers(remote.ask("g"))
+    at_break = cpsr
     check(pc == address, f"pc is not the breakpoint's ({address:#x})", hex(pc))
     print(f"gdb-client: stopped at the breakpoint: pc {pc:#x}, sp {sp:#x}, x30 {x[30]:#x}")
 
@@ -160,7 +181,10 @@ def main():
     check(stop == "S05", "the step did not stop", stop)
     x, sp, pc, cpsr = registers(remote.ask("g"))
     check(pc == address + 4, f"one step did not move pc four bytes on ({address + 4:#x})", hex(pc))
-    print(f"gdb-client: x9 written and read back; one step: pc {pc:#x}")
+    # DAIF (bits 6-9) as they were, and PSTATE.SS (bit 21) clear: the
+    # step's own D and I changes undone.
+    check(cpsr & 0x3C0 == at_break & 0x3C0 and not cpsr & (1 << 21), f"the step left cpsr changed (it was {at_break:#x})", hex(cpsr))
+    print(f"gdb-client: x9 written and read back; one step: pc {pc:#x}, cpsr {cpsr:#x} as before")
 
     check(remote.ask("D") == "OK", "the stub did not detach", "")
     print("gdb-client: detached")

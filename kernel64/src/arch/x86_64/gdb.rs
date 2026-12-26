@@ -13,13 +13,23 @@
 //! Polled, with interrupts off, on the CPU that stopped: the other CPUs
 //! run on (a stop is this CPU's). No locks but the stub's own: memory
 //! is reached by walking the page tables by hand, so that an address
-//! with nothing there is an `E14` and not a fault inside the stub.
+//! with nothing there is an `E14` and not a fault inside the stub - and
+//! only the machine's memory (k225-rest-2, `mm::is_ram`), mapped
+//! cached: the direct map covers all of the first 4 GiB, devices'
+//! registers too, and reading one can change it.
+//!
+//! An `int3` gdb removed while another CPU was on its way here is not
+//! a stop: that CPU runs the instruction now back in its place, rather
+//! than going on after its first byte (k225-rest-2).
+//!
+//! Not on a machine that enforces Secure Boot (k225-rest-2,
+//! `kernel64::gdbstub::stub_allowed`): there it says so and never waits.
 
 use super::idt::InterruptFrame;
 use super::port::{inb, outb};
 use crate::irqlock::IrqLock;
 use core::sync::atomic::{AtomicBool, Ordering};
-use kernel64::gdbstub::{frame, Action, Incoming, Receiver, Registers, Stub, Target, TRAP_FLAG};
+use kernel64::gdbstub::{frame, Action, Incoming, Receiver, Registers, Stop, Stub, Target, TRAP_FLAG};
 use kernel64::memory::addr::{phys_to_virt, PhysAddr, PAGE_SIZE};
 
 const COM2: u16 = 0x2F8;
@@ -141,8 +151,23 @@ fn send(data: &[u8]) {
 struct Kernel;
 
 impl Kernel {
-    /// The physical address of `virt`, if it is mapped.
+    /// The physical address of `virt`, if the stub may reach it through
+    /// the direct map (k225-rest-2): mapped cached, the machine's memory,
+    /// and in the direct map at the same place.
     fn physical(virt: u64) -> Option<u64> {
+        let physical = Kernel::translate(virt)?;
+        if !crate::mm::is_ram(physical, 1) {
+            return None;
+        }
+        let direct = phys_to_virt(PhysAddr::new(physical)).as_u64();
+        (Kernel::translate(direct) == Some(physical)).then_some(physical)
+    }
+
+    /// The physical address of `virt`, if it is mapped and cached (no
+    /// PCD or PWT on the entry that maps it: those are device registers
+    /// and the screen).
+    fn translate(virt: u64) -> Option<u64> {
+        const UNCACHED: u64 = (1 << 4) | (1 << 3);
         let cr3: u64;
         // SAFETY: reading CR3 has no effect.
         unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) };
@@ -157,8 +182,14 @@ impl Kernel {
             let address = entry & 0x000f_ffff_ffff_f000;
             // A huge page (1 GiB, 2 MiB): the rest of the address is in it.
             if level > 0 && level < 3 && entry & 0x80 != 0 {
+                if entry & UNCACHED != 0 {
+                    return None;
+                }
                 let size = 1u64 << (12 + 9 * level);
                 return Some((address & !(size - 1)) + (virt & (size - 1)));
+            }
+            if level == 0 && entry & UNCACHED != 0 {
+                return None;
             }
             table = address;
         }
@@ -203,6 +234,9 @@ pub fn attached() -> bool {
 /// At boot: COM2 ready, gdb awaited - the kernel stops here (an `int3`)
 /// until gdb attaches and lets it go on.
 pub fn wait_at_boot() {
+    if !crate::efi::gdb_stub_allowed() {
+        return;
+    }
     *STUB.lock() = Some(Stub::default());
     if crate::netcons::on() {
         OVER_NET.store(true, Ordering::Release);
@@ -219,6 +253,20 @@ pub fn wait_at_boot() {
 
 /// The kernel stopped (a breakpoint, a step): gdb's, until it says go.
 pub fn enter(frame: &mut InterruptFrame) {
+    let mut guard = STUB.lock();
+    let Some(stub) = guard.as_mut() else { return };
+    // An int3: the instruction pointer is past it. Still there, or gdb
+    // took it out while this CPU waited for the lock (then the
+    // instruction back in its place runs now, from its start).
+    if frame.vector == 3 {
+        let at = frame.rip.wrapping_sub(1);
+        let mut byte = [0u8];
+        let there = Kernel.read(at, &mut byte).then_some(&byte[..]);
+        if stub.trap::<Registers>(at, there, true, false) == Stop::Again {
+            frame.rip = at;
+            return;
+        }
+    }
     let first = !TOLD.swap(true, Ordering::AcqRel);
     let mut registers = Registers {
         general: [
@@ -229,8 +277,6 @@ pub fn enter(frame: &mut InterruptFrame) {
         eflags: frame.rflags as u32,
         segments: [frame.cs as u32, frame.ss as u32, 0, 0, 0, 0],
     };
-    let mut guard = STUB.lock();
-    let Some(stub) = guard.as_mut() else { return };
     if frame.vector == 3 {
         stub.stopped_at_breakpoint(&mut registers);
     }
@@ -257,9 +303,12 @@ pub fn enter(frame: &mut InterruptFrame) {
             Some(Incoming::Interrupt) | None => {}
         }
     };
+    // Every general register back, rsp too (k225-rest-2: `iretq` pops
+    // it from the frame); not the segments, which the stub refused gdb
+    // (`Machine::accepts`).
     let general = registers.general;
-    (frame.rax, frame.rbx, frame.rcx, frame.rdx, frame.rsi, frame.rdi, frame.rbp) =
-        (general[0], general[1], general[2], general[3], general[4], general[5], general[6]);
+    (frame.rax, frame.rbx, frame.rcx, frame.rdx, frame.rsi, frame.rdi, frame.rbp, frame.rsp) =
+        (general[0], general[1], general[2], general[3], general[4], general[5], general[6], general[7]);
     (frame.r8, frame.r9, frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15) =
         (general[8], general[9], general[10], general[11], general[12], general[13], general[14], general[15]);
     frame.rip = registers.rip;

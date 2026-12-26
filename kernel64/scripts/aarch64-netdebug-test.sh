@@ -9,7 +9,7 @@
 #
 #   usage: aarch64-netdebug-test.sh IMAGE DISK LOG
 #
-# Three boots:
+# Six boots:
 #   1. QEMU's own tree (its bridge "dma-coherent"): the e1000 is kept by
 #      the kernel and not handed to init; init's network service gets the
 #      virtio-mmio card and its address; the host receives the boot's
@@ -19,7 +19,9 @@
 #   2. the tree without the bridge's "dma-coherent" (dtb-without.py, as
 #      net-test.sh's NONCOHERENT): the card's rings are cached memory, so
 #      the kernel must not take it - it says why, the card goes to init
-#      as any other, and the boot goes on (the host receives nothing)
+#      as any other. It takes a virtio card in the tree's places instead
+#      (k225-rest-2), whose own "dma-coherent" QEMU writes: a second
+#      virtio-net-device is there for it, init's network on the first
 #   3. a virtio network card on the PCI bus instead of the e1000
 #      (k225-netdebug-1): the kernel keeps it, through its modern
 #      interface, and the host receives the boot's lines as in 1
@@ -107,7 +109,8 @@ total=$(printf '%s\n' "$after" | grep -ac . || true)
 early=$(python3 -I "$HERE/netdebug-early.py" "$LOG.boot.text" "$LOG.boot.host.text") || fail "boot: $early"
 echo "aarch64-netdebug-test: the boot's start: $early"
 
-# 2. A bridge that does not see the caches: the card left alone.
+# 2. A bridge that does not see the caches: the card left alone, and a
+# virtio-mmio card kept instead (k225-rest-2).
 qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -display none -machine dumpdtb="$LOG.virt.dtb" 2> /dev/null \
     || fail "QEMU did not write out its device tree"
 # Both the bridge's dma-coherent and the root's, which QEMU writes too and
@@ -115,14 +118,15 @@ qemu-system-aarch64 -M virt -cpu cortex-a72 -m 512M -display none -machine dumpd
 # without the root's, the bus was still coherent (k225-netdebug-1's bug 4).
 python3 -I "$HERE/dtb-without.py" "$LOG.virt.dtb" "$LOG.noncoherent.dtb" pcie@10000000 dma-coherent / dma-coherent \
     || fail "the tree without the bridge's dma-coherent could not be made"
-echo "Booting it again, its PCI bridge not dma-coherent: the card must be left alone (log: $LOG.noncoherent)..."
-boot noncoherent -dtb "$LOG.noncoherent.dtb"
+echo "Booting it again, its PCI bridge not dma-coherent: the card must be left alone, a virtio-mmio card kept instead (log: $LOG.noncoherent)..."
+boot noncoherent -dtb "$LOG.noncoherent.dtb" -netdev user,id=n1 -device virtio-net-device,netdev=n1
 stopped noncoherent
 serial noncoherent '\[netdebug\] [0-9a-f:.]+ 82540EM: the PCI bus does not see the caches \(no dma-coherent\) - not used' "the kernel did not refuse the card on a bus that does not see the caches"
-grep -aE '\[netdebug\] .* kept by the kernel' "$LOG.noncoherent.text" && fail "noncoherent: the kernel kept the card all the same"
+grep -aE '\[netdebug\] [0-9a-f]+:[0-9a-f.]+ .* kept by the kernel' "$LOG.noncoherent.text" && fail "noncoherent: the kernel kept the PCI card all the same"
 grep -aE '\[pci\] [0-9a-f:.]+: kept by the kernel' "$LOG.noncoherent.text" && fail "noncoherent: a PCI function was kept from init"
+serial noncoherent '\[netdebug\] 0x[0-9a-f]+ virtio-net \(mmio, legacy\) kept by the kernel' "the kernel did not go on to the virtio-mmio card ($(grep -a '\[netdebug\]' "$LOG.noncoherent.text" | tail -1))"
 serial noncoherent '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address"
-[ ! -s "$LOG.noncoherent.host.text" ] || fail "noncoherent: the host received $(wc -c < "$LOG.noncoherent.host.text") bytes from a card the kernel did not take"
+host noncoherent '^\[netdebug\] .* virtio-net \(mmio, legacy\) kept by the kernel' "the virtio-mmio card's line did not reach the host"
 
 # 3. A virtio card on the PCI bus kept instead.
 echo "Booting it again with a virtio network card on the PCI bus for the kernel (log: $LOG.virtio)..."
@@ -179,6 +183,9 @@ if [ -n "$GDB_IMAGE" ]; then
     BOOT_IMAGE=$GDB_IMAGE DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP" boot gdb
     wait $client 2> /dev/null || true
     stopped gdb
+    # k225-rest-2: the stub asks the firmware first; booted without UEFI
+    # (-kernel), there is none to ask.
+    serial gdb '^\[gdb\] Secure Boot: no UEFI firmware to ask$' "the kernel did not say what it found of Secure Boot"
     serial gdb '^\[gdb\] waiting for gdb over the network' "the kernel did not wait for gdb over the network"
     grep -aq 'gdb-client: detached' "$LOG.gdb.client" || fail "gdb: the scripted gdb failed: $(grep -a 'FAIL' "$LOG.gdb.client" | head -1) (all: $LOG.gdb.client)"
     serial gdb '^\[gdb\] going on$' "the kernel did not go on after gdb"
@@ -211,4 +218,4 @@ else
     GDB_DONE=", gdb not tried (no GDB_IMAGE)"
 fi
 
-echo "aarch64-netdebug-test: the e1000 kept by the kernel on AArch64's PCI bus, the boot's first lines ($early) and $total kernel lines after received by the host as UDP; not taken on a bridge without dma-coherent; a virtio card kept as well ($early_virtio); a virtio-mmio card kept, version 1 and 2${GDB_DONE}"
+echo "aarch64-netdebug-test: the e1000 kept by the kernel on AArch64's PCI bus, the boot's first lines ($early) and $total kernel lines after received by the host as UDP; not taken on a bridge without dma-coherent, a virtio-mmio card instead; a virtio card kept as well ($early_virtio); a virtio-mmio card kept, version 1 and 2${GDB_DONE}"

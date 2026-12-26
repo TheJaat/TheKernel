@@ -450,6 +450,25 @@ impl BootMemory<'_> {
     pub const ALSO_MAPPED: usize = 2;
 }
 
+/// The machine's memory (k225-rest-2, `kernel64::memory::ram`): written
+/// once in `init`, on the boot CPU before any other runs, then only read.
+struct RamCell(core::cell::UnsafeCell<kernel64::memory::ram::Ram>);
+// SAFETY: written once by `init` before `RAM_READY` is set (Release);
+// read only after it is seen set (Acquire), never written again.
+unsafe impl Sync for RamCell {}
+static RAM: RamCell = RamCell(core::cell::UnsafeCell::new(kernel64::memory::ram::Ram::new()));
+static RAM_READY: AtomicBool = AtomicBool::new(false);
+
+/// Whether `address..address + length` is the machine's memory - never
+/// a device's registers, which the direct map may cover too (on a PC
+/// all of the first 4 GiB). No lock: for the gdb stub, which may have
+/// stopped the kernel anywhere.
+#[cfg_attr(not(feature = "gdb-stub"), allow(dead_code))]
+pub fn is_ram(address: u64, length: u64) -> bool {
+    // SAFETY: see RamCell.
+    RAM_READY.load(Ordering::Acquire) && unsafe { (*RAM.0.get()).contains(address, length) }
+}
+
 /// Looks for a page of ordinary memory below 1 MiB that nothing uses,
 /// for `low_page` - on a PC, where another CPU is started; they begin
 /// in real mode and can run nowhere else. `still_read` is what down
@@ -533,14 +552,24 @@ pub fn init(memory: &BootMemory) {
     // each new table can be written at its physical address (offset 0).
     let mut tables = unsafe { PageTables::new(&mut frames, 0) }.expect("no frame for the top table");
 
+    // SAFETY: once, here, on the boot CPU, before RAM_READY (RamCell).
+    let ram = unsafe { &mut *RAM.0.get() };
     for region in regions {
         let interesting = region.is_usable()
             || region.kind == MEMORY_ACPI_RECLAIMABLE
             || region.kind == MEMORY_ACPI_NVS;
         if interesting {
             map_direct(&mut tables, &mut frames, region.base..region.base + region.length);
+            ram.add(region.base, region.base.saturating_add(region.length));
         }
     }
+    // The kernel's image and what the loader handed over are memory too,
+    // whatever region holds them (`also_mapped` is not: the screen, a
+    // PC's first 4 GiB).
+    for range in memory.taken.iter().chain(core::iter::once(&kernel)) {
+        ram.add(range.start, range.end);
+    }
+    RAM_READY.store(true, Ordering::Release);
     for range in memory.also_mapped.iter().chain(&memory.taken).filter(|range| !range.is_empty()) {
         map_direct(&mut tables, &mut frames, range.clone());
     }

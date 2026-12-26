@@ -8,12 +8,16 @@
 #
 #   usage: riscv64-netdebug-test.sh IMAGE DISK LOG
 #
-# Two boots, each until init's network service has its address:
+# Three boots, each until init's network service has its address:
 #   1. the places' version 1 interface (QEMU's default)
 #   2. their version 2 (-global virtio-mmio.force-legacy=false)
-# Each: the card kept and not handed to init, init's network on the other
-# card, and the host has the card's line, the boot's first lines before it
-# (marked late, netdebug-early.py) and the network service's line after.
+#   3. QEMU's tree with "dma-noncoherent" on the root (dtb-add.py,
+#      k225-rest-2): the card left alone - RISC-V's devices see the
+#      caches unless the tree says they do not, and this one says so.
+# 1 and 2: the card kept and not handed to init, init's network on the
+# other card, and the host has the card's line, the boot's first lines
+# before it (marked late, netdebug-early.py) and the network service's
+# line after.
 set -u
 IMAGE=$1
 DISK=$2
@@ -92,4 +96,16 @@ check mmio legacy
 echo "Booting it again, the places' version 2 interface (log: $LOG.modern)..."
 boot modern -global virtio-mmio.force-legacy=false
 check modern modern
-echo "riscv64-netdebug-test: a virtio-mmio card kept by the kernel on RISC-V's virt, version 1 and 2, the boot's first lines and the network service's line received by the host as UDP, init's network on the other card"
+echo "Booting it again, its tree saying dma-noncoherent: the card must be left alone (log: $LOG.noncoherent)..."
+qemu-system-riscv64 -M virt -m 512M -smp 2 -display none -nic none -append "$LINE" -machine dumpdtb="$LOG.virt.dtb" 2> /dev/null \
+    || fail "QEMU did not write out its device tree"
+python3 -I "$HERE/dtb-add.py" "$LOG.virt.dtb" "$LOG.noncoherent.dtb" / dma-noncoherent \
+    || fail "the tree with dma-noncoherent could not be made"
+boot noncoherent -dtb "$LOG.noncoherent.dtb"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|panicked at' "$LOG.noncoherent.text" && fail "noncoherent: the kernel stopped"
+serial noncoherent "command line +.*$LINE" "the kernel did not have the option on its command line"
+serial noncoherent '\[netdebug\] 0x[0-9a-f]+ virtio-net: its place does not see the caches \(dma-noncoherent\) - not used' "the kernel did not refuse a card whose place does not see the caches ($(grep -a '\[netdebug\]' "$LOG.noncoherent.text" | head -1))"
+grep -aE '\[netdebug\] .* kept by the kernel' "$LOG.noncoherent.text" && fail "noncoherent: the kernel kept the card all the same"
+serial noncoherent '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address"
+[ ! -s "$LOG.noncoherent.host.text" ] || fail "noncoherent: the host received $(wc -c < "$LOG.noncoherent.host.text") bytes from a card the kernel did not take"
+echo "riscv64-netdebug-test: a virtio-mmio card kept by the kernel on RISC-V's virt, version 1 and 2, the boot's first lines and the network service's line received by the host as UDP, init's network on the other card; left alone where the tree says dma-noncoherent"

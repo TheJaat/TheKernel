@@ -658,6 +658,10 @@ pub struct DeviceSlot {
     pub edge: bool,
     /// Whether its DMA sees the CPUs' caches ("dma-coherent", K164).
     pub coherent: bool,
+    /// Whether the tree says it does not ("dma-noncoherent", its own or
+    /// above; k225-rest-2): neither said is the CPU's default, which on
+    /// RISC-V is coherent.
+    pub noncoherent: bool,
 }
 
 /// One entry of an `interrupts` property as Arm's interrupt controller
@@ -729,6 +733,9 @@ pub struct PciHost {
     /// ("dma-coherent"): if not, a driver must clean and invalidate
     /// them around DMA (K164).
     pub coherent: bool,
+    /// Whether the tree says they do not ("dma-noncoherent";
+    /// k225-rest-2): neither said is the CPU's default.
+    pub noncoherent: bool,
     /// `msi-map`: which ID the ITS is told a device's messages come
     /// from, by its requester ID (bus, device, function). Each entry is
     /// (first requester ID, first device ID, how many). With none, the
@@ -998,7 +1005,8 @@ impl<'a> Machine<'a> {
                         // As the tree says it, the node or a bus above it
                         // (dt-coherent-1); not said: not coherent, the
                         // safe default (synced, never stale).
-                        *slot = DeviceSlot { registers, interrupt, edge, coherent: tree.dma_coherent(&node).unwrap_or(false) };
+                        let said = tree.dma_coherent(&node);
+                        *slot = DeviceSlot { registers, interrupt, edge, coherent: said.unwrap_or(false), noncoherent: said == Some(false) };
                     }
                     machine.virtio_count += 1;
                 }
@@ -1197,7 +1205,8 @@ impl<'a> Machine<'a> {
         let parent_cells = tree.root().and_then(|root| root.number("#address-cells")).unwrap_or(2) as usize;
         let size_cells = node.number("#size-cells").unwrap_or(2) as usize;
         // The bridge's own word, or a bus above it (dt-coherent-1).
-        let mut host = PciHost { ecam, first_bus, last_bus, coherent: tree.dma_coherent(node).unwrap_or(false), ..PciHost::default() };
+        let said = tree.dma_coherent(node);
+        let mut host = PciHost { ecam, first_bus, last_bus, coherent: said.unwrap_or(false), noncoherent: said == Some(false), ..PciHost::default() };
         let wide = |part: &[u32]| part.iter().fold(0u64, |value, &cell| value << 32 | u64::from(cell));
         let mut cells = node.numbers("ranges");
         let mut buffer = [0u32; 12];
@@ -1724,10 +1733,12 @@ pub(crate) mod tests {
     /// tests' non-coherent trees), not.
     #[test]
     fn the_roots_dma_coherent_covers_the_devices() {
-        let tree_with = |root_says: bool| {
+        let tree_with = |root_says: Option<bool>| {
             let mut builder = Builder::new().begin("").cells("#address-cells", &[2]).cells("#size-cells", &[2]);
-            if root_says {
-                builder = builder.bytes("dma-coherent", &[]);
+            match root_says {
+                Some(true) => builder = builder.bytes("dma-coherent", &[]),
+                Some(false) => builder = builder.bytes("dma-noncoherent", &[]),
+                None => {}
             }
             builder
                 .begin("virtio_mmio@a000000")
@@ -1743,11 +1754,15 @@ pub(crate) mod tests {
                 .end()
                 .blob()
         };
-        for root_says in [true, false] {
+        for root_says in [Some(true), None, Some(false)] {
             let blob = tree_with(root_says);
             let machine = Machine::read(&Tree::new(&blob).unwrap());
-            assert_eq!(machine.virtio()[0].coherent, root_says);
-            assert_eq!(machine.pci.unwrap().coherent, root_says);
+            assert_eq!(machine.virtio()[0].coherent, root_says == Some(true));
+            assert_eq!(machine.pci.unwrap().coherent, root_says == Some(true));
+            // k225-rest-2: "dma-noncoherent" said, not merely nothing -
+            // RISC-V's devices are coherent unless it is.
+            assert_eq!(machine.virtio()[0].noncoherent, root_says == Some(false));
+            assert_eq!(machine.pci.unwrap().noncoherent, root_says == Some(false));
         }
     }
 
@@ -2299,8 +2314,8 @@ pub(crate) mod tests {
         assert_eq!(
             machine.virtio(),
             [
-                DeviceSlot { registers: Range { start: 0xA00_0000, size: 0x200 }, interrupt: Some(48), edge: false, coherent: false },
-                DeviceSlot { registers: Range { start: 0xA00_0200, size: 0x200 }, interrupt: None, edge: false, coherent: false },
+                DeviceSlot { registers: Range { start: 0xA00_0000, size: 0x200 }, interrupt: Some(48), edge: false, coherent: false, noncoherent: false },
+                DeviceSlot { registers: Range { start: 0xA00_0200, size: 0x200 }, interrupt: None, edge: false, coherent: false, noncoherent: false },
             ]
         );
     }

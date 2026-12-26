@@ -69,6 +69,17 @@ pub trait Machine: Sized + Copy {
     fn from_bytes(bytes: &[u8]) -> Option<Self>;
     /// Register `n`: where it is in `to_bytes`, and how long.
     fn place(n: u64) -> Option<(usize, usize)>;
+    /// What a breakpoint's address must be a multiple of: an
+    /// instruction's alignment (k225-rest-2).
+    const BREAKPOINT_ALIGN: u64;
+    /// Whether `bytes` (as many as `BREAKPOINT` has) are a trap
+    /// instruction of any kind: whoever's it is, it is still there.
+    fn is_trap(bytes: &[u8]) -> bool;
+    /// Whether the kernel can make `new` its registers, from `self`:
+    /// the stub never says OK to a write that is then not made
+    /// (k225-rest-2) - a register the stop's frame cannot carry back
+    /// must stay as it is.
+    fn accepts(&self, new: &Self) -> bool;
 }
 
 impl Machine for Registers {
@@ -90,6 +101,18 @@ impl Machine for Registers {
             18..=23 => Some((140 + (n as usize - 18) * 4, 4)),
             _ => None,
         }
+    }
+
+    const BREAKPOINT_ALIGN: u64 = 1;
+
+    fn is_trap(bytes: &[u8]) -> bool {
+        bytes.first() == Some(&0xcc)
+    }
+
+    /// The segments are not written back (a kernel stop's are the
+    /// kernel's own); rsp and the rest are.
+    fn accepts(&self, new: &Registers) -> bool {
+        new.segments == self.segments
     }
 }
 
@@ -165,7 +188,31 @@ impl Machine for Aarch64Registers {
             _ => None,
         }
     }
+
+    const BREAKPOINT_ALIGN: u64 = 4;
+
+    /// Any `brk #imm16`: 0xd4200000 with the number in bits 5 to 20.
+    fn is_trap(bytes: &[u8]) -> bool {
+        let Ok(word) = <[u8; 4]>::try_from(bytes) else { return false };
+        u32::from_le_bytes(word) & 0xffe0_001f == 0xd420_0000
+    }
+
+    /// sp is not written back - the stop's frame is on the stack it
+    /// names, and is popped by its size - and of cpsr only the condition
+    /// flags are: the rest is the level, the masks and the stack choice.
+    fn accepts(&self, new: &Aarch64Registers) -> bool {
+        new.sp == self.sp && (new.cpsr ^ self.cpsr) & !AARCH64_CPSR_FLAGS == 0
+    }
 }
+
+/// cpsr's condition flags, N Z C V: all of it gdb may change.
+pub const AARCH64_CPSR_FLAGS: u32 = 0xF000_0000;
+
+/// The comment of the `brk` the stub itself stops at (the boot's wait,
+/// a panic's stop; k225-rest-2): `brk #0x4744`, "GD". gdb's breakpoints
+/// are `brk #0` at addresses the stub knows; a `brk` of any other number
+/// is someone else's and is not gdb's to see.
+pub const AARCH64_STUB_COMMENT: u16 = 0x4744;
 
 impl Registers {
     fn to_bytes(self) -> Vec<u8> {
@@ -316,12 +363,21 @@ pub enum Incoming {
     Interrupt,
 }
 
+/// The longest packet gdb is told it may send (`qSupported`'s
+/// `PacketSize`, in hex there): `$`, the data, `#` and the checksum.
+pub const PACKET_SIZE: usize = 0x1000;
+
 /// Gathers bytes into packets.
 #[derive(Default)]
 pub struct Receiver {
+    /// At most PACKET_SIZE bytes (k225-rest-2): the line is anyone's
+    /// who can send a datagram to the port, and the kernel's heap is not
+    /// theirs to fill.
     data: Vec<u8>,
     state: u8, // 0: between packets, 1: in one, 2 and 3: the checksum's digits
     sum: u8,
+    /// The packet ran past PACKET_SIZE: it is answered as damaged.
+    too_long: bool,
 }
 
 impl Receiver {
@@ -331,6 +387,7 @@ impl Receiver {
             0 => match byte {
                 b'$' => {
                     self.data.clear();
+                    self.too_long = false;
                     self.state = 1;
                     None
                 }
@@ -340,8 +397,10 @@ impl Receiver {
             1 => {
                 if byte == b'#' {
                     self.state = 2;
-                } else {
+                } else if self.data.len() < PACKET_SIZE {
                     self.data.push(byte);
+                } else {
+                    self.too_long = true;
                 }
                 None
             }
@@ -354,7 +413,12 @@ impl Receiver {
                 self.state = 0;
                 let sum = self.sum | hex_digit(byte).unwrap_or(0x0f);
                 let real = self.data.iter().fold(0u8, |s, &b| s.wrapping_add(b));
-                Some(if sum == real { Incoming::Packet(core::mem::take(&mut self.data)) } else { Incoming::Damaged })
+                Some(if sum == real && !self.too_long {
+                    Incoming::Packet(core::mem::take(&mut self.data))
+                } else {
+                    self.data.clear();
+                    Incoming::Damaged
+                })
             }
         }
     }
@@ -370,7 +434,7 @@ impl Stub {
         match command {
             b'?' => (b"S05".to_vec(), Action::Stay),
             b'g' => (to_hex(&registers.to_bytes()), Action::Stay),
-            b'G' => match from_hex(rest).and_then(|b| R::from_bytes(&b)) {
+            b'G' => match from_hex(rest).and_then(|b| R::from_bytes(&b)).filter(|new| registers.accepts(new)) {
                 Some(new) => {
                     *registers = new;
                     (ok(), Action::Stay)
@@ -393,7 +457,7 @@ impl Stub {
                     Some(((at, size), value)) if value.len() == size => {
                         let mut bytes = registers.to_bytes();
                         bytes[at..at + size].copy_from_slice(&value);
-                        match R::from_bytes(&bytes) {
+                        match R::from_bytes(&bytes).filter(|new| registers.accepts(new)) {
                             Some(new) => {
                                 *registers = new;
                                 (ok(), Action::Stay)
@@ -435,7 +499,7 @@ impl Stub {
             b'Z' | b'z' if rest.first() == Some(&b'0') => {
                 let address = rest.get(2..).and_then(|r| address_and_length(r)).map(|(a, _)| a);
                 let Some(address) = address else { return (error(), Action::Stay) };
-                let answer = if command == b'Z' { self.insert(address, R::BREAKPOINT, target) } else { self.remove(address, target) };
+                let answer = if command == b'Z' { self.insert::<R>(address, target) } else { self.remove(address, target) };
                 (if answer { ok() } else { error() }, Action::Stay)
             }
             b'c' => (Vec::new(), Action::Continue),
@@ -446,8 +510,11 @@ impl Stub {
             }
             b'H' | b'T' => (ok(), Action::Stay),
             b'q' if rest.starts_with(b"Supported") => {
-                let features: &[u8] = if R::TARGET_XML.is_some() { b"PacketSize=1000;qXfer:features:read+" } else { b"PacketSize=1000" };
-                (features.to_vec(), Action::Stay)
+                let mut features = alloc::format!("PacketSize={PACKET_SIZE:x}");
+                if R::TARGET_XML.is_some() {
+                    features.push_str(";qXfer:features:read+");
+                }
+                (features.into_bytes(), Action::Stay)
             }
             b'q' if rest == b"Attached" => (b"1".to_vec(), Action::Stay),
             b'q' if rest == b"C" => (b"QC1".to_vec(), Action::Stay),
@@ -462,10 +529,17 @@ impl Stub {
         }
     }
 
-    fn insert(&mut self, address: u64, instruction: &[u8], target: &mut impl Target) -> bool {
+    fn insert<R: Machine>(&mut self, address: u64, target: &mut impl Target) -> bool {
+        // An instruction's own address only (k225-rest-2): a `brk` at
+        // an odd address would never be executed as one, and would be
+        // written over two instructions' halves.
+        if address % R::BREAKPOINT_ALIGN != 0 {
+            return false;
+        }
         if self.breakpoints.iter().any(|(a, _)| *a == address) {
             return true;
         }
+        let instruction = R::BREAKPOINT;
         let mut original = alloc::vec![0u8; instruction.len()];
         if self.breakpoints.len() == BREAKPOINTS_MAX || !target.read(address, &mut original) || !target.write(address, instruction) {
             return false;
@@ -504,6 +578,106 @@ impl Stub {
         if let Some(at) = registers.rip.checked_sub(1).filter(|&at| self.is_breakpoint(at)) {
             registers.rip = at;
         }
+    }
+
+    /// The kernel took a trap instruction at `at` while gdb is attached
+    /// (k225-rest-2): what to do with it. `there`: the bytes at `at` now
+    /// (None if they cannot be read); `own`: a trap the stub stops at
+    /// whoever's it is (the boot's wait, a panic's; on x86 every `int3`);
+    /// `stepping`: this CPU was running a step gdb asked for.
+    ///
+    /// Called with the stub's lock held, so gdb changes nothing meanwhile.
+    /// Another CPU may have taken a breakpoint while gdb, stopped on this
+    /// one, removed it: by the time it gets here the instruction is back,
+    /// and it must run - not be skipped.
+    pub fn trap<R: Machine>(&self, at: u64, there: Option<&[u8]>, own: bool, stepping: bool) -> Stop {
+        if self.is_breakpoint(at) {
+            return Stop::Here;
+        }
+        match there {
+            // Gone: gdb took it away. A step is reported where it is
+            // (the step's instruction has not run); else it runs again.
+            Some(bytes) if !R::is_trap(bytes) => {
+                if stepping {
+                    Stop::Here
+                } else {
+                    Stop::Again
+                }
+            }
+            _ if own || stepping => Stop::Past,
+            _ => Stop::Deliver,
+        }
+    }
+}
+
+/// What the kernel does with a trap gdb may want (`Stub::trap`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Stop {
+    /// One of gdb's breakpoints: stopped, at it.
+    Here,
+    /// A trap the stub stops at: stopped, and gone on from past it.
+    Past,
+    /// gdb removed the breakpoint meanwhile: no stop, and the
+    /// instruction now there runs (from `at` again).
+    Again,
+    /// Not gdb's: the kernel's usual way with a trap, as if no gdb.
+    Deliver,
+}
+
+/// AArch64's PAR_EL1 after an `at s1e1r` (k225-rest-2): the physical
+/// page the address is in, if the translation worked and the memory is
+/// Normal memory - None for a fault (F, bit 0) and for any Device memory
+/// (ATTR, bits 56 to 63, with its high half 0), whose registers a read
+/// may change and a cached access through the direct map may hang on.
+/// PA is bits 12 to 51 (48 to 51 with 52-bit addresses, FEAT_LPA).
+pub fn aarch64_par(par: u64) -> Option<u64> {
+    if par & 1 != 0 || (par >> 60) == 0 {
+        return None;
+    }
+    Some(par & 0x000f_ffff_ffff_f000)
+}
+
+/// What the firmware said of its `SecureBoot` variable, for a kernel
+/// built with the gdb stub (k225-rest-2).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SecureBoot {
+    /// No firmware to ask (a BIOS boot, a machine without UEFI).
+    NoFirmware,
+    /// The firmware has no such variable: it has no Secure Boot.
+    NotFound,
+    /// The variable's bytes: its first, and how many there were.
+    Value(u8, usize),
+    /// The firmware would not say.
+    Failed,
+}
+
+/// UEFI's "SecureBoot", NUL-ended UTF-16: 1 when the firmware enforces
+/// Secure Boot.
+pub const SECURE_BOOT_NAME: [u16; 11] = {
+    let text = *b"SecureBoot\0";
+    let mut name = [0u16; 11];
+    let mut n = 0;
+    while n < 11 {
+        name[n] = text[n] as u16;
+        n += 1;
+    }
+    name
+};
+
+/// EFI_GLOBAL_VARIABLE, 8be4df61-93ca-11d2-aa0d-00e098032b8c, as UEFI
+/// lays a GUID out: the first three fields little-endian.
+pub const EFI_GLOBAL_VARIABLE: [u8; 16] = [0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0xd2, 0x11, 0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c];
+
+/// Whether a gdb-stub kernel may wait for gdb (k225-rest-2): not on a
+/// machine that enforces Secure Boot. Such a machine runs only kernels
+/// it trusts; a stub that lets anyone on the network write the kernel's
+/// memory makes any kernel untrustworthy, signed or not. Not knowing is
+/// a no as well, except where there is no Secure Boot to know of.
+pub fn stub_allowed(secure_boot: SecureBoot) -> bool {
+    match secure_boot {
+        SecureBoot::NoFirmware | SecureBoot::NotFound => true,
+        SecureBoot::Value(value, size) => size == 1 && value == 0,
+        SecureBoot::Failed => false,
     }
 }
 

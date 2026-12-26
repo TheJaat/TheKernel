@@ -41,6 +41,17 @@ pub const BACKLOG: usize = 32 * 1024;
 /// second), while it has not answered.
 pub const ASK_EVERY: u64 = 50;
 
+/// Whether a card may be given rings in ordinary cached memory
+/// (k225-rest-2): its bus or place sees the CPUs' caches. `coherent` and
+/// `noncoherent`: the device tree's "dma-coherent" and "dma-noncoherent"
+/// for it (its own or a node's above); `by_default`: what the CPU's
+/// devices are when neither is said - not on AArch64 (Linux's arm64
+/// default), yes on RISC-V (its own default, QEMU's `virt` writes
+/// neither) and on a PC.
+pub fn sees_caches(by_default: bool, coherent: bool, noncoherent: bool) -> bool {
+    coherent || (by_default && !noncoherent)
+}
+
 const ETHERNET_IPV4: u16 = 0x0800;
 const ETHERNET_ARP: u16 = 0x0806;
 const PROTOCOL_UDP: u8 = 17;

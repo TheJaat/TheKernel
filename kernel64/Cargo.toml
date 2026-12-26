@@ -93,6 +93,11 @@ gdb-stub = []
 # (e1000::pch::rings), the part of an I219's start QEMU can run. Never in
 # a normal build.
 netdebug-i219-rings = []
+# A test kernel (netdebug-cards64-test, K225 k225-rest-2): the card kept
+# for debugging fails its start on purpose, once started, so that the
+# boot shows it given back - to init, which drives it. Never in a normal
+# build.
+netdebug-fail-start = []
 
 # Separate tables for programs (K94) on every CPU, not only those that
 # leak kernel memory (Meltdown): for testing them on one that does not.

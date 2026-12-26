@@ -5,6 +5,7 @@ pub mod ahead;
 pub mod frame;
 pub mod layout;
 pub mod paged;
+pub mod ram;
 pub mod reclaim_level;
 
 /// How many bytes a copy from a program's memory takes, once the range

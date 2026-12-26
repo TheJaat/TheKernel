@@ -940,6 +940,13 @@ impl Gate {
         self.decided = true;
     }
 
+    /// The kernel lets `address` go again (k225-rest-2: a card kept for
+    /// debugging whose start failed): handed out to init as any other,
+    /// its driver's bus mastering allowed. Not for an IOMMU.
+    pub fn release(&mut self, address: Address) {
+        self.kept.retain(|&kept| kept != address);
+    }
+
     pub fn kept(&self, address: Address) -> bool {
         self.kept.contains(&address)
     }
@@ -1640,6 +1647,20 @@ mod tests {
         gate.decided();
         assert_eq!(gate.may_master(disk), Ok(()));
         assert_eq!(gate.may_master(card), Err(Refusal::Kept));
+    }
+
+    #[test]
+    fn a_card_whose_start_failed_is_let_go_to_init() {
+        let (card, other) = (at(0, 3, 0), at(0, 4, 0));
+        let mut gate = Gate::new();
+        gate.keep(card);
+        gate.keep(other);
+        gate.release(card);
+        assert!(gate.may_hand_out(card), "init gets it");
+        assert_eq!(gate.may_master(card), Ok(()), "and its driver may use it");
+        assert!(!gate.may_hand_out(other), "the other stays kept");
+        gate.release(card);
+        assert!(gate.may_hand_out(card), "twice is harmless");
     }
 
     #[test]
