@@ -2786,6 +2786,28 @@ impl Scheduler {
         self.rec(id).is_some_and(|rec| rec.kind.load(SeqCst) == EXITED && rec.rq.load(SeqCst) == NOWHERE)
     }
 
+    /// Whether an exited thread's stack may be freed now (threads.rs's
+    /// `reap`): `removable`, and only then its `leaving` flag clear -
+    /// `leaving` reads it (Acquire).
+    ///
+    /// The order is the point (aa64-stack-slot-1). A running thread's
+    /// flag is clear too, before its CPU's `schedule` sets it. Read
+    /// first, a clear flag could be that one: the reaper reads it, the
+    /// thread's CPU then sets it and switches away (`rq` NOWHERE), and
+    /// the reaper's `removable` - a moment later, perhaps after waiting
+    /// for that CPU's lock - says yes. The stack was freed while its
+    /// CPU was still saving onto it, and handed to the next new thread:
+    /// two CPUs on one stack slot (MaK-WSL's aarch64-libmake, round 2).
+    ///
+    /// Read second, a clear flag can only be the one `switched` clears:
+    /// `removable` read `rq` NOWHERE with SeqCst, and the store it read
+    /// (`pick_next`, SeqCst) comes after the CPU set the flag (SeqCst)
+    /// - so this read sees that store or a later one, and the only later
+    /// one is `switched`'s, a Release after the switch saved the thread.
+    pub fn reapable(&self, id: ThreadId, leaving: impl FnOnce() -> bool) -> bool {
+        self.removable(id) && !leaving()
+    }
+
     /// Forgets an exited thread, once it is off every CPU. Returns
     /// whether it was there to forget.
     pub fn remove(&self, id: ThreadId) -> bool {
@@ -5836,6 +5858,42 @@ mod tests {
         assert!(s.removable(1), "asking changes nothing");
         assert!(s.remove(1));
         assert!(!s.removable(1) && s.state(1).is_none());
+    }
+
+    /// aa64-stack-slot-1: the reaper's two reads, with the thread's CPU
+    /// running between them - the interleaving that freed a stack still
+    /// in use. `leaving` stands for the thread's flag; reading it (the
+    /// closure) is where the other CPU's steps are made to fall: the
+    /// read returns the flag as it was, then the thread's CPU sets the
+    /// flag and switches away. Read first (the old order), it said
+    /// "clear" and `removable` then said yes, the CPU not yet done.
+    #[test]
+    fn an_exited_threads_stack_is_freed_only_after_its_cpu_has_left_it() {
+        use core::cell::Cell;
+        let s = Scheduler::new(IDLE);
+        s.add(1, 0);
+        s.pick_next(0);
+        let leaving = Cell::new(false);
+        // The thread says it has exited; its CPU has not yet entered
+        // `schedule` (`threads::exit`).
+        s.suspend_current(0, State::Exited);
+        let leave_between = || {
+            let seen = leaving.get();
+            leaving.set(true); // `schedule`: rule 1's mark
+            s.pick_next(0); // the switch chosen: `rq` NOWHERE
+            seen
+        };
+        assert!(!s.reapable(1, leave_between), "freed while its CPU was still on its stack");
+        // Whether the closure ran or not, the CPU now leaves (again, if
+        // it did: nothing more to choose).
+        leaving.set(true);
+        s.pick_next(0);
+        assert!(s.removable(1));
+        assert!(!s.reapable(1, || leaving.get()), "switched away, not yet saved: still on its stack");
+        leaving.set(false); // `switched` on the thread that followed
+        assert!(s.reapable(1, || leaving.get()), "saved and off its CPU");
+        assert!(s.remove(1));
+        assert!(!s.reapable(1, || unreachable!("no flag read for a thread already forgotten")));
     }
 
     #[test]

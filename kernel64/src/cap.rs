@@ -249,6 +249,20 @@ impl<T: Clone> CapTable<T> {
         let object = object.clone();
         self.insert(object, rights)
     }
+
+    /// `duplicate`, with the same checks, but the new handle holds what
+    /// `held_as` makes of the object for the rights it will carry - the
+    /// object itself, or less (swap-restart-1: a swap object's handle
+    /// without READ, its pager's, holds it weakly).
+    pub fn duplicate_as(&mut self, handle: Handle, rights: Rights, held_as: impl FnOnce(&T, Rights) -> T) -> Result<Handle, Error> {
+        let index = self.slot(handle).ok_or(Error::InvalidHandle)?;
+        let (object, held) = self.slots[index].entry.as_ref().expect("checked");
+        if !held.contains(Rights(abi::rights::DUPLICATE)) || !held.contains(rights) {
+            return Err(Error::AccessDenied);
+        }
+        let object = held_as(object, rights);
+        self.insert(object, rights)
+    }
 }
 
 #[cfg(test)]
@@ -369,6 +383,46 @@ mod tests {
         let dup_receive = t.duplicate(full, Rights(DUPLICATE | RECEIVE)).unwrap();
         assert_eq!(t.duplicate(dup_receive, Rights(SEND)), Err(Error::AccessDenied));
         assert!(t.duplicate(dup_receive, Rights(RECEIVE)).is_ok());
+    }
+
+    /// swap-restart-1: `duplicate_as` checks as `duplicate` does, and the
+    /// copy holds what `held_as` makes for its rights - here, as ipc.rs
+    /// does for a swap object, a weak hold without READ. The object goes
+    /// with its last strong handle, whatever weak ones are left; those
+    /// then find nothing.
+    #[test]
+    fn a_copy_without_read_can_hold_its_object_weakly() {
+        use alloc::sync::{Arc, Weak};
+        #[derive(Clone)]
+        enum Held {
+            Strong(Arc<u32>),
+            Weak(Weak<u32>),
+        }
+        let held_as = |object: &Held, rights: Rights| match object {
+            Held::Strong(arc) if !rights.contains(Rights(READ)) => Held::Weak(Arc::downgrade(arc)),
+            other => other.clone(),
+        };
+        let mut t: CapTable<Held> = CapTable::new(8);
+        let memory = Arc::new(7u32);
+        let probe = Arc::downgrade(&memory);
+        let own = t.insert(Held::Strong(memory), Rights::ALL).unwrap();
+        let pagers = t.duplicate_as(own, Rights(WRITE | TRANSFER), held_as).unwrap();
+        let reader = t.duplicate_as(own, Rights(READ | WRITE), held_as).unwrap();
+        assert!(matches!(t.get(pagers, Rights(WRITE)), Ok(Held::Weak(_))));
+        assert!(matches!(t.get(reader, Rights(READ)), Ok(Held::Strong(_))));
+        // The checks are duplicate's: no widening, and DUPLICATE needed.
+        assert_eq!(t.duplicate_as(pagers, Rights(WRITE), held_as).err(), Some(Error::AccessDenied));
+        assert_eq!(t.duplicate_as(reader, Rights(READ | WRITE | SEND), held_as).err(), Some(Error::AccessDenied));
+        // The reader keeps it; with the last strong handle gone, it goes,
+        // though the pager's handle is still in the table.
+        drop(t.remove(own).unwrap());
+        assert!(probe.upgrade().is_some(), "a handle with READ no longer kept the object");
+        drop(t.remove(reader).unwrap());
+        assert!(probe.upgrade().is_none(), "the pager's handle kept the object alive");
+        match t.get(pagers, Rights(WRITE)) {
+            Ok(Held::Weak(weak)) => assert!(weak.upgrade().is_none()),
+            _ => panic!("the pager's handle was lost"),
+        }
     }
 
     #[test]

@@ -193,7 +193,10 @@ for machine in ahci nvme usb legacy; do
     # Every message given a way to arrive: none refused by the ITS.
     tr -d '\r' < "$LOG.$machine" | grep -aq '^\[irq\] ITS: no message' && fail "$machine: the ITS refused a device's message"
     logged $machine '^\[pci\] [0-9]+ of [0-9]+ functions handed to init' "the bus's functions were not handed to init"
-    logged $machine "^\\[init\\] started: .* $driver " "init did not start $driver"
+    # Not anchored either, as fs's line below: the shell's echo of a key
+    # typed early may come first on the line (round 4's full test: "ec"
+    # before "[init] started: registry usb ...", and usb counted unstarted).
+    logged $machine "\\[init\\] started: .* $driver " "init did not start $driver"
     # Not at the start of a line: the shell may echo the first key typed
     # just before it, on the same line.
     logged $machine '\[fs\] ready: TaajFS on the disk' "fs did not find TaajFS on the disk"
