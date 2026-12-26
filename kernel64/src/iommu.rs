@@ -780,6 +780,13 @@ pub fn enable() -> bool {
         }
     }
     state.enabled = true;
+    // The functions whose bus mastering will be refused, said once
+    // here (`may_master`): their unit does not translate.
+    for domain in &state.domains {
+        if !may_master_in(state, domain.address) {
+            kprintln!("[iommu] {}: its unit does not translate - its bus mastering will be refused", domain.address);
+        }
+    }
     drop(held);
     // Translating now (or, if a unit would not, never going to be):
     // drivers' bus mastering may go on (devices.rs's gate).
@@ -795,7 +802,11 @@ pub fn enable() -> bool {
 /// unit, for a function no unit claims, and before `enable`.
 pub fn may_master(address: Address) -> bool {
     let held = STATE.lock();
-    let Some(state) = held.as_ref() else { return true };
+    held.as_ref().is_none_or(|state| may_master_in(state, address))
+}
+
+/// `may_master`, the state held.
+fn may_master_in(state: &State, address: Address) -> bool {
     if !state.enabled {
         return true;
     }
