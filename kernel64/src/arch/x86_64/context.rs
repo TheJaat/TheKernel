@@ -165,6 +165,11 @@ pub unsafe fn enable_fpu() {
         // AMD's erratum 1386 (`xstate::xsaves_erratum`): the vendor and
         // the family, as the energy counters read them.
         amd: super::energy::cpuid().amd,
+        hygon: {
+            let leaf0 = core::arch::x86_64::__cpuid(0);
+            let word = |s: &[u8; 4]| u32::from_le_bytes(*s);
+            (leaf0.ebx, leaf0.edx, leaf0.ecx) == (word(b"Hygo"), word(b"nGen"), word(b"uine"))
+        },
         family: kernel64::energy::Cpuid::from_leaf1(leaf1.eax).0,
     };
     let xcr0 = kernel64::xstate::parts(&cpuid);

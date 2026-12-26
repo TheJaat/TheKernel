@@ -95,6 +95,8 @@ pub struct Cpuid {
     pub leaf13_1_eax: u32,
     /// Leaf 0's vendor is AMD ("AuthenticAMD").
     pub amd: bool,
+    /// Leaf 0's vendor is Hygon ("HygonGenuine"): AMD's Zen 1, licensed.
+    pub hygon: bool,
     /// Leaf 1's family, with its extension (`energy::Cpuid::from_leaf1`).
     pub family: u32,
 }
@@ -104,10 +106,11 @@ pub struct Cpuid {
 /// part has the microcode that fixes it; Linux clears XSAVES on every
 /// family-17h AMD CPU for it ("x86/cpu/amd: Disable XSAVES on AMD family
 /// 0x17", 2023). Those parts have no supervisor state, so XSAVEC or
-/// XSAVEOPT lose nothing. (Hygon's family 18h, also Zen 1, is not
-/// recognized as AMD here, so not covered: it keeps XSAVES.)
+/// XSAVEOPT lose nothing. Hygon's family 18h is the same Zen 1 silicon:
+/// skipped too, to be safe - the fallback costs nothing measurable, and
+/// being wrong the other way corrupts XMM registers.
 pub fn xsaves_erratum(cpuid: &Cpuid) -> bool {
-    cpuid.amd && cpuid.family == 0x17
+    (cpuid.amd && cpuid.family == 0x17) || (cpuid.hygon && cpuid.family == 0x18)
 }
 
 /// The parts XCR0 is to have: x87 and SSE, AVX where the CPU has it,
@@ -258,8 +261,8 @@ pub fn init_block(block: &mut [u8], how: How, xcr0: u64) {
 mod tests {
     use super::*;
 
-    const SKYLAKE_CLIENT: Cpuid = Cpuid { leaf1_ecx: CPUID_XSAVE | CPUID_AVX, can: X87 | SSE | AVX, leaf13_1_eax: 0b1111, amd: false, family: 6 };
-    const SERVER_512: Cpuid = Cpuid { leaf1_ecx: CPUID_XSAVE | CPUID_AVX, can: X87 | SSE | AVX | AVX512, leaf13_1_eax: 0b0111, amd: false, family: 6 };
+    const SKYLAKE_CLIENT: Cpuid = Cpuid { leaf1_ecx: CPUID_XSAVE | CPUID_AVX, can: X87 | SSE | AVX, leaf13_1_eax: 0b1111, amd: false, hygon: false, family: 6 };
+    const SERVER_512: Cpuid = Cpuid { leaf1_ecx: CPUID_XSAVE | CPUID_AVX, can: X87 | SSE | AVX | AVX512, leaf13_1_eax: 0b0111, amd: false, hygon: false, family: 6 };
 
     #[test]
     fn no_xsaves_on_amd_family_17h() {
@@ -270,6 +273,13 @@ mod tests {
         assert_eq!(how(&zen3), How::Xsaves, "Zen 3 (19h) keeps XSAVES");
         let zen1_no_opt = Cpuid { leaf13_1_eax: 0b1010, ..zen2 };
         assert_eq!(how(&zen1_no_opt), How::Xsavec, "then XSAVEC");
+        let dhyana = Cpuid { hygon: true, family: 0x18, ..SKYLAKE_CLIENT };
+        assert!(xsaves_erratum(&dhyana), "Hygon 18h: Zen 1");
+        assert_eq!(how(&dhyana), How::Xsaveopt);
+        let hygon_17 = Cpuid { hygon: true, family: 0x17, ..SKYLAKE_CLIENT };
+        assert_eq!(how(&hygon_17), How::Xsaves, "Hygon's family 18h only");
+        let amd_18 = Cpuid { amd: true, family: 0x18, ..SKYLAKE_CLIENT };
+        assert_eq!(how(&amd_18), How::Xsaves, "AMD's family 17h only");
         let intel_17 = Cpuid { amd: false, family: 0x17, ..SKYLAKE_CLIENT };
         assert_eq!(how(&intel_17), How::Xsaves, "AMD's erratum only");
         assert_eq!(how_without_xsaves(&SKYLAKE_CLIENT), How::Xsaveopt);
