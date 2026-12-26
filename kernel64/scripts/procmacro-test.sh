@@ -48,6 +48,12 @@
 #   with programs cargo build --target-dir t2
 #                    cargo given no build-code to carry: its rustc cannot
 #                    load hello_derive, and says it needs build-code
+#   cargo build      in /long_app (k261-cargo-2's fourth review): the
+#                    derive again, with 1200 more `--cfg`s for every
+#                    rustc (its own .cargo/config.toml) - too long for a
+#                    start's request (E2BIG), so cargo runs rustc with
+#                    `@/tmp/cargo-argfile.X`; init reads that file for
+#                    its checks and hands build-code, and long_app runs
 #
 #   usage: procmacro-test.sh IMAGE DISK LOG RUSTC STD_DIR LLD LIB_DIR
 #
@@ -169,7 +175,7 @@ if [ -n "$CARGO" ]; then
     # shellcheck disable=SC2086
     python3 -I "$ROOT/tools/cargo-mirror.py" "$WORK/mirror" $mirror_dirs > "$WORK/mirror.out" 2>&1 \
         || fail "cargo-mirror.py did not make the mirror: $(cat "$WORK/mirror.out")"
-    mkdir -p "$WORK/app/src" "$WORK/app/hello_derive/src" "$WORK/serde_app/src"
+    mkdir -p "$WORK/app/src" "$WORK/app/hello_derive/src" "$WORK/serde_app/src" "$WORK/long_app/src" "$WORK/long_app/.cargo"
     cat > "$WORK/app/Cargo.toml" <<'EOF'
 [package]
 name = "app"
@@ -271,6 +277,42 @@ fn main() {
     println!("cargo:rerun-if-changed=build.rs");
 }
 EOF
+    # A long command line (the fourth review): cargo joins these flags to
+    # the root's, for every rustc of this project.
+    cat > "$WORK/long_app/Cargo.toml" <<'EOF'
+[package]
+name = "long_app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+hello_derive = { path = "../app/hello_derive" }
+EOF
+    {
+        echo "[target.$TARGET]"
+        printf 'rustflags = ['
+        n=0
+        while [ $n -lt 1200 ]; do
+            printf '"--cfg=k261_padding_%04d", ' $n
+            n=$((n + 1))
+        done
+        echo ']'
+    } > "$WORK/long_app/.cargo/config.toml"
+    cat > "$WORK/long_app/src/main.rs" <<'EOF'
+use hello_derive::Hello;
+
+#[derive(Hello)]
+#[allow(dead_code)]
+struct Point {
+    x: i32,
+    y: i32,
+}
+
+fn main() {
+    assert!(cfg!(k261_padding_1199), "the last of the long command line's flags reached rustc");
+    println!("long_app: {}", Point::hello());
+}
+EOF
     cat > "$WORK/serde_app/Cargo.toml" <<'EOF'
 [package]
 name = "serde_app"
@@ -336,6 +378,7 @@ EOF
     put_tree "$WORK/mirror" lib/crates
     put_tree "$WORK/app" app
     put_tree "$WORK/serde_app" serde_app
+    put_tree "$WORK/long_app" long_app
 fi
 
 LINK="-C linker=/lib/rustlib/$TARGET/bin/rust-lld -L native=/lib"
@@ -358,6 +401,7 @@ if [ -n "$CARGO" ]; then
     steps="$steps $(keys 'cd /app') ret ~ $(step cargo 'cargo -V' 'cargo build --offline' "$APP/app")"
     steps="$steps $(keys 'cd /serde_app') ret ~ $(step serde 'cargo build --offline' "$APP/serde_app")"
     steps="$steps $(keys 'cd /app') ret ~ $(step nocarry 'with programs cargo build --offline --target-dir t2')"
+    steps="$steps $(keys 'cd /long_app') ret ~ $(step argfile 'cargo build --offline' "$APP/long_app")"
 fi
 steps="$steps $(keys 'echo == end ==') ret ~"
 
@@ -427,9 +471,18 @@ if [ -n "$CARGO" ]; then
     part nocarry | grep -aq '^\[init\] build-code handed' && fail "init handed build-code to the rustc of a cargo with nothing to carry"
     part nocarry | grep -aq 'linked the unsigned file' && fail "a macro was loaded by cargo's rustc with nothing carried"
     part nocarry | grep -aq 'Finished `dev` profile' && fail "cargo with nothing to carry finished a build that needs a macro"
+    # The fourth review: arguments too long for a request go in cargo's
+    # argument file; init reads it, checks it, and hands build-code.
+    has argfile '^\[init\] rustc: its argument file /tmp/cargo-argfile\.[^ ]* read for build-code' "init did not read cargo's argument file: $(part argfile | grep -a 'init\]\|error' | head -5)"
+    part argfile | grep -a '^\[init\] rustc: its argument file' | grep -aq 'not read' && fail "init could not read cargo's argument file: $(part argfile | grep -a 'argument file' | head -3)"
+    has argfile '^\[init\] build-code handed to rustc' "init did not hand build-code to a rustc started with an argument file: $(part argfile | grep -a 'init\] build-code' | head -3)"
+    part argfile | grep -aq '^\[init\] build-code not handed' && fail "init refused build-code in the long build: $(part argfile | grep -a 'init\] build-code not' | head -3)"
+    has argfile 'Compiling long_app v0\.1\.0 \(/long_app\)' "cargo did not compile long_app: $(part argfile | grep -a 'error' | head -5)"
+    has argfile 'Finished `dev` profile' "the long build did not finish: $(part argfile | grep -a 'error\|panicked' | head -5)"
+    has argfile '^long_app: derived by a proc-macro on TheTaaJ: Point$' "long_app did not run: $(part argfile | grep -a 'long_app\|error\|panicked' | head -3)"
 fi
-grep -aE '"(rustc|rust-lld|hello|cargo|app|serde_app|build-script-build)" killed' "$WORK/log" && fail "rustc, lld, cargo or a program was killed"
+grep -aE '"(rustc|rust-lld|hello|cargo|app|serde_app|long_app|build-script-build)" killed' "$WORK/log" && fail "rustc, lld, cargo or a program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 part program | grep -a 'imaged\] linked' | sed 's/^/procmacro-test: /'
 echo "x86_64: rustc on TheTaaJ built a proc-macro, loaded it into itself through build-code (unsigned), and the program using it ran; without build-code, refused"
-[ -z "$CARGO" ] || echo "x86_64: cargo carried build-code to its rustc alone: a derive crate and serde_derive (syn, quote, from a mirror) built and ran; its build script's rustc was refused the macro; cargo given nothing to carry, refused"
+[ -z "$CARGO" ] || echo "x86_64: cargo carried build-code to its rustc alone: a derive crate and serde_derive (syn, quote, from a mirror) built and ran; its build script's rustc was refused the macro; cargo given nothing to carry, refused; a command line too long for a request went through cargo's argument file, read by init"
