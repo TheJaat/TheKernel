@@ -358,7 +358,7 @@ pub(super) fn poll() {
         let address = Address::from_requester(riscviommu::requester(&map, fault.device));
         if fault.has_address() {
             super::say_refused(address, fault.write(), fault.address & !(super::PAGE - 1), fault.why());
-        } else {
+        } else if super::may_say() {
             kprintln!("[iommu] refused: {address} - {} (cause {})", fault.why(), fault.cause);
         }
         head = riscviommu::next_index(head, FAULTS_LOG2);

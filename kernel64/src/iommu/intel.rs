@@ -513,12 +513,15 @@ fn faults_of(base: u64, cap: u64) {
             let at = first + 16 * index;
             let (low, high) = (read64(base, at), read64(base, at + 8));
             let Some(fault) = Fault::from_words(low, high) else { break };
+            // Said only as often as `may_say` lets (k221-rest-2's ninth
+            // review); every record is cleared whether said or not.
+            let say = super::may_say();
             if let Some(entry) = fault.interrupt {
                 // An interrupt refused (remapping on): who sent it, and
                 // which entry it asked for - none for an old-style one.
-                if fault.reason == 0x25 {
+                if say && fault.reason == 0x25 {
                     kprintln!("[iommu] refused: {:02x}:{:02x}.{} an interrupt - {} (reason {:#04x})", fault.bus, fault.device, fault.function, fault.why(), fault.reason);
-                } else {
+                } else if say {
                     kprintln!(
                         "[iommu] refused: {:02x}:{:02x}.{} an interrupt through entry {entry} - {} (reason {:#04x})",
                         fault.bus,
@@ -532,16 +535,18 @@ fn faults_of(base: u64, cap: u64) {
                 index = (index + 1) % count;
                 continue;
             }
-            kprintln!(
-                "[iommu] refused: {:02x}:{:02x}.{} {} {:#x} - {} (reason {:#04x})",
-                fault.bus,
-                fault.device,
-                fault.function,
-                if fault.write { "writing" } else { "reading" },
-                fault.address,
-                fault.why(),
-                fault.reason
-            );
+            if say {
+                kprintln!(
+                    "[iommu] refused: {:02x}:{:02x}.{} {} {:#x} - {} (reason {:#04x})",
+                    fault.bus,
+                    fault.device,
+                    fault.function,
+                    if fault.write { "writing" } else { "reading" },
+                    fault.address,
+                    fault.why(),
+                    fault.reason
+                );
+            }
             // F is cleared by writing 1 to it.
             write32(base, at + 12, 1 << 31);
             index = (index + 1) % count;

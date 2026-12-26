@@ -273,17 +273,6 @@ pub fn translating_any() -> bool {
     STATE.lock().as_ref().is_some_and(|state| state.units.iter().any(|unit| unit.translating()))
 }
 
-/// Whether function `address`'s DMA will be confined by a unit that
-/// works (k221-rest-2's eighth review): its unit claims it, started, and
-/// is not broken - from `enable` on, a function with nothing mapped
-/// reaches nothing. False with no unit, for a function no unit claims,
-/// and behind a unit that is broken or never started.
-pub fn will_confine(address: Address) -> bool {
-    let held = STATE.lock();
-    let Some(state) = held.as_ref() else { return false };
-    claimer(&state.units, address).is_some_and(|n| !state.broken[n] && !state.units[n].broken() && (!state.enabled || state.units[n].translating()))
-}
-
 /// A unit the firmware names that could not be started (k221-rest-2's
 /// seventh review), or one past the most used: kept among the units for
 /// what it claims, so that its functions are treated as a unit's that
@@ -910,8 +899,19 @@ pub fn enable() -> bool {
             kprintln!("[iommu] {}: kept by the kernel, behind a unit that does not translate - its DMA is not confined", domain.address);
             continue;
         }
-        kprintln!("[iommu] {}: its unit does not translate - its bus mastering will be refused", domain.address);
-        crate::devices::master_off_unconfined(domain.address);
+        // Offer switched every endpoint's off but the boot screen's
+        // (k221-rest-2's ninth review); the gate kept drivers from
+        // switching any on before this.
+        if crate::devices::boot_display(domain.address) {
+            kprintln!("[iommu] {}: its unit does not translate - its driver's bus mastering will be refused; the firmware's, kept for the boot framebuffer, is not confined", domain.address);
+            continue;
+        }
+        let was_on = crate::devices::clear_bus_master(domain.address);
+        kprintln!(
+            "[iommu] {}: its unit does not translate - its bus mastering will be refused{}",
+            domain.address,
+            if was_on { ", and was switched off" } else { "" }
+        );
     }
     drop(held);
     // Translating now (or, if a unit would not, never going to be):
@@ -953,12 +953,36 @@ pub fn faults() {
 /// enough for a report. No lock: each reads its own queue, on CPU 0
 /// only; one register read when there is nothing.
 pub fn poll() {
+    // A burst of refusals that ended, its count said (`may_say`).
+    let hidden = REFUSALS.hidden_after(crate::interrupts::ticks(), crate::interrupts::HZ);
+    if hidden > 0 {
+        kprintln!("[iommu] {hidden} more refusal(s) not said (at most {SAY_MOST} a second)");
+    }
     #[cfg(target_arch = "x86_64")]
     amd::poll();
     #[cfg(target_arch = "aarch64")]
     arm::poll();
     #[cfg(target_arch = "riscv64")]
     riscv::poll();
+}
+
+/// Refusals said in a second at most (k221-rest-2's ninth review): a
+/// device the firmware left mastering, now switched off from memory,
+/// may fault until its driver resets it.
+const SAY_MOST: u32 = 20;
+static REFUSALS: kernel64::saylimit::SayLimit = kernel64::saylimit::SayLimit::new();
+
+/// Whether a refusal may be said now; the count of those not said
+/// before it said first. Every unit's refusal lines ask this.
+pub(crate) fn may_say() -> bool {
+    match REFUSALS.ask(crate::interrupts::ticks(), crate::interrupts::HZ, SAY_MOST) {
+        Some(0) => true,
+        Some(hidden) => {
+            kprintln!("[iommu] {hidden} more refusal(s) not said (at most {SAY_MOST} a second)");
+            true
+        }
+        None => false,
+    }
 }
 
 /// A refusal, said the same way by every kind (iommu-test.sh reads it):
@@ -970,5 +994,7 @@ pub(crate) fn say_refused(address: Address, write: Option<bool>, page: u64, why:
         Some(false) => "reading",
         None => "reaching",
     };
-    kprintln!("[iommu] refused: {address} {what} {page:#x} - {why}");
+    if may_say() {
+        kprintln!("[iommu] refused: {address} {what} {page:#x} - {why}");
+    }
 }

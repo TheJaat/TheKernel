@@ -75,6 +75,7 @@ pub mod irqtime;
 pub mod irqshare;
 pub mod smmuv3;
 pub mod riscviommu;
+pub mod saylimit;
 pub mod symbols;
 pub mod tscrate;
 pub mod energy;

@@ -427,7 +427,9 @@ pub(super) fn poll() {
             let (low, high) = unsafe { (words(ring + head).read_volatile(), words(ring + head).add(1).read_volatile()) };
             let event = Event::from_words(low, high);
             if event.interrupt() {
-                kprintln!("[iommu] refused: {} an interrupt ({:#x}) - {}", Address::from_requester(event.id), event.address, event.why());
+                if super::may_say() {
+                    kprintln!("[iommu] refused: {} an interrupt ({:#x}) - {}", Address::from_requester(event.id), event.address, event.why());
+                }
                 head = (head + 16) % RING_BYTES;
                 continue;
             }

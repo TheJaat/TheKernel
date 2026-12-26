@@ -327,7 +327,7 @@ pub(super) fn poll() {
         let address = Address::from_requester(requester(&map, event.stream));
         if event.has_address() {
             super::say_refused(address, Some(event.write), event.address & !(PAGE - 1), event.why());
-        } else {
+        } else if super::may_say() {
             kprintln!("[iommu] refused: {address} - {} (event {:#04x})", event.why(), event.code);
         }
         consume = smmuv3::next_index(consume, EVENTS_LOG2);
