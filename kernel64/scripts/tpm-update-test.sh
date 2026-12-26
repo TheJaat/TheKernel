@@ -325,7 +325,10 @@ $(keys 'keyring state') ret ~ $(keys 'echo == try ==') ret ~ \
 $(keys 'kernels try boot/kernel2.elf') ret see~~:the,next,start,tries ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.hangback"
 has "$LOG.hangback" '^== end ==$' "the hangback boot's steps did not all run"
-has "$LOG.hangback" 'kernel B was tried and not marked good' "hangback: the loader did not give up on B"
+# The loader's line, unanchored and from the slot's letter on: the
+# firmware's console and COM1 both reach the log, and their copies can
+# cut each other ("  kernel ernel B was tried ...", j102-pkg-1's run).
+has "$LOG.hangback" 'B was tried and not marked good' "hangback: the loader did not give up on B"
 [ "$(pcr9 "$LOG.hangback")" = "$A" ] || fail "hangback: the loader's PCR 9 is \"$(pcr9 "$LOG.hangback")\", not A's ($A)"
 has "$LOG.hangback" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs as when it was sealed\)$' \
     "hangback: A's own copy did not unlock the ring after B hung (third review): $(grep -a '\[keyd\]' "$LOG.hangback.text" | head -3 | tr '\n' ' ')"
@@ -424,7 +427,7 @@ boot "$LOG.fallback" "see:[shell],ready see~~:[kernels],kernel,A,was,tried \
 $(keys 'keyring state') ret ~ $(keys 'echo == back ==') ret ~ $(keys 'kernels back') ret see~~:kernels: ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.fallback"
 has "$LOG.fallback" '^== end ==$' "the sixth boot's steps did not all run"
-has "$LOG.fallback" 'kernel A was tried and not marked good' "fallback: the loader did not go back to B"
+has "$LOG.fallback" 'A was tried and not marked good' "fallback: the loader did not go back to B"
 [ "$(pcr9 "$LOG.fallback")" = "$B" ] || fail "fallback: the loader's PCR 9 is \"$(pcr9 "$LOG.fallback")\", not B's ($B)"
 has "$LOG.fallback" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs as when it was sealed\)$' "fallback: keyd did not unlock with B's own copy"
 has "$LOG.fallback" '^\[kernels\] kernel A was tried and did not come up: kernel B stays the good one$' "fallback: kernels good did not tell the try failed"
