@@ -293,11 +293,16 @@ pub fn tags_on() -> bool {
 /// process's tables under another's tag. Coming from the kernel's root,
 /// the low half is switched on last.
 ///
+/// With separate tables (K94, split.rs) the process's entries are kept
+/// under two ASIDs, the tag and the tag with bit 7 set (its user side,
+/// which the way out switches to): both are forgotten.
+///
 /// # Safety
 /// The tree must be a process's, made by `new_user`. The caller must not
 /// be using a low address.
 pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64) {
     let asid = u64::from(tag) << 48;
+    let user = asid | if super::split::decided() { super::split::USER_ASID } else { 0 };
     // SAFETY: as `activate`.
     unsafe {
         asm!(
@@ -305,6 +310,7 @@ pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64)
             "isb",
             "cbz {forget}, 2f",
             "tlbi aside1, {asid}",
+            "tlbi aside1, {user}",       // the same, without K94
             "dsb nsh",
             "isb",
             "2:",
@@ -315,25 +321,30 @@ pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64)
             t = out(reg) _,
             value = in(reg) (root & 0x0000_FFFF_FFFF_FFFF) | asid,
             asid = in(reg) asid,
+            user = in(reg) user,
             forget = in(reg) u64::from(forget),
             options(nostack),
         );
     }
 }
 
-/// A process's table for user mode (K94): none on AArch64 yet - its CPUs
-/// that QEMU has do not leak (spec.rs).
+/// A process's table for user mode (K94): none on AArch64 - the user
+/// side's TTBR1 is one tree for every process, the trampoline's
+/// (split.rs); a process's own tree stays in TTBR0 throughout.
 pub fn add_user_root(_tables: &mut PageTables) -> Result<u64, ()> {
     Ok(0)
 }
 
 /// A tag given back (K71): every CPU forgets what it remembers under it,
 /// before another process can be given it.
+/// With separate tables (K94) its user side's ASID too (split.rs).
 pub fn forget_tag(tag: u16) {
+    let asid = u64::from(tag) << 48;
+    let user = asid | if super::split::decided() { super::split::USER_ASID } else { 0 };
     // SAFETY: only discards remembered translations; `dsb ish` waits
     // until every CPU has.
     unsafe {
-        asm!("tlbi aside1is, {}", "dsb ish", "isb", in(reg) u64::from(tag) << 48, options(nostack, preserves_flags));
+        asm!("tlbi aside1is, {}", "tlbi aside1is, {}", "dsb ish", "isb", in(reg) asid, in(reg) user, options(nostack, preserves_flags));
     }
 }
 

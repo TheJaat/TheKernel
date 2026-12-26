@@ -592,6 +592,14 @@ pub fn init(memory: &BootMemory) {
     // SAFETY: every frame the allocator has so far is in the reach, so
     // each new table can be written at its physical address (offset 0).
     let mut tables = unsafe { PageTables::new(&mut frames, 0) }.expect("no frame for the top table");
+    // Separate tables on AArch64 (K94, arch/aarch64/split.rs): the
+    // kernel's tree leaves TTBR1 while a program runs, so none of its
+    // entries may be global - one would outlive the switch in the TLB.
+    // Decided before this, the first mapping.
+    #[cfg(target_arch = "aarch64")]
+    if crate::arch::split::decided() {
+        tables.set_no_global();
+    }
 
     for region in regions {
         let interesting = region.is_usable()

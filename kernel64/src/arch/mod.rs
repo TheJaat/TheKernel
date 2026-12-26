@@ -115,6 +115,9 @@ pub use self::aarch64::{
 
 #[cfg(target_arch = "aarch64")]
 pub use self::aarch64::halt_masked;
+// Separate tables for programs (K94's AArch64 half): a line of its own.
+#[cfg(target_arch = "aarch64")]
+pub use self::aarch64::split;
 
 // Pseudo-NMIs (K223, k223-arm-1): `pseudo_nmi=0` reaches it. A line of
 // its own, as `id_registers` below.

@@ -144,19 +144,22 @@ timer_selftests() {
 }
 
 # ---- build ------------------------------------------------------------
-(cd "$HERE" && cargo build --release --quiet --target $TARGET)
+# KERNEL64_FEATURES (the Makefile's, e.g. separate-tables, K94) go into
+# every kernel built here.
+FEATURES=${KERNEL64_FEATURES:-}
+(cd "$HERE" && cargo build --release --quiet --target $TARGET ${FEATURES:+--features "$FEATURES"})
 python3 "$HERE/scripts/fill-symbols.py" "$HERE/target/$TARGET/release/kernel64" > /dev/null
 # Put in place in one step: another test may be booting the image that
 # is there now (the same one, unless the sources changed in between).
 "$OBJCOPY" -O binary "$HERE/target/$TARGET/release/kernel64" "$OUT/Image.$$" && mv -f "$OUT/Image.$$" "$OUT/Image"
 # The kernel with bigger pages (K205): 16 and 64 KiB, the same sources.
 for pages in 16k 64k; do
-    (cd "$HERE" && cargo build --release --quiet --target $TARGET --features pages-$pages --target-dir target/aarch64-pages-$pages)
+    (cd "$HERE" && cargo build --release --quiet --target $TARGET --features "pages-$pages $FEATURES" --target-dir target/aarch64-pages-$pages)
     python3 "$HERE/scripts/fill-symbols.py" "$HERE/target/aarch64-pages-$pages/$TARGET/release/kernel64" > /dev/null
     "$OBJCOPY" -O binary "$HERE/target/aarch64-pages-$pages/$TARGET/release/kernel64" "$OUT/Image-pages-$pages"
 done
 for fault in null page rodata nx stack thread-stack; do
-    (cd "$HERE" && cargo build --release --quiet --target $TARGET --features fault-$fault --target-dir target/aarch64-fault-$fault)
+    (cd "$HERE" && cargo build --release --quiet --target $TARGET --features "fault-$fault $FEATURES" --target-dir target/aarch64-fault-$fault)
     python3 "$HERE/scripts/fill-symbols.py" "$HERE/target/aarch64-fault-$fault/$TARGET/release/kernel64" > /dev/null
     "$OBJCOPY" -O binary "$HERE/target/aarch64-fault-$fault/$TARGET/release/kernel64" "$OUT/Image-fault-$fault"
 done
@@ -275,7 +278,20 @@ boot() {
         # masking interrupts, writing to memory it was given to read.
         need "$log" "\[hello\] hello from user mode! I am process 1, running at exception level 0"
         need "$log" "\[hello\] the kernel refused all 5 bad pointers"
-        need "$log" "\[process\]   user read at 0xffffffff80100000: protection violation \(at level 3\)"
+        # With separate tables (K94, KERNEL64_FEATURES=separate-tables)
+        # the kernel is not in a program's tables at all: peek's read finds
+        # no entry, where the kernel's own tables refuse it.
+        case " ${KERNEL64_FEATURES:-} " in
+        *[\ ,]separate-tables[\ ,]*)
+            need "$log" "\[process\]   user read at 0xffffffff80100000: not mapped \(the level [0-3] table has no entry\)"
+            need "$log" "\[memory\] separate tables for programs \(K94\): forced on \(\`separate-tables\`\); a program's TTBR1 maps the trampoline only"
+            need "$log" "\[selftest\] separate tables: the trampoline's tree maps [0-9]+ pages, all the trampoline's"
+            ;;
+        *)
+            need "$log" "\[process\]   user read at 0xffffffff80100000: protection violation \(at level 3\)"
+            need "$log" "\[memory\] separate tables for programs \(K94\): not needed"
+            ;;
+        esac
         need "$log" "\[process\] [0-9]+ \"peek\" killed: data abort in a program"
         need "$log" "\[process\] [0-9]+ \"cli\" killed: trapped system register access"
         # memro's page is where its memory region begins, which is a

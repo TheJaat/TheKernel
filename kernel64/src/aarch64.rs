@@ -347,6 +347,71 @@ pub const fn cpu_name(midr: u64) -> &'static str {
     }
 }
 
+/// Whether this CPU reads kernel memory for a program ahead of the
+/// check that refuses it (Meltdown), and so whether the kernel keeps
+/// its tables from programs (K94's AArch64 half, arch/aarch64/split.rs).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Meltdown {
+    /// ID_AA64PFR0_EL1.CSV3 is 1: the CPU says it does not.
+    SafeBySaying,
+    /// A design known not to (Linux's `kpti_safe_list`).
+    SafeByDesign,
+    /// Not known to be safe: tables kept apart, as Linux keeps them.
+    /// The Cortex-A75 is the one Arm design known to leak; any other
+    /// CPU that neither says CSV3 nor is on the list is treated alike.
+    Leaks,
+    /// A Cavium ThunderX with erratum 27456: separate tables corrupt
+    /// its instruction cache (Linux refuses them there too), so they
+    /// stay off even when asked for.
+    CannotSeparate,
+}
+
+/// The designs known not to leak, as (implementer, part) from MIDR_EL1:
+/// Linux's `kpti_safe_list` (arch/arm64/kernel/cpufeature.c, v6.6).
+/// Older CPUs say nothing in CSV3 whatever they are.
+pub const MELTDOWN_SAFE: [(u64, u64); 15] = [
+    (0x43, 0x0AF), // Cavium ThunderX2
+    (0x42, 0x516), // Broadcom Vulcan
+    (0x42, 0x100), // Broadcom Brahma-B53
+    (0x41, 0xD04), // Cortex-A35
+    (0x41, 0xD03), // Cortex-A53
+    (0x41, 0xD05), // Cortex-A55
+    (0x41, 0xD07), // Cortex-A57
+    (0x41, 0xD08), // Cortex-A72
+    (0x41, 0xD09), // Cortex-A73
+    (0x48, 0xD01), // HiSilicon TSV110
+    (0x4E, 0x004), // NVIDIA Carmel
+    (0x51, 0x800), // Qualcomm Kryo 2xx gold
+    (0x51, 0x801), // Qualcomm Kryo 2xx silver
+    (0x51, 0x803), // Qualcomm Kryo 3xx silver
+    (0x51, 0x805), // Qualcomm Kryo 4xx silver
+];
+
+/// K94's decision from MIDR_EL1 and ID_AA64PFR0_EL1, as Linux makes it
+/// (`unmap_kernel_at_el0`).
+pub const fn meltdown(midr: u64, pfr0: u64) -> Meltdown {
+    let implementer = (midr >> 24) & 0xFF;
+    let part = (midr >> 4) & 0xFFF;
+    let variant = (midr >> 20) & 0xF;
+    let revision = midr & 0xF;
+    // Erratum 27456 (Linux's cpu_errata.c): ThunderX T88 pass 1.x to
+    // 2.1 (variant 0-1, revision 0-1), T81 pass 1.0 (variant 0, rev 0).
+    if implementer == 0x43 && ((part == 0x0A1 && variant <= 1 && revision <= 1) || (part == 0x0A2 && variant == 0 && revision == 0)) {
+        return Meltdown::CannotSeparate;
+    }
+    if (pfr0 >> 60) & 0xF != 0 {
+        return Meltdown::SafeBySaying;
+    }
+    let mut n = 0;
+    while n < MELTDOWN_SAFE.len() {
+        if MELTDOWN_SAFE[n].0 == implementer && MELTDOWN_SAFE[n].1 == part {
+            return Meltdown::SafeByDesign;
+        }
+        n += 1;
+    }
+    Meltdown::Leaks
+}
+
 /// A program's read of the CPU's ID registers (K181's AArch64 half):
 /// what the kernel shows it, as Linux does.
 ///
@@ -512,6 +577,38 @@ pub mod id_registers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn meltdown_is_decided_as_linux_decides_it() {
+        // MIDR: implementer 31-24, variant 23-20, part 15-4, revision 3-0.
+        let midr = |imp: u64, var: u64, part: u64, rev: u64| imp << 24 | var << 20 | 0xF << 16 | part << 4 | rev;
+        let csv3 = 1u64 << 60;
+        // The Cortex-A75: leaks, unless it says CSV3 (it does not).
+        assert_eq!(meltdown(midr(0x41, 0, 0xD0A, 0), 0x11), Meltdown::Leaks);
+        // QEMU's cortex-a72 and a53: safe by design, CSV3 0.
+        assert_eq!(meltdown(midr(0x41, 0, 0xD08, 3), 0x11), Meltdown::SafeByDesign);
+        assert_eq!(meltdown(midr(0x41, 0, 0xD03, 4), 0x11), Meltdown::SafeByDesign);
+        // Every entry of the list, and only by implementer and part.
+        for (imp, part) in MELTDOWN_SAFE {
+            assert_eq!(meltdown(midr(imp, 3, part, 7), 0), Meltdown::SafeByDesign);
+            assert_eq!(meltdown(midr(imp ^ 1, 3, part, 7), 0), Meltdown::Leaks);
+        }
+        // QEMU's max (implementer 0) says CSV3; without it, unknown leaks.
+        assert_eq!(meltdown(midr(0, 0, 0x051, 0), csv3 | 0x11), Meltdown::SafeBySaying);
+        assert_eq!(meltdown(midr(0, 0, 0x051, 0), 0x11), Meltdown::Leaks);
+        // CSV3 only from bits 60-63: CSV2 (56-59) says nothing of it.
+        assert_eq!(meltdown(midr(0x41, 0, 0xD0A, 0), 1 << 56), Meltdown::Leaks);
+        assert_eq!(meltdown(midr(0x41, 0, 0xD0A, 0), csv3), Meltdown::SafeBySaying);
+        // ThunderX erratum 27456: T88 pass 1.0-2.1, T81 pass 1.0 only -
+        // before CSV3 is looked at.
+        assert_eq!(meltdown(midr(0x43, 0, 0x0A1, 0), 0), Meltdown::CannotSeparate);
+        assert_eq!(meltdown(midr(0x43, 1, 0x0A1, 1), csv3), Meltdown::CannotSeparate);
+        assert_eq!(meltdown(midr(0x43, 1, 0x0A1, 2), 0), Meltdown::Leaks);
+        assert_eq!(meltdown(midr(0x43, 2, 0x0A1, 0), 0), Meltdown::Leaks);
+        assert_eq!(meltdown(midr(0x43, 0, 0x0A2, 0), 0), Meltdown::CannotSeparate);
+        assert_eq!(meltdown(midr(0x43, 0, 0x0A2, 1), 0), Meltdown::Leaks);
+        assert_eq!(meltdown(midr(0x43, 0, 0x0A3, 0), 0), Meltdown::Leaks);
+    }
 
     #[test]
     fn hwcaps_follow_the_shown_fields_and_linuxs_bit_numbers() {

@@ -509,6 +509,11 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         taken: [tree_range, 0..0, 0..0, 0..0],
         also_mapped: [crash.unwrap_or(0..0), 0..0],
     });
+    // Separate tables for programs (K94, decided in `init_cpu`): the
+    // trampoline's tree, as soon as there is memory to make it - the
+    // vectors already lead through the trampoline, and must find the
+    // kernel's tree in its data before anything comes from user mode.
+    arch::split::init();
 
     // The low addresses are gone, and the tree was read through them:
     // `tree` and `machine` point at nothing now. Read it again, where

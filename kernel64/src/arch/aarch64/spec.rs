@@ -13,8 +13,8 @@
 //! the CPU forget its guesses, made here at each switch from one program
 //! to another - if the firmware says it has it (SMCCC 1.1 or later, and
 //! ARCH_FEATURES says yes). For Meltdown the only Arm design known to
-//! leak is the Cortex-A75; on it this kernel says so, and does not yet
-//! separate its tables (K94 is x86's so far).
+//! leak is the Cortex-A75; on it, and on any CPU not known to be safe,
+//! the kernel keeps its tables from programs (K94, split.rs).
 
 use core::arch::asm;
 use core::sync::atomic::{AtomicU64, AtomicU8, Ordering};
@@ -66,7 +66,7 @@ pub fn init(call: Option<FirmwareCall>) {
         if csv3 {
             "no (CSV3)"
         } else if a75 {
-            "YES - a Cortex-A75; this kernel does not yet keep its tables from programs on AArch64"
+            "YES - a Cortex-A75: the kernel's tables kept from programs (K94)"
         } else {
             "not known to (no Cortex-A75)"
         }

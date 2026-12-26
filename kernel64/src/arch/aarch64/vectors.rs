@@ -194,6 +194,14 @@ exception_return:
     ldp     x30, x1, [sp, #240]
     msr     spsr_el1, x2
     msr     elr_el1, x1
+    // K94 (split.rs): x1 nonzero if this goes to a program with
+    // separate tables on - then the way out is the trampoline's.
+    mov     x1, #0
+    tst     x2, #0xf
+    b.ne    4f
+    adrp    x1, {separate}
+    ldr     x1, [x1, :lo12:{separate}]
+4:
     ldp     x28, x29, [sp, #224]
     ldp     x26, x27, [sp, #208]
     ldp     x24, x25, [sp, #192]
@@ -208,9 +216,14 @@ exception_return:
     ldp     x6, x7, [sp, #48]
     ldp     x4, x5, [sp, #32]
     ldp     x2, x3, [sp, #16]
+    cbnz    x1, 5f
     ldp     x0, x1, [sp]
     add     sp, sp, #272
     eret
+5:
+    ldp     x0, x1, [sp]
+    add     sp, sp, #272
+    b       tramp_exit              // K94: TTBR1 and the ASID, then eret
 
     // void enter_user_frame(u64 top, u64 entry, u64 stack, u64 first, u64 second, u64 state)
     //
@@ -313,6 +326,7 @@ interrupt_round_trip:
     ret
 "#,
     overflow_mask = const OVERFLOW_MASK,
+    separate = sym super::split::K94_SEPARATE,
 );
 
 /// How far up its slot a kernel stack pointer must be for an exception
@@ -371,7 +385,9 @@ pub fn interrupted_round_trip(ticks: &core::sync::atomic::AtomicU64, wait: u64) 
 /// # Safety
 /// Once per CPU, before anything can raise an exception on purpose.
 pub unsafe fn init() {
-    let table = &raw const exception_vectors;
+    // With separate tables (K94) the trampoline's table, whose slots
+    // lead here (split.rs); on every CPU alike.
+    let table = if super::split::decided() { super::split::vectors() as *const u8 } else { &raw const exception_vectors };
     // SAFETY: the table is in the kernel's text, mapped and complete;
     // `isb` makes the new value apply to the very next instruction.
     // The pointer is only a number to put in the register: the

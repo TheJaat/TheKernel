@@ -131,6 +131,21 @@ impl Drop for Space {
     }
 }
 
+/// Tags from `first` up are never given (K94, AArch64): with separate
+/// tables each process has two ASIDs, its tag for the kernel's side and
+/// the tag with bit 7 set for the user side (arch/aarch64/split.rs), so
+/// only tags 1 to 127 are processes'. Once, at boot, before the first
+/// space: the bits are taken out of the pool as if given for good, so
+/// `free_tags` counts the same before and after any processes.
+#[cfg_attr(not(target_arch = "aarch64"), allow(dead_code))]
+pub fn keep_back_from(first: u16) {
+    let mut free = FREE.lock();
+    for tag in usize::from(first)..=TAGS {
+        let n = tag - 1;
+        free[n / 64] &= !(1 << (n % 64));
+    }
+}
+
 /// A tag given back: forgotten (on AArch64 by every CPU now; on x86 by
 /// each CPU when its record says another space had the tag), and free.
 fn free_tag(tag: u16) {
