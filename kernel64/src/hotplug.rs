@@ -174,6 +174,26 @@ impl Cpus {
     pub fn to_ask(&self, candidates: CpuSet, me: usize) -> CpuSet {
         self.answering(candidates.without(me))
     }
+
+    /// The CPUs 1 to `others` a suspend or hibernation parks, and so
+    /// starts again after (k256-offline-1): every one but those switched
+    /// off - which are in INIT's wait already, have nothing to save, and
+    /// stay off until brought back - and how many those are. Refused
+    /// while any is part way off or back: one switching itself off may
+    /// be halted with its interrupts off any moment, and would never
+    /// answer the park; one being started is in the trampoline.
+    pub fn to_park(&self, others: usize) -> Result<(CpuSet, usize), State> {
+        let mut park = CpuSet::EMPTY;
+        let mut off = 0;
+        for cpu in 1..=others.min(MAX_CPUS - 1) {
+            match self.state(cpu) {
+                State::Off => off += 1,
+                busy @ (State::PoweringOff | State::Coming) => return Err(busy),
+                State::Online | State::Leaving | State::Idling => park.insert(cpu),
+            }
+        }
+        Ok((park, off))
+    }
 }
 
 /// Why a program's request to take a CPU offline or bring it back is
@@ -244,6 +264,33 @@ mod tests {
         assert_eq!(cpus.state(2), State::Online);
         // Another CPU never moved.
         assert_eq!(cpus.state(1), State::Online);
+    }
+
+    #[test]
+    fn a_sleep_parks_every_cpu_but_those_switched_off_and_waits_for_none_part_way() {
+        let cpus = Cpus::new();
+        // CPU 2 switched off, CPU 3 idling offline (refused).
+        cpus.begin_offline(2).unwrap();
+        cpus.ask_power_off(2).unwrap();
+        cpus.going_off(2).unwrap();
+        cpus.begin_offline(3).unwrap();
+        cpus.keep_idling(3).unwrap();
+        let (park, off) = cpus.to_park(3).unwrap();
+        assert_eq!(off, 1);
+        assert!(park.contains(1) && park.contains(3), "a CPU that is on is parked, offline or not");
+        assert!(!park.contains(2), "a CPU switched off was parked - and would be woken after");
+        assert!(!park.contains(0), "the boot CPU parks no one but the others");
+        // CPU 1 on its way off, then being started: refused.
+        cpus.begin_offline(1).unwrap();
+        assert!(cpus.to_park(3).is_ok(), "leaving: still on, still answering");
+        cpus.ask_power_off(1).unwrap();
+        assert_eq!(cpus.to_park(3), Err(State::PoweringOff));
+        cpus.going_off(1).unwrap();
+        assert_eq!(cpus.to_park(3).map(|(_, off)| off), Ok(2));
+        cpus.begin_online(1).unwrap();
+        assert_eq!(cpus.to_park(3), Err(State::Coming));
+        cpus.end_online(1, true);
+        assert_eq!(cpus.to_park(0), Ok((CpuSet::EMPTY, 0)), "one CPU: nothing to park");
     }
 
     #[test]

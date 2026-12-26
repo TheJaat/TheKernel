@@ -395,6 +395,19 @@ pub fn set_s390_big_pages(on: bool) {
     S390_BIG_PAGES.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// Whether this x86 CPU has 1 GiB pages (CPUID 0x80000001, EDX bit 26,
+/// "Page1GB"): set by the arch code before the kernel's own tables are
+/// made (`set_x86_giant_pages`). Off until then, and off on a CPU
+/// without them, where such an entry's bit 7 at that level is reserved
+/// and the walk faults.
+static X86_GIANT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// Says whether this x86 CPU has 1 GiB pages (K91). Once, before the
+/// kernel's own tables are made.
+pub fn set_x86_giant_pages(on: bool) {
+    X86_GIANT.store(on, core::sync::atomic::Ordering::Relaxed);
+}
+
 /// Whether `Format::native()` is five levels (K205).
 static FIVE_LEVELS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -718,6 +731,29 @@ impl Format {
         ((virt.as_u64() >> shift) as usize) & ((1usize << bits) - 1)
     }
 
+    /// Whether a page may be a level-3 entry itself (`PageSize::Size1G`,
+    /// K91): a 1 GiB page with 4 KiB pages.
+    ///   - x86_64: if the CPU says so (`set_x86_giant_pages`).
+    ///   - AArch64: a level-1 block (the manual's numbering), with 4 KiB
+    ///     pages only; with 16 or 64 KiB a block there needs 52-bit
+    ///     addresses (FEAT_LPA/LPA2), and would be 64 GiB or 4 TiB.
+    ///   - RISC-V: any level may be a leaf (a "gigapage"), Sv39 to Sv57.
+    ///   - LoongArch: no. Its tree is walked by the kernel's own TLB
+    ///     refill (arch/loongarch64/entry.rs), which knows a big page at
+    ///     level 2 only.
+    pub fn giant_pages(self) -> bool {
+        match self {
+            Format::X86_64 | Format::X86_64La57 => X86_GIANT.load(core::sync::atomic::Ordering::Relaxed),
+            Format::AArch64 => PAGE_SIZE == 4096,
+            Format::Sv39 | Format::Sv48 | Format::Sv57 => true,
+            Format::LoongArch => false,
+            // The ports' formats (stack-night-1): none so far - Sv32 has
+            // two levels, PAE's and LPAE's third is their root, and the
+            // others' trees are their own (K171-K173, K175).
+            _ => false,
+        }
+    }
+
     /// The root's entries for the kernel's half: its upper half - with
     /// PAE's root of 4, entries 2 and 3, from 0x8000_0000 (the 2/2
     /// split). A format with a second root register for the kernel
@@ -919,7 +955,7 @@ impl Format {
         match self {
             Format::X86_64 | Format::X86_64La57 | Format::X86Pae => {
                 let huge = match size {
-                    PageSize::Size2M => Flags::HUGE,
+                    PageSize::Size2M | PageSize::Size1G => Flags::HUGE,
                     PageSize::Size4K => Flags::NONE,
                 };
                 // HUGE means "PAT" in a 4 KiB entry; never let a caller set it there.
@@ -1005,7 +1041,8 @@ impl Format {
             }
             Format::LoongArch => {
                 let mut entry = phys.as_u64() | la::VALID;
-                if size == PageSize::Size2M {
+                // (Never a 1 GiB page: `giant_pages`.)
+                if size != PageSize::Size4K {
                     entry |= la::BIG;
                 }
                 if flags.contains(Flags::WRITABLE) {
@@ -1339,6 +1376,9 @@ impl Format {
 pub enum PageSize {
     Size4K,
     Size2M,
+    /// A level-3 entry that is a page itself (K91): 1 GiB with 4 KiB
+    /// pages. Only where `Format::giant_pages` says the CPU has them.
+    Size1G,
 }
 
 impl PageSize {
@@ -1346,6 +1386,16 @@ impl PageSize {
         match self {
             PageSize::Size4K => PAGE_SIZE,
             PageSize::Size2M => BIG,
+            PageSize::Size1G => GIANT,
+        }
+    }
+
+    /// The level the page's own entry is at: 1, 2 or 3.
+    const fn level(self) -> u32 {
+        match self {
+            PageSize::Size4K => 1,
+            PageSize::Size2M => 2,
+            PageSize::Size1G => 3,
         }
     }
 }
@@ -1368,6 +1418,9 @@ pub enum MapError {
     OutOfRange,
     /// `mirror`: the source does not map a page of the range.
     NotMapped,
+    /// A page of a size this CPU, or this tree, cannot have: a 1 GiB one
+    /// where `Format::giant_pages` says no, or one at the root's level.
+    Unsupported,
     /// The page would be both writable and executable by a program
     /// (jit-1: W^X, refused for every format).
     WritableAndExecutable,
@@ -1477,6 +1530,9 @@ impl Table<'_> {
 /// other formats use theirs.
 const BIG: u64 = BIG_PAGE_SIZE;
 const _: () = assert!(Format::NATIVE.covers(2) == BIG);
+
+/// What a level-3 entry covers: 1 GiB with 4 KiB pages (K91).
+const GIANT: u64 = BIG * (BIG / PAGE_SIZE);
 
 /// One address space: a PML4 and everything under it.
 pub struct PageTables {
@@ -1683,8 +1739,14 @@ impl PageTables {
                 self.free_table(PhysAddr::new(self.format.address(entry)), level - 1, frames);
             } else if level == 2 {
                 self.free_big(entry, frames);
-            } else if self.format.flags(entry, false).contains(Flags::OWNED) {
-                frames.free_frame(PhysAddr::new(self.format.address(entry)));
+            } else if self.format.flags(entry, level > 1).contains(Flags::OWNED) {
+                // A 4 KiB frame, or a giant page's (K91; never owned so
+                // far: the direct map's). A big page's 512 are free_big's.
+                let size = self.format.covers(level);
+                let (first, count) = (self.format.address(entry) & !(size - 1), size / PAGE_SIZE);
+                for n in 0..count {
+                    frames.free_frame(PhysAddr::new(first + n * PAGE_SIZE));
+                }
             }
         }
         frames.free_block_of(frame, self.format.table_order(level));
@@ -1814,6 +1876,8 @@ impl PageTables {
             PageSize::Size4K => PAGE_SIZE,
             PageSize::Size2M if !self.big_pages() => return Err(MapError::NoBigPages),
             PageSize::Size2M => self.format.big(),
+            // K91: `giant_pages` is checked below, with the level.
+            PageSize::Size1G => self.format.covers(3),
         };
         if !virt.is_aligned(bytes) || !phys.is_aligned(bytes) {
             return Err(MapError::Misaligned);
@@ -1832,12 +1896,12 @@ impl PageTables {
         }
         let user = flags.contains(Flags::USER);
         // The level the page's entry is at.
-        let target = match size {
-            PageSize::Size2M => 2,
-            PageSize::Size4K => 1,
-        };
+        let target = size.level();
 
         let top = self.format.levels();
+        if size == PageSize::Size1G && (!self.format.giant_pages() || target >= top) {
+            return Err(MapError::Unsupported);
+        }
         let mut root = self.table_at(self.root, top);
         let i = self.index(virt, top);
         // A big page in the root itself: a two-level tree's (Sv32's
@@ -3092,6 +3156,100 @@ mod tests {
         let new = started.elapsed();
         assert!(found.is_empty());
         std::println!("page by page: {walks} walks in {old:?}; skipping: {asked} in {new:?}");
+    }
+    /// K91: the direct map's 1 GiB pages. Where the format has them, one
+    /// level-3 entry and no table below it, translated with its size, in
+    /// the way of anything smaller inside it, found by `next_present`;
+    /// refused where it has not (LoongArch, x86 without Page1GB, Sv39's
+    /// root). One test: x86's answer is a static the arch code sets.
+    #[test]
+    fn maps_1g_pages_where_the_format_has_them() {
+        let giant = 1u64 << 30;
+        let virt = VirtAddr::new(0xFFFF_8000_4000_0000);
+        let physical = PhysAddr::new(0x1_4000_0000);
+        set_x86_giant_pages(true);
+        for format in [Format::X86_64, Format::X86_64La57, Format::AArch64, Format::Sv48, Format::Sv57] {
+            assert!(format.giant_pages(), "{format:?}");
+            let (mut memory, mut tables) = setup_in(16, format);
+            assert_eq!(PageSize::Size1G.bytes(), giant);
+            let crooked = tables.map(virt, PhysAddr::new(0x20_0000), PageSize::Size1G, RW, &mut memory);
+            assert_eq!(crooked, Err(MapError::Misaligned), "{format:?}");
+            let half = tables.map(virt.add(giant / 2), PhysAddr::new(giant / 2), PageSize::Size1G, RW, &mut memory);
+            assert_eq!(half, Err(MapError::Misaligned), "{format:?}: half a GiB is not a GiB");
+            tables.map(virt, physical, PageSize::Size1G, RW | Flags::GLOBAL, &mut memory).unwrap();
+            // The root and the tables down to the giant entry.
+            assert_eq!(memory.used(), u64::from(format.levels()) - 2, "{format:?}");
+            let t = tables.translate(virt.add(0x1234_5678)).unwrap();
+            assert_eq!(t.physical, PhysAddr::new(0x1_4000_0000 + 0x1234_5678), "{format:?}");
+            assert_eq!(t.page_size, giant, "{format:?}");
+            assert!(t.flags.contains(Flags::HUGE | Flags::WRITABLE | Flags::GLOBAL | Flags::NO_EXECUTE), "{format:?}");
+            assert_eq!(tables.translate(virt.add(giant)), None, "{format:?}: the next GiB");
+            assert_eq!(tables.translate(VirtAddr::new(virt.as_u64() - 1)), None, "{format:?}: the GiB below");
+            let small = tables.map(virt.add(5 * PAGE_SIZE), PhysAddr::new(0), PageSize::Size4K, RW, &mut memory);
+            assert_eq!(small, Err(MapError::HugePageInTheWay), "{format:?}");
+            let big = tables.map(virt.add(BIG), PhysAddr::new(0), PageSize::Size2M, RW, &mut memory);
+            assert_eq!(big, Err(MapError::HugePageInTheWay), "{format:?}");
+            let again = tables.map(virt, physical, PageSize::Size1G, RW, &mut memory);
+            assert_eq!(again, Err(MapError::AlreadyMapped), "{format:?}");
+            assert_eq!(tables.next_present(VirtAddr::new(0xFFFF_8000_0000_0000), virt.add(giant)), Some(virt), "{format:?}");
+            assert_eq!(tables.next_present(virt.add(giant), virt.add(4 * giant)), None, "{format:?}");
+            // Neither a 4 KiB page nor a 2 MiB one to take away or split.
+            assert_eq!(tables.unmap(virt), None, "{format:?}");
+            assert_eq!(tables.unmap_big(virt), None, "{format:?}");
+            assert_eq!(tables.split(virt, &mut memory), Ok(false), "{format:?}");
+            assert_eq!(tables.translate(virt).map(|t| t.page_size), Some(giant), "{format:?}: still there");
+        }
+        // As the CPU reads them: x86 bit 7 at the PDPT; AArch64 a block
+        // (bit 1 clear) at its level 1; RISC-V a leaf (R set) at level 3.
+        let entry_of = |format: Format| {
+            let (mut memory, mut tables) = setup_in(16, format);
+            tables.map(virt, physical, PageSize::Size1G, RW, &mut memory).unwrap();
+            leaf_bits(&tables, virt)
+        };
+        assert_eq!(entry_of(Format::X86_64) & (Flags::HUGE.bits() | ADDRESS_MASK), Flags::HUGE.bits() | 0x1_4000_0000);
+        assert_eq!(entry_of(Format::AArch64) & (a64::TABLE_OR_PAGE | a64::VALID), a64::VALID);
+        assert_eq!(entry_of(Format::Sv48) & (rv::READ | rv::VALID), rv::READ | rv::VALID);
+        assert_eq!((entry_of(Format::Sv48) >> rv::PPN_SHIFT) << 12, 0x1_4000_0000);
+        set_x86_giant_pages(false);
+        for format in [Format::X86_64, Format::X86_64La57, Format::LoongArch, Format::Sv39] {
+            let (mut memory, mut tables) = setup_in(16, format);
+            let refused = tables.map(VirtAddr::new(0x4000_0000), physical, PageSize::Size1G, RW, &mut memory);
+            assert_eq!(refused, Err(MapError::Unsupported), "{format:?}");
+            assert_eq!(memory.used(), 1, "{format:?}: the root alone, no table made for it");
+        }
+    }
+
+    /// A giant page's frames go back whole with the tables (K91), as a
+    /// big page's do: owned, every frame in it is freed once.
+    #[test]
+    fn destroy_frees_an_owned_giant_page_frame_by_frame() {
+        /// Tables from `FakeMemory`; the giant page's frames counted, in
+        /// order (FakeMemory's own check for a double free is a search
+        /// of everything freed: too slow for 262,144).
+        struct Counted {
+            memory: FakeMemory,
+            next: u64,
+        }
+        impl FrameSource for Counted {
+            fn allocate_frame(&mut self) -> Option<PhysAddr> {
+                self.memory.allocate_frame()
+            }
+            fn free_frame(&mut self, frame: PhysAddr) {
+                if frame.as_u64() >= 0x1_4000_0000 {
+                    assert_eq!(frame.as_u64(), self.next, "each frame once, in order");
+                    self.next += PAGE_SIZE;
+                } else {
+                    self.memory.free_frame(frame);
+                }
+            }
+        }
+        let (memory, mut tables) = setup_in(16, Format::Sv48);
+        let mut counted = Counted { memory, next: 0x1_4000_0000 };
+        let virt = VirtAddr::new(0x40_0000_0000);
+        tables.map(virt, PhysAddr::new(0x1_4000_0000), PageSize::Size1G, RW | Flags::OWNED, &mut counted).unwrap();
+        tables.destroy(&mut counted);
+        assert_eq!(counted.next, 0x1_4000_0000 + (1 << 30));
+        assert_eq!(counted.memory.used(), 0, "the tables freed too");
     }
 
     // ---- s390x (K172) ------------------------------------------------------
@@ -4650,3 +4808,4 @@ mod tests {
     }
 
 }
+

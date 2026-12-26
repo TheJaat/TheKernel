@@ -536,6 +536,10 @@ pub struct Machine<'a> {
     /// were found and not kept.
     pub memory: [Range; Machine::MEMORY_MAX],
     pub memory_count: usize,
+    /// Each kept memory range's `numa-node-id` (K256), by its place in
+    /// `memory`: None where the node does not say (Linux's binding,
+    /// `numa.txt`).
+    pub memory_nodes: [Option<u32>; Machine::MEMORY_MAX],
     /// Memory that is there but is not the kernel's to use: the
     /// blob's own reserved list, and what the `/reserved-memory` node
     /// gives an address to. Counted past the array like `memory`.
@@ -550,6 +554,10 @@ pub struct Machine<'a> {
     /// where the CPU's node does not say (Linux's binding,
     /// `cpu/cpu-capacity.txt`; read by `topology::efficiency_by_capacity`).
     pub capacities: CpuCapacities,
+    /// Each kept CPU's `numa-node-id` (K256), by its place in `cpus`;
+    /// None where its node does not say. (The capacities' array type:
+    /// an Option<u32> for each CPU.)
+    pub cpu_nodes: CpuCapacities,
     pub serial: Option<Serial>,
     pub interrupt_controller: Option<InterruptController>,
     /// The interrupt numbers of the CPU's four timers, in the tree's
@@ -973,6 +981,7 @@ impl<'a> Machine<'a> {
                     for range in node.reg().filter(|range| range.size > 0) {
                         if let Some(slot) = machine.memory.get_mut(machine.memory_count) {
                             *slot = range;
+                            machine.memory_nodes[machine.memory_count] = node.number("numa-node-id");
                         }
                         machine.memory_count += 1;
                     }
@@ -982,6 +991,7 @@ impl<'a> Machine<'a> {
                         if let Some(slot) = machine.cpus.0.get_mut(machine.cpu_count) {
                             *slot = id.start;
                             machine.capacities.0[machine.cpu_count] = node.number("capacity-dmips-mhz");
+                            machine.cpu_nodes.0[machine.cpu_count] = node.number("numa-node-id");
                         }
                         machine.cpu_count += 1;
                     }
@@ -1342,6 +1352,17 @@ impl<'a> Machine<'a> {
     /// Each kept CPU's `capacity-dmips-mhz`, in the order of `cpus()`.
     pub fn capacities(&self) -> &[Option<u32>] {
         &self.capacities.0[..self.cpu_count.min(Machine::CPUS_MAX)]
+    }
+
+    /// Each kept CPU's `numa-node-id` (K256), in the order of `cpus()`.
+    pub fn cpu_nodes(&self) -> &[Option<u32>] {
+        &self.cpu_nodes.0[..self.cpu_count.min(Machine::CPUS_MAX)]
+    }
+
+    /// Each kept memory range's `numa-node-id` (K256), in the order of
+    /// `memory()`.
+    pub fn memory_nodes(&self) -> &[Option<u32>] {
+        &self.memory_nodes[..self.memory_count.min(Machine::MEMORY_MAX)]
     }
 }
 
@@ -1850,6 +1871,46 @@ pub(crate) mod tests {
         assert_eq!(machine.cpus(), (0..20).collect::<Vec<u64>>(), "all twenty, not the first sixteen");
     }
 
+    #[test]
+    fn numa_nodes_and_the_distance_map_are_read() {
+        // As QEMU's `-numa` writes them (K256): memory nodes and CPUs
+        // with `numa-node-id`, and a distance map; one CPU and one
+        // memory node without.
+        let mut builder = Builder::new().begin("").cells("#address-cells", &[2]).cells("#size-cells", &[2]);
+        for node in (0..3u32).rev() {
+            builder = builder
+                .begin(&format!("memory@{:x}", 0x4000_0000 + node * 0x1000_0000))
+                .cells("numa-node-id", &[node])
+                .cells("reg", &[0, 0x4000_0000 + node * 0x1000_0000, 0, 0x1000_0000])
+                .text("device_type", &["memory"])
+                .end();
+        }
+        builder = builder.begin("memory@80000000").cells("reg", &[0, 0x8000_0000, 0, 0x1000]).text("device_type", &["memory"]).end();
+        builder = builder.begin("cpus").cells("#address-cells", &[1]).cells("#size-cells", &[0]);
+        for id in 0..4u32 {
+            builder = builder.begin(&format!("cpu@{id:x}")).text("device_type", &["cpu"]).cells("reg", &[id]);
+            if id < 3 {
+                builder = builder.cells("numa-node-id", &[2 - id]);
+            }
+            builder = builder.end();
+        }
+        builder = builder.end();
+        builder = builder.begin("distance-map").text("compatible", &["numa-distance-map-v1"]).cells("distance-matrix", &[0, 1, 20, 0, 2, 30, 1, 2, 20]).end();
+        let blob = builder.end().blob();
+        let tree = Tree::new(&blob).unwrap();
+        let machine = Machine::read(&tree);
+        assert_eq!(machine.memory().iter().map(|r| r.start).collect::<Vec<_>>(), [0x6000_0000, 0x5000_0000, 0x4000_0000, 0x8000_0000]);
+        assert_eq!(machine.memory_nodes(), [Some(2), Some(1), Some(0), None]);
+        assert_eq!(machine.cpu_nodes(), [Some(2), Some(1), Some(0), None]);
+        let map = tree.compatible("numa-distance-map-v1").unwrap();
+        let cells: Vec<u32> = map.numbers("distance-matrix").collect();
+        assert_eq!(cells.len(), 9);
+        let triples: Vec<(u32, u32, u32)> = cells.chunks(3).map(|c| (c[0], c[1], c[2])).collect();
+        let slit = crate::topology::Slit::from_tree(&triples).unwrap();
+        assert_eq!(slit.nearest_first(0, &[0, 1, 2]), alloc::vec![1, 2]);
+        assert_eq!(slit.distance(2, 0), Some(30));
+    }
+
     /// A tree of CPUs with these MPIDRs and `capacity-dmips-mhz` values
     /// (None: the property left out), read as the kernel reads it.
     fn cpus_with_capacities(cpus: &[(u32, Option<u32>)]) -> (Vec<u64>, Vec<Option<u32>>) {
@@ -1885,6 +1946,17 @@ pub(crate) mod tests {
         );
         // A started CPU the tree does not name: a performance core.
         assert_eq!(efficiency_by_capacity(&listed, &capacities, &[0x100, 0x7]), Some(alloc::vec![false, false]));
+    }
+
+    /// K255's third tier: a phone's 1 + 3 + 4 (prime 1024, mid 870,
+    /// little 380) gives every started CPU its tier.
+    #[test]
+    fn a_tree_of_three_capacities_gives_three_tiers() {
+        use crate::topology::{tiers_of_started, Tier::*};
+        let tree = [(0, Some(380)), (1, Some(380)), (2, Some(380)), (3, Some(380)), (0x100, Some(870)), (0x101, Some(870)), (0x102, Some(870)), (0x200, Some(1024))];
+        let (listed, capacities) = cpus_with_capacities(&tree);
+        let started = [0x8000_0000, 0x200, 0x100, 0x1, 0x101, 0x2, 0x102, 0x3];
+        assert_eq!(tiers_of_started(&listed, &capacities, &started), Some(alloc::vec![Little, Prime, Mid, Little, Mid, Little, Mid, Little]));
     }
 
     #[test]

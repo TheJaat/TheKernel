@@ -54,6 +54,11 @@ check() {
     grep -aq "\[smp\] $3 CPUs awake: .*asked by $4" "$log" || fail "$log: the other CPUs were not started"
     grep -aq "\[smp\] $3 CPUs run threads" "$log" || fail "$log: the other CPUs do not run threads"
     grep -aq "\[kernel\] idle" "$log" || fail "$log: did not reach idle"
+    # A virtio-rng device (K25, K135): AAVMF gives the loader
+    # EFI_RNG_PROTOCOL only with one, and the loader hands 32 bytes on in
+    # /chosen as taaj,rng-seed (boot-rng-1), which the kernel takes.
+    grep -aq "random bytes from the firmware: yes" "$log" || fail "$log: the loader had no random bytes from the firmware"
+    grep -aEq "^\[random\] [0-9]+ random bytes from the firmware" "$log" || fail "$log: the kernel had no random bytes from the firmware"
     ! grep -aqE "KERNEL PANIC|CPU EXCEPTION|FAILED" "$log" || fail "$log: a panic, an exception or a failed check"
 }
 
@@ -74,7 +79,7 @@ uefi_boot() { # uefi_boot LOG: aarch64-boot.sh with the caller's settings
 echo "Booting the AArch64 kernel through UEFI firmware and its loader (log: $BUILD/uefi.log)..."
 cp "$DISK" "$BUILD/uefi.disk"
 UEFI=$ESP SLOTS=4 KEYS="e c h o spc b o o t e d spc b y spc u e f i ret c h e l l o spc o n e ret" \
-    QEMU_ARGS="-smp 4 -drive file=$BUILD/uefi.disk,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+    QEMU_ARGS="-smp 4 -drive file=$BUILD/uefi.disk,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -device virtio-rng-pci" \
     uefi_boot "$BUILD/uefi.log" || fail "the boot through UEFI did not finish"
 check "$BUILD/uefi.log" 1 4 hvc
 # The answers at a line's start, or right after the shell's prompt: the
@@ -88,7 +93,7 @@ grep -aq "\[init\] started chello for the shell, from a file" "$BUILD/uefi.log" 
 grep -aEq "(^|> )Hello from C" "$BUILD/uefi.log" || fail "uefi: the program from the disk did not run"
 
 echo "Again with the firmware at exception level 2 (log: $BUILD/uefi-el2.log)..."
-UEFI=$ESP SLOTS=4 MACHINE=",virtualization=on,gic-version=3" QEMU_ARGS="-smp 4" \
+UEFI=$ESP SLOTS=4 MACHINE=",virtualization=on,gic-version=3" QEMU_ARGS="-smp 4 -device virtio-rng-pci" \
     uefi_boot "$BUILD/uefi-el2.log" || fail "the boot through UEFI at level 2 did not finish"
 check "$BUILD/uefi-el2.log" 2 4 smc
 grep -aq "\[irq\] GIC version 3" "$BUILD/uefi-el2.log" || fail "uefi-el2: not the newer interrupt controller"

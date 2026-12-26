@@ -32,6 +32,8 @@ use core::arch::x86_64 as cpuid_arch;
 const ID: u64 = 0x020;
 const TASK_PRIORITY: u64 = 0x080;
 const EOI: u64 = 0x0B0;
+/// The interrupt request register's first word (eight, 0x10 apart).
+const IRR: u64 = 0x200;
 const SPURIOUS: u64 = 0x0F0;
 const COMMAND_LOW: u64 = 0x300;
 const COMMAND_HIGH: u64 = 0x310;
@@ -701,6 +703,20 @@ pub fn set_timer(count: u32) {
 /// Stops the one-shot timer: an initial count of 0 (K72).
 pub fn stop_timer() {
     write(TIMER_INITIAL, 0);
+}
+
+/// The timer's entry masked, whatever its mode (K256: a CPU about to
+/// be switched off). `start_timer` writes it again.
+pub fn mask_timer() {
+    write(LVT_TIMER, MASKED);
+    write(TIMER_INITIAL, 0);
+}
+
+/// This CPU's interrupt request register (IRR): the vectors accepted and
+/// not yet taken, eight words of 32 (K256: what a CPU about to be
+/// switched off still owes).
+pub fn pending_vectors() -> [u32; 8] {
+    core::array::from_fn(|i| read(IRR + 0x10 * i as u64))
 }
 
 /// One I/O APIC. Its registers sit behind a two-register window: write

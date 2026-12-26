@@ -129,6 +129,12 @@ pub fn init_cpu(boot: bool) {
 /// it from the kernel's own threads needs no IBPB.
 static LAST: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
+/// A CPU switched off and started again (K256): whose tables it last
+/// ran is forgotten, so the first program it runs gets an IBPB.
+pub fn cpu_started_again(cpu: usize) {
+    LAST[cpu].store(0, Ordering::Relaxed);
+}
+
 /// IBPBs done, for the report.
 pub static DROPPED: AtomicU64 = AtomicU64::new(0);
 

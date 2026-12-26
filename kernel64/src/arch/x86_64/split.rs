@@ -128,6 +128,27 @@ pub unsafe fn init_cpu(double_fault_stack: Range<u64>) {
     }
 }
 
+/// The same for a CPU switched off and started again (K256): its pages
+/// are in the kernel part already, its block says so and its TSS holds
+/// its entry stack (memory INIT does not touch); only CR4's global-page
+/// bit, which INIT and `set_control` gave back, is cleared again.
+///
+/// # Safety
+/// On that CPU, interrupts off, its tables loaded.
+pub unsafe fn init_cpu_again() {
+    if !on() {
+        return;
+    }
+    // SAFETY: the caller's promise; as in `init_cpu`.
+    unsafe {
+        let block = percpu::current();
+        super::gdt::set_kernel_stack(block as u64 + percpu::ENTRY_STACK_TOP as u64);
+        let cr4: u64;
+        core::arch::asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+        core::arch::asm!("mov cr4, {}", in(reg) cr4 & !(1 << 7), options(nostack, preserves_flags));
+    }
+}
+
 /// The boot CPU's double-fault stack.
 pub fn boot_double_fault_stack() -> Range<u64> {
     super::gdt::boot_double_fault_stack()

@@ -482,6 +482,53 @@ pub(super) fn interrupt_entry(io_apic: Option<u8>, source: Source, apic: u8, vec
     Some(u16::from(vector))
 }
 
+/// Every entry of every ID's table moved where `plan` says
+/// (k256-offline-1): its destination only, one 32-bit store; then
+/// INVALIDATE_INTERRUPT_TABLE for each ID changed and a COMPLETION_WAIT
+/// waited for - the unit then reads the new entries (AMD IOMMU spec,
+/// 2.4.5: the invalidation is complete only once interrupts remapped
+/// with the old entries have been delivered). How many moved; Err if a
+/// unit did not confirm.
+pub(super) fn retarget(plan: &mut dyn FnMut(&[kernel64::irqmove::Found]) -> Vec<(usize, u8)>) -> Result<usize, &'static str> {
+    use kernel64::irqmove::{self, Found};
+    let remaps = REMAP.lock();
+    let mut moved = 0;
+    for (unit, remap) in remaps.iter().enumerate() {
+        let mut changed = Vec::new();
+        for &(id, table) in &remap.tables {
+            let slot = |vector: usize| (words(table) as *mut u32).wrapping_add(vector);
+            // SAFETY: the ID's table, a page of 256 entries of 4 bytes.
+            let entries: Vec<(usize, u32)> = (0..256).map(|v| (v, unsafe { slot(v).read_volatile() })).filter(|&(_, e)| irqmove::amd::present(e)).collect();
+            let found: Vec<Found> = entries.iter().map(|&(_, e)| Found { vector: irqmove::amd::vector(e), apic: irqmove::amd::destination(e) }).collect();
+            let moves = plan(&found);
+            for &(index, apic) in &moves {
+                let (vector, entry) = entries[index];
+                // SAFETY: as above.
+                unsafe { slot(vector).write_volatile(irqmove::amd::with_destination(entry, apic)) };
+            }
+            if !moves.is_empty() {
+                changed.push(id);
+                moved += moves.len();
+            }
+        }
+        if changed.is_empty() {
+            continue;
+        }
+        let mut ring = RINGS[unit].lock();
+        let Some(ring) = ring.as_mut().filter(|ring| ring.running) else {
+            return Err("an AMD-Vi unit's commands are not running");
+        };
+        for id in changed {
+            ring.send(command::interrupt_table(id));
+        }
+        if !ring.wait() {
+            kprintln!("[iommu] the AMD-Vi unit did not confirm its interrupt entries moved");
+            return Err("an AMD-Vi unit did not confirm its interrupt entries moved");
+        }
+    }
+    Ok(moved)
+}
+
 /// Remapping on: from here every interrupt is through its ID's table.
 /// Nothing to switch on the unit (IV in each entry did it); the flag is
 /// for `message` and `route`, which then ask for entries.

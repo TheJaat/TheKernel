@@ -97,7 +97,10 @@ mod x86 {
         if running.contains(me) {
             forget(pages);
         }
-        while PENDING.iter().enumerate().any(|(cpu, pending)| others.contains(cpu) && pending.load(Ordering::SeqCst)) {
+        // Not for a CPU that went off since it was chosen (K256): it was
+        // still answering when chosen, then said it is off before
+        // seeing the request - it starts again with its TLB empty.
+        while PENDING.iter().enumerate().any(|(cpu, pending)| others.contains(cpu) && pending.load(Ordering::SeqCst) && crate::threads::answers(cpu)) {
             // Another CPU may be waiting on this one, with its
             // interrupts off too: answer it here.
             answer();
@@ -127,7 +130,7 @@ mod x86 {
             arch::interrupt_controller().send(others, arch::irq::CrossCpu::FlushTlb);
         }
         forget_all();
-        while KERNEL_PENDING.iter().enumerate().any(|(cpu, pending)| others.contains(cpu) && pending.load(Ordering::SeqCst)) {
+        while KERNEL_PENDING.iter().enumerate().any(|(cpu, pending)| others.contains(cpu) && pending.load(Ordering::SeqCst) && crate::threads::answers(cpu)) {
             answer();
             core::hint::spin_loop();
         }

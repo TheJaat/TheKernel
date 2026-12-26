@@ -594,7 +594,13 @@ fn msix_to_new_line(config: &mut Config, address: Address, index: u16) -> Option
     if u64::from(msix.table_offset) + entry + pci::MSIX_ENTRY_SIZE > size {
         return None;
     }
+    // Made and written under PLACING (k256-offline-1): a CPU going
+    // offline meanwhile either is known to the message, or finds it
+    // written and moves it. (The making and writing are in
+    // msix_entry_to_new_line, stack-night-1.)
+    let placing = PLACING.lock();
     let (line, message_address) = msix_entry_to_new_line(address, index, msix.entries, base + u64::from(msix.table_offset) + entry)?;
+    drop(placing);
     // (Turning MSI-X on again for a second entry changes nothing.)
     pci::enable_msix(config, address, &msix);
     if index > 0 {
@@ -664,9 +670,105 @@ impl MsixEntry {
     }
 }
 
+impl MsixEntry {
+    /// Points it at `address` instead (k256-offline-1: another CPU):
+    /// masked first - a message the device would send meanwhile is held
+    /// pending (its PBA bit) and sent when it is unmasked, to the new
+    /// address (PCI 3.0, 6.8.2.9) - the address written, read back, so
+    /// that the writes reached the device and every message it sent to
+    /// the old address before them has been delivered (a read's answer
+    /// does not pass the device's earlier writes), then unmasked.
+    ///
+    /// # Safety
+    /// As for `write`.
+    #[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+    unsafe fn retarget(&mut self, address: u64) {
+        let table = self.table as *mut u32;
+        // SAFETY: the caller's promise; volatile, as for any device register.
+        unsafe {
+            table.add(3).write_volatile(1);
+            table.write_volatile(address as u32);
+            table.add(1).write_volatile((address >> 32) as u32);
+            let _ = table.read_volatile();
+            table.add(3).write_volatile(0);
+        }
+        self.address = address;
+    }
+}
+
 /// Every MSI-X entry written (each once: a line, once given, is the
 /// device's for good).
 static MSIX_WRITTEN: kernel64::sync::SpinLock<Vec<MsixEntry>> = kernel64::sync::SpinLock::new(Vec::new());
+
+/// Every MSI message written: the function, its capability, and the
+/// address it was given (k256-offline-1, for moving it).
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+struct MsiWritten {
+    function: Address,
+    msi: pci::Msi,
+    address: u64,
+    data: u32,
+}
+
+static MSI_WRITTEN: kernel64::sync::SpinLock<Vec<MsiWritten>> = kernel64::sync::SpinLock::new(Vec::new());
+
+/// Held while a device message is made and written into its device, and
+/// while messages are moved off a CPU going offline or home again
+/// (k256-offline-1, the PC's `controller::leaving`): either the message
+/// is made knowing where to go, or it is written before the move and
+/// moved with the rest. Lock order: this, then the IOMMU's, then
+/// `MSIX_WRITTEN` and `MSI_WRITTEN`.
+pub static PLACING: kernel64::sync::SpinLock<()> = kernel64::sync::SpinLock::new(());
+
+/// Moves the messages the kernel wrote into devices (MSI-X entries and
+/// MSI capabilities, the compatibility format: interrupt remapping off)
+/// where `plan` says (`kernel64::irqmove::plan`, given each one's vector
+/// and destination): each MSI-X entry masked meanwhile and read back
+/// (`MsixEntry::retarget`); an MSI message, where it can be masked, the
+/// same; where it cannot, its address's low word - the only word that
+/// changes, the destination in it - written in one configuration write,
+/// so the device sends either the old message or the new one, never a
+/// mix, and read back. The caller holds `PLACING`. How many moved.
+#[cfg_attr(not(target_arch = "x86_64"), allow(dead_code))]
+pub fn retarget_messages(plan: &mut dyn FnMut(&[kernel64::irqmove::Found]) -> Vec<(usize, u8)>) -> usize {
+    use kernel64::irqmove::{self, Found};
+    let mut moved = 0;
+    {
+        let mut written = MSIX_WRITTEN.lock();
+        // Index into `found` -> index into `written`.
+        let (found, at): (Vec<Found>, Vec<usize>) =
+            written.iter().enumerate().filter_map(|(n, e)| Some((Found { vector: e.data as u8, apic: irqmove::msi_destination(e.address)? }, n))).unzip();
+        for (index, apic) in plan(&found) {
+            let entry = &mut written[at[index]];
+            if let Some(address) = irqmove::msi_with_destination(entry.address, apic) {
+                // SAFETY: made by `msix_to_new_line`, its mapping kept.
+                unsafe { entry.retarget(address) };
+                moved += 1;
+            }
+        }
+    }
+    let mut written = MSI_WRITTEN.lock();
+    let (found, at): (Vec<Found>, Vec<usize>) =
+        written.iter().enumerate().filter_map(|(n, m)| Some((Found { vector: m.data as u8, apic: irqmove::msi_destination(m.address)? }, n))).unzip();
+    let mut config = Config;
+    for (index, apic) in plan(&found) {
+        let message = &mut written[at[index]];
+        let Some(address) = irqmove::msi_with_destination(message.address, apic) else { continue };
+        let at = message.msi.capability;
+        let mask_at = if message.msi.wide { at + 16 } else { at + 12 };
+        if message.msi.maskable {
+            config.write32(message.function, mask_at, 1);
+        }
+        config.write32(message.function, at + 4, address as u32);
+        let _ = config.read32(message.function, at + 4);
+        if message.msi.maskable {
+            config.write32(message.function, mask_at, 0);
+        }
+        message.address = address;
+        moved += 1;
+    }
+    moved
+}
 
 /// Writes every MSI-X entry the kernel set up again, after a sleep
 /// (S3) reset the devices. An MSI-X table is in a BAR's memory, not in
@@ -691,7 +793,9 @@ pub fn restore_msix() -> usize {
 /// on. None if it has no MSI, or no line is left.
 fn msi_to_new_line(config: &mut Config, address: Address) -> Option<&'static interrupts::InterruptLine> {
     let msi = pci::msi(config, address)?;
+    let _placing = PLACING.lock();
     let (line, message_address, message_data) = crate::arch::interrupt_controller().message(0, address.requester())?;
     pci::enable_msi(config, address, &msi, message_address, message_data);
+    MSI_WRITTEN.lock().push(MsiWritten { function: address, msi, address: message_address, data: message_data });
     Some(line)
 }

@@ -179,6 +179,13 @@ fn reclaim(want: usize) {
             if swap && paged.held(now) {
                 continue;
             }
+            // Its pager gone (k88-restart-1): a page dropped now could not
+            // be filled again until a new one is attached, if ever - a
+            // program whose pages were all read before its file service
+            // died would be ended by memory short. Kept.
+            if !paged.has_pager() {
+                continue;
+            }
             let (taken, stopped) = take_pages(object, want - given);
             given += taken;
             full |= stopped;

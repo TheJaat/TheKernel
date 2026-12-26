@@ -82,8 +82,17 @@ pub struct Paged {
     size: u64,
     pages: IrqLock<Pages>,
     /// The channel end the kernel asks on; the pager reads the other.
-    pager: crate::ipc::Object,
-    key: u64,
+    /// Replaced by MEMORY_ATTACH once the pager is gone (k88-restart-1).
+    /// Taken after the pages' lock when both are held.
+    pager: IrqLock<crate::ipc::Object>,
+    /// The key in each message to the pager: MEMORY_PAGED's, or the
+    /// attached pager's.
+    key: AtomicU64,
+    /// Since when its pager has been gone, in nanoseconds of the clock
+    /// (k88-restart-1, `kernel64::memory::paged::orphan_deadline`):
+    /// HAS_PAGER while it has one, NO_PAGER_TO_COME once told none will
+    /// come. Set when the kernel first finds the pager's end closed.
+    orphaned: AtomicU64,
     /// A swap object (E5): pages written by programs, kept by the pager.
     pub swap: bool,
     /// Pages never stored are zero-filled here, not asked for (K208).
@@ -166,9 +175,134 @@ impl Paged {
             Some(_) => return Ok(()),
             None => return Err(abi::Error::InvalidArgument),
         }
-        let message = abi::pager::encode(abi::pager::FILL, self.key, n * PAGE_SIZE);
-        crate::ipc::kernel_send(&self.pager, &message, Vec::new())?;
+        let message = abi::pager::encode(abi::pager::FILL, self.key.load(Ordering::Relaxed), n * PAGE_SIZE);
+        // The pager in place under the pages' lock: MEMORY_ATTACH changes
+        // it under the same lock, so a page is never left Asked of a
+        // pager that was replaced meanwhile (`attach` makes those
+        // Missing again).
+        let sent = crate::ipc::kernel_send(&self.pager.lock(), &message, Vec::new());
+        if sent == Err(abi::Error::PeerClosed) {
+            drop(pages);
+            self.found_gone();
+            return Err(abi::Error::PeerClosed);
+        }
+        sent?;
         pages[n as usize] = Page::Asked;
+        Ok(())
+    }
+
+    /// Its pager's end of the channel, as it is now: held while waiting
+    /// on it, so that its close can wake the waiter (`wait_while_waited`).
+    fn pager_end(&self) -> crate::ipc::Object {
+        self.pager.lock().clone()
+    }
+
+    /// Whether its pager is there: the other end of its channel open
+    /// (k88-restart-1). Reclaim (K89) drops no page of an object whose
+    /// pager is gone: nobody could fill it again.
+    pub fn has_pager(&self) -> bool {
+        !crate::ipc::kernel_peer_closed(&self.pager.lock())
+    }
+
+    /// The pager found gone (k88-restart-1): noted, once, with the time
+    /// - when a toucher stops waiting for a new one - and every page
+    /// asked of it Missing again, its waiters woken to ask the next
+    /// pager or give up (`wait_for_pager`). Nothing if a new pager is in
+    /// place by now, or the gone one was noted already.
+    fn found_gone(&self) {
+        let forgot = {
+            let mut pages = self.pages.lock();
+            let pager = self.pager.lock();
+            if !crate::ipc::kernel_peer_closed(&pager) {
+                return;
+            }
+            let now = kernel64::memory::paged::orphaned_at(crate::threads::now_ns());
+            if self.orphaned.compare_exchange(kernel64::memory::paged::HAS_PAGER, now, Ordering::AcqRel, Ordering::Acquire).is_err() {
+                return;
+            }
+            pages.forget_asked()
+        };
+        kprintln!(
+            "[memory] a paged object's pager is gone ({} pages waited for): its touchers wait up to {} s for a new one (MEMORY_ATTACH, K88)",
+            forgot,
+            abi::pager::ORPHAN_WAIT_NS / 1_000_000_000
+        );
+        self.changed.wake_all();
+    }
+
+    /// Waits while page `n` is waited for (`Page::waited`): asked of the
+    /// pager, or on its way in or out - and, for a page asked, only while
+    /// its pager is there: the close of the pager's end wakes the wait
+    /// too, and the page is made Missing again (`found_gone`), for the
+    /// toucher to ask the next pager or give up (k88-restart-1). Before
+    /// it, a toucher whose pager had died with the FILL unanswered waited
+    /// until it was killed. False if the wait was cut short (a kill, a
+    /// signal).
+    pub fn wait_while_waited(&self, n: u64) -> bool {
+        let end = self.pager_end();
+        let closed = crate::ipc::kernel_closed_queue(&end);
+        let waited = |page: Page| page.waited() && !(page == Page::Asked && crate::ipc::kernel_peer_closed(&end));
+        let done = match closed {
+            Some(closed) => crate::threads::wait_any(&[&self.changed, closed], || waited(self.page(n))),
+            None => self.changed.wait_while(|| waited(self.page(n))),
+        };
+        if done && self.page(n) == Page::Asked {
+            self.found_gone();
+        }
+        done
+    }
+
+    /// For a toucher whose ask found the pager gone (PeerClosed): waits
+    /// for a new pager (MEMORY_ATTACH) up to `abi::pager::ORPHAN_WAIT_NS`
+    /// from when it was found gone. Ok once one is attached - the
+    /// toucher asks again; BadAddress once the wait is over, or none will
+    /// come (the touch fails: SIGBUS, EFAULT); Interrupted if a kill or a
+    /// signal cut it short.
+    pub fn wait_for_pager(&self) -> Result<(), abi::Error> {
+        self.found_gone();
+        let since = self.orphaned.load(Ordering::Acquire);
+        let Some(deadline) = kernel64::memory::paged::orphan_deadline(since, abi::pager::ORPHAN_WAIT_NS) else {
+            return Ok(()); // attached meanwhile
+        };
+        // Woken by MEMORY_ATTACH, which changes `orphaned` first.
+        match crate::threads::wait_any_until_ns(&[&self.changed], Some(deadline), || self.orphaned.load(Ordering::Acquire) == since) {
+            crate::threads::Waited::Done => {
+                // A new pager - or word that none will come, which the
+                // toucher's next ask finds at once.
+                Ok(())
+            }
+            crate::threads::Waited::TimedOut => Err(abi::Error::BadAddress),
+            crate::threads::Waited::Interrupted => Err(abi::Error::Interrupted),
+        }
+    }
+
+    /// MEMORY_ATTACH (k88-restart-1): `pager`, with `key`, its pager from
+    /// now on - or, with None, word that none will come. AccessDenied
+    /// while the old one is there. Every page still asked of the old one is
+    /// Missing again, and every waiter woken: each asks the new pager,
+    /// or finds that none will come.
+    pub fn attach(&self, pager: Option<crate::ipc::Object>, key: u64) -> Result<(), abi::Error> {
+        {
+            let mut pages = self.pages.lock();
+            let mut current = self.pager.lock();
+            if !crate::ipc::kernel_peer_closed(&current) {
+                return Err(abi::Error::AccessDenied);
+            }
+            pages.forget_asked();
+            match pager {
+                Some(pager) => {
+                    // The old end is dropped after the locks (below).
+                    let old = core::mem::replace(&mut *current, pager);
+                    self.key.store(key, Ordering::Relaxed);
+                    self.orphaned.store(kernel64::memory::paged::HAS_PAGER, Ordering::Release);
+                    drop(current);
+                    drop(pages);
+                    drop(old);
+                }
+                None => self.orphaned.store(kernel64::memory::paged::NO_PAGER_TO_COME, Ordering::Release),
+            }
+        }
+        self.changed.wake_all();
         Ok(())
     }
 
@@ -325,9 +459,10 @@ impl Paged {
     /// is a paged object, to load it). Never with a lock held: it may
     /// wait. The bytes are copied under the pages' lock, so an eviction
     /// cannot free the frame meanwhile. Interrupted if the wait was cut
-    /// short (a kill, a signal); PeerClosed if the pager is gone;
-    /// OutOfMemory if the page was refused at its maker's limit; BadAddress if
-    /// the pager said it cannot be had (K294).
+    /// short (a kill, a signal); BadAddress if the pager is gone and no
+    /// new one came in time (k88-restart-1); OutOfMemory if the page was
+    /// refused at its maker's limit; BadAddress if the pager said it
+    /// cannot be had (K294).
     pub fn read_page(&self, n: u64, within: usize, out: &mut [u8], account: Option<&Arc<Account>>) -> Result<(), abi::Error> {
         if n >= self.pages() || within + out.len() > PAGE_SIZE as usize {
             return Err(abi::Error::InvalidArgument);
@@ -362,9 +497,15 @@ impl Paged {
                     }
                     continue;
                 }
+                // Its pager gone (k88-restart-1): a new one waited for,
+                // so long - then BadAddress, as for a page lost.
+                Err(abi::Error::PeerClosed) => {
+                    self.wait_for_pager()?;
+                    continue;
+                }
                 Err(error) => return Err(error),
             }
-            if !self.changed.wait_while(|| self.page(n).waited()) {
+            if !self.wait_while_waited(n) {
                 return Err(abi::Error::Interrupted);
             }
         }
@@ -602,7 +743,7 @@ impl Paged {
     /// Whether the pager's channel would take a STORE now (swap-stall-1):
     /// looked at before a page is taken out of its mappings for one.
     pub fn can_store(&self) -> bool {
-        crate::ipc::kernel_can_send(&self.pager)
+        crate::ipc::kernel_can_send(&self.pager.lock())
     }
 
     /// Sends the pager page `n`'s bytes, read from `frame`, before it is
@@ -612,11 +753,11 @@ impl Paged {
         if message.try_reserve_exact(abi::pager::HEADER + PAGE_SIZE as usize).is_err() {
             return false;
         }
-        message.extend_from_slice(&abi::pager::encode(abi::pager::STORE, self.key, n * PAGE_SIZE));
+        message.extend_from_slice(&abi::pager::encode(abi::pager::STORE, self.key.load(Ordering::Relaxed), n * PAGE_SIZE));
         // SAFETY: the page's frame, through the direct map; nothing maps
         // it any more, so nothing changes it while it is read.
         message.extend_from_slice(unsafe { core::slice::from_raw_parts(phys_to_virt(frame).as_ptr::<u8>(), PAGE_SIZE as usize) });
-        crate::ipc::kernel_send(&self.pager, &message, Vec::new()).is_ok()
+        crate::ipc::kernel_send(&self.pager.lock(), &message, Vec::new()).is_ok()
     }
 }
 
@@ -852,8 +993,9 @@ impl MemoryObject {
         let paged = Paged {
             size: pages * PAGE_SIZE,
             pages: IrqLock::new(list),
-            pager,
-            key,
+            pager: IrqLock::new(pager),
+            key: AtomicU64::new(key),
+            orphaned: AtomicU64::new(kernel64::memory::paged::HAS_PAGER),
             swap,
             zero,
             clean,

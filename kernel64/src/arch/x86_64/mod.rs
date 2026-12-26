@@ -4,6 +4,7 @@ mod apic;
 pub use apic::pv_eoi_off_here;
 pub use apic::under_kvm;
 mod controller;
+pub use controller::home_of_line;
 pub mod cmos;
 pub mod context;
 pub mod debugregs;
@@ -325,37 +326,86 @@ fn hardware_id() -> u32 {
     core::arch::x86_64::__cpuid(1).ebx >> 24
 }
 
-/// CPU `cpu` is going offline (K256). On the PC nothing moves yet: an
-/// offline CPU still takes the interrupts routed to it (MSI entries,
-/// the I/O APIC's lines) and hands any thread they make ready to an
-/// online CPU, since it is offered and queued none. Routing them away
-/// on the PC is not done here (K256's journal).
-pub fn cpu_leaving(_cpu: usize) {}
+/// Whether each CPU, taken offline, may be switched off (K256): every
+/// device interrupt naming it was moved (`cpu_leaving`).
+static MAY_SWITCH_OFF: [core::sync::atomic::AtomicBool; kernel64::smp::MAX_CPUS] = [const { core::sync::atomic::AtomicBool::new(false) }; kernel64::smp::MAX_CPUS];
 
-/// CPU `cpu` is back (K256). Nothing to move back (see `cpu_leaving`).
-pub fn cpu_back(_cpu: usize) {}
-
-/// The PC's CPUs are not switched off when offline (K256): an offline
-/// CPU idles, ticks stopped, and answers interrupts (INIT and SIPI
-/// again, to bring one back, are not built). So none of these is called.
-pub fn can_power_off() -> bool {
-    false
+/// CPU `cpu` is going offline (K256, k256-offline-1): every device
+/// interrupt naming it moved to a CPU online (controller.rs's `leaving`:
+/// the IOMMU's remapping entries, or the devices' MSI and MSI-X entries,
+/// each move confirmed and what it overtook delivered). If some could
+/// not be, it is not switched off: it idles offline and still takes
+/// them, as before - and says why.
+pub fn cpu_leaving(cpu: usize) {
+    use core::sync::atomic::Ordering;
+    let made = controller::MESSAGES.get(cpu).map_or(0, |count| count.load(Ordering::Relaxed));
+    match controller::leaving(cpu) {
+        Ok(moved) => {
+            MAY_SWITCH_OFF[cpu].store(smp::can_start_again(cpu), Ordering::Relaxed);
+            kprintln!(
+                "[smp] CPU {cpu} offline: {moved} device interrupt(s) moved to CPUs online ({}; {made} made for it)",
+                if crate::iommu::remapping() { "the IOMMU's remapping entries, invalidated and drained" } else { "the devices' MSI and MSI-X entries, masked meanwhile and read back" }
+            );
+        }
+        Err(why) => {
+            MAY_SWITCH_OFF[cpu].store(false, Ordering::Relaxed);
+            kprintln!("[smp] CPU {cpu} offline, but not all its device interrupts could be moved ({why}): it is not switched off, and still takes them (K256)");
+        }
+    }
 }
 
-pub fn cpu_quiet() {}
+/// CPU `cpu` is back (K256): the device interrupts whose home it is go
+/// home. (A CPU that was switched off calls this from `power_on`, once
+/// it takes interrupts again.)
+pub fn cpu_back(cpu: usize) {
+    match controller::back(cpu) {
+        Ok(0) => {}
+        Ok(moved) => kprintln!("[smp] CPU {cpu} back: {moved} device interrupt(s) home again (K256)"),
+        Err(why) => kprintln!("[smp] CPU {cpu} back, but its device interrupts not all home ({why}) (K256)"),
+    }
+}
+
+/// Whether CPU `cpu`, taken offline, can be switched off (K256): INIT,
+/// then INIT and STARTUP again to bring it back - yes, if every device
+/// interrupt naming it was moved and it was started by this kernel.
+pub fn can_power_off(cpu: usize) -> bool {
+    MAY_SWITCH_OFF.get(cpu).is_some_and(|may| may.load(core::sync::atomic::Ordering::Relaxed))
+}
+
+/// This CPU, about to be switched off (interrupts masked): its MSRs
+/// noted, to be asked for again when it starts again (`suspend::
+/// note_msrs`, as before a sleep). Its timer is masked by `power_off`.
+pub fn cpu_quiet() {
+    suspend::note_msrs(cpu());
+}
 
 pub fn cpu_unquiet() {}
 
+/// Switches this CPU off (K256): what its local APIC still owes sent on
+/// or answered, then halted until the INIT `wait_until_off` sends
+/// (`smp::off_here`). Does not return.
 pub fn power_off() -> kernel64::psci::Refusal {
-    kernel64::psci::Refusal::NotSupported
+    smp::off_here()
 }
 
-pub fn wait_until_off(_cpu: usize) -> Result<kernel64::psci::Power, kernel64::psci::Refusal> {
-    Err(kernel64::psci::Refusal::NotSupported)
+/// CPU `cpu` halted for good (`power_off`): sent INIT, it is off.
+pub fn wait_until_off(cpu: usize) -> Result<kernel64::psci::Power, kernel64::psci::Refusal> {
+    let (sent, let_go) = smp::send_init(cpu)?;
+    kprintln!("[smp] CPU {cpu} switched off: INIT sent, it waits for a SIPI; of what its APIC still held, {sent} device interrupt(s) sent on, {let_go} other(s) let go (K256)");
+    Ok(kernel64::psci::Power::Off)
 }
 
-pub fn power_on(_cpu: usize) -> Result<(), kernel64::psci::Refusal> {
-    Err(kernel64::psci::Refusal::NotSupported)
+/// CPU `cpu`, switched off, started again from the beginning (INIT,
+/// STARTUP), and its device interrupts home.
+pub fn power_on(cpu: usize) -> Result<(), kernel64::psci::Refusal> {
+    let behind = smp::start_again(cpu)?;
+    if behind > 0 {
+        kprintln!("[smp] CPU {cpu} started again: its TSC was {behind} behind the starter's, and was set to it (K256)");
+    } else {
+        kprintln!("[smp] CPU {cpu} started again: INIT and STARTUP, its TSC not behind (K256)");
+    }
+    cpu_back(cpu);
+    Ok(())
 }
 
 /// Stops every other CPU, where it stands, for good. For the CPU that

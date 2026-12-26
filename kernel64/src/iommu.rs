@@ -157,6 +157,17 @@ mod remap {
         !amd::in_use() && intel::remapping()
     }
 
+    /// Every remapping entry moved where `plan` says (k256-offline-1:
+    /// off a CPU going offline, or home), and the unit told and waited
+    /// for: how many moved, or why not.
+    pub fn retarget(plan: &mut dyn FnMut(&[kernel64::irqmove::Found]) -> alloc::vec::Vec<(usize, u8)>) -> Result<usize, &'static str> {
+        if amd::in_use() {
+            amd::retarget(plan)
+        } else {
+            intel::retarget(plan)
+        }
+    }
+
     /// Whether the I/O APICs' entries are rewritten in a remappable
     /// format (VT-d's) - AMD-Vi's are left as they are: their vector
     /// field is the index.

@@ -360,6 +360,12 @@ impl Windows {
                         continue;
                     }
                     Err(MapError::AlreadyMapped) => {}
+                    // Inside a 1 GiB page `mm::map_giant` made first
+                    // (K91): mapped already.
+                    Err(MapError::HugePageInTheWay) => {
+                        physical += big;
+                        continue;
+                    }
                     Err(error) => panic!("direct map of {physical:#x} failed: {error:?}"),
                 }
             }

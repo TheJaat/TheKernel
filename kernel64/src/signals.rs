@@ -67,6 +67,16 @@ pub fn deliver(frame: &mut impl UserFrame, signal: u64, entry: u64) {
     deliver_with(frame, &Info::kernel(signal), entry);
 }
 
+/// A touch of a page whose pager is gone, no new one attached in time
+/// (k88-restart-1, `process::Fault::PagerGone`): SIGBUS - the program's
+/// handler runs if it catches it; else it ends, by SIGBUS.
+pub fn bus_error(frame: &mut impl UserFrame) {
+    match process::fault_signal(abi::signal::SIGBUS) {
+        Some(entry) => deliver(frame, abi::signal::SIGBUS, entry),
+        None => process::out_of_memory(process::Fault::PagerGone),
+    }
+}
+
 /// Delivers `info`'s signal to the program `frame` belongs to, at
 /// `entry`, the info right above the context (sigqueue-1): the handler
 /// finds it at `context + CONTEXT_SIZE`. A program whose stack cannot

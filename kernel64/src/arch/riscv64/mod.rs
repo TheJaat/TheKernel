@@ -225,7 +225,7 @@ pub fn cpu_back(_cpu: usize) {}
 /// (the SBI's HSM stop is a later step). So none of these is called.
 /// (Added at night-b18's merge of sched-25, which came before this
 /// port; boot-arch.md W.)
-pub fn can_power_off() -> bool {
+pub fn can_power_off(_cpu: usize) -> bool {
     false
 }
 

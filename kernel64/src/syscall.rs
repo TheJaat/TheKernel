@@ -136,6 +136,7 @@ fn dispatch_inner(number: u64, args: &mut [u64; 6], returning_args: bool) -> u64
             call::DMA_SYNC => ipc::dma_sync(args[0], args[1], args[2], args[3]),
             call::MEMORY_PAGED => ipc::memory_paged(args[0], args[1], args[2], args[3]),
             call::MEMORY_SUPPLY => ipc::memory_supply(args[0], args[1], args[2], args[3]),
+            call::MEMORY_ATTACH => ipc::memory_attach(args[0], args[1], args[2]),
             call::OBJECT_WAIT => ipc::object_wait(args[0], args[1]),
             call::SYSTEM_INFO => ipc::system_info(args[0], args[1]),
             call::MACHINE_INFO => ipc::machine_info(args[0], args[1], args[2]),

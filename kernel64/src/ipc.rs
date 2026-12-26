@@ -2345,6 +2345,22 @@ pub fn kernel_can_send(end: &Object) -> bool {
     end.channel().is_ok_and(|end| end.shared.state.lock().can_send(end.end).is_ok())
 }
 
+/// Whether the other end of a channel end the kernel holds is closed -
+/// a pager gone, say (k88-restart-1). True for anything not a channel.
+pub fn kernel_peer_closed(end: &Object) -> bool {
+    end.channel().map_or(true, |end| !end.shared.state.lock().is_open(peer(end.end)))
+}
+
+/// Where a wait at a channel end the kernel holds is woken when the
+/// other end closes (k88-restart-1: a toucher waiting for its pager's
+/// answer): the end's readers' queue, which the close wakes
+/// (`ChannelEnd::drop`). The kernel never receives at such an end, so
+/// nothing else wakes it but a message the other end sends, which a
+/// waiter's condition passes over. None for anything not a channel.
+pub fn kernel_closed_queue(end: &Object) -> Option<&WaitQueue> {
+    end.channel().ok().map(|end| &end.shared.readable[end.end])
+}
+
 /// Sends a message from the kernel itself, on a channel end it holds.
 pub fn kernel_send(end: &Object, data: &[u8], handles: Vec<Capability>) -> Result<(), Error> {
     let end = end.channel()?;
@@ -2460,6 +2476,29 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64) ->
         };
     }
     paged.supply(offset / size, &bytes, object.account())?;
+    Ok(0)
+}
+
+/// MEMORY_ATTACH (k88-restart-1): a new pager for a paged object whose
+/// pager is gone, asked through `channel` (an end the caller made, kept
+/// by the object as MEMORY_PAGED's) with `key` in each message - or, with
+/// `channel` 0, word that none will come.
+pub fn memory_attach(handle: Handle, channel: Handle, key: u64) -> Result<u64, Error> {
+    let process = me()?;
+    let (object, pager) = {
+        let handles = process.handles.lock();
+        let object = pager_side(handles.get(handle, Rights(rights::WRITE))?)?;
+        let pager = match channel {
+            0 => None,
+            channel => match handles.get(channel, Rights(rights::SEND))? {
+                end @ Object::Channel(_) => Some(end.clone()),
+                _ => return Err(Error::WrongType),
+            },
+        };
+        (object, pager)
+    };
+    let paged = object.pager().ok_or(Error::InvalidArgument)?;
+    paged.attach(pager, key)?;
     Ok(0)
 }
 

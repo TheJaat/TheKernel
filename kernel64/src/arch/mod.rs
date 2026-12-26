@@ -67,7 +67,7 @@ mod x86_64;
 
 #[cfg(target_arch = "x86_64")]
 pub use self::x86_64::{
-    breakpoint, clock, clock_hz, cmos, can_power_off, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, debugregs, idt, hardware_random, hardware_random_name, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, cpu, disable_interrupts, frame_pointer, enable_interrupts, halt_forever, init_cpu,
+    breakpoint, clock, clock_hz, cmos, can_power_off, home_of_line, cpu_back, cpu_leaving, cpu_quiet, cpu_unquiet, power_off, power_on, wait_until_off, debugregs, idt, hardware_random, hardware_random_name, console_write, console_write_bytes, console_empty, console_room, console_transmit_interrupt, console_fill, cpu, disable_interrupts, frame_pointer, enable_interrupts, halt_forever, init_cpu,
     init_early_console, interrupt_controller, mmu, pci, platform, context, syscall, restore_interrupts, set_io_bitmap, smp, spec, split, stop_other_cpus,
     energy, hibernate, suspend, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, wait_for_interrupt, dma_sync, wire_pci, watchdog,
 };
