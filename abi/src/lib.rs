@@ -4375,8 +4375,9 @@ pub mod display {
     pub const BENCH_COMPOSE: u8 = 1;
     /// After BENCH (k229-blend-2): windows' memory no longer kept as
     /// the GPU's textures (`display bench textures off`) - every such
-    /// window let go and composed on the CPU again - or kept again
-    /// (`on`, the default). For the tests and the measurements that
+    /// window let go and composed on the CPU again - or every window's
+    /// kept so (`on`; by default only translucent windows are, until
+    /// the first of these). For the tests and the measurements that
     /// compare the two pictures and costs; a display without a GPU that
     /// composes takes them and changes nothing.
     pub const BENCH_TEXTURES_OFF: u8 = 2;
