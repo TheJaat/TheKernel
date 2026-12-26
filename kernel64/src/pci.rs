@@ -672,6 +672,15 @@ const KEPT_CAPABILITIES: [(u8, u16); 4] = [(0x01, 8), (0x05, 24), (0x10, 0x3C), 
 /// be one over a control the kernel never sees (TheJat-WSL's review,
 /// mail 291: a window touches no capability at all).
 const VENDOR_SPECIFIC: u8 = 0x09;
+/// The EHCI debug port capability (EHCI 1.0, appendix C.2.2): a 4-byte
+/// header - its id, next pointer and where its registers are in a BAR.
+/// Its registers are in that BAR, not here, so it spans 4 bytes: taken
+/// to run to the end of the space, as an unknown last capability is, it
+/// covered Intel ICH's EHCI legacy support at 0x68 (debug port at 0x58,
+/// last), and no driver could take the controller from the firmware
+/// (big-usb-fault-1's review).
+const DEBUG_PORT: u8 = 0x0A;
+const DEBUG_PORT_SIZE: u16 = 4;
 
 /// Whether a window over `[start, end)` of the function's configuration
 /// space may be given: inside its first 256 bytes, past the header, and
@@ -689,10 +698,57 @@ pub fn window_allowed(config: &mut impl ConfigSpace, address: Address, start: u1
         let span = match KEPT_CAPABILITIES.iter().find(|(kept, _)| *kept == id) {
             Some(&(_, size)) => size,
             None if id == VENDOR_SPECIFIC => u16::from(config.read8(address, (at as u8).wrapping_add(2))).max(3),
+            None if id == DEBUG_PORT => DEBUG_PORT_SIZE,
             None => list.iter().map(|&(_, other)| u16::from(other)).filter(|&other| other > at).min().unwrap_or(0x100) - at,
         };
         end <= at || start >= at.saturating_add(span)
     })
+}
+
+/// An EHCI controller's class: serial bus, USB, interface 0x20.
+pub const EHCI_CLASS: u32 = 0x0C_03_20;
+/// The USB legacy support extended capability's id (EHCI 1.0, 2.1.7) and
+/// its size: USBLEGSUP and USBLEGCTLSTS.
+pub const EHCI_LEGACY_SUPPORT: u8 = 0x01;
+pub const EHCI_LEGACY_SIZE: u16 = 8;
+
+/// Whether `[start, end)` is exactly an EHCI controller's USB legacy
+/// support capability, for its driver to take the controller from the
+/// firmware (EHCI 1.0, 5.1). EHCI's extended capabilities are a chain of
+/// their own from `eecp` (HCCPARAMS bits 15:8, a register in the
+/// controller's BAR - the caller reads it), not on the PCI list, so
+/// `window_allowed` cannot know them. Only for an EHCI function, only
+/// one USBLEGSUP entry's 8 bytes, inside 0x40-0xFF, and touching no
+/// capability the kernel keeps (by its size).
+pub fn ehci_legacy_window(config: &mut impl ConfigSpace, address: Address, eecp: u8, start: u16, end: u16) -> bool {
+    if config.read32(address, 0x08) >> 8 != EHCI_CLASS || start < WINDOW_FIRST || end > 0x100 || end != start + EHCI_LEGACY_SIZE {
+        return false;
+    }
+    let mut at = eecp & 0xFC;
+    let mut found = false;
+    for _ in 0..48 {
+        if at < 0x40 {
+            break;
+        }
+        let word = config.read32(address, at);
+        if word as u8 == EHCI_LEGACY_SUPPORT && u16::from(at) == start {
+            found = true;
+            break;
+        }
+        at = (word >> 8) as u8 & 0xFC;
+    }
+    found
+        && capabilities(config, address).iter().all(|&(id, cap)| {
+            let cap = u16::from(cap);
+            // Kept ones by their size, a vendor's by its length byte, any
+            // other by its header: the window is the chain's own entry.
+            let span = match KEPT_CAPABILITIES.iter().find(|(kept, _)| *kept == id) {
+                Some(&(_, size)) => size,
+                None if id == VENDOR_SPECIFIC => u16::from(config.read8(address, (cap as u8).wrapping_add(2))).max(3),
+                None => 4,
+            };
+            end <= cap || start >= cap + span
+        })
 }
 
 // ---- Device power states (K83, devpower-1) ------------------------------
@@ -1549,6 +1605,51 @@ mod tests {
         assert_eq!((bus.read32(a, 0x84), bus.read32(a, 0x88), bus.read32(a, 0x8C)), (0xFEE0_2000, 0, 0x40));
         assert_eq!(bus.read32(a, 0x90), 0, "message 0 unmasked");
         assert_eq!(bus.read32(a, 0x80) >> 16, 0x018B, "one message, on; what it is capable of kept");
+    }
+
+    /// big-usb-fault-1: Intel ICH's EHCI - power management at 0x50, the
+    /// debug port at 0x58 (last on the list), the legacy support
+    /// capability at EECP 0x68. Its 8 bytes may be a window; nothing
+    /// over power management is.
+    #[test]
+    fn an_ich_ehci_controllers_legacy_support_may_be_a_window() {
+        let mut bus = Bus::default();
+        let mut f = function(0x8086, 0x293A, 0x0C_03_20, false);
+        f.words[1] = 0x0010_0000;
+        f.words[CAPABILITIES as usize / 4] = 0x50;
+        f.words[0x50 / 4] = 0xC9C2_5801; // PM, next 0x58
+        f.words[0x58 / 4] = 0x20A0_000A; // debug port, last
+        f.words[0x68 / 4] = 0x0001_0001; // USBLEGSUP, the BIOS's
+        let a = at(0, 0x1D, 7);
+        bus.0.insert(a, f);
+        // The debug port is its 4-byte header: 0x5C on is free.
+        assert!(window_allowed(&mut bus, a, 0x68, 0x70), "past the debug port's header");
+        assert!(!window_allowed(&mut bus, a, 0x58, 0x5C), "the debug port's header");
+        assert!(!window_allowed(&mut bus, a, 0x54, 0x58), "power management's control");
+        // Through EECP: exactly the capability's 8 bytes.
+        assert!(ehci_legacy_window(&mut bus, a, 0x68, 0x68, 0x70));
+        assert!(!ehci_legacy_window(&mut bus, a, 0x68, 0x68, 0x6C), "not the whole capability");
+        assert!(!ehci_legacy_window(&mut bus, a, 0x68, 0x6C, 0x74), "not where the capability is");
+        assert!(!ehci_legacy_window(&mut bus, a, 0x50, 0x50, 0x58), "power management, named as EECP");
+        assert!(!ehci_legacy_window(&mut bus, a, 0x00, 0x68, 0x70), "no EECP");
+        // A chain: a capability of another id first, then USBLEGSUP.
+        bus.0.get_mut(&a).unwrap().words[0x60 / 4] = 0x0000_680A;
+        assert!(ehci_legacy_window(&mut bus, a, 0x60, 0x68, 0x70));
+        assert!(!ehci_legacy_window(&mut bus, a, 0x60, 0x60, 0x68), "an extended capability that is not legacy support");
+        // Not an EHCI controller: never.
+        let mut x = function(0x8086, 0x293A, 0x0C_03_30, false);
+        x.words[0x68 / 4] = 0x0001_0001;
+        let b = at(0, 0x14, 0);
+        bus.0.insert(b, x);
+        assert!(!ehci_legacy_window(&mut bus, b, 0x68, 0x68, 0x70), "an xHCI controller");
+        // A USBLEGSUP over power management: refused.
+        let mut y = function(0x8086, 0x293A, 0x0C_03_20, false);
+        y.words[1] = 0x0010_0000;
+        y.words[CAPABILITIES as usize / 4] = 0x68;
+        y.words[0x68 / 4] = 0x0000_0001;
+        let c = at(0, 0x1A, 7);
+        bus.0.insert(c, y);
+        assert!(!ehci_legacy_window(&mut bus, c, 0x68, 0x68, 0x70), "power management's registers");
     }
 
     /// prt-2: a window is given over a chipset's own registers, never

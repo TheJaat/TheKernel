@@ -398,8 +398,49 @@ pub fn config_write(address: Address, offset: u16, width: u8, value: u32) -> Res
 
 /// Whether a configuration window over `[start, end)` may be given
 /// (abi::device::CONFIG_WINDOW): kernel64::pci::window_allowed.
+/// And, for an EHCI controller, exactly its USB legacy support
+/// capability, found through HCCPARAMS' EECP (big-usb-fault-1:
+/// kernel64::pci::ehci_legacy_window), for its driver to take the
+/// controller from the firmware.
 pub fn config_window_allowed(address: Address, start: u16, end: u16) -> bool {
     kernel64::pci::window_allowed(&mut Config, address, start, end)
+        || ehci_eecp(address).is_some_and(|eecp| kernel64::pci::ehci_legacy_window(&mut Config, address, eecp, start, end))
+}
+
+/// EHCI controllers' EECP already read, by address: each read maps a page
+/// of the MMIO window, which is never given back.
+static EHCI_EECP: kernel64::sync::SpinLock<Vec<(Address, u8)>> = kernel64::sync::SpinLock::new(Vec::new());
+
+/// An EHCI controller's EECP (HCCPARAMS bits 15:8, in its BAR 0's
+/// capability registers), or None: not EHCI, its memory not decoded, or
+/// BAR 0 not memory. BAR 0 is read as it is - never sized, which turns
+/// decoding off for a moment.
+fn ehci_eecp(address: Address) -> Option<u8> {
+    if Config.read32(address, 0x08) >> 8 != kernel64::pci::EHCI_CLASS {
+        return None;
+    }
+    if let Some(&(_, eecp)) = EHCI_EECP.lock().iter().find(|(a, _)| *a == address) {
+        return Some(eecp);
+    }
+    if Config.read16(address, 0x04) & pci::COMMAND_MEMORY == 0 {
+        return None;
+    }
+    let low = Config.read32(address, 0x10);
+    if low & 1 != 0 {
+        return None;
+    }
+    let high = if (low >> 1) & 0x3 == 0x2 { u64::from(Config.read32(address, 0x14)) } else { 0 };
+    let base = u64::from(low & !0xF) | high << 32;
+    if base == 0 {
+        return None;
+    }
+    let registers = mm::map_mmio(base, 0x10);
+    // SAFETY: HCCPARAMS, a read-only capability register at +8 of the
+    // controller's registers, just mapped uncached; volatile.
+    let parameters = unsafe { ((registers + 8) as *const u32).read_volatile() };
+    let eecp = (u32::from_le(parameters) >> 8) as u8;
+    EHCI_EECP.lock().push((address, eecp));
+    Some(eecp)
 }
 
 /// abi::device::PIN_AT_ROOT (K14): the function's pin `pin` (1-4)
