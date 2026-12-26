@@ -523,15 +523,21 @@ pub fn map_own(address: Address, physical: u64, pages: u64) -> Own {
 /// (k221-rest-1: `Device::dma`'s and the screens' grants): the device
 /// reaches those frames no more once this returns (flushed as `unmap`
 /// is). The part of them inside the window goes back to it at once if
-/// `until` is None (the device never could reach them: bus mastering
+/// `until()` is None (the device never could reach them: bus mastering
 /// never on while they were mapped), else once the driver-end count is
-/// `until` (`release_held`, k221-rest-2).
-pub fn unmap_own(address: Address, physical: u64, pages: u64, until: Option<u64>) {
+/// what it says (`release_held`, k221-rest-2).
+///
+/// `until` is asked after the flush, under the state lock (k221-rest-2's
+/// second review: read by the caller before, a driver ending in between
+/// had its `release_held` find nothing held yet, and the memory then
+/// went back one driver end early). A driver end now either comes before
+/// it, and is counted, or waits for the lock and finds it held.
+pub fn unmap_own(address: Address, physical: u64, pages: u64, until: impl FnOnce() -> Option<u64>) {
     let mut held = STATE.lock();
     let Some(state) = held.as_mut() else { return };
     take_out_own(state, address, physical, pages);
     if let Some(domain) = state.domain(address) {
-        domain.space.own_freed(physical, physical + pages * PAGE, until);
+        domain.space.own_freed(physical, physical + pages * PAGE, until());
     }
 }
 

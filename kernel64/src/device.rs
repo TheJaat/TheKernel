@@ -106,9 +106,10 @@ impl Drop for ScreensGrant {
         // this returns), then the budget. On every architecture with an
         // IOMMU (k221-rest-1: this was the PC's only, from before the
         // SMMU and RISC-V's units shared `iommu`).
-        let until = self.made.0.held_until(self.made.1);
+        // (The counts read for each run after its flush, under the
+        // IOMMU's lock: `unmap_own`.)
         for &(physical, run) in &self.runs {
-            crate::iommu::unmap_own(self.address, physical, run, until);
+            crate::iommu::unmap_own(self.address, physical, run, || self.made.0.held_until(self.made.1));
         }
         self.budget.fetch_sub(self.pages, Ordering::AcqRel);
     }
@@ -191,7 +192,7 @@ impl Drop for DmaGrant {
         // returns (the unit's cached translations flushed) it reaches
         // the frames no more, and only then are they freed.
         if let Some(address) = self.address {
-            crate::iommu::unmap_own(address, self.physical, self.pages, self.made.0.held_until(self.made.1));
+            crate::iommu::unmap_own(address, self.physical, self.pages, || self.made.0.held_until(self.made.1));
         }
         self.budget.fetch_sub(self.pages, Ordering::AcqRel);
     }
