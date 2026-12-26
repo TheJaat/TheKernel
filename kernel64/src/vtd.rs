@@ -524,14 +524,35 @@ pub struct Held {
     runs: Vec<(u64, u64, u64)>,
 }
 
+/// Runs a domain holds at most (k221-rest-2 review: unbounded, a driver
+/// freeing DMA memory again and again grew the list - and the kernel's
+/// heap - for as long as its device's bus mastering stayed on).
+pub const HELD_RUNS_MAX: usize = 64;
+
 impl Held {
     pub const fn new() -> Held {
         Held { runs: Vec::new() }
     }
 
     /// Keeps [start, end) out until the driver-end count is `until`.
-    pub fn hold(&mut self, start: u64, end: u64, until: u64) {
-        if start < end {
+    /// Joined to the runs it touches, the whole kept until the latest
+    /// of their times. Past HELD_RUNS_MAX runs, or with no memory for
+    /// one more, a run stays out of the window for good instead - the
+    /// oldest, or the new one: addresses DMA_MAP no longer lends (its
+    /// frames are the system's again either way), never one lent while
+    /// the device may remember it.
+    pub fn hold(&mut self, mut start: u64, mut end: u64, mut until: u64) {
+        if start >= end {
+            return;
+        }
+        while let Some(n) = self.runs.iter().position(|&(s, e, _)| s == end || e == start) {
+            let (s, e, u) = self.runs.remove(n);
+            (start, end, until) = (start.min(s), end.max(e), until.max(u));
+        }
+        if self.runs.len() >= HELD_RUNS_MAX {
+            self.runs.remove(0);
+        }
+        if self.runs.try_reserve(1).is_ok() {
             self.runs.push((start, end, until));
         }
     }
@@ -539,29 +560,45 @@ impl Held {
     /// [start, end) mapped one to one again (new DMA memory on the same
     /// frames): no longer held, whatever part of it was - given back
     /// later, it would put addresses in use into the window.
+    ///
+    /// In place (k221-rest-2 review: it built a new list each time). A
+    /// run split in two with HELD_RUNS_MAX runs held, or no memory for
+    /// one more, keeps the part past `end` out of the window for good.
     pub fn take_out(&mut self, start: u64, end: u64) {
-        let mut kept = Vec::with_capacity(self.runs.len() + 1);
-        for &(s, e, until) in &self.runs {
+        let mut n = 0;
+        while n < self.runs.len() {
+            let (s, e, until) = self.runs[n];
             if e <= start || s >= end {
-                kept.push((s, e, until));
+                n += 1;
                 continue;
             }
-            if s < start {
-                kept.push((s, start, until));
+            match (s < start, e > end) {
+                (false, false) => {
+                    self.runs.remove(n);
+                    continue;
+                }
+                (true, false) => self.runs[n].1 = start,
+                (false, true) => self.runs[n].0 = end,
+                (true, true) => {
+                    self.runs[n].1 = start;
+                    if self.runs.len() < HELD_RUNS_MAX && self.runs.try_reserve(1).is_ok() {
+                        self.runs.push((end, e, until));
+                    }
+                }
             }
-            if e > end {
-                kept.push((end, e, until));
-            }
+            n += 1;
         }
-        self.runs = kept;
     }
 
     /// The runs whose time has come at driver-end count `ends`, no
     /// longer held: for the window.
-    pub fn release(&mut self, ends: u64) -> Vec<(u64, u64)> {
-        let free = self.runs.iter().filter(|r| r.2 <= ends).map(|r| (r.0, r.1)).collect();
-        self.runs.retain(|r| r.2 > ends);
-        free
+    pub fn release(&mut self, ends: u64, mut give: impl FnMut(u64, u64)) {
+        self.runs.retain(|&(start, end, until)| {
+            if until <= ends {
+                give(start, end);
+            }
+            until > ends
+        });
     }
 
     pub fn held_bytes(&self) -> u64 {
@@ -625,9 +662,8 @@ impl Space {
     /// The driver-end count is `ends`: the held memory whose time has
     /// come goes back to the window.
     pub fn release(&mut self, ends: u64) {
-        for (start, end) in self.held.release(ends) {
-            self.window.give_own(start, end);
-        }
+        let window = &mut self.window;
+        self.held.release(ends, |start, end| window.give_own(start, end));
     }
 }
 
@@ -1193,26 +1229,74 @@ mod tests {
     fn freed_memory_is_held_until_a_whole_driver_has_run() {
         let mut held = Held::new();
         // Freed during driver 1 (no end yet): back at the second end.
+        let released = |held: &mut Held, ends| {
+            let mut back = alloc::vec::Vec::new();
+            held.release(ends, |start, end| back.push((start, end)));
+            back
+        };
         held.hold(0x200_0000, 0x201_0000, 2);
         held.hold(0x300_0000, 0x300_0000, 2);
         assert_eq!(held.held_bytes(), 0x1_0000, "an empty run is not kept");
-        assert!(held.release(0).is_empty());
-        assert!(held.release(1).is_empty(), "the next driver has not ended yet");
-        assert_eq!(held.release(2), [(0x200_0000, 0x201_0000)]);
-        assert!(held.release(3).is_empty(), "released once");
+        assert!(released(&mut held, 0).is_empty());
+        assert!(released(&mut held, 1).is_empty(), "the next driver has not ended yet");
+        assert_eq!(released(&mut held, 2), [(0x200_0000, 0x201_0000)]);
+        assert!(released(&mut held, 3).is_empty(), "released once");
         // Mapped one to one again, in part: that part never comes back.
         held.hold(0x400_0000, 0x404_0000, 5);
         held.take_out(0x401_0000, 0x402_0000);
-        assert_eq!(held.release(5), [(0x400_0000, 0x401_0000), (0x402_0000, 0x404_0000)]);
+        assert_eq!(released(&mut held, 5), [(0x400_0000, 0x401_0000), (0x402_0000, 0x404_0000)]);
         held.hold(0x500_0000, 0x501_0000, 7);
         held.take_out(0x4FF_0000, 0x502_0000);
         assert_eq!(held.held_bytes(), 0);
-        assert!(held.release(u64::MAX).is_empty());
+        assert!(released(&mut held, u64::MAX).is_empty());
         // Each its own time.
         held.hold(0x600_0000, 0x601_0000, 8);
         held.hold(0x700_0000, 0x701_0000, 9);
-        assert_eq!(held.release(8), [(0x600_0000, 0x601_0000)]);
-        assert_eq!(held.release(9), [(0x700_0000, 0x701_0000)]);
+        assert_eq!(released(&mut held, 8), [(0x600_0000, 0x601_0000)]);
+        assert_eq!(released(&mut held, 9), [(0x700_0000, 0x701_0000)]);
+    }
+
+    #[test]
+    fn held_memory_is_bounded() {
+        let mut held = Held::new();
+        // Freed page by page, each next to the last: one run, kept until
+        // the later time of the two each time.
+        for n in 0..1000u64 {
+            held.hold(0x100_0000 + n * 4096, 0x100_1000 + n * 4096, 5 + n % 3);
+        }
+        assert_eq!(held.runs, [(0x100_0000, 0x100_0000 + 1000 * 4096, 7)]);
+        // A run that touches two, between them: one.
+        let mut held = Held::new();
+        held.hold(0x100_0000, 0x100_1000, 3);
+        held.hold(0x100_2000, 0x100_3000, 4);
+        held.hold(0x100_1000, 0x100_2000, 2);
+        assert_eq!(held.runs, [(0x100_0000, 0x100_3000, 4)]);
+        // Runs apart: never more than HELD_RUNS_MAX; past it the oldest
+        // stays out of the window for good, no longer counted.
+        let mut held = Held::new();
+        for n in 0..1000u64 {
+            held.hold(0x100_0000 + n * 0x8000, 0x100_4000 + n * 0x8000, 9);
+        }
+        assert_eq!(held.runs.len(), HELD_RUNS_MAX);
+        assert_eq!(held.held_bytes(), HELD_RUNS_MAX as u64 * 0x4000);
+        let newest = (1000 - HELD_RUNS_MAX as u64..1000).map(|n| 0x100_0000 + n * 0x8000);
+        assert!(newest.zip(&held.runs).all(|(at, r)| r.0 == at), "the newest kept");
+        // Split by a mapping in its middle when full: the part past it
+        // stays out for good, the count still bounded.
+        let s = held.runs[3].0;
+        held.take_out(s + 0x1000, s + 0x2000);
+        assert_eq!(held.runs.len(), HELD_RUNS_MAX);
+        assert!(held.runs.iter().all(|&(a, b, _)| b <= s + 0x1000 || a >= s + 0x2000), "nothing of the mapped part held");
+        assert!(held.runs.contains(&(s, s + 0x1000, 9)), "the part before it still held");
+        // Room again: split, both parts held.
+        held.runs.truncate(10);
+        let s = held.runs[5].0;
+        held.take_out(s + 0x1000, s + 0x2000);
+        assert!(held.runs.contains(&(s, s + 0x1000, 9)) && held.runs.contains(&(s + 0x2000, s + 0x4000, 9)));
+        let mut back = alloc::vec::Vec::new();
+        held.release(9, |a, b| back.push((a, b)));
+        assert!(held.runs.is_empty());
+        assert!(back.len() <= HELD_RUNS_MAX);
     }
 
     #[test]
