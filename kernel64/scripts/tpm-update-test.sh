@@ -174,9 +174,9 @@ printf '%s\n' "$PASSPHRASE" > "$WORK/pass"
 rm -f "$WORK/pass"
 "$TFSTOOL" put "$DISK" boot/kernel2.elf "$WORK/kernel2.elf" > /dev/null || fail "cannot put kernel2.elf on the disk"
 
-# The disk: as ab-test.sh makes it - 32 MiB of EFI system partition, A
+# The disk: as ab-test.sh makes it - 64 MiB of EFI system partition, A
 # and B the build's kernel, A good. No signatures: Secure Boot is off.
-"$MKFS_FAT" -C -n TAAJESP "$WORK/esp" 32768 > /dev/null || fail "cannot make the EFI system partition"
+"$MKFS_FAT" -C -n TAAJESP "$WORK/esp" 65536 > /dev/null || fail "cannot make the EFI system partition"
 mmd -i "$WORK/esp" ::/EFI ::/EFI/BOOT ::/kernel || fail "mmd"
 mcopy -i "$WORK/esp" "$LOADER" ::/EFI/BOOT/BOOTX64.EFI && mcopy -i "$WORK/esp" "$KERNEL" ::/kernel/kernel.elf \
     && mcopy -i "$WORK/esp" "$KERNEL" ::/kernel/kernel-b.elf || fail "mcopy"
@@ -650,7 +650,7 @@ for f in ring disk.key ring.tpm ring.tpm.next; do
 done
 grep -aq TPMS "$WORK/upgrade-files/var/keys/ring.tpm" && ! grep -aq TPME "$WORK/upgrade-files/var/keys/ring.tpm" || fail "tpm-legacy: the first copy is not sealed with no epoch"
 # B being tried, as the older keyd's `kernels try boot/kernel2.elf` left it.
-"$MKFS_FAT" -C -n TAAJESP "$WORK/upgrade-esp" 32768 > /dev/null || fail "cannot make the upgrade's EFI system partition"
+"$MKFS_FAT" -C -n TAAJESP "$WORK/upgrade-esp" 65536 > /dev/null || fail "cannot make the upgrade's EFI system partition"
 mmd -i "$WORK/upgrade-esp" ::/EFI ::/EFI/BOOT ::/kernel || fail "mmd"
 mcopy -i "$WORK/upgrade-esp" "$LOADER" ::/EFI/BOOT/BOOTX64.EFI && mcopy -i "$WORK/upgrade-esp" "$KERNEL" ::/kernel/kernel.elf \
     && mcopy -i "$WORK/upgrade-esp" "$WORK/kernel2.elf" ::/kernel/kernel-b.elf || fail "mcopy"
