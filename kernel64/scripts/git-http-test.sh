@@ -45,6 +45,10 @@
 #   /g/badca: -c http.sslCAInfo=/g/other.pem - another CA alone trusted
 #   (the file in place of /etc/tls): refused, "signed by no one trusted"
 #   /g/noverify: -c http.sslVerify=false - refused before connecting
+#   /g/userca: http.https://me@taaj.test:PORT/.sslCAInfo=/g/other.pem
+#   and a clone of https://me@taaj.test:PORT/ - git's settings asked for
+#   with the address's user (never a password), so the setting for that
+#   user matches: refused, "signed by no one trusted"
 #   /g/pemca: -c http.sslCAInfo=/g/root.pem, with /etc/tls/root.der
 #   taken away first - cloned: the roots from the file
 #
@@ -157,6 +161,7 @@ printf 'git clone -q https://me:wrong@taaj.test:%s/private/origin.git /wrong\n' 
 printf 'git clone -q https://taaj.test:%s/private/origin.git /nologin\n' "$tls_port" > "$WORK/g/nologin"
 printf 'git clone -q https://wrong.taaj.test:%s/origin.git /badname\n' "$tls_port" > "$WORK/g/badname"
 printf 'git -c http.sslCAInfo=/g/other.pem clone -q https://taaj.test:%s/origin.git /badca\n' "$tls_port" > "$WORK/g/badca"
+printf 'git -c http.https://me@taaj.test:%s/.sslCAInfo=/g/other.pem clone -q https://me@taaj.test:%s/origin.git /userca\n' "$tls_port" "$tls_port" > "$WORK/g/userca"
 printf 'git -c http.sslVerify=false clone -q https://taaj.test:%s/origin.git /noverify\n' "$tls_port" > "$WORK/g/noverify"
 # The clone's commit said with a mark only a clone that worked prints.
 printf 'rm /etc/tls/root.der\ngit -c http.sslCAInfo=/g/root.pem clone -q https://taaj.test:%s/origin.git /pemca\ncd /pemca\ngit --no-pager log --format=pemca:%%s -1\ncd /\n' "$tls_port" > "$WORK/g/pemca"
@@ -185,7 +190,7 @@ put g/run "$WORK/g/run"
 put g/wrong "$WORK/g/wrong"
 put g/nologin "$WORK/g/nologin"
 put g/creds "$WORK/g/creds"
-for script in badname badca noverify pemca; do put g/$script "$WORK/g/$script"; done
+for script in badname badca userca noverify pemca; do put g/$script "$WORK/g/$script"; done
 put g/other.pem "$CERTS/other-root.pem"
 put g/root.pem "$CERTS/root.pem"
 directory etc
@@ -195,7 +200,7 @@ put etc/tls/root.der "$CERTS/root.der"
 
 steps="$(keys 'time source /g/run') ret see~~:step:,cloned see~~:step:,pushed see~~:side,made see~~:step:,fetched see~~:all,done ~"
 steps="$steps $(keys 'source /g/wrong') ret ~~ $(keys 'source /g/nologin') ret ~~"
-steps="$steps $(keys 'source /g/badname') ret ~~ $(keys 'source /g/badca') ret ~~ $(keys 'source /g/noverify') ret ~~ $(keys 'source /g/pemca') ret ~~"
+steps="$steps $(keys 'source /g/badname') ret ~~ $(keys 'source /g/badca') ret ~~ $(keys 'source /g/userca') ret ~~ $(keys 'source /g/noverify') ret ~~ $(keys 'source /g/pemca') ret ~~"
 steps="$steps $(keys 'echo done') ret ~"
 
 echo "Booting x86_64 on QEMU's own network, git cloning from and pushing to this host (log: $LOG)..."
@@ -237,6 +242,8 @@ grep -a 'se@cret' "$LOG" && fail "the password was shown"
 said 'fatal: https://wrong.taaj.test:[0-9]+/origin.git: .*TLS refused: a certificate that is not good, or not for this name' "a certificate for another name was not refused, and said"
 grep -q " host=wrong.taaj.test" "$LOG.host-tls" && fail "a request was made under wrong.taaj.test, whose certificate was refused"
 said 'TLS refused: a certificate signed by no one trusted' "with another CA alone in http.sslCAInfo, the server's certificate was not refused, and said"
+sed -n '/line: "source \/g\/userca"/,/ran "source \/g\/userca"/p' "$LOG" | grep -aq 'TLS refused: a certificate signed by no one trusted' \
+    || fail "with another CA in http.<address with its user>.sslCAInfo, the server's certificate was not refused (git's settings not asked for with the user)"
 said "http.sslVerify is false: git on TheTaaJ always checks the server's certificate" "http.sslVerify false was not refused, and said"
 said '^pemca:[A-Za-z]' "the clone trusting the root from http.sslCAInfo's PEM file alone did not work"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
@@ -251,5 +258,5 @@ $CHECK show main:README.txt | cmp -s - "$WORK/README.want" || fail "README.txt a
 $CHECK rev-parse -q --verify refs/heads/side > /dev/null && fail "the branch side was not deleted"
 echo "git on TheTaaJ cloned over HTTP (protocol v2) and HTTPS, pushed a commit, made and deleted a branch, and fetched the host's commit: the host's git finds origin.git whole"
 echo "git logged in to a private repository with the address's login and with a credential helper; a wrong password and none were refused, and said"
-echo "git refused a certificate for another name, one from a CA it was not told to trust (http.sslCAInfo), and http.sslVerify false; it trusted the root from http.sslCAInfo's file alone"
+echo "git refused a certificate for another name, one from a CA it was not told to trust (http.sslCAInfo, also for the address with its user), and http.sslVerify false; it trusted the root from http.sslCAInfo's file alone"
 exit 0

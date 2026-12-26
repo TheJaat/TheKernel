@@ -715,7 +715,10 @@ pub mod call {
     /// write - copies what it needs, not the whole object mapped and
     /// unmapped with every page flushed. Needs READ. Plain memory only:
     /// a paged object (K88) or a device's answers WrongType, and the
-    /// caller maps it instead. At most `MEMORY_COPY_MAX` bytes a call;
+    /// caller maps it instead - except a mixed object (a linked image
+    /// composed of a big library's file pages, j29-paged-2), which
+    /// cannot be mapped: read page by page, each file page asked of its
+    /// pager (k261-rest-1). At most `MEMORY_COPY_MAX` bytes a call;
     /// past the object's end, or a bad buffer, InvalidArgument / BadAddress.
     pub const MEMORY_READ: u64 = 95;
     /// memory_write(object, offset, buffer, length) - the other way: the
