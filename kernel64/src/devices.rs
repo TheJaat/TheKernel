@@ -118,12 +118,22 @@ pub fn iommu_decided() {
 }
 
 /// Whether a driver may turn `address`'s bus mastering on: never for a
-/// function the kernel keeps; and, while the IOMMU it keeps is being
+/// function the kernel keeps, nor one behind an IOMMU unit that does
+/// not translate (`iommu::may_master`); and, while the IOMMU it keeps is being
 /// set up, not yet - the driver waits (the boot's next steps are that
 /// setup, on the boot CPU), rather than reach memory untranslated.
 pub fn may_master(address: Address) -> Result<(), Error> {
     loop {
-        match GATE.lock().may_master(address) {
+        // The gate's lock let go before the IOMMU's is taken.
+        let gate = GATE.lock().may_master(address);
+        match gate {
+            // And never behind a unit that does not translate
+            // (k221-rest-2's sixth review: one whose `enable` failed
+            // left its devices' DMA untranslated).
+            Ok(()) if !crate::iommu::may_master(address) => {
+                kprintln!("[pci] {address}: bus mastering refused - the IOMMU unit that claims it does not translate, and its DMA would reach all of memory");
+                return Err(Error::AccessDenied);
+            }
             Ok(()) => return Ok(()),
             Err(pci::Refusal::Kept) => return Err(Error::AccessDenied),
             Err(pci::Refusal::IommuNotReady) => {}

@@ -212,8 +212,18 @@ pub(crate) trait Unit: Send {
     fn added(&mut self, address: Address, domain: u16) -> bool {
         self.flush(address, domain)
     }
-    /// Translation on.
+    /// Translation on. False if it did not turn on, or its unit did not
+    /// confirm what it was told (`translating` says which).
     fn enable(&mut self) -> bool;
+    /// Whether it translates now: its devices reach only their tables.
+    /// False before `enable`, and after one that did not turn
+    /// translation on (k221-rest-2's sixth review: `may_master`).
+    fn translating(&self) -> bool;
+    /// Whether it stopped doing what it is given (VT-d's and AMD-Vi's
+    /// own flag: a wait that never came, a queue that never had room).
+    fn broken(&self) -> bool {
+        false
+    }
     /// Pages of the top table, aligned to their size: RISC-V's second
     /// stage has four (16 KiB).
     fn top_pages(&self) -> u64 {
@@ -253,6 +263,9 @@ struct State {
     broken: Vec<bool>,
     /// Functions no unit claims, said once each (`attach`).
     unclaimed: Vec<Address>,
+    /// `enable` has run: from then on a function whose unit does not
+    /// translate may not master the bus (`may_master`).
+    enabled: bool,
 }
 
 static STATE: IrqLock<Option<State>> = IrqLock::new(None);
@@ -351,7 +364,7 @@ impl iotables::Memory for Frames {
 
 impl State {
     fn new(units: Vec<Box<dyn Unit>>, everyone: Vec<u64>) -> State {
-        State { given: alloc::vec![0; units.len()], broken: alloc::vec![false; units.len()], units, domains: Vec::new(), everyone, unclaimed: Vec::new() }
+        State { given: alloc::vec![0; units.len()], broken: alloc::vec![false; units.len()], units, domains: Vec::new(), everyone, unclaimed: Vec::new(), enabled: false }
     }
 
     fn domain(&mut self, address: Address) -> Option<&mut Domain> {
@@ -465,6 +478,12 @@ pub fn attach(address: Address) -> bool {
     // so it is never handed out again.
     state.given[unit] = id;
     if !state.units[unit].attach(address, id as u16, top) {
+        // Refused because the unit is broken (k221-rest-2's sixth
+        // review): marked here at once, so that `map` and `map_own`
+        // refuse it before they map anything more through it.
+        if state.units[unit].broken() {
+            broke(&mut state.broken, unit);
+        }
         return false;
     }
     state.domains.push(domain);
@@ -760,11 +779,31 @@ pub fn enable() -> bool {
             }
         }
     }
+    state.enabled = true;
     drop(held);
     // Translating now (or, if a unit would not, never going to be):
     // drivers' bus mastering may go on (devices.rs's gate).
     crate::devices::iommu_decided();
     all
+}
+
+/// Whether function `address`'s driver may turn its bus mastering on
+/// (k221-rest-2's sixth review): not once translation was asked for,
+/// if the unit that claims it does not translate - its DMA would reach
+/// all of physical memory. A unit that broke later, translating, still
+/// lets it: its devices stay confined to their tables. True with no
+/// unit, for a function no unit claims, and before `enable`.
+pub fn may_master(address: Address) -> bool {
+    let held = STATE.lock();
+    let Some(state) = held.as_ref() else { return true };
+    if !state.enabled {
+        return true;
+    }
+    let best = (0..state.units.len()).max_by_key(|&n| state.units[n].claims(address));
+    match best.filter(|&n| state.units[n].claims(address) != Claim::No) {
+        Some(n) => state.units[n].translating(),
+        None => true,
+    }
 }
 
 /// VT-d's fault interrupt: each fault recorded, said, and cleared.

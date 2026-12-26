@@ -173,10 +173,11 @@ impl Intel {
     /// Forgets every context entry and translation it remembers: after
     /// any change to the tables. (Writes to the tables are in memory
     /// first: on a unit that does not see the caches, the CPU's lines
-    /// written back.)
-    fn invalidate(&self) {
-        if self.broken() {
-            return;
+    /// written back.) False if it did not confirm it, or is broken
+    /// (k221-rest-2's sixth review: nothing was answered).
+    fn invalidate(&self) -> bool {
+        if self.is_broken() {
+            return false;
         }
         if !reg::coherent(self.ecap) {
             // SAFETY: wbinvd writes back and drops every cache line;
@@ -186,26 +187,26 @@ impl Intel {
         // Not finished, broken (`flush_write_buffer`; k221-rest-2's fifth
         // review: its answer was dropped here).
         if !self.flush_write_buffer() {
-            return;
+            return false;
         }
         if let Some(remap) = REMAP.lock().get_mut(self.slot).filter(|r| r.queue.is_some()) {
             // Queued invalidation on: the registers may not be used.
-            if !remap.submit(&[vtd::queue::context_all(), vtd::queue::iotlb_all()]) {
-                kprintln!("[iommu] the unit at {:#x} did not confirm an invalidation", self.base);
-            }
-            return;
+            // (Not confirmed, `submit` marked it broken, and said so.)
+            return remap.submit(&[vtd::queue::context_all(), vtd::queue::iotlb_all()]);
         }
         write64(self.base, reg::CONTEXT_COMMAND, reg::CONTEXT_INVALIDATE_ALL);
         let context = until(|| read64(self.base, reg::CONTEXT_COMMAND) & (1 << 63) == 0);
         let iotlb = reg::iotlb(self.ecap) + 8;
         write64(self.base, iotlb, reg::IOTLB_INVALIDATE_ALL);
-        if !(until(|| read64(self.base, iotlb) & reg::IOTLB_BUSY == 0) && context) {
+        let done = until(|| read64(self.base, iotlb) & reg::IOTLB_BUSY == 0) && context;
+        if !done {
             self.broke();
         }
+        done
     }
 
     /// Whether it is broken (`Remap::broken`).
-    fn broken(&self) -> bool {
+    fn is_broken(&self) -> bool {
         REMAP.lock().get(self.slot).is_some_and(|r| r.broken)
     }
 
@@ -223,7 +224,7 @@ impl Intel {
     /// False if the unit did not confirm it (k221-rest-2's second review:
     /// a timeout was only said, or not even that).
     fn invalidate_domain(&self, domain: u16) -> bool {
-        if self.broken() {
+        if self.is_broken() {
             return false;
         }
         if !reg::coherent(self.ecap) {
@@ -291,8 +292,11 @@ impl Unit for Intel {
         let slot = u64::from(address.device) << 3 | u64::from(address.function);
         // The high word first, the present bit (low word) last.
         super::write_entry(context + 16 * slot, &vtd::context_entry(top, self.levels, domain), true);
+        // Not confirmed (k221-rest-2's sixth review), false, as AMD-Vi's
+        // `attach`: the shared code forgets the domain, and marks the
+        // unit broken (`Unit::broken`). The tables are never freed.
         if self.on {
-            self.invalidate();
+            return self.invalidate();
         }
         true
     }
@@ -323,7 +327,7 @@ impl Unit for Intel {
         if !self.on {
             return true;
         }
-        if self.broken() {
+        if self.is_broken() {
             return false;
         }
         if reg::caching_mode(self.cap) {
@@ -343,17 +347,26 @@ impl Unit for Intel {
         write32(self.base, 0x40, address as u32); // FEADDR
         write32(self.base, 0x44, (address >> 32) as u32); // FEUADDR
         write32(self.base, reg::FAULT_CONTROL, 0); // IM off: faults interrupt
-        self.invalidate();
+        // (Its answer is the flag read next.)
+        let _ = self.invalidate();
         // Broken (now or before), translation stays off (k221-rest-2's
         // fifth review): what it caches is not known to be forgotten.
         // The shared code then maps nothing through it (`iommu::enable`).
-        if self.broken() {
+        if self.is_broken() {
             kprintln!("[iommu] the unit at {:#x} is broken: translation not turned on", self.base);
             self.on = false;
             return false;
         }
         self.on = self.command(reg::TRANSLATION, reg::TRANSLATION);
         self.on
+    }
+
+    fn translating(&self) -> bool {
+        self.on
+    }
+
+    fn broken(&self) -> bool {
+        self.is_broken()
     }
 }
 
@@ -455,7 +468,8 @@ fn start(registers: u64, all: bool, (scope, below): (Vec<(u8, u8, u8)>, Vec<(u8,
         held.truncate(slot);
         held.push(remap);
     }
-    unit.invalidate();
+    // (Its answer is the unit's flag, which `enable` reads.)
+    let _ = unit.invalidate();
     REGISTERS[slot].store(base, Ordering::Relaxed);
     CAPS[slot].store(cap, Ordering::Relaxed);
     let line = alloc::format!(
@@ -712,11 +726,20 @@ pub fn interrupt_entry(io_apic: Option<u8>, source: Source, apic: u8, vector: u8
         words(remap.table).add(2 * index + 1).write_volatile(entry[1]);
         words(remap.table).add(2 * index).write_volatile(entry[0]);
     }
-    remap.entries.push(entry);
-    // A cached "not present" for it forgotten.
+    // A cached "not present" for it forgotten - confirmed, or the entry
+    // is not given (k221-rest-2's sixth review, as AMD-Vi's): cleared
+    // again, the low half with its present bit first, and not
+    // recorded, so that asking again does not find it.
     if !remap.submit(&[vtd::queue::interrupt_entries()]) {
-        kprintln!("[iommu] the unit at {:#x} did not confirm a new interrupt entry", remap.base);
+        // SAFETY: as above.
+        unsafe {
+            words(remap.table).add(2 * index).write_volatile(0);
+            words(remap.table).add(2 * index + 1).write_volatile(0);
+        }
+        kprintln!("[iommu] the unit at {:#x} did not confirm a new interrupt entry: not given", remap.base);
+        return None;
     }
+    remap.entries.push(entry);
     u16::try_from(index).ok()
 }
 
@@ -728,6 +751,12 @@ pub fn interrupt_entry(io_apic: Option<u8>, source: Source, apic: u8, vector: u8
 pub fn start_remapping() -> bool {
     let remaps = REMAP.lock();
     if remaps.is_empty() || remaps.iter().any(|r| r.table == 0) {
+        return false;
+    }
+    // All or none: not with a broken unit (k221-rest-2's sixth review),
+    // whose entries could not be made sure of.
+    if let Some(r) = remaps.iter().find(|r| r.broken) {
+        kprintln!("[iommu] the unit at {:#x} is broken: interrupt remapping not switched on", r.base);
         return false;
     }
     let on = vtd::remap::switch_all(

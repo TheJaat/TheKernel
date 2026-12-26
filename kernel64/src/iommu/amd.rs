@@ -129,7 +129,7 @@ impl Amd {
     }
 
     /// Whether its ring is broken (`Ring::broken`).
-    fn broken(&self) -> bool {
+    fn is_broken(&self) -> bool {
         RINGS[self.slot].lock().as_ref().is_some_and(|ring| ring.broken)
     }
 }
@@ -236,7 +236,7 @@ impl Unit for Amd {
         let _remap = REMAP.lock();
         // A broken unit is given nothing more (k221-rest-2's fifth
         // review): an entry it is not told of may stay cached as it was.
-        if self.broken() {
+        if self.is_broken() {
             return false;
         }
         if PREPARED.load(Ordering::Relaxed) {
@@ -298,8 +298,20 @@ impl Unit for Amd {
             self.send(command::device(id));
             self.send(command::interrupt_table(id));
         }
-        self.on = self.wait();
+        // `on` stays true whatever the wait says (k221-rest-2's sixth
+        // review): ENABLE is written, the unit translates, and its
+        // devices reach only their tables. Not confirmed, the ring is
+        // broken - every later command refused - and the shared code
+        // marks the unit broken from this false (`iommu::enable`).
+        self.wait()
+    }
+
+    fn translating(&self) -> bool {
         self.on
+    }
+
+    fn broken(&self) -> bool {
+        self.is_broken()
     }
 }
 

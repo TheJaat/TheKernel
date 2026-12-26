@@ -214,8 +214,13 @@ impl Unit for Riscv {
         }
         write64(base, reg::DDTP, reg::ddtp(self.top, reg::MODE_TWO_LEVELS));
         let taken = until(|| read64(base, reg::DDTP) & reg::DDTP_BUSY == 0) && reg::ddtp_mode(read64(base, reg::DDTP)) == reg::MODE_TWO_LEVELS;
-        // Whatever it read while it passed DMA through, forgotten.
-        self.on = taken && self.send(&[command::ALL_DEVICES, command::ALL_DOMAINS]);
+        // Translating once the mode is taken (`translating`); whatever
+        // it read while it passed DMA through, forgotten.
+        self.on = taken;
+        taken && self.send(&[command::ALL_DEVICES, command::ALL_DOMAINS])
+    }
+
+    fn translating(&self) -> bool {
         self.on
     }
 

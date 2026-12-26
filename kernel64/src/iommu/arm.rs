@@ -213,6 +213,10 @@ impl Unit for Arm {
         self.on = until(|| read32(base, reg::CR0_ACK) == cr0);
         self.on
     }
+
+    fn translating(&self) -> bool {
+        self.on
+    }
 }
 
 /// The SMMU at `registers`, set up: its queues on, translation off.
