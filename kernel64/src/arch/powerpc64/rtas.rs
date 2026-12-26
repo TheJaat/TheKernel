@@ -63,6 +63,19 @@ pub fn unix_seconds() -> Option<u64> {
     date.unix_seconds()
 }
 
+/// The run-time calls' lock, for a call made outside `call` (smp.rs's
+/// power-off): held, no other CPU is in RTAS or can enter it. Waited for
+/// up to a second, with interrupts off; None if it stayed held.
+pub fn quiet() -> Option<impl Sized> {
+    for _ in 0..1_000_000 {
+        if let Some(guard) = PLACE.try_lock() {
+            return Some(guard);
+        }
+        super::smp::delay_us(1);
+    }
+    None
+}
+
 /// Calls RTAS's `name` with `inputs`; its outputs into `outputs`, whose
 /// first is the status. A busy answer is asked again (a bounded number
 /// of times). None if the firmware gave no such call, or there is no

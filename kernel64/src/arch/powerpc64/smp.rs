@@ -79,7 +79,7 @@ pub static START_STACK: AtomicU64 = AtomicU64::new(0);
 /// a virtual CPU for a second or more (RISC-V's reasoning).
 const START_TIMEOUT_US: u64 = 5_000_000;
 
-fn delay_us(us: u64) {
+pub(super) fn delay_us(us: u64) {
     let start = timer::counter();
     let steps = u128::from(us) * u128::from(timer::frequency()) / 1_000_000;
     while u128::from(timer::counter().wrapping_sub(start)) < steps {
@@ -439,9 +439,21 @@ pub fn system_power(reset: bool) -> ! {
     let said = super::firmware::said();
     let token = if reset { said.reboot } else { said.power_off };
     if said.rtas_entry != 0 && token != 0 {
+        // RTAS is not reentrant (k171-3's review): the run-time calls'
+        // lock is taken, so no other CPU is inside a call or can begin
+        // one - a CPU in a call finishes it, interrupts off, before the
+        // halt IPI reaches it. Waited for a while; a lock held for ever
+        // (this CPU panicked inside a call) is gone round, as nothing
+        // else can be done.
+        let quiet = super::rtas::quiet();
+        if quiet.is_none() {
+            kprintln!("[power] RTAS stayed busy: called anyway");
+        }
         let place = &raw mut RTAS_PLACE;
-        // SAFETY: the only use of the place, interrupts off; RTAS reads
-        // and writes only the block and its stack, both in the image.
+        // SAFETY: the only use of this place, interrupts off, with no
+        // other CPU in RTAS (`quiet`'s lock, held until the call); RTAS
+        // reads and writes only the block and its stack, both in the
+        // image.
         unsafe {
             let args = rtas_power_off(token);
             (&mut (*place).args)[..args.len()].copy_from_slice(&args);
