@@ -959,6 +959,36 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> 
     if writable && !object.writable_mapped() {
         return Err(Error::AccessDenied);
     }
+    // The mapping's page tables are all made in this call (k85-half-1):
+    // 8 MiB of them for 4 GiB in pages of 4 KiB. Only from above the
+    // half of the reserve the gate keeps (mm::with_share); refused, with
+    // nothing taken, if they would have to come from it.
+    mm::with_share(mapping_tables(object, private), || map_object(&process, object, writable, private)).ok_or(Error::OutOfMemory)?
+}
+
+/// The most frames of page tables mapping `object` may take (k85-half-1,
+/// `kernel64::memory::share::table_frames`): a paged object's present
+/// pages, each maybe in a table of its own; a plain one's pages, but for
+/// its 2 MiB windows `map_object` maps as one big page.
+fn mapping_tables(object: &MemoryObject, private: bool) -> usize {
+    use kernel64::memory::share::{big_windows, table_frames, SMALL};
+    let pages = object.size() / PAGE_SIZE;
+    // Small enough at its worst: no need to look closer.
+    if table_frames(pages, pages) <= SMALL {
+        return table_frames(pages, pages);
+    }
+    if let Some(paged) = object.pager() {
+        let present = paged.with_pages(|list| list.iter().filter(|page| matches!(page, crate::memory_object::Page::Present(_))).count());
+        return table_frames(pages, present as u64);
+    }
+    let all = object.frames();
+    let plain = object.owned() && object.cache == Flags::NONE && !private;
+    let big = if plain { big_windows(all) * BIG_PAGE_FRAMES as u64 } else { 0 };
+    table_frames(all.len() as u64, (all.len() as u64).saturating_sub(big))
+}
+
+/// `map_memory`'s mapping, once its page tables have their share.
+fn map_object(process: &Arc<Process>, object: &Arc<MemoryObject>, writable: bool, private: bool) -> Result<u64, Error> {
     let mapping = Mapping::Object(ObjectMapping { object: Arc::clone(object), writable, private });
     let mut mappings = process.mappings.lock();
     // On a 2 MiB boundary if it is that big, so its runs of 512 frames
@@ -985,7 +1015,7 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> 
     // each other page on its first touch (`paged_fault`).
     if let Some(paged) = object.pager() {
         let flags = if private { flags.without(Flags::WRITABLE) } else { flags };
-        paged.mapped_at(&process, start);
+        paged.mapped_at(process, start);
         let mapped: Result<(), usize> = paged.with_pages(|pages| {
             mm::with_frames(|frames| {
                 for (n, page) in pages.iter().enumerate() {

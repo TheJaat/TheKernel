@@ -686,6 +686,12 @@ const SEALED: u64 = 1 << 63;
 /// without.
 const LINKED: u64 = 1 << 62;
 
+/// The bytes of a list of `count` `T`s, made in one block on the kernel's
+/// heap (k85-half-1, `mm::with_heap_share`).
+fn list_bytes<T>(count: u64) -> u64 {
+    count.saturating_mul(core::mem::size_of::<T>() as u64)
+}
+
 impl MemoryObject {
     /// `pages` fresh, zeroed frames. None if memory runs out.
     pub fn new(pages: u64) -> Option<MemoryObject> {
@@ -703,9 +709,10 @@ impl MemoryObject {
             mixed: Vec::new(),
         };
         // The list's room first, refused rather than a panic if the heap
-        // has none (K85); then a program's frames, outside the kernel's
-        // reserve.
-        object.frames.try_reserve_exact(pages as usize).ok()?;
+        // has none (K85) - or if it would take from the half of the
+        // reserve the gate keeps (k85-half-1: 8 MiB for 4 GiB); then a
+        // program's frames, outside the kernel's reserve.
+        mm::with_heap_share(list_bytes::<PhysAddr>(pages), || object.frames.try_reserve_exact(pages as usize).ok())??;
         // The frames taken under the allocator's lock; zeroed after it,
         // with interrupts on. The lock is an IrqLock: zeroing bigobj's
         // 1.5 GiB inside it took 1.46 s, in which this CPU took no
@@ -742,7 +749,7 @@ impl MemoryObject {
     /// them. None if no run that long is free.
     pub fn contiguous(pages: u64) -> Option<(MemoryObject, u64)> {
         let mut frames: Vec<PhysAddr> = Vec::new();
-        frames.try_reserve_exact(pages as usize).ok()?;
+        mm::with_heap_share(list_bytes::<PhysAddr>(pages), || frames.try_reserve_exact(pages as usize).ok())??;
         let start = mm::with_frames(|frames| frames.allocate_contiguous_for_program(pages as usize))?;
         frames.extend((0..pages).map(|n| PhysAddr::new(start.as_u64() + n * PAGE_SIZE)));
         // SAFETY: fresh frames, through the direct map.
@@ -794,7 +801,7 @@ impl MemoryObject {
             parts: Vec::new(),
             mixed: Vec::new(),
         };
-        object.frames.try_reserve_exact(pages as usize).ok()?;
+        mm::with_heap_share(list_bytes::<PhysAddr>(pages), || object.frames.try_reserve_exact(pages as usize).ok())??;
         let mut want = run_max.max(1);
         while (object.frames.len() as u64) < pages {
             if runs.len() == runs_max {
@@ -828,15 +835,23 @@ impl MemoryObject {
     /// of its pages has no room. A `clean` one (J29 part 2) is sealed
     /// from the start.
     pub fn paged(pages: u64, pager: crate::ipc::Object, key: u64, swap: bool, zero: bool, clean: bool) -> Option<MemoryObject> {
-        // A swap object's STORE counts (K288): two bytes a page.
-        let mut stores = Vec::new();
-        if swap {
-            stores.try_reserve_exact(pages as usize).ok()?;
-            stores.resize_with(pages as usize, || AtomicU16::new(0));
-        }
+        // Its lists (k85-half-1): 16 bytes a page, and 2 for a swap
+        // object - 18 MiB for 4 GiB, in this one call - only from above
+        // the half of the reserve the gate keeps. Each list is one block
+        // of the heap; both are counted in one promise.
+        let need = list_bytes::<kernel64::memory::paged::Page>(pages) + if swap { list_bytes::<AtomicU16>(pages) } else { 0 };
+        let (stores, list) = mm::with_heap_share(need, || -> Option<(Vec<AtomicU16>, Pages)> {
+            // A swap object's STORE counts (K288): two bytes a page.
+            let mut stores = Vec::new();
+            if swap {
+                stores.try_reserve_exact(pages as usize).ok()?;
+                stores.resize_with(pages as usize, || AtomicU16::new(0));
+            }
+            Some((stores, Pages::new(pages, zero)?))
+        })??;
         let paged = Paged {
             size: pages * PAGE_SIZE,
-            pages: IrqLock::new(Pages::new(pages, zero)?),
+            pages: IrqLock::new(list),
             pager,
             key,
             swap,
@@ -924,7 +939,11 @@ impl MemoryObject {
             return Err(abi::Error::InvalidArgument);
         }
         let mut frames = Vec::new();
-        frames.try_reserve_exact(total as usize).map_err(|_| abi::Error::OutOfMemory)?;
+        // Pieces may repeat one object (k85-half-1): 1024 pieces of 4 MiB
+        // ask for an 8 MiB list with no memory behind it.
+        mm::with_heap_share(list_bytes::<PhysAddr>(total), || frames.try_reserve_exact(total as usize))
+            .ok_or(abi::Error::OutOfMemory)?
+            .map_err(|_| abi::Error::OutOfMemory)?;
         let mut parts: Vec<Arc<MemoryObject>> = Vec::new();
         for (object, first, pages) in pieces {
             frames.extend_from_slice(&object.frames[*first as usize..(*first + *pages) as usize]);
