@@ -1772,10 +1772,8 @@ pub fn job_terminal(handle: u64, op: u64, value: u64) -> Result<u64, Error> {
             process::job_terminal_set(&me, &group(handle, rights::KILL)?, value);
             Ok(0)
         }
-        SIGNAL if !own && (1..=abi::signal::MAX).contains(&value) => {
-            process::signal_group(&*group(handle, rights::KILL)?, abi::signal::Info::user(value, me.pid));
-            Ok(0)
-        }
+        // How many it reached (k45-tty-1's review); signal 0 counts only.
+        SIGNAL if !own && value <= abi::signal::MAX => Ok(process::signal_group(&*group(handle, rights::KILL)?, abi::signal::Info::user(value, me.pid))),
         GET if own => Ok(me.job_terminal()),
         GET => {
             let object = me.handles.lock().get(handle as Handle, Rights(0))?.clone();

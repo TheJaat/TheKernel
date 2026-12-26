@@ -1026,7 +1026,10 @@ pub mod job_terminal {
     /// SIGNAL (k45-2): `value`, a signal, sent to every process of the
     /// group - its programs, and the programs they started (POSIX's
     /// killpg): the shell's `fg` and `bg` continue a stopped grandchild
-    /// with it, whom it holds no handle to.
+    /// with it, whom it holds no handle to. The answer (k45-tty-1's
+    /// review): how many processes of the group had not ended, each sent
+    /// it; `value` 0 sends nothing and only counts them (kill's signal
+    /// 0) - libc keeps a process group while it has any.
     pub const SIGNAL: u64 = 3;
     /// The word's bits.
     pub const BACKGROUND: u64 = 1;
@@ -2578,6 +2581,12 @@ pub mod stream {
     pub const DATA_MAX: usize = super::MESSAGE_MAX as usize - 1;
     /// From the reader: it is waiting for input.
     pub const WANT: u8 = 0x57;
+    /// From the reader (k45-tty-1's review): it no longer waits - a WANT
+    /// sent ahead (libc keeps one asked in a raw mode timed by VMIN and
+    /// VTIME, so that keys typed are there when it looks) taken back, on
+    /// a change of the mode or an exec. What was sent before it came
+    /// stays sent; what is typed after it is kept for whoever asks next.
+    pub const UNWANT: u8 = 0x55;
 
     /// On a shell's keys, from its terminal (K119): start a program, as
     /// the panel's menu asked - LAUNCH, then the program's name (letters,
@@ -2735,6 +2744,34 @@ pub mod stream {
         message[RESIZED.len()..RESIZED.len() + 2].copy_from_slice(&columns.to_le_bytes());
         message[RESIZED.len() + 2..].copy_from_slice(&rows.to_le_bytes());
         message
+    }
+
+    /// From a terminal to its shell (k45-tty-1's review): a program set
+    /// the mode and the characters - MODE_TOLD, then the long MODE
+    /// message (`display::mode_message`) it sent. The shell keeps it with
+    /// the foreground job, and tells the terminal again when `fg` brings
+    /// the job back after Ctrl+Z: a POSIX job-control shell's tcsetattr
+    /// at a resume - the terminal was put back to the shell's own mode
+    /// meanwhile. Never a key: a reader skips what is not DATA (RESIZED's
+    /// note).
+    pub const MODE_TOLD: &[u8] = b"\0mode\0";
+    /// A MODE_TOLD message's length.
+    pub const MODE_TOLD_LEN: usize = MODE_TOLD.len() + super::display::MODE_LONG;
+
+    /// The MODE_TOLD message for `mode`, a long MODE message.
+    pub fn mode_told_message(mode: &[u8; super::display::MODE_LONG]) -> [u8; MODE_TOLD_LEN] {
+        let mut message = [0u8; MODE_TOLD_LEN];
+        message[..MODE_TOLD.len()].copy_from_slice(MODE_TOLD);
+        message[MODE_TOLD.len()..].copy_from_slice(mode);
+        message
+    }
+
+    /// The long MODE message a MODE_TOLD message carries; None if it is
+    /// not one.
+    pub fn mode_told(message: &[u8]) -> Option<[u8; super::display::MODE_LONG]> {
+        let mode: [u8; super::display::MODE_LONG] = message.strip_prefix(MODE_TOLD)?.try_into().ok()?;
+        super::display::mode_of_message(&mode)?;
+        Some(mode)
     }
 
     /// The columns and rows a RESIZED message gives; None if it is not
@@ -7861,6 +7898,12 @@ mod tests {
         polled[CHAR_MIN] = 0;
         assert_eq!(timed_read(0, &polled), Some((0, 0)));
         assert_eq!(timed_read(MODE_CANONICAL, &polled), None);
+        // A terminal tells its shell the long form (MODE_TOLD), only it.
+        use crate::stream::{mode_told, mode_told_message};
+        assert_eq!(mode_told(&mode_told_message(&message)), Some(message));
+        assert_eq!(mode_told(&mode_told_message(&message)[..MODE_LONG]), None);
+        assert_eq!(mode_told(b"\0mode\0\x10\x07"), None);
+        assert_eq!(mode_told(&message), None);
         // The words are what the default keys are.
         use crate::stream::{is_word, END, INTERRUPT, QUIT, SUSPEND};
         assert_eq!([CHARS_DEFAULT[0], CHARS_DEFAULT[1], CHARS_DEFAULT[5], CHARS_DEFAULT[4]], [INTERRUPT, QUIT, SUSPEND, END]);
