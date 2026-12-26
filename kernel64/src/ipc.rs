@@ -35,7 +35,7 @@ use core::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use abi::{rights, Error};
 use kernel64::account::{self, Account};
 use kernel64::cap::{Handle, Rights};
-use kernel64::channel::{peer, Channel, Message};
+use kernel64::channel::{peer, Bytes, Channel, Message};
 
 use crate::interrupts::LineHold;
 use crate::memory_object::MemoryObject;
@@ -1159,9 +1159,9 @@ fn send_regs<'k>(process: &Arc<process::Process>, end: &'k Arc<ChannelEnd>, leng
     // Queued: its bytes in the kernel's heap until taken, counted against
     // the sender while they wait (K103).
     let charge = account::Charge::take(&process.account, account::Object::MessageBytes, length).ok_or(Error::OutOfMemory)?;
-    let mut data = Vec::new();
-    data.try_reserve_exact(length_bytes).map_err(|_| Error::OutOfMemory)?;
-    data.extend_from_slice(&bytes[..length_bytes]);
+    // Wiped when freed, as every message's bytes (channel::Bytes).
+    let mut data = Bytes::reserved(length_bytes).ok_or(Error::OutOfMemory)?;
+    data.push(&bytes[..length_bytes]);
     {
         let mut state = end.shared.state.lock();
         if let Err((error, message)) = state.send(end.end, Message { data, handles: Vec::new(), charge: Some(charge), priority, client }) {
@@ -1185,11 +1185,8 @@ fn send_regs<'k>(process: &Arc<process::Process>, end: &'k Arc<ChannelEnd>, leng
 /// already been told why it got nothing.
 fn put_back(process: &Arc<process::Process>, end: &ChannelEnd, bytes: &[u8], priority: Option<i8>, client: Option<Arc<kernel64::policy::SchedContext>>) {
     let Some(charge) = account::Charge::take(&process.account, account::Object::MessageBytes, bytes.len() as u64) else { return };
-    let mut data = Vec::new();
-    if data.try_reserve_exact(bytes.len()).is_err() {
-        return;
-    }
-    data.extend_from_slice(bytes);
+    let Some(mut data) = Bytes::reserved(bytes.len()) else { return };
+    data.push(bytes);
     let refused = end.shared.state.lock().put_back(end.end, Message { data, handles: Vec::new(), charge: Some(charge), priority, client });
     drop(refused);
 }
