@@ -93,11 +93,22 @@ pub use self::x86_64::under_kvm;
 #[cfg(target_arch = "x86_64")]
 pub use self::x86_64::port;
 
+// A wait of whole microseconds by the CPU's counter, interrupts on or
+// off (k225-rest-2: a card given back waits for its transactions).
+#[cfg(target_arch = "x86_64")]
+pub use self::x86_64::delay_us;
+#[cfg(target_arch = "aarch64")]
+pub use self::aarch64::smp::delay_us;
+#[cfg(target_arch = "riscv64")]
+pub use self::riscv64::smp::delay_us;
+
 #[cfg(all(target_arch = "x86_64", feature = "fault-tests"))]
 pub use self::x86_64::fault_tests;
 
 #[cfg(all(target_arch = "x86_64", feature = "gdb-stub"))]
 pub use self::x86_64::gdb;
+#[cfg(all(target_arch = "aarch64", feature = "gdb-stub"))]
+pub use self::aarch64::gdb;
 
 // AArch64 exports only what it has so far. The list grows towards the
 // one above as the port goes on; when the two are the same, nothing

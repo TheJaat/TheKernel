@@ -7,6 +7,7 @@ pub mod filepages;
 pub mod layout;
 pub mod numa;
 pub mod paged;
+pub mod ram;
 pub mod reclaim_level;
 pub mod user_layout;
 pub mod windows;

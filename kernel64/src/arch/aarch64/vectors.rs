@@ -559,6 +559,20 @@ fn handle(vector: u64, frame: &mut Frame) {
     let syndrome = syndrome();
     let synchronous = vector.is_multiple_of(4);
 
+    // The kernel's own `brk` or step with gdb attached (K225,
+    // k225-rest-1): gdb's, until it lets the kernel go on. A `brk` that
+    // is not gdb's goes on below, as without gdb (k225-rest-2).
+    #[cfg(feature = "gdb-stub")]
+    if vector == FROM_KERNEL
+        && matches!(syndrome.class(), Syndrome::BREAKPOINT | Syndrome::SOFTWARE_STEP_CURRENT)
+        && super::gdb::attached()
+    {
+        let brk = (syndrome.class() == Syndrome::BREAKPOINT).then_some((syndrome.details() & 0xffff) as u16);
+        if super::gdb::enter(frame, brk) {
+            return;
+        }
+    }
+
     if synchronous && syndrome.class() == Syndrome::BREAKPOINT {
         // A program's, under a debugger (K142): it stops here, at the
         // `brk` (the address saved is its own).
@@ -728,6 +742,11 @@ fn handle(vector: u64, frame: &mut Frame) {
 /// The first of the four slots for a 64-bit program: its synchronous
 /// exceptions. The next is its interrupts.
 const FROM_PROGRAM: u64 = 8;
+
+/// The kernel's synchronous exceptions (at EL1, on its own stack
+/// pointer): the slot the gdb stub's stops come through.
+#[cfg(feature = "gdb-stub")]
+const FROM_KERNEL: u64 = 4;
 
 /// What the assembly passes instead of a slot number when the stack
 /// an exception arrived on had run out.

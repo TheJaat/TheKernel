@@ -8,6 +8,9 @@ pub mod context;
 mod controller;
 pub mod debugregs;
 mod entry;
+// The gdb stub over the kernel's network card (K225, k225-rest-1).
+#[cfg(feature = "gdb-stub")]
+pub mod gdb;
 mod gic;
 pub mod mmu;
 pub mod pci;

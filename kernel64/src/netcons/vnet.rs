@@ -12,6 +12,12 @@
 //!   machines reach ports through a window this module does not map.
 //! The modern one is taken where the card offers both.
 //!
+//! Or in a virtio-mmio place the device tree describes (k225-rest-1), on
+//! AArch64's and RISC-V's `virt`: either of its register interfaces,
+//! version 2 (modern, `virtio::modern::Mmio`) or version 1 (legacy, its
+//! queues given by page number) - QEMU's default is version 1, with
+//! `-global virtio-mmio.force-legacy=false` version 2.
+//!
 //! No features but the MAC (and VERSION_1, modern): no merged buffers, no
 //! checksums, so each frame is one buffer after a fixed note (10 bytes
 //! legacy, 12 modern), which is all zeroes going out. No interrupts: the
@@ -23,7 +29,9 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use kernel64::pci::{Bar, ConfigSpace, Device};
-use virtio::modern::{self, Given, Mapped, Registers as _, Wanted};
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+use virtio::mmio;
+use virtio::modern::{self, Given, Mapped, Registers as _, Transport as _, Wanted};
 use virtio::net::{self, HEADER_SIZE_MODERN, QUEUE_RECEIVE, QUEUE_TRANSMIT};
 use virtio::{Buffer, Layout, Queue};
 
@@ -58,6 +66,10 @@ enum Notify {
     Port(u16),
     /// Each queue's notify register, in the mapped BAR.
     Modern([*mut u16; 2]),
+    /// A virtio-mmio place's one notify register (the queue's number
+    /// written to it).
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    Mmio(*mut u32),
 }
 
 pub struct Card {
@@ -122,7 +134,7 @@ impl Card {
                 }
                 // SAFETY: QUEUE_AREA bytes of the DMA memory, page-aligned,
                 // for nothing else.
-                let queue = Box::new(Queue::new(memory.add(at), layout));
+                let queue = boxed(memory.add(at), layout, false);
                 outl(ports + legacy::QUEUE_PFN, ((physical + at as u64) / 4096) as u32);
                 Ok(queue)
             };
@@ -130,7 +142,11 @@ impl Card {
             let (receive, transmit) = match queues {
                 Ok(queues) => queues,
                 Err(why) => {
+                    // Failed, then reset: the receive queue's page number
+                    // may already be the card's (k225-rest-2's third
+                    // review); a reset forgets it.
                     outb(ports + legacy::STATUS, legacy::FAILED);
+                    outb(ports + legacy::STATUS, 0);
                     return Err(why);
                 }
             };
@@ -167,16 +183,27 @@ impl Card {
             Wanted { index: QUEUE_TRANSMIT, physical: physical + QUEUE_AREA as u64, room: QUEUE_AREA, vector: None },
         ];
         let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }; 2];
-        let accepted = modern::start(&mut pci, u64::from(net::FEATURE_MAC), &queues, &mut given)?;
+        // Refused, it is reset too: a first queue may already be enabled.
+        let accepted = modern::start(&mut pci, u64::from(net::FEATURE_MAC), &queues, &mut given).map_err(|why| {
+            pci.set_status(0);
+            why
+        })?;
+        // `modern::start` ended with DRIVER_OK: the card has its queues'
+        // addresses. A refusal from here resets it first (status 0), so
+        // nothing of the memory the caller frees is still the card's
+        // (k225-rest-2's third review) - bus mastering going off after is
+        // not the only stop.
         if given.iter().any(|given| usize::from(given.layout.size) > virtio::QUEUE_MAX) {
+            pci.set_status(0);
             return Err("a queue bigger than the crate keeps track of");
         }
         // SAFETY: each in its own QUEUE_AREA of the DMA memory, zeroed.
-        let (receive, transmit) = unsafe { (Box::new(Queue::modern(memory, given[0].layout)), Box::new(Queue::modern(memory.add(QUEUE_AREA), given[1].layout))) };
+        let (receive, transmit) = unsafe { (boxed(memory, given[0].layout, true), boxed(memory.add(QUEUE_AREA), given[1].layout, true)) };
         let mut notify = [core::ptr::null_mut(); 2];
         for (given, slot) in given.iter().zip(notify.iter_mut()) {
             let at = u64::from(given.notify_off) * u64::from(structures.notify_multiplier);
             if at + 2 > u64::from(structures.notify.length) || u64::from(structures.notify.offset) + at + 2 > bar_size {
+                pci.set_status(0);
                 return Err("a queue's notify register is outside the notify area");
             }
             // SAFETY: inside the BAR (just checked), 2-aligned.
@@ -191,6 +218,108 @@ impl Card {
             }
         }
         Ok(Card::finish(Notify::Modern(notify), receive, transmit, memory, physical, HEADER_SIZE_MODERN, address))
+    }
+
+    /// A card in a virtio-mmio place, set up through whichever register
+    /// interface it has: which, as said in the boot log.
+    ///
+    /// # Safety
+    /// `registers` must be the place's registers, mapped as device
+    /// memory, `size` bytes, kept for good; `memory` NEEDED bytes at
+    /// `physical`, zeroed, the card's and this module's alone.
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    pub unsafe fn start_mmio(registers: *mut u8, size: u64, memory: *mut u8, physical: u64) -> Result<(Card, &'static str), &'static str> {
+        let size = u32::try_from(size).unwrap_or(u32::MAX);
+        if size < mmio::CONFIG + net::CONFIG_MAC + 8 {
+            return Err("its place has too few registers");
+        }
+        // SAFETY: the caller's promise; a place starts at a multiple of
+        // 512 bytes.
+        let mut place = unsafe { Mapped::new(registers, size) };
+        if place.read32(mmio::MAGIC) != mmio::MAGIC_VALUE || place.read32(mmio::DEVICE_ID) != mmio::DEVICE_NETWORK {
+            return Err("these are not a virtio network card's registers");
+        }
+        // SAFETY: inside the place (its size checked above), 4-aligned.
+        let notify = Notify::Mmio(unsafe { registers.add(mmio::QUEUE_NOTIFY as usize) }.cast::<u32>());
+        match place.read32(mmio::VERSION) {
+            2 => {
+                let queues = [
+                    Wanted { index: QUEUE_RECEIVE, physical, room: QUEUE_AREA, vector: None },
+                    Wanted { index: QUEUE_TRANSMIT, physical: physical + QUEUE_AREA as u64, room: QUEUE_AREA, vector: None },
+                ];
+                let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }; 2];
+                let mut transport = modern::Mmio(place);
+                let accepted = modern::start(&mut transport, u64::from(net::FEATURE_MAC), &queues, &mut given).map_err(|why| {
+                    transport.set_status(0);
+                    why
+                })?;
+                // DRIVER_OK given: a refusal from here resets the card
+                // first, as `start_modern`'s (no bus mastering bit stops a
+                // virtio-mmio device).
+                if given.iter().any(|given| usize::from(given.layout.size) > virtio::QUEUE_MAX) {
+                    transport.set_status(0);
+                    return Err("a queue bigger than the crate keeps track of");
+                }
+                // SAFETY: each in its own QUEUE_AREA of the DMA memory, zeroed.
+                let (receive, transmit) = unsafe { (boxed(memory, given[0].layout, true), boxed(memory.add(QUEUE_AREA), given[1].layout, true)) };
+                // SAFETY: as `place` above.
+                let address = Card::mmio_mac(unsafe { Mapped::new(registers, size) }, accepted & u64::from(net::FEATURE_MAC) != 0);
+                Ok((Card::finish(notify, receive, transmit, memory, physical, HEADER_SIZE_MODERN, address), "virtio-net (mmio, modern)"))
+            }
+            1 => {
+                use virtio::{legacy, net::HEADER_SIZE};
+                let status = |place: &mut Mapped, bits: u8| place.write32(mmio::STATUS, u32::from(bits));
+                status(&mut place, 0);
+                status(&mut place, legacy::ACKNOWLEDGE);
+                status(&mut place, legacy::ACKNOWLEDGE | legacy::DRIVER);
+                place.write32(mmio::HOST_FEATURES_SELECT, 0);
+                let accepted = place.read32(mmio::HOST_FEATURES) & net::FEATURE_MAC;
+                place.write32(mmio::GUEST_FEATURES_SELECT, 0);
+                place.write32(mmio::GUEST_FEATURES, accepted);
+                place.write32(mmio::GUEST_PAGE_SIZE, 4096);
+                // Each queue as big as its QUEUE_AREA holds, up to the
+                // card's limit; given by page number.
+                let mut queue = |index: u16, at: usize| -> Result<Box<Queue>, &'static str> {
+                    place.write32(mmio::QUEUE_SELECT, u32::from(index));
+                    let size = mmio::queue_size(place.read32(mmio::QUEUE_SIZE_MAX), QUEUE_AREA)
+                        .filter(|&size| usize::from(size) <= virtio::QUEUE_MAX)
+                        .ok_or("a queue is missing, or none fits its memory")?;
+                    // SAFETY: QUEUE_AREA bytes of the DMA memory,
+                    // page-aligned, for nothing else.
+                    let made = unsafe { boxed(memory.add(at), Layout::legacy(size), false) };
+                    place.write32(mmio::QUEUE_SIZE, u32::from(size));
+                    place.write32(mmio::QUEUE_ALIGN, 4096);
+                    place.write32(mmio::QUEUE_PFN, ((physical + at as u64) / 4096) as u32);
+                    Ok(made)
+                };
+                let queues = queue(QUEUE_RECEIVE, 0).and_then(|receive| Ok((receive, queue(QUEUE_TRANSMIT, QUEUE_AREA)?)));
+                let (receive, transmit) = match queues {
+                    Ok(queues) => queues,
+                    Err(why) => {
+                        // Failed, then reset: as `start_legacy`'s.
+                        status(&mut place, legacy::FAILED);
+                        status(&mut place, 0);
+                        return Err(why);
+                    }
+                };
+                status(&mut place, legacy::ACKNOWLEDGE | legacy::DRIVER | legacy::DRIVER_OK);
+                let address = Card::mmio_mac(place, accepted != 0);
+                Ok((Card::finish(notify, receive, transmit, memory, physical, HEADER_SIZE, address), "virtio-net (mmio, legacy)"))
+            }
+            _ => Err("a version of the register interface not known here"),
+        }
+    }
+
+    /// A place's card's MAC, from its configuration (if offered).
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    fn mmio_mac(mut place: Mapped, offered: bool) -> [u8; 6] {
+        let mut address = [0u8; 6];
+        if offered {
+            for (n, byte) in address.iter_mut().enumerate() {
+                *byte = place.read8(mmio::CONFIG + net::CONFIG_MAC + n as u32);
+            }
+        }
+        address
     }
 
     /// Either kind, its queues made: every receive buffer offered, no
@@ -215,6 +344,10 @@ impl Card {
             // SAFETY: the queue's notify register, inside the BAR
             // (`start_modern` checked it).
             Notify::Modern(notify) => unsafe { notify[usize::from(queue) & 1].write_volatile(queue.to_le()) },
+            // SAFETY: the place's notify register (`start_mmio` checked
+            // the place's size).
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            Notify::Mmio(notify) => unsafe { notify.write_volatile(u32::from(queue).to_le()) },
         }
     }
 
@@ -234,6 +367,25 @@ impl Card {
             }
         }
     }
+}
+
+/// A queue made on the heap, one at a time, in a frame of its own: a
+/// `Queue` is 16 KiB (its shadow of 1024 descriptors), and two of them
+/// as temporaries in `start_mmio` ran the 64 KiB boot stack out
+/// (k225-rest-1's first AArch64 virtio-mmio boot: "KERNEL STACK
+/// OVERFLOW: the boot stack ran out"). Every start uses it: netcons::start
+/// had 18 KiB of frame with the PCI cards' queues inlined into it.
+///
+/// # Safety
+/// As `Queue::new` and `Queue::modern`: `base` the queue's memory, for
+/// nothing else, laid out as `layout`.
+#[inline(never)]
+unsafe fn boxed(base: *mut u8, layout: Layout, modern: bool) -> Box<Queue> {
+    let mut queue = Box::<Queue>::new_uninit();
+    // SAFETY: the caller's promise, passed on.
+    queue.write(unsafe { if modern { Queue::modern(base, layout) } else { Queue::new(base, layout) } });
+    // SAFETY: just written.
+    unsafe { queue.assume_init() }
 }
 
 impl super::Wire for Card {

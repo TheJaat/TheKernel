@@ -222,6 +222,9 @@ impl Syndrome {
     pub const HARDWARE_BREAKPOINT_LOWER: u8 = 0x30;
     pub const SOFTWARE_STEP_LOWER: u8 = 0x32;
     pub const WATCHPOINT_LOWER: u8 = 0x34;
+    /// A software step done at the same level: the kernel's, under the
+    /// gdb stub (k225-rest-1).
+    pub const SOFTWARE_STEP_CURRENT: u8 = 0x33;
     /// An instruction the CPU does not know, or will not run here: a
     /// program's `mrs` of an ID register, on a CPU without FEAT_IDST.
     pub const UNKNOWN: u8 = 0x00;

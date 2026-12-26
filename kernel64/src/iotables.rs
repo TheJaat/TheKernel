@@ -172,6 +172,18 @@ impl Tables {
         true
     }
 
+    /// `map`, all of it or none (k225-rest-2's second review): when a
+    /// table cannot be made part way, the pages already mapped are taken
+    /// out again, so a device is never left reaching some of a range
+    /// its caller believes it was not given.
+    pub fn map_all(&self, memory: &mut impl Memory, at: u64, physical: u64, pages: u64, write: bool) -> bool {
+        if self.map(memory, at, physical, pages, write) {
+            return true;
+        }
+        self.unmap(memory, at, pages);
+        false
+    }
+
     /// Takes `pages` pages at `at` out. (The tables left empty stay,
     /// for the next mapping there.)
     pub fn unmap(&self, memory: &mut impl Memory, at: u64, pages: u64) {
@@ -316,6 +328,25 @@ mod tests {
         let mut memory = Pages::new(2);
         let tables = Tables { format: Format::Amd, top: 0x10_0000, levels: 4 };
         assert!(!tables.map(&mut memory, 0x100_0000, 0x5000, 1, true));
+    }
+
+    #[test]
+    fn a_mapping_that_runs_out_of_tables_part_way_leaves_nothing_mapped() {
+        for format in ALL {
+            // Room for the tables of the first 2 MiB only: levels 3 and 2
+            // and one last table; the second last table cannot be made.
+            let mut memory = Pages::new(3);
+            let tables = Tables { format, top: 0x10_0000, levels: 4 };
+            let at = 0x100_0000 + 510 * PAGE;
+            assert!(!tables.map_all(&mut memory, at, 0x5000_0000, 4, true), "{format:?}");
+            for n in 0..4 {
+                assert_eq!(tables.translate(&memory, at + n * PAGE), None, "{format:?}: page {n} left mapped");
+            }
+            // Plain `map` would have left the first two.
+            let mut memory = Pages::new(3);
+            assert!(!tables.map(&mut memory, at, 0x5000_0000, 4, true));
+            assert!(tables.translate(&memory, at).is_some());
+        }
     }
 
     #[test]

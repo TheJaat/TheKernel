@@ -102,3 +102,4 @@ pub mod sbsawdt;
 pub mod wdat;
 pub mod tpm2;
 pub mod netdebug;
+pub mod sha256;

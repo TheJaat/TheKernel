@@ -137,8 +137,86 @@ pub enum Error {
 /// lays it out. An empty `data` deletes the variable. Safe to call from
 /// the panic path: it never waits.
 pub fn set_variable(name: &[u16], vendor: &[u8; 16], attributes: u32, data: &[u8]) -> Result<(), Error> {
+    if name.last() != Some(&0) {
+        return Err(Error::Unavailable);
+    }
+    let (size, data) = (data.len(), if data.is_empty() { core::ptr::null() } else { data.as_ptr() });
+    let status = service(SET_VARIABLE, [name.as_ptr() as u64, vendor.as_ptr() as u64, u64::from(attributes), size as u64, data as u64])?;
+    if status == 0 { Ok(()) } else { Err(Error::Status(status)) }
+}
+
+/// UEFI's GetVariable (k225-rest-2): `name` NUL-ended UTF-16, `vendor`
+/// a GUID as UEFI lays it out, into `data`. How many bytes the variable
+/// has (more than `data` holds: EFI_BUFFER_TOO_SMALL, and that size).
+#[cfg(feature = "gdb-stub")]
+pub fn get_variable(name: &[u16], vendor: &[u8; 16], data: &mut [u8]) -> Result<usize, Error> {
+    if name.last() != Some(&0) {
+        return Err(Error::Unavailable);
+    }
+    let mut size = data.len();
+    let status = service(
+        GET_VARIABLE,
+        [name.as_ptr() as u64, vendor.as_ptr() as u64, 0, &raw mut size as u64, data.as_mut_ptr() as u64],
+    )?;
+    match status {
+        0 => Ok(size),
+        BUFFER_TOO_SMALL => Ok(size.max(data.len() + 1)),
+        _ => Err(Error::Status(status)),
+    }
+}
+
+/// EFI_BUFFER_TOO_SMALL and EFI_NOT_FOUND.
+#[cfg(feature = "gdb-stub")]
+const BUFFER_TOO_SMALL: u64 = 1 << 63 | 5;
+#[cfg(feature = "gdb-stub")]
+const NOT_FOUND: u64 = 1 << 63 | 14;
+
+/// Whether the boot was UEFI's (k225-rest-2's second review), for the
+/// gdb stub's Secure Boot question: true until the boot says otherwise,
+/// so a kernel that cannot tell is treated as booted by UEFI.
+static UEFI_BOOT: AtomicBool = AtomicBool::new(true);
+
+/// What the boot said of its firmware: a PC's loader, BIOS or UEFI
+/// (the boot info's method); on AArch64, UEFI unless the tree is QEMU's
+/// `virt` with no `taaj,uefi` (`efiruntime::booted_by_uefi`).
+#[cfg_attr(not(feature = "gdb-stub"), allow(dead_code))]
+pub fn set_uefi_boot(uefi: bool) {
+    UEFI_BOOT.store(uefi, Ordering::Relaxed);
+}
+
+/// Whether a kernel built with the gdb stub may wait for gdb here
+/// (k225-rest-2): not on a machine that enforces Secure Boot, which
+/// runs only kernels it trusts (`kernel64::gdbstub::stub_allowed` says
+/// why). Said when not.
+#[cfg(feature = "gdb-stub")]
+pub fn gdb_stub_allowed() -> bool {
+    use kernel64::gdbstub::{stub_allowed, SecureBoot, EFI_GLOBAL_VARIABLE, SECURE_BOOT_NAME};
+    let mut value = [0u8; 1];
+    let said = match get_variable(&SECURE_BOOT_NAME, &EFI_GLOBAL_VARIABLE, &mut value) {
+        Ok(size) => SecureBoot::Value(value[0], size),
+        Err(Error::Unavailable) => SecureBoot::NoFirmware,
+        Err(Error::Status(NOT_FOUND)) => SecureBoot::NotFound,
+        Err(_) => SecureBoot::Failed,
+    };
+    let uefi = UEFI_BOOT.load(Ordering::Relaxed);
+    let allowed = stub_allowed(said, uefi);
+    match said {
+        _ if !allowed => kprintln!(
+            "[gdb] Secure Boot is on, or the firmware would not say ({said:?}{}): a kernel built with the gdb stub does not wait for gdb here - it is for test machines, never a shared network",
+            if uefi { ", a UEFI boot" } else { "" }
+        ),
+        SecureBoot::NoFirmware => kprintln!("[gdb] Secure Boot: no UEFI firmware to ask"),
+        SecureBoot::NotFound => kprintln!("[gdb] Secure Boot: the firmware has none"),
+        _ => kprintln!("[gdb] Secure Boot: off"),
+    }
+    allowed
+}
+
+/// One runtime service, its pointer `offset` bytes into the table, with
+/// five arguments: what it answered, or why it was not called.
+fn service(offset: u64, args: [u64; 5]) -> Result<u64, Error> {
     let root = ROOT.load(Ordering::Acquire);
-    if root == 0 || name.last() != Some(&0) {
+    if root == 0 {
         return Err(Error::Unavailable);
     }
     if BUSY.swap(true, Ordering::Acquire) {
@@ -149,33 +227,39 @@ pub fn set_variable(name: &[u16], vendor: &[u8; 16], attributes: u32, data: &[u8
     // SAFETY: interrupts are off: nothing else runs on this CPU until the
     // kernel's own tables are back. The services' tables map the
     // firmware's runtime memory where it is, and the kernel's half -
-    // this code, this stack, `name` and `data` - as every address space.
-    let status = unsafe {
-        call(root, table, name.as_ptr(), vendor, attributes, data.len(), if data.is_empty() { core::ptr::null() } else { data.as_ptr() })
-    };
+    // this code, this stack, and whatever the arguments point to, which
+    // the callers keep there - as every address space.
+    let status = unsafe { call(root, table + offset, args) };
     arch::restore_interrupts(were_enabled);
     BUSY.store(false, Ordering::Release);
-    if status == 0 { Ok(()) } else { Err(Error::Status(status)) }
+    Ok(status)
 }
 
 /// EFI_RUNTIME_SERVICES: a 24-byte header, then the pointers in the
-/// order the specification lists them; SetVariable is the ninth.
+/// order the specification lists them; GetVariable is the seventh,
+/// SetVariable the ninth.
+#[cfg(feature = "gdb-stub")]
+const GET_VARIABLE: u64 = 24 + 6 * 8;
 const SET_VARIABLE: u64 = 24 + 8 * 8;
 
-/// SetVariable, on x86_64: the table read through the direct map (it is
-/// runtime data, below 4 GiB, kept out of the allocator), then CR3
-/// switched to the services' tables for the call, and back.
+/// A service, on x86_64: its pointer (at `slot`, in the table) read
+/// through the direct map (the table is runtime data, below 4 GiB, kept
+/// out of the allocator), then CR3 switched to the services' tables for
+/// the call, and back. The five arguments are each a register's or a
+/// stack slot's 8 bytes in UEFI's calling convention (Microsoft's), so
+/// one type serves SetVariable's and GetVariable's alike.
 ///
 /// # Safety
-/// Interrupts off; `root` the services' tables (`init`).
+/// Interrupts off; `root` the services' tables (`init`); the arguments
+/// what the service takes.
 #[cfg(target_arch = "x86_64")]
-unsafe fn call(root: u64, table: u64, name: *const u16, vendor: &[u8; 16], attributes: u32, size: usize, data: *const u8) -> u64 {
-    type SetVariable = unsafe extern "efiapi" fn(*const u16, *const [u8; 16], u32, usize, *const u8) -> u64;
+unsafe fn call(root: u64, slot: u64, args: [u64; 5]) -> u64 {
+    type Service = unsafe extern "efiapi" fn(u64, u64, u64, u64, u64) -> u64;
     // SAFETY: the caller's promise; the table is in the direct map.
-    let entry = unsafe { kernel64::memory::addr::phys_to_virt(PhysAddr::new(table + SET_VARIABLE)).as_ptr::<u64>().read_volatile() };
+    let entry = unsafe { kernel64::memory::addr::phys_to_virt(PhysAddr::new(slot)).as_ptr::<u64>().read_volatile() };
     // SAFETY: the firmware's own pointer, to its runtime code, which the
     // tables switched to below map where it is.
-    let call: SetVariable = unsafe { core::mem::transmute::<u64, SetVariable>(entry) };
+    let call: Service = unsafe { core::mem::transmute::<u64, Service>(entry) };
     // The vector registers: the firmware may use the ones the calling
     // convention lets it, and a thread's may be in them now.
     #[repr(C, align(16))]
@@ -188,14 +272,15 @@ unsafe fn call(root: u64, table: u64, name: *const u16, vendor: &[u8; 16], attri
         let old: u64;
         core::arch::asm!("mov {}, cr3", out(reg) old, options(nomem, nostack));
         core::arch::asm!("mov cr3, {}", in(reg) root, options(nostack));
-        let status = call(name, vendor, attributes, size, data);
+        let status = call(args[0], args[1], args[2], args[3], args[4]);
         core::arch::asm!("mov cr3, {}", in(reg) old, options(nostack));
         core::arch::asm!("fxrstor64 [{}]", in(reg) saved.0.as_ptr(), options(nostack));
         status
     }
 }
 
-/// SetVariable, on AArch64: `efi_set_variable_through` below.
+/// A service, on AArch64: `efi_set_variable_through` below, which calls
+/// whichever pointer it is given with x0-x4 as they come.
 ///
 /// RISC-V, LoongArch and i686: no runtime services are reached yet. `init`
 /// is never given a table there, so `ROOT` stays 0 and `set_variable`
@@ -204,7 +289,7 @@ unsafe fn call(root: u64, table: u64, name: *const u16, vendor: &[u8; 16], attri
 /// # Safety
 /// None needed: it does nothing.
 #[cfg(any(target_arch = "riscv64", target_arch = "riscv32", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64", target_arch = "x86", target_arch = "arm", target_arch = "s390x", target_arch = "powerpc64"))]
-unsafe fn call(_root: u64, _table: u64, _name: *const u16, _vendor: &[u8; 16], _attributes: u32, _size: usize, _data: *const u8) -> u64 {
+unsafe fn call(_root: u64, _slot: u64, _args: [u64; 5]) -> u64 {
     const UNSUPPORTED: u64 = 1 << 63 | 3;
     UNSUPPORTED
 }
@@ -212,13 +297,13 @@ unsafe fn call(_root: u64, _table: u64, _name: *const u16, _vendor: &[u8; 16], _
 /// # Safety
 /// Interrupts off; `root` the services' tables (`init`).
 #[cfg(target_arch = "aarch64")]
-unsafe fn call(root: u64, table: u64, name: *const u16, vendor: &[u8; 16], attributes: u32, size: usize, data: *const u8) -> u64 {
+unsafe fn call(root: u64, slot: u64, args: [u64; 5]) -> u64 {
     unsafe extern "C" {
-        fn efi_set_variable_through(name: *const u16, vendor: *const [u8; 16], attributes: u32, size: usize, data: *const u8, root: u64, entry: u64, empty: u64) -> u64;
+        fn efi_set_variable_through(a0: u64, a1: u64, a2: u64, a3: u64, a4: u64, root: u64, entry: u64, empty: u64) -> u64;
     }
     let empty = crate::arch::mmu::empty_root();
     // SAFETY: the caller's promise; the assembly below says what it does.
-    unsafe { efi_set_variable_through(name, vendor, attributes, size, data, root & 0x0000_FFFF_FFFF_FFFF, table + SET_VARIABLE, empty) }
+    unsafe { efi_set_variable_through(args[0], args[1], args[2], args[3], args[4], root & 0x0000_FFFF_FFFF_FFFF, slot, empty) }
 }
 
 // The call on AArch64, in assembly: every register the firmware may
@@ -244,7 +329,8 @@ unsafe fn call(root: u64, table: u64, name: *const u16, vendor: &[u8; 16], attri
 //    blocks are global - EPD0 clear with them in TTBR0, for even a
 //    moment, would let the CPU walk and keep them, and no `tlbi aside1`
 //    would ever drop them.
-// 4. SetVariable's pointer is read from the table through the new tables
+// 4. The service's pointer (SetVariable's, or GetVariable's since
+//    k225-rest-2) is read from the table through the new tables
 //    (the table is runtime data, mapped where it is), then called with
 //    x0-x4 as the caller gave them.
 #[cfg(target_arch = "aarch64")]
@@ -298,7 +384,7 @@ efi_set_variable_through:  // (x0-x4 SetVariable's, x5 root, x6 &table.SetVariab
     bic     x9, x20, #(1 << 7)      // EPD0 clear: the low half on
     msr     tcr_el1, x9
     isb
-    ldr     x9, [x6]                // SetVariable
+    ldr     x9, [x6]                // the service
     blr     x9
     mov     x21, x0
     ldr     x7, [sp, #584]

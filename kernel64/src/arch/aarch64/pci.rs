@@ -38,6 +38,8 @@ static BUSES: [AtomicU64; 256] = [const { AtomicU64::new(0) }; 256];
 static NUMBERED: AtomicU8 = AtomicU8::new(0);
 /// Whether the bridge's devices see the CPUs' caches (K164).
 static COHERENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// The tree said "dma-noncoherent" for it (k225-rest-2).
+static NONCOHERENT: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 /// The windows for memory BARs: (above 4 GiB, the window).
 static WINDOWS: SpinLock<Vec<(bool, Window)>> = SpinLock::new(Vec::new());
 /// The host bridge's I/O window (K207): ports, which on AArch64 are
@@ -82,6 +84,7 @@ pub fn init(host: &PciHost) -> bool {
     LAST_BUS.store(host.last_bus, Ordering::Relaxed);
     NUMBERED.store(host.first_bus, Ordering::Relaxed);
     COHERENT.store(host.coherent, Ordering::Relaxed);
+    NONCOHERENT.store(host.noncoherent, Ordering::Relaxed);
     ECAM.store(host.ecam.start, Ordering::Release);
     map_bus(host.first_bus);
     // The bridges numbered and given windows, from the first window
@@ -167,6 +170,13 @@ impl ConfigSpace for Numbering {
 /// "dma-coherent" on the bridge (K164).
 pub fn coherent() -> bool {
     COHERENT.load(Ordering::Relaxed)
+}
+
+/// Whether the tree says they do not: "dma-noncoherent" on the bridge
+/// or above (k225-rest-2) - on RISC-V, where saying nothing is coherent.
+#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+pub fn noncoherent() -> bool {
+    NONCOHERENT.load(Ordering::Relaxed)
 }
 
 /// Configuration space through the ECAM.

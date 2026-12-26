@@ -630,6 +630,145 @@ fn place_all(config: &mut impl ConfigSpace, items: &[Item], mut memory: Option<&
     }
 }
 
+/// What `quiesce` did with a function given back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quiesced {
+    /// Neither PCI Express nor Advanced Features: no transactions to wait
+    /// for, no reset to ask.
+    NotExpress,
+    /// Its transactions done, then reset (Function Level Reset) and what
+    /// the reset cleared put back (`quiesce`).
+    Reset,
+    /// Its transactions done; it cannot reset itself alone - or Linux
+    /// knows the reset to hang it (`NO_FLR`).
+    Drained,
+    /// Still had transactions pending after QUIESCE_POLLS waits.
+    Busy,
+}
+
+/// How many 1 ms waits `quiesce` gives Transactions Pending to clear.
+pub const QUIESCE_POLLS: u32 = 100;
+
+/// The Advanced Features capability (PCI's ECN, for functions that are
+/// not PCI Express - an Intel PCH's I219): its own Transactions Pending
+/// and Function Level Reset.
+pub const CAPABILITY_AF: u8 = 0x13;
+/// The expansion ROM's BAR.
+const ROM_BAR: u8 = 0x30;
+
+/// Functions a Function Level Reset may hang, as Linux's `quirk_no_flr`
+/// lists them (drivers/pci/quirks.c, read 2026-12-26): (vendor, device).
+/// Linux's SolidRun SNET DPU (vendor 0xd063, device 0x1000) is left out:
+/// only its revision 1 hangs, and the vendor number is not confirmed here.
+pub const NO_FLR: [(u16, u16); 11] = [
+    (0x1022, 0x1487), // AMD Starship/Matisse HD Audio
+    (0x1022, 0x148c), // AMD Starship USB 3.0
+    (0x1022, 0x149c), // AMD Matisse USB 3.0
+    (0x1022, 0x7901), // AMD (listed by Linux without a name)
+    (0x1022, 0x1502), // AMD Neural Processing Unit
+    (0x1022, 0x17f0), // AMD Neural Processing Unit
+    (0x8086, 0x1502), // Intel 82579LM
+    (0x8086, 0x1503), // Intel 82579V
+    (0x8086, 0x4905), // Intel DG1
+    (0x14c3, 0x0616), // MediaTek MT7922
+    (0x14c3, 0x7925), // MediaTek MT7925
+];
+
+/// A function whose bus mastering was just turned off, made to stop
+/// reaching memory before the caller frees what it was given
+/// (k225-rest-2's second and third reviews). Its Transactions Pending
+/// waited for, up to QUIESCE_POLLS times `wait_ms(1)` - PCI Express's
+/// (Device Status bit 5) or, for a function that is not Express,
+/// Advanced Features' (AF Status bit 0, if AF Capabilities bit 0 says
+/// it has it). Then, if it can (Device Capabilities bit 28, or AF
+/// Capabilities bit 1) and Linux does not know it to hang (`NO_FLR`), a
+/// Function Level Reset (Device Control bit 15, or AF Control bit 0) and
+/// the 100 ms the specification gives it, after which what the reset
+/// cleared is written back, as Linux's pci_restore_state does: its BARs
+/// and ROM BAR, its interrupt line, Express's Device Control (payload and
+/// read request sizes, relaxed ordering, no snoop) and, in a version 2
+/// capability, Device Control 2 (completion timeout, ARI, LTR, 10-bit
+/// tags; k225-rest-2's fourth review), MSI's address, data,
+/// mask and control, MSI-X's control - and last its command, bus
+/// mastering still off - so its next driver finds it where it was.
+/// (MSI-X's table is in the function's own memory, not here: the next
+/// driver writes its entries, which the reset left masked.)
+pub fn quiesce(config: &mut impl ConfigSpace, address: Address, mut wait_ms: impl FnMut(u32)) -> Quiesced {
+    let list = capabilities(config, address);
+    let find = |id: u8| list.iter().find(|&&(at_id, _)| at_id == id).map(|&(_, at)| at);
+    // (Transactions Pending's register and bit, whether it may reset, and
+    // how.)
+    let (pending_at, pending_bit, can_reset, reset_at, reset_bit, express) = if let Some(express) = find(CAPABILITY_EXPRESS) {
+        (express + 10, 1u16 << 5, config.read32(address, express + 4) & (1 << 28) != 0, express + 8, 1u16 << 15, Some(express))
+    } else if let Some(af) = find(CAPABILITY_AF) {
+        let has = config.read8(address, af + 3);
+        if has & 1 == 0 {
+            return Quiesced::NotExpress;
+        }
+        (af + 4, 1u16 << 8, has & 2 != 0, af + 4, 1, None)
+    } else {
+        return Quiesced::NotExpress;
+    };
+    let mut polls = 0;
+    while config.read16(address, pending_at) & pending_bit != 0 {
+        if polls == QUIESCE_POLLS {
+            return Quiesced::Busy;
+        }
+        wait_ms(1);
+        polls += 1;
+    }
+    let id = config.read32(address, VENDOR);
+    if !can_reset || NO_FLR.contains(&(id as u16, (id >> 16) as u16)) {
+        return Quiesced::Drained;
+    }
+    // What the reset clears: the header's BARs, ROM BAR and interrupt
+    // line; Device Control; MSI's registers; MSI-X's control.
+    let header: [u8; 8] = [0x10, 0x14, 0x18, 0x1C, 0x20, 0x24, ROM_BAR, 0x3C];
+    let saved: [u32; 8] = header.map(|at| config.read32(address, at));
+    let command = command(config, address) & !COMMAND_BUS_MASTER;
+    let control = express.map(|express| config.read16(address, express + 8) & !(1 << 15));
+    // Device Control 2 (+0x28), only in a version 2 capability (its
+    // Capabilities register's bits 0-3): in version 1 it is reserved.
+    let control2 = express.filter(|&express| config.read16(address, express + 2) & 0xF >= 2).map(|express| (express, config.read16(address, express + 0x28)));
+    let msi = find(CAPABILITY_MSI).map(|msi| {
+        let message = config.read16(address, msi + 2);
+        // Address (and its high half, if 64-bit), data, and the mask if it
+        // has one - never Pending, which is read-only.
+        let words = 2 + usize::from(message & 1 << 7 != 0) + usize::from(message & 1 << 8 != 0);
+        let body: [u32; 4] = core::array::from_fn(|n| if n < words { config.read32(address, msi + 4 + 4 * n as u8) } else { 0 });
+        (msi, message, words, body)
+    });
+    let msix = find(CAPABILITY_MSIX).map(|msix| (msix, config.read16(address, msix + 2)));
+    match express {
+        Some(_) => {
+            let before = config.read16(address, reset_at);
+            config.write16(address, reset_at, before | reset_bit);
+        }
+        None => config.write8(address, reset_at, reset_bit as u8),
+    }
+    wait_ms(100);
+    for (&at, &word) in header.iter().zip(&saved) {
+        config.write32(address, at, word);
+    }
+    if let (Some(express), Some(control)) = (express, control) {
+        config.write16(address, express + 8, control);
+    }
+    if let Some((express, control2)) = control2 {
+        config.write16(address, express + 0x28, control2);
+    }
+    if let Some((msi, message, words, body)) = msi {
+        for (n, &word) in body[..words].iter().enumerate() {
+            config.write32(address, msi + 4 + 4 * n as u8, word);
+        }
+        config.write16(address, msi + 2, message);
+    }
+    if let Some((msix, message)) = msix {
+        config.write16(address, msix + 2, message);
+    }
+    set_command(config, address, command);
+    Quiesced::Reset
+}
+
 /// The capability list: (id, offset) of each. At most 48 entries - the
 /// most 192 bytes of capabilities can hold - so a corrupt list that
 /// loops cannot hang the kernel.
@@ -965,6 +1104,13 @@ impl Gate {
     /// bus mastering may go on (through it, or not).
     pub fn decided(&mut self) {
         self.decided = true;
+    }
+
+    /// The kernel lets `address` go again (k225-rest-2: a card kept for
+    /// debugging whose start failed): handed out to init as any other,
+    /// its driver's bus mastering allowed. Not for an IOMMU.
+    pub fn release(&mut self, address: Address) {
+        self.kept.retain(|&kept| kept != address);
     }
 
     pub fn kept(&self, address: Address) -> bool {
@@ -1673,6 +1819,20 @@ mod tests {
     }
 
     #[test]
+    fn a_card_whose_start_failed_is_let_go_to_init() {
+        let (card, other) = (at(0, 3, 0), at(0, 4, 0));
+        let mut gate = Gate::new();
+        gate.keep(card);
+        gate.keep(other);
+        gate.release(card);
+        assert!(gate.may_hand_out(card), "init gets it");
+        assert_eq!(gate.may_master(card), Ok(()), "and its driver may use it");
+        assert!(!gate.may_hand_out(other), "the other stays kept");
+        gate.release(card);
+        assert!(gate.may_hand_out(card), "twice is harmless");
+    }
+
+    #[test]
     fn with_nothing_kept_every_function_is_handed_out_and_may_master() {
         let gate = Gate::new();
         assert!(gate.may_hand_out(at(0, 1, 0)));
@@ -1729,6 +1889,183 @@ mod tests {
     fn walk(bus: &mut Bus, target: Address) -> Result<Source, &'static str> {
         let devices = scan(bus);
         interrupt_source(bus, &devices, target, 0)
+    }
+
+    /// A function for `quiesce`, PCI Express or (`af`) one with Advanced
+    /// Features at 0x40: Transactions Pending for its first `pending`
+    /// status reads; a Function Level Reset clears its command, BARs, ROM
+    /// BAR, interrupt line, Device Control, MSI's registers and MSI-X's
+    /// control, as real hardware's does.
+    struct Express {
+        bus: Bus,
+        pending: u32,
+        resets: u32,
+        af: bool,
+    }
+
+    impl ConfigSpace for Express {
+        fn read32(&mut self, address: Address, offset: u8) -> u32 {
+            let word = self.bus.read32(address, offset);
+            if offset == 0x48 && self.pending > 0 && !self.af {
+                self.pending -= 1;
+                return word | 1 << (16 + 5);
+            }
+            if offset == 0x44 && self.pending > 0 && self.af {
+                self.pending -= 1;
+                return word | 1 << 8;
+            }
+            word
+        }
+        fn write32(&mut self, address: Address, offset: u8, value: u32) {
+            self.bus.write32(address, offset, value);
+        }
+        fn write8(&mut self, address: Address, offset: u8, value: u8) {
+            if self.af && offset == 0x44 && value & 1 != 0 {
+                self.reset(address);
+                return;
+            }
+            self.bus.write8(address, offset, value);
+        }
+        fn write16(&mut self, address: Address, offset: u8, value: u16) {
+            if !self.af && offset == 0x48 && value & 1 << 15 != 0 {
+                self.reset(address);
+                return;
+            }
+            self.bus.write16(address, offset, value);
+        }
+    }
+
+    impl Express {
+        fn reset(&mut self, address: Address) {
+            self.resets += 1;
+            let af = self.af;
+            let f = self.bus.0.get_mut(&address).unwrap();
+            f.words[1] &= 0xFFFF_0000;
+            f.words[4..10].fill(0);
+            f.words[12] = 0;
+            f.words[15] = 0;
+            if !af {
+                f.words[0x48 / 4] &= 0xFFFF_0000;
+                f.words[0x68 / 4] &= 0xFFFF_0000;
+            }
+            // MSI's control (its read-only 64-bit and masking bits stay)
+            // and registers; MSI-X's control (its table size stays).
+            f.words[0x80 / 4] &= 0x0180_FFFF;
+            f.words[0x84 / 4..0x84 / 4 + 4].fill(0);
+            f.words[0xA0 / 4] &= 0x07FF_FFFF;
+        }
+    }
+
+    /// Max read request 512 (bits 12-14: 2), no snoop (11), max payload
+    /// 256 (5-7: 1), relaxed ordering (4).
+    const DEVICE_CONTROL: u16 = 0x2830;
+    /// LTR (bit 10), ARI forwarding (5), completion timeout range 5.
+    const DEVICE_CONTROL_2: u16 = 0x0425;
+    const MSI_ADDRESS: u32 = 0xFEE0_1000;
+
+    fn express_with(vendor: u16, device: u16, af: bool, flr: bool, pending: u32) -> (Express, Address) {
+        let mut f = function(vendor, device, 0x02_00_00, false);
+        f.words[1] = u32::from(STATUS_CAPABILITIES) << 16 | 0x0002;
+        f.words[4] = 0xFEB8_0000;
+        f.sizes[0] = 0x2_0000;
+        f.words[12] = 0xFEC0_0001; // ROM, enabled
+        f.words[15] = 0x0000_010B;
+        f.words[0x34 / 4] = 0x40;
+        if af {
+            // AF: TP and (if `flr`) FLR capable, at byte +3.
+            f.words[0x40 / 4] = u32::from(CAPABILITY_AF) | 0x80 << 8 | 6 << 16 | (1 | if flr { 2 } else { 0 }) << 24;
+        } else {
+            // Version 2, an endpoint.
+            f.words[0x40 / 4] = u32::from(CAPABILITY_EXPRESS) | 0x80 << 8 | 2 << 16;
+            f.words[0x44 / 4] = if flr { 1 << 28 } else { 0 };
+            f.words[0x48 / 4] = u32::from(DEVICE_CONTROL);
+            f.words[0x68 / 4] = u32::from(DEVICE_CONTROL_2);
+        }
+        // MSI at 0x80: 64-bit, per-vector masking (24 bytes), enabled;
+        // MSI-X at 0xA0, its function mask set.
+        f.words[0x80 / 4] = u32::from(CAPABILITY_MSI) | 0xA0 << 8 | (1 << 7 | 1 << 8 | 1) << 16;
+        f.words[0x84 / 4] = MSI_ADDRESS;
+        f.words[0x88 / 4] = 0;
+        f.words[0x8C / 4] = 0x4041;
+        f.words[0x90 / 4] = 0x0000_0003; // MSI's mask bits (vector 0, 1)
+        f.words[0xA0 / 4] = u32::from(CAPABILITY_MSIX) | (1 << 14 | 7) << 16;
+        let mut bus = Bus::default();
+        bus.0.insert(at(0, 2, 0), f);
+        (Express { bus, pending, resets: 0, af }, at(0, 2, 0))
+    }
+
+    fn express(flr: bool, pending: u32) -> (Express, Address) {
+        express_with(0x8086, 0x10D3, false, flr, pending)
+    }
+
+    fn put_back(config: &mut Express, address: Address) {
+        assert_eq!(config.read32(address, 0x10), 0xFEB8_0000, "its BAR back");
+        assert_eq!(config.read32(address, 0x30), 0xFEC0_0001, "its ROM BAR back");
+        assert_eq!(config.read32(address, 0x3C), 0x0000_010B, "its interrupt line back");
+        assert_eq!(command(config, address), 0x0002, "memory on, bus mastering off");
+        assert_eq!(config.read16(address, 0x82), 1 << 7 | 1 << 8 | 1, "MSI's control back, enabled");
+        assert_eq!((config.read32(address, 0x84), config.read32(address, 0x8C)), (MSI_ADDRESS, 0x4041), "MSI's address and data back");
+        assert_eq!(config.read32(address, 0x90), 3, "MSI's mask bits back");
+        assert_eq!(config.read16(address, 0xA2), 1 << 14 | 7, "MSI-X's control back");
+    }
+
+    #[test]
+    fn a_function_given_back_is_drained_then_reset_and_put_back_where_it_was() {
+        let (mut config, address) = express(true, 3);
+        let mut waited = std::vec::Vec::new();
+        assert_eq!(quiesce(&mut config, address, |ms| waited.push(ms)), Quiesced::Reset);
+        assert_eq!(waited, [1, 1, 1, 100], "three polls, then the reset's 100 ms");
+        assert_eq!(config.resets, 1);
+        put_back(&mut config, address);
+        assert_eq!(config.read16(address, 0x48), DEVICE_CONTROL, "Device Control back, without the reset's bit");
+        assert_eq!(config.read16(address, 0x68), DEVICE_CONTROL_2, "Device Control 2 back (k225-rest-2's fourth review)");
+        // A version 1 capability: its +0x28 is reserved, never written.
+        let (mut config, address) = express(true, 0);
+        config.bus.write32(address, 0x40, u32::from(CAPABILITY_EXPRESS) | 0x80 << 8 | 1 << 16);
+        config.bus.write32(address, 0x68, 0x0000_BEEF);
+        assert_eq!(quiesce(&mut config, address, |_| {}), Quiesced::Reset);
+        assert_eq!(config.read16(address, 0x68), 0, "version 1: +0x28 left as the reset left it");
+        // Without FLR: drained only.
+        let (mut config, address) = express(false, 0);
+        assert_eq!(quiesce(&mut config, address, |_| {}), Quiesced::Drained);
+        assert_eq!(config.resets, 0);
+        // Never drained: not reset, said.
+        let (mut config, address) = express(true, u32::MAX);
+        let mut waits = 0;
+        assert_eq!(quiesce(&mut config, address, |_| waits += 1), Quiesced::Busy);
+        assert_eq!((waits, config.resets), (QUIESCE_POLLS, 0));
+        // Conventional PCI.
+        let mut bus = Bus::default();
+        bus.0.insert(at(0, 3, 0), function(0x8086, 0x100E, 0x02_00_00, false));
+        assert_eq!(quiesce(&mut bus, at(0, 3, 0), |_| panic!("no waits")), Quiesced::NotExpress);
+    }
+
+    /// k225-rest-2's third review: the I219 (an Intel PCH's, not Express)
+    /// resets through Advanced Features.
+    #[test]
+    fn a_function_with_advanced_features_resets_through_them() {
+        let (mut config, address) = express_with(0x8086, 0x15BC, true, true, 2);
+        let mut waited = std::vec::Vec::new();
+        assert_eq!(quiesce(&mut config, address, |ms| waited.push(ms)), Quiesced::Reset);
+        assert_eq!(waited, [1, 1, 100], "AF's Transactions Pending, then the reset");
+        assert_eq!(config.resets, 1);
+        put_back(&mut config, address);
+        // AF with TP but no FLR: drained only.
+        let (mut config, address) = express_with(0x8086, 0x15BC, true, false, 1);
+        assert_eq!(quiesce(&mut config, address, |_| {}), Quiesced::Drained);
+        assert_eq!(config.resets, 0);
+    }
+
+    #[test]
+    fn functions_linux_knows_flr_to_hang_are_not_reset() {
+        for (vendor, device) in [(0x8086, 0x1502), (0x8086, 0x1503), (0x1022, 0x149c), (0x14c3, 0x0616)] {
+            let (mut config, address) = express_with(vendor, device, false, true, 0);
+            assert_eq!(quiesce(&mut config, address, |_| {}), Quiesced::Drained, "{vendor:04x}:{device:04x}");
+            assert_eq!(config.resets, 0);
+        }
+        // The same device number from another vendor: reset.
+        let (mut config, address) = express_with(0x10EC, 0x1502, false, true, 0);
+        assert_eq!(quiesce(&mut config, address, |_| {}), Quiesced::Reset);
     }
 
     #[test]

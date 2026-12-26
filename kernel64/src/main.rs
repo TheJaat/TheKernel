@@ -67,7 +67,7 @@ mod iommu;
 mod irqlock;
 #[cfg(target_arch = "x86_64")]
 mod lastwords;
-#[cfg(any(target_arch = "x86_64", target_arch = "aarch64"))]
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
 mod netcons;
 mod lastboot;
 mod efi;
@@ -164,6 +164,9 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         lastboot::keep(unsafe { core::slice::from_raw_parts(address as *const u8, size.min(kernel64::crashvar::MAX + 1)) });
     }
     efi::take(info);
+    // For the gdb stub's Secure Boot question: anything but a BIOS boot
+    // is taken for UEFI's (k225-rest-2's second review).
+    efi::set_uefi_boot(info.boot_method != kernel64::bootinfo::BOOT_BIOS);
     // The firmware's random bytes (boot-rng-1): copied, then zeroed in
     // the loader's buffer - before its memory may be reused, and so that
     // once in the generator's key they are nowhere else.
@@ -576,6 +579,10 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     if let Some(bytes) = tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.find("/chosen")).and_then(|chosen| chosen.property("taaj,crash-record")) {
         lastboot::keep(bytes);
     }
+    // Booted by UEFI? (k225-rest-2's third review, for the gdb stub's
+    // Secure Boot question): taken for so unless this is QEMU's `virt`
+    // with no marker of TheTaaJBoot's - its `-kernel` (`uefi_boot`).
+    efi::set_uefi_boot(kernel64::efiruntime::booted_by_uefi(tree.as_ref().and_then(|tree| tree.as_ref().ok())));
     // The firmware's runtime services, for the next crash record (K224):
     // the loader said where in /chosen; their tables made now, after
     // `mm::init`, as on a PC.
@@ -638,6 +645,8 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     kprintln!();
     let devices = mmio_devices::find(&machine);
     let handed = mmio_devices::hand_out(&devices);
+    // Its network cards, for netcons::start to look at (k225-rest-1).
+    netcons::places(&devices);
     // A PCI Express bus, if the tree has one (K167): its functions go
     // to init as a PC's do.
     if let Some(host) = &machine.pci {
@@ -690,6 +699,10 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             // functions are handed to init.
             netcons::start(machine.command_line.get());
             arch::selftest_interrupts();
+            // A kernel built for gdb (K225, k225-rest-1): it waits for
+            // gdb here, over the card just kept - there is no other wire.
+            #[cfg(feature = "gdb-stub")]
+            arch::gdb::wait_at_boot();
 
             // The other CPUs, if the machine has any: woken, shown to
             // run at the same time, and then left waiting.
@@ -891,6 +904,19 @@ pub(crate) fn start_init(
             Err(error) => kprintln!("framebuffer: could not hand it to init: {error:?}"),
         }
     }
+    // Every device found, the same way (K75): init picks the drivers -
+    // but the network card the kernel keeps for debugging (K225,
+    // k225-rest-1), which is never a driver's.
+    let devices: alloc::vec::Vec<_> = devices
+        .into_iter()
+        .filter(|(info, _)| {
+            let kept = netcons::kept_place(info.registers);
+            if kept {
+                kprintln!("[virtio] {:#x}: kept by the kernel for debugging over the network, not handed to init", info.registers);
+            }
+            !kept
+        })
+        .collect();
     // Every device found, the same way (K75): init picks the drivers.
     let found = devices.len();
     let mut handed = 0;
@@ -914,7 +940,9 @@ pub(crate) fn start_init(
     // gives it: init reads "recovery" from it.
     if let Some(line) = machine.command_line.get() {
         let mut message = b"cmdline".to_vec();
-        message.extend_from_slice(line.as_bytes());
+        // A token's value hidden: init has no use for it, and passes the
+        // line on (k225-rest-2's third review).
+        message.extend_from_slice(alloc::format!("{}", kernel64::netdebug::masked(line)).as_bytes());
         if let Err(error) = ipc::kernel_send(&to_init, &message, alloc::vec![]) {
             kprintln!("[kernel] the command line could not be handed to init: {error:?}");
         }
@@ -1124,9 +1152,11 @@ fn report_machine(address: u64, tree: &kernel64::devicetree::Tree, machine: &ker
     if let Some(model) = machine.model {
         kprintln!("[tree] machine     {model:?}");
     }
-    // As the PC's kernel says it (the boot menu's test looks for it).
+    // As the PC's kernel says it (the boot menu's test looks for it), a
+    // token's value hidden (k225-rest-2's third review).
     if let Some(line) = machine.command_line.get() {
-        kprintln!("  command line   {line}");
+        kprintln!("  command line   {}", kernel64::netdebug::masked(line));
+        say_if_cut(line);
         options(line);
     }
     for range in machine.memory() {
@@ -1372,6 +1402,15 @@ pub(crate) fn report_platform(p: &arch::platform::Report) {
     }
 }
 
+/// A line as long as a loader passes may have lost its last words
+/// (k225-rest-2's third review): said, so a missing option is not a
+/// mystery.
+fn say_if_cut(line: &str) {
+    if kernel64::netdebug::maybe_cut(line) {
+        kprintln!("  (the command line is {} bytes, as many as a loader passes: it may have been cut, and the words after lost)", line.len());
+    }
+}
+
 /// The kernel's own options on its command line; the rest is init's.
 /// Read before the first self-test and the first program.
 fn options(line: &str) {
@@ -1499,6 +1538,9 @@ fn start_init(info: &BootInfo) {
     // room; cut to what init reads.
     if let Some(line) = info.command_line() {
         let mut message = b"cmdline".to_vec();
+        // A token's value hidden: init has no use for it, and passes the
+        // line on (k225-rest-2's third review).
+        let line = alloc::format!("{}", kernel64::netdebug::masked(line));
         message.extend_from_slice(&line.as_bytes()[..line.len().min(abi::COMMAND_LINE_MAX)]);
         ipc::kernel_send(&to_init, &message, alloc::vec![]).expect("a new channel has room");
     }
@@ -1670,8 +1712,10 @@ fn report(info: &BootInfo) {
     if info.device_tree != 0 {
         kprintln!("  device tree    {:#x}", info.device_tree);
     }
+    // A token's value hidden (k225-rest-2's third review).
     if let Some(line) = info.command_line() {
-        kprintln!("  command line   {line}");
+        kprintln!("  command line   {}", kernel64::netdebug::masked(line));
+        say_if_cut(line);
         options(line);
     }
     if let Some(disk) = info.boot_disk() {
@@ -1728,6 +1772,12 @@ fn panic(info: &core::panic::PanicInfo) -> ! {
         kprintln!("[gdb] the kernel panicked: stopped for gdb");
         // SAFETY: a breakpoint: the exception handler takes it to gdb.
         unsafe { core::arch::asm!("int3") };
+    }
+    #[cfg(all(target_arch = "aarch64", feature = "gdb-stub"))]
+    if arch::gdb::attached() {
+        kprintln!("[gdb] the kernel panicked: stopped for gdb");
+        // The stub's own `brk` (k225-rest-2): gdb's to see.
+        arch::gdb::stop();
     }
     // The crash-record test (K188): the machine is reset, so that the
     // next boot - in the same memory - finds these last words.

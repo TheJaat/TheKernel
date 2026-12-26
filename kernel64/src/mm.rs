@@ -840,6 +840,40 @@ impl BootMemory<'_> {
     pub const ALSO_MAPPED: usize = 2;
 }
 
+/// The machine's memory (k225-rest-2, `kernel64::memory::ram`): written
+/// once in `init`, on the boot CPU before any other runs, then only read.
+struct RamCell(core::cell::UnsafeCell<kernel64::memory::ram::Ram>);
+// SAFETY: written once by `init` before `RAM_READY` is set (Release);
+// read only after it is seen set (Acquire), never written again.
+unsafe impl Sync for RamCell {}
+static RAM: RamCell = RamCell(core::cell::UnsafeCell::new(kernel64::memory::ram::Ram::new()));
+static RAM_READY: AtomicBool = AtomicBool::new(false);
+
+/// Whether `address..address + length` is the machine's memory - never
+/// a device's registers, which the direct map may cover too (on a PC
+/// all of the first 4 GiB). No lock: for the gdb stub, which may have
+/// stopped the kernel anywhere.
+#[cfg_attr(not(feature = "gdb-stub"), allow(dead_code))]
+pub fn is_ram(address: u64, length: u64) -> bool {
+    // SAFETY: see RamCell.
+    RAM_READY.load(Ordering::Acquire) && unsafe { (*RAM.0.get()).contains(address, length) }
+}
+
+/// `start..end` into the stub's memory table (`is_ram`): on a PC only
+/// what `ram::pc_pieces` allows of the first MiB (k225-rest-2's second
+/// review); elsewhere all of it.
+fn add_ram(ram: &mut kernel64::memory::ram::Ram, start: u64, end: u64, usable: bool) {
+    #[cfg(target_arch = "x86_64")]
+    for (start, end) in kernel64::memory::ram::pc_pieces(start, end, usable) {
+        ram.add(start, end);
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    {
+        let _ = usable;
+        ram.add(start, end);
+    }
+}
+
 /// Looks for a page of ordinary memory below 1 MiB that nothing uses,
 /// for `low_page` - on a PC, where another CPU is started; they begin
 /// in real mode and can run nowhere else. `still_read` is what down
@@ -988,14 +1022,25 @@ pub fn init(memory: &BootMemory) {
     let image_bigs_first = if WINDOWS.image_in_direct_map() { map_image(&mut tables, &mut frames) } else { 0 };
 
     let giants = map_giant(&mut tables, &mut frames, regions);
+
+    // SAFETY: once, here, on the boot CPU, before RAM_READY (RamCell).
+    let ram = unsafe { &mut *RAM.0.get() };
     for region in regions {
         let interesting = region.is_usable()
             || region.kind == MEMORY_ACPI_RECLAIMABLE
             || region.kind == MEMORY_ACPI_NVS;
         if interesting {
             map_direct(&mut tables, &mut frames, region.base..region.base + region.length);
+            add_ram(ram, region.base, region.base.saturating_add(region.length), region.is_usable());
         }
     }
+    // The kernel's image and what the loader handed over are memory too,
+    // whatever region holds them (`also_mapped` is not: the screen, a
+    // PC's first 4 GiB).
+    for range in memory.taken.iter().chain(core::iter::once(&kernel)) {
+        add_ram(ram, range.start, range.end, false);
+    }
+    RAM_READY.store(true, Ordering::Release);
     for range in memory.also_mapped.iter().chain(&memory.taken).filter(|range| !range.is_empty()) {
         map_direct(&mut tables, &mut frames, range.clone());
     }

@@ -8,18 +8,32 @@
 //! With `netdebug=` on the command line (K225, netdebug-2) gdb's bytes
 //! go over the kernel's network card instead (crate::netcons): its
 //! datagrams to port 6667, the stub's answers back, a packet's worth at
-//! a time; `tools/netdebug.py --gdb PORT` is gdb's TCP port on the host.
+//! a time; `tools/netdebug.py --gdb-socket PATH` is gdb's way in on the host.
 //!
 //! Polled, with interrupts off, on the CPU that stopped: the other CPUs
-//! run on (a stop is this CPU's). No locks but the stub's own: memory
+//! run on (a stop is this CPU's). No locks but the stub's own and the
+//! card's (`netcons`, waited for) - and the allocator's, for the stub's
+//! packets (a known limit, k225-rest-2's journal). Not the generator's:
+//! gdb's nonces are made from a secret drawn when the card was started
+//! (k225-rest-2's fourth review). Memory
 //! is reached by walking the page tables by hand, so that an address
-//! with nothing there is an `E14` and not a fault inside the stub.
+//! with nothing there is an `E14` and not a fault inside the stub - and
+//! only the machine's memory (k225-rest-2, `mm::is_ram`), mapped
+//! cached: the direct map covers all of the first 4 GiB, devices'
+//! registers too, and reading one can change it.
+//!
+//! An `int3` gdb removed while another CPU was on its way here is not
+//! a stop: that CPU runs the instruction now back in its place, rather
+//! than going on after its first byte (k225-rest-2).
+//!
+//! Not on a machine that enforces Secure Boot (k225-rest-2,
+//! `kernel64::gdbstub::stub_allowed`): there it says so and never waits.
 
 use super::idt::InterruptFrame;
 use super::port::{inb, outb};
 use crate::irqlock::IrqLock;
 use core::sync::atomic::{AtomicBool, Ordering};
-use kernel64::gdbstub::{frame, Action, Incoming, Receiver, Registers, Stub, Target, TRAP_FLAG};
+use kernel64::gdbstub::{frame, x86_write_back, Action, Incoming, Receiver, Registers, Stop, Stub, Target, TRAP_FLAG};
 use kernel64::memory::addr::{phys_to_virt, PhysAddr, PAGE_SIZE};
 
 const COM2: u16 = 0x2F8;
@@ -141,11 +155,33 @@ fn send(data: &[u8]) {
 struct Kernel;
 
 impl Kernel {
-    /// The physical address of `virt`, if it is mapped.
+    /// The physical address of `virt`, if the stub may reach it through
+    /// the direct map (k225-rest-2): mapped cached, the machine's memory,
+    /// and in the direct map at the same place.
     fn physical(virt: u64) -> Option<u64> {
+        let physical = Kernel::translate(virt)?;
+        if !crate::mm::is_ram(physical, 1) {
+            return None;
+        }
+        let direct = phys_to_virt(PhysAddr::new(physical)).as_u64();
+        (Kernel::translate(direct) == Some(physical)).then_some(physical)
+    }
+
+    /// The physical address of `virt`, if it is mapped write-back: the
+    /// leaf's PAT index chooses a write-back type in IA32_PAT
+    /// (`x86_write_back`; k225-rest-2's second review). Device registers
+    /// and the screen are mapped otherwise.
+    fn translate(virt: u64) -> Option<u64> {
+        let pat: u64;
         let cr3: u64;
-        // SAFETY: reading CR3 has no effect.
-        unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) };
+        // SAFETY: reading IA32_PAT (0x277, every 64-bit CPU has it) and
+        // CR3 has no effect.
+        unsafe {
+            let (low, high): (u32, u32);
+            core::arch::asm!("rdmsr", in("ecx") 0x277u32, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
+            pat = u64::from(high) << 32 | u64::from(low);
+            core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+        }
         let mut table = cr3 & 0x000f_ffff_ffff_f000;
         for level in (0..4).rev() {
             let index = (virt >> (12 + 9 * level)) & 0x1ff;
@@ -157,8 +193,14 @@ impl Kernel {
             let address = entry & 0x000f_ffff_ffff_f000;
             // A huge page (1 GiB, 2 MiB): the rest of the address is in it.
             if level > 0 && level < 3 && entry & 0x80 != 0 {
+                if !x86_write_back(entry, true, pat) {
+                    return None;
+                }
                 let size = 1u64 << (12 + 9 * level);
                 return Some((address & !(size - 1)) + (virt & (size - 1)));
+            }
+            if level == 0 && !x86_write_back(entry, false, pat) {
+                return None;
             }
             table = address;
         }
@@ -203,11 +245,20 @@ pub fn attached() -> bool {
 /// At boot: COM2 ready, gdb awaited - the kernel stops here (an `int3`)
 /// until gdb attaches and lets it go on.
 pub fn wait_at_boot() {
-    *STUB.lock() = Some(Stub::default());
+    if !crate::efi::gdb_stub_allowed() {
+        return;
+    }
+    // The stub made only once it will be waited on (k225-rest-2's third
+    // review): refused, no stub is left for a later breakpoint to enter.
     if crate::netcons::on() {
+        if !crate::netcons::gdb_allowed() {
+            return;
+        }
+        *STUB.lock() = Some(Stub::default());
         OVER_NET.store(true, Ordering::Release);
-        kprintln!("[gdb] waiting for gdb over the network, on the kernel's card's UDP port 6667 (tools/netdebug.py --gdb PORT, then target remote :PORT)");
+        kprintln!("[gdb] waiting for gdb over the network, on the kernel's card's UDP port 6667 (tools/netdebug.py --gdb-socket PATH, then target remote | nc -U PATH)");
     } else {
+        *STUB.lock() = Some(Stub::default());
         init();
         kprintln!("[gdb] waiting for gdb on COM2, the second serial port (target remote ...)");
     }
@@ -219,6 +270,20 @@ pub fn wait_at_boot() {
 
 /// The kernel stopped (a breakpoint, a step): gdb's, until it says go.
 pub fn enter(frame: &mut InterruptFrame) {
+    let mut guard = STUB.lock();
+    let Some(stub) = guard.as_mut() else { return };
+    // An int3: the instruction pointer is past it. Still there, or gdb
+    // took it out while this CPU waited for the lock (then the
+    // instruction back in its place runs now, from its start).
+    if frame.vector == 3 {
+        let at = frame.rip.wrapping_sub(1);
+        let mut byte = [0u8];
+        let there = Kernel.read(at, &mut byte).then_some(&byte[..]);
+        if stub.trap::<Registers>(at, there, true, false) == Stop::Again {
+            frame.rip = at;
+            return;
+        }
+    }
     let first = !TOLD.swap(true, Ordering::AcqRel);
     let mut registers = Registers {
         general: [
@@ -229,8 +294,6 @@ pub fn enter(frame: &mut InterruptFrame) {
         eflags: frame.rflags as u32,
         segments: [frame.cs as u32, frame.ss as u32, 0, 0, 0, 0],
     };
-    let mut guard = STUB.lock();
-    let Some(stub) = guard.as_mut() else { return };
     if frame.vector == 3 {
         stub.stopped_at_breakpoint(&mut registers);
     }
@@ -239,8 +302,17 @@ pub fn enter(frame: &mut InterruptFrame) {
         send(b"S05");
     }
     let mut receiver = Receiver::default();
+    let mut epoch = crate::netcons::gdb_epoch();
     let action = loop {
-        match receiver.feed(get()) {
+        let byte = get();
+        // A session begun or ended since (k225-rest-2's fifth review):
+        // what the reader held was the old one's.
+        let now = crate::netcons::gdb_epoch();
+        if now != epoch {
+            epoch = now;
+            receiver = Receiver::default();
+        }
+        match receiver.feed(byte) {
             Some(Incoming::Packet(packet)) => {
                 put(b'+');
                 let (answer, action) = stub.handle(&packet, &mut registers, &mut Kernel);
@@ -257,9 +329,12 @@ pub fn enter(frame: &mut InterruptFrame) {
             Some(Incoming::Interrupt) | None => {}
         }
     };
+    // Every general register back, rsp too (k225-rest-2: `iretq` pops
+    // it from the frame); not the segments, which the stub refused gdb
+    // (`Machine::accepts`).
     let general = registers.general;
-    (frame.rax, frame.rbx, frame.rcx, frame.rdx, frame.rsi, frame.rdi, frame.rbp) =
-        (general[0], general[1], general[2], general[3], general[4], general[5], general[6]);
+    (frame.rax, frame.rbx, frame.rcx, frame.rdx, frame.rsi, frame.rdi, frame.rbp, frame.rsp) =
+        (general[0], general[1], general[2], general[3], general[4], general[5], general[6], general[7]);
     (frame.r8, frame.r9, frame.r10, frame.r11, frame.r12, frame.r13, frame.r14, frame.r15) =
         (general[8], general[9], general[10], general[11], general[12], general[13], general[14], general[15]);
     frame.rip = registers.rip;
