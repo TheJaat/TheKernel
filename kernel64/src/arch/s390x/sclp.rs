@@ -57,13 +57,21 @@ fn block_physical() -> u64 {
 
 /// Sends `command` with the console's block, and waits for the answer;
 /// then reads input that came meanwhile.
+///
+/// BUSY is waited for while another CPU reads input (k172-4: taken
+/// regardless, and given back as it was found, it was left set for good
+/// when that CPU's read ended first, and no key was read again). This
+/// CPU never holds it here already: `read_input` holds it with
+/// interrupts masked, and the console's lock serializes the writers.
 fn call(command: u32) -> Option<u16> {
-    let was = BUSY.swap(true, Ordering::Acquire);
+    while BUSY.swap(true, Ordering::Acquire) {
+        core::hint::spin_loop();
+    }
     // SAFETY: only the response code's address is taken.
     let response = unsafe { &raw const BLOCK.0[sclp::RESPONSE] };
     let code = call_with(block_physical(), response, command);
-    BUSY.store(was, Ordering::Release);
-    if !was && PENDING.load(Ordering::Acquire) {
+    BUSY.store(false, Ordering::Release);
+    if PENDING.load(Ordering::Acquire) {
         read_input();
     }
     code

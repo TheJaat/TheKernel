@@ -30,8 +30,13 @@ impl InterruptController for ChannelSubsystem {
 
     fn rearm(&self, _source: u32) {}
 
-    /// One CPU only, for now: nobody to send to.
-    fn send(&self, _cpus: kernel64::smp::CpuSet, _what: CrossCpu) {}
+    fn send(&self, cpus: kernel64::smp::CpuSet, what: CrossCpu) {
+        match what {
+            CrossCpu::Reschedule => super::smp::poke(cpus),
+            // Not sent: every purge reaches every CPU (mmu.rs, `csp`).
+            CrossCpu::FlushTlb => {}
+        }
+    }
 }
 
 impl Timer for ClockComparator {

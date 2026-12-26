@@ -26,17 +26,25 @@
 #   plain     the machine as QEMU makes it (one CPU, TCG's "max" model:
 #             no 1 MiB pages, execute protection on; its default network
 #             card on subchannel 0, no disk)
-#   smp2      two CPUs: the second is left stopped, and says so
+#   smp2      two CPUs: the second started by sigp with a prefix area of
+#             its own (k172-4), counting together with the first, both
+#             running threads (selftest smp) and poking each other
 #   disk      a virtio-blk-ccw disk (disk-pattern.py's image): blk and
 #             blkcheck on it, and the image read back from outside
 #   init      the checks, then keeper and init with the serial driver on
 #             the SCLP's console (its input kept by the kernel, read
 #             through the console's device handle) and the shell; a
 #             command typed at the prompt through QEMU's console, and
-#             its answer. With DISK (a TaajFS image whose `welcome` says
-#             "echo Hello from the disk", as `make s390x-test` makes it)
+#             its answer. With DISK (the test disk, `make s390x-disk`:
+#             every program and the C programs built for s390x, k172-4)
 #             on a virtio-blk-ccw disk: init's blk drives it, fs mounts
-#             it, and the shell's `source welcome` runs that line. The other boots say `loadparm=NOINIT`, read
+#             it, and the shell runs programs from /bin - ls, cat (the
+#             disk's `welcome`, "Hello from the host") and chello, a C
+#             program on s390x's libc. QEMU's default network card
+#             (virtio-net-ccw, user networking) is driven by nic over
+#             virtio-ccw (k172-4): the network service takes DHCP's
+#             address, and `ping 10.0.2.2 3` is answered by QEMU's
+#             gateway. The other boots say `loadparm=NOINIT`, read
 #             from the SCLP (no command line reaches an ELF loaded at
 #             1 MiB): they end after the checks.
 set -eu
@@ -113,7 +121,14 @@ CHECK
         return
     fi
     case $name in
-    smp2) grep -qF "[smp] 1 more CPU(s) configured: left stopped" "$log.text" || { echo "s390x-test: $name: the second CPU was not named"; failed=1; return; } ;;
+    smp2)
+        for want in "[smp] CPU 1 awake: CPU address 1" \
+            "[smp] 2 CPUs awake: CPU 1 (address 1, lowcore at" \
+            "[smp] counting together: 2 CPUs reached 200000 of 200000 with a lock" \
+            "[smp] 2 CPUs run threads" \
+            "[selftest] smp: threads ran on all 2 CPUs at once"; do
+            grep -qF "$want" "$log.text" || { echo "s390x-test: $name: missing: $want"; failed=1; return; }
+        done ;;
     esac
     # The disk check: only the disk boot has a disk.
     if [ "$name" = disk ]; then
@@ -169,11 +184,15 @@ init_boot() {
         waited=$((waited + 1))
     done
     if [ -n "$DISK" ]; then
-        printf 'source welcome\r' >&3 2>/dev/null || true
-        waited=0
-        until grep -aq "^Hello from the disk" "$log" 2>/dev/null || [ $waited -ge 30 ]; do
-            sleep 1
-            waited=$((waited + 1))
+        # Each typed once the one before has answered: /bin's ls, cat and
+        # a C program, chello (k172-4).
+        for typed in "ls|^ *[0-9][0-9]*  welcome" "cat welcome|^Hello from the host" "chello s390x|^argv\[1\] s390x" "ping 10.0.2.2 3|bytes from 10.0.2.2: seq=3"; do
+            printf '%s\r' "${typed%%|*}" >&3 2>/dev/null || true
+            waited=0
+            until grep -aq "${typed#*|}" "$log" 2>/dev/null || [ $waited -ge 60 ]; do
+                sleep 1
+                waited=$((waited + 1))
+            done
         done
     fi
     exec 3>&-
@@ -195,7 +214,16 @@ init_boot() {
             "[fs] ready: TaajFS on the disk"; do
             grep -qF "$want" "$log.text" || { echo "s390x-test: init: missing: $want - see $log"; failed=1; return; }
         done
-        grep -q "^Hello from the disk" "$log.text" || { echo "s390x-test: init: source welcome did not run the disk's line - see $log"; failed=1; return; }
+        grep -q "^ *[0-9][0-9]*  welcome$" "$log.text" || { echo "s390x-test: init: ls did not list the disk - see $log"; failed=1; return; }
+        grep -q "^Hello from the host" "$log.text" || { echo "s390x-test: init: cat welcome did not print the file - see $log"; failed=1; return; }
+        for want in "Hello from C" "argc 2" "argv[1] s390x"; do
+            grep -qxF "$want" "$log.text" || { echo "s390x-test: init: chello: missing: $want - see $log"; failed=1; return; }
+        done
+        for want in "[nic] virtio network card on subchannel 0x10000 (device 0.0.0000), revision 1" \
+            "[net] this machine is 10.0.2.15/24" \
+            "56 bytes from 10.0.2.2: seq=1" "56 bytes from 10.0.2.2: seq=3"; do
+            grep -qF "$want" "$log.text" || { echo "s390x-test: init: the network: missing: $want - see $log"; failed=1; return; }
+        done
     fi
     for bad in "KERNEL PANIC" "panicked" "kernel stack overflow" "unexpected external" "unexpected I/O" "Guest crashed"; do
         if grep -qF "$bad" "$log.text"; then

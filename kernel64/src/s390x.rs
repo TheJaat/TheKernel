@@ -158,6 +158,16 @@ pub mod lowcore {
     pub const MASK_SCRATCH: u64 = 0x2A0;
     /// The top of this CPU's stack for a kernel stack that has run out.
     pub const OVERFLOW_STACK: u64 = 0x2A8;
+    /// What a CPU being started (k172-4, arch/s390x/smp.rs) loads before
+    /// translation is on, read by its first instructions from its own
+    /// lowcore at real 0: control register 0, the kernel's ASCE (for 1,
+    /// 7 and 13) and the top of its stack.
+    pub const START_CONTROL0: u64 = 0x2B0;
+    pub const START_ASCE: u64 = 0x2B8;
+    pub const START_STACK: u64 = 0x2C0;
+    /// The kernel's restart new PSW, which those instructions put in
+    /// place of theirs while low-address protection is still off.
+    pub const START_RESTART: u64 = 0x2D0;
     /// The interruption's details, copied by the entry from 0x80 into
     /// the frame: up to the I/O interruption word, inclusive.
     pub const DETAILS_START: u64 = EXTERNAL_PARAMETER;
@@ -170,6 +180,64 @@ pub mod lowcore {
     /// Where class `n`'s new PSW is.
     pub const fn new_psw(class: u64) -> u64 {
         RESTART_NEW + 16 * class
+    }
+}
+
+/// SIGNAL PROCESSOR (`sigp`, k172-4): one CPU asks another, by its CPU
+/// address, to do an order.
+pub mod sigp {
+    use super::cr0;
+
+    pub const SENSE: u64 = 0x01;
+    pub const EXTERNAL_CALL: u64 = 0x02;
+    pub const EMERGENCY_SIGNAL: u64 = 0x03;
+    pub const START: u64 = 0x04;
+    pub const STOP: u64 = 0x05;
+    pub const RESTART: u64 = 0x06;
+    pub const INITIAL_CPU_RESET: u64 = 0x0B;
+    pub const SET_PREFIX: u64 = 0x0D;
+
+    /// The status bits stored when an order is refused (condition code
+    /// 1): the two this kernel can meet.
+    pub const STATUS_INVALID_ORDER: u32 = 0x0000_0002;
+    pub const STATUS_INCORRECT_STATE: u32 = 0x0000_0200;
+    pub const STATUS_INVALID_PARAMETER: u32 = 0x0000_0100;
+
+    /// What came of an order.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub enum Answer {
+        /// Accepted (condition code 0).
+        Done,
+        /// Refused, with the status the CPU stored (1).
+        Refused(u32),
+        /// The CPU addressed is busy with an order: ask again (2).
+        Busy,
+        /// No CPU at that address (3).
+        NoCpu,
+    }
+
+    pub fn answer(cc: u64, status: u32) -> Answer {
+        match cc & 3 {
+            0 => Answer::Done,
+            1 => Answer::Refused(status),
+            2 => Answer::Busy,
+            _ => Answer::NoCpu,
+        }
+    }
+
+    /// Where a prefix area may be: 8 KiB aligned, in the first 2 GiB
+    /// (the prefix register's bits 33-50).
+    pub fn prefix_ok(address: u64) -> bool {
+        address % super::LOWCORE_SIZE == 0 && address < 1 << 31 && address != 0
+    }
+
+    /// Control register 0 for a CPU being started, from the boot CPU's:
+    /// the same protections and facilities, and the emergency signal let
+    /// in (the pokes); the service signal left to the CPU that asked for
+    /// the console's input (sclp.rs), the clock comparator to the CPU's
+    /// own timer, once released.
+    pub fn secondary_control0(boot: u64) -> u64 {
+        (boot | cr0::EMERGENCY_SIGNAL) & !(cr0::SERVICE_SIGNAL | cr0::CLOCK_COMPARATOR | cr0::EXTERNAL_CALL)
     }
 }
 
@@ -357,6 +425,19 @@ pub mod asce {
 /// The TOD clock: bit 51 counts microseconds, so the whole 64-bit value
 /// steps 4096 times a microsecond.
 pub const CLOCK_HZ: u64 = 4_096_000_000;
+
+/// Seconds from the TOD clock's epoch (1 January 1900, UTC) to Unix's.
+const TOD_TO_UNIX: u64 = 2_208_988_800;
+
+/// The date a TOD clock value says, in seconds since 1970 (k172-4): the
+/// machine's loader sets the clock to the time of day (QEMU from the
+/// host's), so it is the machine's real-time clock. None for a clock
+/// before 2000 - one never set, counting from 1900 since the machine
+/// started, says no date.
+pub fn tod_unix_seconds(tod: u64) -> Option<u64> {
+    let seconds = (tod >> 12) / 1_000_000;
+    seconds.checked_sub(TOD_TO_UNIX).filter(|&unix| unix >= 946_684_800)
+}
 
 /// Whether facility `bit` is in a list `stfle` stored (doubleword `bit /
 /// 64`, bit `bit % 64` from the left).
@@ -604,6 +685,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_tod_clock_says_the_date_from_1900() {
+        // 2026-12-25 00:00:00 UTC: 1798156800 s since 1970, 4007145600 since
+        // 1900 (70 years and 17 leap days from the TOD clock's epoch).
+        assert_eq!(TOD_TO_UNIX, (70 * 365 + 17) * 86_400);
+        let at = 4_007_145_600 * CLOCK_HZ;
+        assert_eq!(tod_unix_seconds(at), Some(1_798_156_800));
+        assert_eq!(tod_unix_seconds(at + CLOCK_HZ - 1), Some(1_798_156_800));
+        assert_eq!(tod_unix_seconds(at + CLOCK_HZ), Some(1_798_156_801));
+        // A clock never set: seconds since 1900.
+        assert_eq!(tod_unix_seconds(5 * CLOCK_HZ), None);
+        assert_eq!(tod_unix_seconds((TOD_TO_UNIX + 946_684_799) * CLOCK_HZ), None);
+        assert_eq!(tod_unix_seconds((TOD_TO_UNIX + 946_684_800) * CLOCK_HZ), Some(946_684_800));
+    }
+
+    #[test]
     fn the_psw_bits_are_the_principles_of_operation() {
         assert_eq!(psw::DAT, 0x0400_0000_0000_0000);
         assert_eq!(psw::IO | psw::EXTERNAL, 0x0300_0000_0000_0000);
@@ -648,6 +744,10 @@ mod tests {
             (lowcore::CPU, 8),
             (lowcore::MASK_SCRATCH, 8),
             (lowcore::OVERFLOW_STACK, 8),
+            (lowcore::START_CONTROL0, 8),
+            (lowcore::START_ASCE, 8),
+            (lowcore::START_STACK, 8),
+            (lowcore::START_RESTART, 16),
         ];
         for (n, &(start, length)) in places.iter().enumerate() {
             assert!(start >= 512 && start + length <= 4096);
@@ -656,6 +756,23 @@ mod tests {
             }
         }
         assert_eq!(lowcore::DETAILS_END - lowcore::DETAILS_START, 0x44);
+    }
+
+    #[test]
+    fn sigp_answers_and_a_started_cpus_registers() {
+        assert_eq!(sigp::answer(0, 0x200), sigp::Answer::Done);
+        assert_eq!(sigp::answer(1, sigp::STATUS_INCORRECT_STATE), sigp::Answer::Refused(0x200));
+        assert_eq!(sigp::answer(2, 0), sigp::Answer::Busy);
+        assert_eq!(sigp::answer(3, 0), sigp::Answer::NoCpu);
+        assert_eq!(sigp::answer(0x13, 0), sigp::Answer::NoCpu);
+        // Only the condition code's two bits: what `ipm` stored above it
+        // (the program mask's place is below, shifted out) is not read.
+        assert_eq!(sigp::answer(0xFFFF_FFF4, 0), sigp::Answer::Done);
+        assert!(sigp::prefix_ok(0x2000) && sigp::prefix_ok(0x7FFF_E000));
+        assert!(!sigp::prefix_ok(0) && !sigp::prefix_ok(0x1000) && !sigp::prefix_ok(1 << 31));
+        let boot = cr0::AFP | cr0::LOW_ADDRESS_PROTECTION | cr0::CLOCK_COMPARATOR | cr0::SERVICE_SIGNAL | 0xE0;
+        assert_eq!(sigp::secondary_control0(boot), cr0::AFP | cr0::LOW_ADDRESS_PROTECTION | cr0::EMERGENCY_SIGNAL | 0xE0);
+        assert_eq!((sigp::SET_PREFIX, sigp::RESTART, sigp::INITIAL_CPU_RESET, sigp::EMERGENCY_SIGNAL), (0x0D, 6, 0x0B, 3));
     }
 
     #[test]
