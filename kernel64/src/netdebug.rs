@@ -20,14 +20,22 @@
 //! `tools/netdebug.py` on the host prints the log and gives gdb a TCP
 //! port (`target remote :PORT`) that it carries over UDP.
 //!
-//! gdb's session (k225-rest-2's second review): `netdebug=...,token=HEX`
-//! (8 to 32 bytes, as 16 to 64 hex digits) names a secret; then only a
-//! datagram whose payload starts `taaj-gdb-token:HEX\n` with it starts a
-//! session, and only datagrams from that one's MAC are gdb's after it
-//! (from the host's address, as every gdb datagram must be). Without a
-//! token the first gdb datagram's MAC is the session's for good. The
-//! kernel wants a token for gdb unless it runs in a virtual machine
-//! (`netcons.rs`).
+//! gdb's session (k225-rest-2's third review): `netdebug=...,token=HEX`
+//! (8 to 32 bytes, as 16 to 64 hex digits) names a secret the host
+//! also has; the token itself never goes on the wire. The host says
+//! hello with a nonce of its own; the kernel answers with a fresh random
+//! nonce; the host proves it has the token with HMAC-SHA256(token,
+//! nonce || "taaj-gdb"). Then every datagram, both ways, carries a
+//! sequence number and the first 16 bytes of an HMAC-SHA256 over the
+//! session's nonce, its direction, the number and the payload, under a
+//! key made from the token and both nonces: a datagram with a bad tag, or
+//! a number not above the last one taken, is dropped. Five minutes with
+//! no good datagram end the session (the host sends an empty one each
+//! minute to keep it). Without a token the kernel does not wait for gdb
+//! on the network at all, unless `netdebug=...,insecure` says it may:
+//! then the first gdb datagram's MAC is the session's, as before, and
+//! anyone on the network who sends first is gdb. `tools/netdebug.py`
+//! does the host's half.
 
 use alloc::boxed::Box;
 
@@ -50,12 +58,12 @@ pub const BACKLOG: usize = 32 * 1024;
 /// second), while it has not answered.
 pub const ASK_EVERY: u64 = 50;
 
-/// Whether gdb may be waited for over the network (k225-rest-2's second
-/// review): with a token (`token=HEX`), or in a virtual machine - a test
-/// one, whose network is the host's alone. A real machine's network may
-/// be anyone's, and without a token the first datagram's sender is gdb.
-pub fn gdb_over_network_allowed(token: bool, virtual_machine: bool) -> bool {
-    token || virtual_machine
+/// Whether gdb may be waited for over the network (k225-rest-2's third
+/// review): with a token (`token=HEX`), every datagram authenticated; or
+/// when the command line says `insecure` itself. Nothing is guessed from
+/// the machine: a virtual machine's network can be a real one too.
+pub fn gdb_over_network_allowed(token: bool, insecure: bool) -> bool {
+    token || insecure
 }
 
 /// Whether a card may be given rings in ordinary cached memory
@@ -74,13 +82,15 @@ const ETHERNET_ARP: u16 = 0x0806;
 const PROTOCOL_UDP: u8 = 17;
 const BROADCAST: [u8; 6] = [0xff; 6];
 
-/// `netdebug=`'s addresses, and gdb's token if one is given.
+/// `netdebug=`'s addresses, and gdb's token if one is given (or
+/// `insecure`: gdb without one).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub ours: [u8; 4],
     pub host: [u8; 4],
     pub port: u16,
     pub token: Option<Token>,
+    pub insecure: bool,
 }
 
 /// gdb's secret, `token=HEX`: its bytes, how many are used.
@@ -100,9 +110,6 @@ impl core::fmt::Debug for Token {
 /// A token's fewest and most bytes.
 pub const TOKEN_MIN: usize = 8;
 pub const TOKEN_MAX: usize = 32;
-/// What a session's first datagram starts with, before the token's hex
-/// digits and a newline.
-pub const TOKEN_PREFIX: &[u8] = b"taaj-gdb-token:";
 
 impl Token {
     /// From hex digits: None unless an even 16 to 64 of them.
@@ -118,30 +125,138 @@ impl Token {
         Some(Token { bytes, length: text.len() / 2 })
     }
 
-    /// Whether `other` is this token, in time that does not depend on
-    /// where they first differ.
-    fn same(&self, other: &Token) -> bool {
-        let mut differ = (self.length ^ other.length) as u8;
-        for n in 0..TOKEN_MAX {
-            differ |= self.bytes[n] ^ other.bytes[n];
-        }
-        differ == 0
+    /// The secret's bytes: the HMAC's key, never sent.
+    fn secret(&self) -> &[u8] {
+        &self.bytes[..self.length]
     }
 }
 
+/// gdb's session (module docs): the datagrams' first bytes.
+pub const HELLO: u8 = b'H';
+pub const CHALLENGE: u8 = b'C';
+pub const ANSWER: u8 = b'A';
+pub const DATA: u8 = b'D';
+/// A nonce's bytes, each side's.
+pub const NONCE: usize = 16;
+/// A datagram's tag: HMAC-SHA256's first 16 bytes (128 bits).
+pub const TAG: usize = 16;
+/// A data datagram's header: DATA, its number (8 bytes, big-endian), its
+/// tag.
+pub const DATA_HEADER: usize = 1 + 8 + TAG;
+/// What the host's answer is an HMAC of, after the kernel's nonce.
+pub const ANSWER_LABEL: &[u8] = b"taaj-gdb";
+/// What the session's key is an HMAC of, before the two nonces.
+pub const KEY_LABEL: &[u8] = b"taaj-gdb-session";
+/// Each direction's byte in a tag, so the kernel's datagrams cannot be
+/// sent back to it as the host's.
+pub const FROM_HOST: u8 = b'h';
+pub const FROM_KERNEL: u8 = b'k';
+/// The session ends after this many ticks (100 a second) with no good
+/// datagram from the host: five minutes.
+pub const SESSION_TIMEOUT: u64 = 5 * 60 * 100;
+
+/// The host's proof that it has the token: HMAC-SHA256(token, the
+/// kernel's nonce || "taaj-gdb").
+pub fn answer(token: &Token, kernel_nonce: &[u8; NONCE]) -> [u8; 32] {
+    let mut mac = crate::sha256::Hmac::new(token.secret());
+    mac.update(kernel_nonce);
+    mac.update(ANSWER_LABEL);
+    mac.finish()
+}
+
+/// The session's key: HMAC-SHA256(token, "taaj-gdb-session" || the
+/// kernel's nonce || the host's). The host's nonce makes it new for the
+/// host too: an old session's datagrams do not pass under it.
+pub fn session_key(token: &Token, kernel_nonce: &[u8; NONCE], host_nonce: &[u8; NONCE]) -> [u8; 32] {
+    let mut mac = crate::sha256::Hmac::new(token.secret());
+    mac.update(KEY_LABEL);
+    mac.update(kernel_nonce);
+    mac.update(host_nonce);
+    mac.finish()
+}
+
+/// A data datagram's tag: HMAC-SHA256(key, the session's nonce ||
+/// direction || number || payload), its first TAG bytes.
+pub fn tag(key: &[u8; 32], nonce: &[u8; NONCE], direction: u8, number: u64, payload: &[u8]) -> [u8; TAG] {
+    let mut mac = crate::sha256::Hmac::new(key);
+    mac.update(nonce);
+    mac.update(&[direction]);
+    mac.update(&number.to_be_bytes());
+    mac.update(payload);
+    let whole = mac.finish();
+    let mut tag = [0u8; TAG];
+    tag.copy_from_slice(&whole[..TAG]);
+    tag
+}
+
+/// The command line as the boot log shows it: each `token=`'s value
+/// hidden (k225-rest-2's third review), for the log goes to the serial
+/// port, the system log, init, and over the network in the clear.
+pub fn masked(line: &str) -> Masked<'_> {
+    Masked(line)
+}
+
+pub struct Masked<'a>(&'a str);
+
+/// What a hidden value is shown as.
+pub const HIDDEN: &str = "(hidden)";
+
+impl core::fmt::Display for Masked<'_> {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        let mut rest = self.0;
+        while let Some(at) = rest.find("token=") {
+            let (before, after) = rest.split_at(at + "token=".len());
+            f.write_str(before)?;
+            let end = after.find(|c: char| c == ',' || c.is_ascii_whitespace()).unwrap_or(after.len());
+            if end > 0 {
+                f.write_str(HIDDEN)?;
+            }
+            rest = &after[end..];
+        }
+        f.write_str(rest)
+    }
+}
+
+/// Whether the line is as long as a loader passes (TheTaaJBoot's menu
+/// and the device tree's copy keep 127 bytes): it may have been cut, and
+/// its last words lost.
+pub fn maybe_cut(line: &str) -> bool {
+    line.len() >= abi::COMMAND_LINE_MAX
+}
+
 /// The command line's `netdebug=` word: None without one; Err with one
-/// that cannot be read, said in the boot log.
+/// that cannot be read, said in the boot log - or that ends a line that
+/// may have been cut (`maybe_cut`): a token cut short would still read
+/// as one, and then no host's answer would ever pass.
 pub fn options(line: &str) -> Option<Result<Options, &'static str>> {
     let value = line.split_ascii_whitespace().find_map(|word| word.strip_prefix("netdebug="))?;
+    let last = line.rsplit(|c: char| c.is_ascii_whitespace()).next().unwrap_or("");
+    if maybe_cut(line) && last.starts_with("netdebug=") {
+        return Some(Err("netdebug: the command line is as long as a loader passes and netdebug= ends it: it may have been cut - put netdebug= first"));
+    }
     Some(parse(value))
 }
 
 fn parse(value: &str) -> Result<Options, &'static str> {
-    let (value, token) = match value.split_once(",token=") {
-        Some((value, hex)) => (value, Some(Token::from_hex(hex.as_bytes()).ok_or("netdebug: token= is not 16 to 64 hex digits, an even number")?)),
-        None => (value, None),
-    };
-    let (ours, rest) = value.split_once(',').ok_or("netdebug=OURS,HOST[:PORT][,token=HEX]: no comma")?;
+    let mut parts = value.split(',');
+    let ours = parts.next().unwrap_or("");
+    let rest = parts.next().ok_or("netdebug=OURS,HOST[:PORT][,token=HEX | ,insecure]: no comma")?;
+    let (mut token, mut insecure) = (None, false);
+    for extra in parts {
+        if let Some(hex) = extra.strip_prefix("token=") {
+            if token.is_some() {
+                return Err("netdebug: token= twice");
+            }
+            token = Some(Token::from_hex(hex.as_bytes()).ok_or("netdebug: token= is not 16 to 64 hex digits, an even number")?);
+        } else if extra == "insecure" {
+            insecure = true;
+        } else {
+            return Err("netdebug: after HOST[:PORT] only token=HEX or insecure");
+        }
+    }
+    if token.is_some() && insecure {
+        return Err("netdebug: token= and insecure together - one or the other");
+    }
     let (host, port) = match rest.split_once(':') {
         Some((host, port)) => (host, port.parse::<u16>().ok().filter(|&port| port != 0).ok_or("netdebug: the port is not 1-65535")?),
         None => (rest, LOG_PORT),
@@ -151,7 +266,7 @@ fn parse(value: &str) -> Result<Options, &'static str> {
     if ours == host || ours == [0; 4] || host == [0; 4] || host == [255; 4] {
         return Err("netdebug: the two addresses must differ, and neither be 0.0.0.0 nor the host 255.255.255.255");
     }
-    Ok(Options { ours, host, port, token })
+    Ok(Options { ours, host, port, token, insecure })
 }
 
 fn ipv4(text: &str) -> Option<[u8; 4]> {
@@ -205,17 +320,46 @@ pub struct Link {
     /// The boot's first lines (`early`), said before the card was up:
     /// sent first once the host is known, before the backlog.
     late: Option<Box<early::Boot>>,
-    /// Where gdb's last datagram came from: (MAC, port). Its MAC is the
-    /// session's: no other's datagrams are gdb's.
+    /// Where gdb's last good datagram came from: (MAC, port), where its
+    /// answers go. With `insecure`, its MAC is the session's: no other's
+    /// datagrams are gdb's.
     gdb_peer: Option<([u8; 6], u16)>,
+    /// The kernel's random numbers, for its nonces (`random::number`).
+    random: fn() -> u64,
+    /// The last hello's nonces, until its answer: one answer each.
+    challenge: Option<Challenge>,
+    /// gdb's session, once the host has answered (module docs).
+    session: Option<Session>,
+    /// gdb datagrams dropped: a bad answer or tag, an old number.
+    pub refused: u64,
     /// Log bytes lost: the backlog full, or the card's ring.
     pub dropped: u64,
     /// Datagrams of log sent.
     pub sent: u64,
 }
 
+/// A hello's nonces: the kernel's, the host's.
+#[derive(Clone, Copy)]
+struct Challenge {
+    kernel: [u8; NONCE],
+    host: [u8; NONCE],
+}
+
+/// gdb's session: its key, its nonce (the kernel's), the last number
+/// taken from the host and sent to it, and when the host last sent a
+/// good datagram.
+#[derive(Clone, Copy)]
+struct Session {
+    key: [u8; 32],
+    nonce: [u8; NONCE],
+    received: u64,
+    sent: u64,
+    last: u64,
+}
+
 impl Link {
-    pub fn new(options: Options, mac: [u8; 6]) -> Link {
+    /// `random`: the kernel's random numbers, for the session's nonces.
+    pub fn new(options: Options, mac: [u8; 6], random: fn() -> u64) -> Link {
         Link {
             options,
             mac,
@@ -227,6 +371,10 @@ impl Link {
             kept: 0,
             late: None,
             gdb_peer: None,
+            random,
+            challenge: None,
+            session: None,
+            refused: 0,
             dropped: 0,
             sent: 0,
         }
@@ -317,8 +465,9 @@ impl Link {
     /// A frame the card received: an ARP question for this machine
     /// answered, the host's answer learnt (and the kept log sent at
     /// once, oldest first), and a datagram for gdb - from the host's
-    /// address, to GDB_PORT - given back. Anything else is not ours.
-    pub fn received<'f>(&mut self, frame: &'f [u8], send: &mut impl FnMut(&[u8]) -> bool) -> Option<&'f [u8]> {
+    /// address, to GDB_PORT, and of the session (module docs) - given
+    /// back. Anything else is not ours. `now`: the caller's ticks.
+    pub fn received<'f>(&mut self, frame: &'f [u8], now: u64, send: &mut impl FnMut(&[u8]) -> bool) -> Option<&'f [u8]> {
         if frame.len() < 14 || (frame[0..6] != self.mac && frame[0..6] != BROADCAST) {
             return None;
         }
@@ -329,7 +478,7 @@ impl Link {
             }
             ETHERNET_IPV4 => {
                 let from: [u8; 6] = frame[6..12].try_into().unwrap_or_default();
-                self.ipv4_received(from, &frame[14..])
+                self.ipv4_received(from, &frame[14..], now, send)
             }
             _ => None,
         }
@@ -394,7 +543,7 @@ impl Link {
         }
     }
 
-    fn ipv4_received<'f>(&mut self, from: [u8; 6], packet: &'f [u8]) -> Option<&'f [u8]> {
+    fn ipv4_received<'f>(&mut self, from: [u8; 6], packet: &'f [u8], now: u64, send: &mut impl FnMut(&[u8]) -> bool) -> Option<&'f [u8]> {
         if packet.len() < 20 || packet[0] >> 4 != 4 {
             return None;
         }
@@ -422,45 +571,140 @@ impl Link {
             }
         }
         let payload = &datagram[8..length];
-        // The session (module docs): a token's datagram starts one, from
-        // its sender's MAC; after that only that MAC's are gdb's.
-        let payload = match (self.options.token, payload.strip_prefix(TOKEN_PREFIX)) {
-            (Some(token), Some(rest)) => {
-                let end = rest.iter().position(|&b| b == b'\n')?;
-                if !Token::from_hex(&rest[..end]).is_some_and(|given| token.same(&given)) {
-                    return None;
-                }
-                &rest[end + 1..]
-            }
-            (Some(_), None) => {
-                self.gdb_peer.filter(|&(mac, _)| mac == from)?;
-                payload
-            }
-            (None, _) => {
+        match (self.options.token, self.options.insecure) {
+            (Some(token), _) => self.authenticated(&token, from, source, payload, now, send),
+            // `insecure`: the first gdb datagram's MAC is the session's.
+            (None, true) => {
                 if self.gdb_peer.is_some_and(|(mac, _)| mac != from) {
                     return None;
                 }
-                payload
+                // Answered to the frame's own sender: no ARP needed first.
+                // (The host's MAC is not learnt from it: only ARP says it,
+                // and the log keeps waiting for that.)
+                self.gdb_peer = Some((from, source));
+                Some(payload)
             }
-        };
-        // Answered to the frame's own sender: no ARP needed first. (The
-        // host's MAC is not learnt from it: only ARP says it, and the log
-        // keeps waiting for that.)
-        self.gdb_peer = Some((from, source));
-        Some(payload)
+            // Neither: gdb is not taken from this network.
+            (None, false) => None,
+        }
     }
 
-    /// gdb's answer, to whoever sent its last datagram; false if gdb has
-    /// sent nothing yet, or the card had no room.
-    pub fn gdb_send(&mut self, data: &[u8], send: &mut impl FnMut(&[u8]) -> bool) -> bool {
-        let Some((mac, port)) = self.gdb_peer else { return false };
+    /// A gdb datagram with a token (module docs): a hello answered with
+    /// a challenge, an answer that starts the session, or the session's
+    /// data - its payload given back if its number is new and its tag
+    /// good.
+    fn authenticated<'f>(&mut self, token: &Token, from: [u8; 6], source: u16, payload: &'f [u8], now: u64, send: &mut impl FnMut(&[u8]) -> bool) -> Option<&'f [u8]> {
+        self.expire(now);
+        match payload.first() {
+            Some(&HELLO) if payload.len() == 1 + NONCE => {
+                let host: [u8; NONCE] = payload[1..].try_into().ok()?;
+                let kernel = self.nonce();
+                // A hello replaces the last one's challenge, not the
+                // session: only a good answer does that.
+                self.challenge = Some(Challenge { kernel, host });
+                let mut message = [0u8; 1 + 2 * NONCE];
+                message[0] = CHALLENGE;
+                message[1..1 + NONCE].copy_from_slice(&host);
+                message[1 + NONCE..].copy_from_slice(&kernel);
+                self.send_to(from, source, &message, send);
+                None
+            }
+            Some(&ANSWER) if payload.len() == 1 + NONCE + 32 => {
+                let challenge = self.challenge?;
+                if !crate::sha256::same(&payload[1..1 + NONCE], &challenge.kernel) {
+                    return None;
+                }
+                if !crate::sha256::same(&payload[1 + NONCE..], &answer(token, &challenge.kernel)) {
+                    self.refused += 1;
+                    return None;
+                }
+                self.challenge = None;
+                self.session = Some(Session { key: session_key(token, &challenge.kernel, &challenge.host), nonce: challenge.kernel, received: 0, sent: 0, last: now });
+                self.gdb_peer = Some((from, source));
+                // The kernel's word that it has the token too: the
+                // session's first datagram, empty.
+                self.send_data(&[], send);
+                None
+            }
+            Some(&DATA) if payload.len() >= DATA_HEADER => {
+                let session = self.session.as_mut()?;
+                let number = u64::from_be_bytes(payload[1..9].try_into().ok()?);
+                let data = &payload[DATA_HEADER..];
+                if number <= session.received || !crate::sha256::same(&payload[9..DATA_HEADER], &tag(&session.key, &session.nonce, FROM_HOST, number, data)) {
+                    self.refused += 1;
+                    return None;
+                }
+                session.received = number;
+                session.last = now;
+                self.gdb_peer = Some((from, source));
+                Some(data)
+            }
+            _ => None,
+        }
+    }
+
+    /// The session ended if the host has sent no good datagram for
+    /// SESSION_TIMEOUT ticks.
+    fn expire(&mut self, now: u64) {
+        if self.session.is_some_and(|session| now.wrapping_sub(session.last) > SESSION_TIMEOUT) {
+            self.session = None;
+            self.gdb_peer = None;
+        }
+    }
+
+    /// Whether gdb's session is on (with a token), or gdb has a peer
+    /// (`insecure`).
+    pub fn gdb_session(&self) -> bool {
+        match self.options.token {
+            Some(_) => self.session.is_some(),
+            None => self.gdb_peer.is_some(),
+        }
+    }
+
+    fn nonce(&mut self) -> [u8; NONCE] {
+        let mut nonce = [0u8; NONCE];
+        nonce[..8].copy_from_slice(&(self.random)().to_le_bytes());
+        nonce[8..].copy_from_slice(&(self.random)().to_le_bytes());
+        nonce
+    }
+
+    /// One datagram of the session's, numbered and tagged, to gdb.
+    fn send_data(&mut self, data: &[u8], send: &mut impl FnMut(&[u8]) -> bool) -> bool {
+        let (Some(session), Some((mac, port))) = (self.session.as_mut(), self.gdb_peer) else { return false };
+        session.sent += 1;
+        let mut message = [0u8; PAYLOAD_MAX];
+        let data = &data[..data.len().min(PAYLOAD_MAX - DATA_HEADER)];
+        message[0] = DATA;
+        message[1..9].copy_from_slice(&session.sent.to_be_bytes());
+        message[9..DATA_HEADER].copy_from_slice(&tag(&session.key, &session.nonce, FROM_KERNEL, session.sent, data));
+        message[DATA_HEADER..DATA_HEADER + data.len()].copy_from_slice(data);
+        self.send_to(mac, port, &message[..DATA_HEADER + data.len()], send)
+    }
+
+    fn send_to(&mut self, mac: [u8; 6], port: u16, payload: &[u8], send: &mut impl FnMut(&[u8]) -> bool) -> bool {
         let options = self.options;
-        data.chunks(PAYLOAD_MAX).all(|piece| {
-            let mut frame = [0u8; FRAME_MAX];
-            let id = self.next_id();
-            let length = udp(&mut frame, self.mac, mac, options.ours, options.host, GDB_PORT, port, id, piece);
-            send(&frame[..length])
-        })
+        let mut frame = [0u8; FRAME_MAX];
+        let id = self.next_id();
+        let length = udp(&mut frame, self.mac, mac, options.ours, options.host, GDB_PORT, port, id, payload);
+        send(&frame[..length])
+    }
+
+    /// gdb's answer, to whoever sent its last good datagram - in the
+    /// session's datagrams with a token; false if there is no session
+    /// (or, `insecure`, gdb has sent nothing yet), or the card had no
+    /// room. `now`: the caller's ticks.
+    pub fn gdb_send(&mut self, data: &[u8], now: u64, send: &mut impl FnMut(&[u8]) -> bool) -> bool {
+        match (self.options.token, self.options.insecure) {
+            (Some(_), _) => {
+                self.expire(now);
+                self.session.is_some() && data.chunks(PAYLOAD_MAX - DATA_HEADER).all(|piece| self.send_data(piece, send))
+            }
+            (None, true) => {
+                let Some((mac, port)) = self.gdb_peer else { return false };
+                data.chunks(PAYLOAD_MAX).all(|piece| self.send_to(mac, port, piece, send))
+            }
+            (None, false) => false,
+        }
     }
 }
 

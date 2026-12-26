@@ -25,10 +25,12 @@
 #      firmware, whose keys are enrolled and Secure Boot on, and the
 #      loader signed with its key (sbsign) - the kernel asks the firmware,
 #      says it will not wait for gdb, and boots to the end
-#   5. the same kernel on a CPU whose CPUID says no hypervisor, and no
-#      token=HEX on netdebug= (k225-rest-2's second review): it says it
-#      will not wait for gdb on a real machine's network, and boots on.
-#      (Boot 3's kernel is given a token, and netdebug.py --token.)
+#   5. the same kernel with no token=HEX (nor insecure) on netdebug=
+#      (k225-rest-2's third review): it says it will not wait for gdb
+#      over the network, and boots on.
+#      (Boot 3's kernel is given a token, netdebug.py the same in a file:
+#      the session is the challenge and the tagged datagrams, and the
+#      token is in no log - the serial port's, nor the host's.)
 # With "cards" (netdebug-cards64-test, k225-netdebug-1), instead: one
 # short boot for each other card the kernel can keep - the 82574L
 # (QEMU's e1000e), an RTL8139, a modern virtio card and a legacy one -
@@ -261,8 +263,12 @@ host ud '\*\*\* CPU EXCEPTION 6: ' "the CPU exception's last words did not reach
 
 # 3. gdb over the network.
 command -v gdb > /dev/null || fail "gdb is not installed (sudo apt install gdb)"
-# With a token (k225-rest-2's second review): the session starts with it.
+# With a token (k225-rest-2's second and third reviews): the session is
+# begun by the host's proof that it has it, and every datagram tagged.
+# The host's end reads it from a file of this user's alone; gdb reaches
+# the host's end through its Unix socket (0600).
 TOKEN=$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')
+(umask 077 && printf '%s\n' "$TOKEN" > "$OUT/token")
 PLAIN_LINE=$LINE
 LINE="$PLAIN_LINE,token=$TOKEN"
 iso gdb gdb-stub
@@ -270,9 +276,8 @@ LINE=$PLAIN_LINE
 OFFER=$(nm -C "$KERNEL_ELF" | sed -n 's/^\([0-9a-f]*\) . kernel64::devices::offer$/0x\1/p' | head -1)
 [ -n "$OFFER" ] || fail "no kernel64::devices::offer in the gdb kernel's symbols"
 UDP=$(python3 -I -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-TCP=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP --token $TOKEN" \
-GDB_COMMANDS="-ex 'target remote 127.0.0.1:$TCP' -ex 'info registers rip rsp' -ex 'bt 4' -ex 'x/2xg \$rsp' -ex 'set language c' -ex \"break *'kernel64::devices::offer'\" -ex 'continue' -ex 'info registers rip' -ex 'bt 3' -ex 'detach'" \
+DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb-socket $OUT/gdb.sock --kernel 127.0.0.1:$UDP --token-file $OUT/token" \
+GDB_COMMANDS="-ex 'target remote | nc -U $OUT/gdb.sock' -ex 'info registers rip rsp' -ex 'bt 4' -ex 'x/2xg \$rsp' -ex 'set language c' -ex \"break *'kernel64::devices::offer'\" -ex 'continue' -ex 'info registers rip' -ex 'bt 3' -ex 'detach'" \
     run gdb '\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED'
 gdbout() { grep -aEq "$1" "$OUT/gdb.gdb" || fail "gdb: $2 (gdb said: $(tail -3 "$OUT/gdb.gdb" | tr '\n' ' '))"; }
 serial gdb '^\[gdb\] Secure Boot: (off|the firmware has none)$' "the kernel did not ask the firmware about Secure Boot (k225-rest-2)"
@@ -298,6 +303,12 @@ serial gdb '^\[kernel\] idle' "the boot did not finish after gdb detached"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/gdb.log.text" && fail "gdb: the kernel stopped"
 # And the log while gdb had it: the lines kept meanwhile reached the host.
 host gdb '^\[gdb\] going on' "the log after gdb did not reach the host"
+# The token (k225-rest-2's third review): shown hidden, and in no log.
+serial gdb "command line .*,token=\(hidden\)" "the kernel's command line line did not hide the token"
+grep -aq "$TOKEN" "$OUT/gdb.log.text" && fail "gdb: the token is in the serial log"
+grep -aq "$TOKEN" "$OUT/gdb.host.text" && fail "gdb: the token reached the host in the log's datagrams"
+grep -aq ', 1 session(s), 0 datagram(s) refused' "$OUT/gdb.host.err" || fail "gdb: the host's end did not have one session with no datagram refused ($(tail -1 "$OUT/gdb.host.err"))"
+rm -f "$OUT/token"
 
 # 4. The gdb-stub kernel under Secure Boot (k225-rest-2): it does not wait.
 for need in "$SECURE_CODE" "$SECURE_VARS" "$SNAKEOIL.key" "$SNAKEOIL.pem"; do
@@ -311,16 +322,15 @@ grep -aq '^\[gdb\] waiting for gdb' "$OUT/secure.log.text" && fail "secure: the 
 serial secure '^\[kernel\] idle' "the boot did not finish under Secure Boot"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/secure.log.text" && fail "secure: the kernel stopped"
 
-# 5. The gdb-stub kernel on a CPU that says no hypervisor, with no
-# token (k225-rest-2's second review): a real machine's network may be
-# anyone's - it does not wait for gdb there.
-iso realpc gdb-stub
-if [ "${TAAJ_ACCEL:-tcg}" = kvm ]; then cpu=host,-hypervisor; else cpu=max,-hypervisor; fi
-run realpc '\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[gdb\] waiting for gdb' -cpu "$cpu"
-serial realpc '^\[gdb\] not a virtual machine, and netdebug= has no token=HEX: gdb is not waited for' "the kernel waited for gdb on a real machine's network without a token"
-grep -aq '^\[gdb\] waiting for gdb' "$OUT/realpc.log.text" && fail "realpc: the kernel waited for gdb without a token"
-serial realpc '^\[kernel\] idle' "the boot did not finish (no hypervisor, no token)"
-grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/realpc.log.text" && fail "realpc: the kernel stopped"
+# 5. The gdb-stub kernel with no token (k225-rest-2's third review): a
+# network may be anyone's, a virtual machine's too - it does not wait for
+# gdb on it unless netdebug= says insecure.
+iso notoken gdb-stub
+run notoken '\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[gdb\] waiting for gdb'
+serial notoken '^\[gdb\] netdebug= has no token=HEX \(nor insecure\): gdb is not waited for over the network' "the kernel waited for gdb without a token"
+grep -aq '^\[gdb\] waiting for gdb' "$OUT/notoken.log.text" && fail "notoken: the kernel waited for gdb without a token"
+serial notoken '^\[kernel\] idle' "the boot did not finish (no token)"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/notoken.log.text" && fail "notoken: the kernel stopped"
 
 rm -f "$OUT"/*.iso "$OUT/vars.fd"
-echo "the log over the network: the card kept by the kernel, the boot's first lines ($early), $total kernel lines of the boot and a CPU exception's last words received by the host as the serial port has them; gdb over the same card: registers, the stack, memory, a breakpoint, detached, the boot finished (its session begun with a token); under Secure Boot the gdb-stub kernel did not wait; nor on a CPU with no hypervisor and no token"
+echo "the log over the network: the card kept by the kernel, the boot's first lines ($early), $total kernel lines of the boot and a CPU exception's last words received by the host as the serial port has them; gdb over the same card: registers, the stack, memory, a breakpoint, detached, the boot finished (its session the token's challenge and tagged datagrams, the token hidden in every log); under Secure Boot the gdb-stub kernel did not wait; nor with no token"

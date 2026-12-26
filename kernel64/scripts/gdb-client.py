@@ -2,9 +2,11 @@
 """gdb-client.py - a scripted gdb remote-protocol client for the AArch64 stub
 (TheTaaJ K225, k225-rest-1), for when the host has no gdb that knows AArch64
 (gdb-multiarch). It speaks to the stub as gdb does, through
-tools/netdebug.py --gdb (a TCP port), and checks each answer:
+tools/netdebug.py --gdb (a TCP port) - its first line the kernel's token,
+from the environment's TAAJ_GDB_TOKEN, as netdebug.py asks of a TCP client
+(k225-rest-2's third review) - and checks each answer:
 
-    gdb-client.py TCP_PORT BREAK_ADDRESS [SECONDS]
+    TAAJ_GDB_TOKEN=HEX gdb-client.py TCP_PORT BREAK_ADDRESS [SECONDS]
 
   1. qSupported: the stub offers its target description, which is read in
      pieces (qXfer:features:read) and names org.gnu.gdb.aarch64.core
@@ -25,6 +27,7 @@ tools/netdebug.py --gdb (a TCP port), and checks each answer:
 Each step prints a line; the first failure exits 1 with what was answered.
 """
 
+import os
 import socket
 import sys
 import time
@@ -45,6 +48,10 @@ class Remote:
                 if time.time() > self.deadline:
                     raise Failed(f"nothing listens on TCP port {port}")
                 time.sleep(0.2)
+        token = os.environ.get("TAAJ_GDB_TOKEN", "")
+        if not token:
+            raise Failed("no TAAJ_GDB_TOKEN: netdebug.py's TCP port wants the token first")
+        self.sock.sendall(f"taaj-gdb-token:{token}\n".encode())
         self.sock.settimeout(1)
         self.buffer = b""
 

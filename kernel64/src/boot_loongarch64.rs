@@ -195,7 +195,7 @@ fn report_machine(address: u64, tree: &Tree, machine: &Machine) {
         kprintln!("[tree] machine     {model:?}");
     }
     if let Some(line) = machine.command_line.get() {
-        kprintln!("  command line   {line}");
+        kprintln!("  command line   {}", kernel64::netdebug::masked(line));
     }
     for range in machine.memory() {
         kprintln!("[tree] memory      {:#x} - {:#x} ({} MiB)", range.start, range.start + range.size, range.size / (1024 * 1024));

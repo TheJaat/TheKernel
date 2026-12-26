@@ -258,7 +258,7 @@ pub fn wait_at_boot() {
         return;
     }
     *STUB.lock() = Some(Stub::default());
-    kprintln!("[gdb] waiting for gdb over the network, on the kernel's card's UDP port 6667 (tools/netdebug.py --gdb PORT, then target remote :PORT)");
+    kprintln!("[gdb] waiting for gdb over the network, on the kernel's card's UDP port 6667 (tools/netdebug.py --gdb-socket PATH, then target remote | nc -U PATH)");
     ATTACHED.store(true, Ordering::Release);
     stop();
     kprintln!("[gdb] going on");

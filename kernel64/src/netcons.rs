@@ -372,6 +372,23 @@ fn open(device: &Device, kind: Kind, model: &'static str) -> Result<(Box<dyn Wir
 
 /// `open`'s part once the card is kept: on an error `claim` gives it all
 /// back.
+///
+/// Every start's refusals come before its card's receiver and
+/// transmitter are on (k225-rest-2's third review: a card with no FLR is
+/// only stopped by its bus mastering going off, so it must not be left
+/// running on pages `claim` frees). Read for each: `e1000::Card::start`
+/// (its three refusals before RCTL_EN and TCTL_EN, its last two writes),
+/// `e1000::pch::start` (the I219's PHY and reset: no ring enabled - but
+/// its descriptor flush, on a ring the hardware says is hung, turns the
+/// transmitter on before the MAC's reset, and a refused reset leaves it
+/// so: that card is then stopped by its bus mastering going off and by
+/// `pci::quiesce`'s reset through Advanced Features, which the I219 has)
+/// and `pch::rings` (its one refusal first),
+/// `rtl8168::Card::start` (its refusals before CMD_TX_ENABLE |
+/// CMD_RX_ENABLE), `rtl8139::Card::start` (before CR_RECEIVE |
+/// CR_TRANSMIT), and `vnet` (a refusal after the queues are given
+/// resets the card). A start that adds a refusal after its enable must
+/// stop the card itself before returning it.
 fn open_kept(claim: &mut Claim, bars: &[Option<Bar>; 6], kind: Kind, model: &'static str) -> Result<(Box<dyn Wire>, &'static str, [u8; 6]), String> {
     let device = claim.device;
     match kind {
@@ -623,7 +640,9 @@ fn start_pci(options: netdebug::Options) -> Option<(Box<Net>, Kept)> {
 
 /// The link over a card just started, and what its line says.
 fn made(card: Box<dyn Wire>, address: String, model: &'static str, mac: [u8; 6], options: netdebug::Options) -> (Box<Net>, Kept) {
-    let link = Link::new(options, mac);
+    // The kernel's generator for gdb's nonces: seeded by now (`start_clock`
+    // runs before the card is started).
+    let link = Link::new(options, mac, crate::random::number);
     let net = Box::new(Net { card, link, inbox: Box::new([[0; 1536]; 4]), lengths: [0; 4], gdb: Box::new([0; GDB_IN]), gdb_at: 0, gdb_kept: 0 });
     (net, Kept { address, model, mac, options })
 }
@@ -720,24 +739,17 @@ pub fn on() -> bool {
     ON.load(Ordering::Acquire)
 }
 
-/// Whether the kernel runs in a virtual machine (k225-rest-2's second
-/// review): a PC's CPUID says so, an AArch64 tree is QEMU's `virt`'s.
-static VIRTUAL_MACHINE: AtomicBool = AtomicBool::new(false);
-
-#[cfg_attr(not(feature = "gdb-stub"), allow(dead_code))]
-pub fn set_virtual_machine(virtual_machine: bool) {
-    VIRTUAL_MACHINE.store(virtual_machine, Ordering::Relaxed);
-}
-
 /// Whether the stub may wait for gdb on the card: with `token=` on the
-/// command line, or in a virtual machine (`gdb_over_network_allowed`).
-/// Said when not.
+/// command line, or `insecure` said there (`gdb_over_network_allowed`;
+/// k225-rest-2's third review). Said when not.
 #[cfg(feature = "gdb-stub")]
 pub fn gdb_allowed() -> bool {
-    let token = NET.lock().as_ref().is_some_and(|net| net.link.options().token.is_some());
-    let allowed = kernel64::netdebug::gdb_over_network_allowed(token, VIRTUAL_MACHINE.load(Ordering::Relaxed));
+    let (token, insecure) = NET.lock().as_ref().map_or((false, false), |net| (net.link.options().token.is_some(), net.link.options().insecure));
+    let allowed = kernel64::netdebug::gdb_over_network_allowed(token, insecure);
     if !allowed {
-        kprintln!("[gdb] not a virtual machine, and netdebug= has no token=HEX: gdb is not waited for over this network - anyone on it could be gdb");
+        kprintln!("[gdb] netdebug= has no token=HEX (nor insecure): gdb is not waited for over the network - anyone on it could be gdb");
+    } else if insecure {
+        kprintln!("[gdb] netdebug=...,insecure: gdb over the network with no token - anyone on it who speaks first is gdb");
     }
     allowed
 }
@@ -858,7 +870,7 @@ fn work(net: &mut Net, bytes: Option<&[u8]>) {
             break;
         }
         for at in 0..count {
-            if let Some(bytes) = link.received(&inbox[at][..lengths[at]], &mut |frame| give(&mut **card, frame)) {
+            if let Some(bytes) = link.received(&inbox[at][..lengths[at]], now, &mut |frame| give(&mut **card, frame)) {
                 // For the stub; what does not fit is lost, and gdb, which
                 // waits for its '+', sends the packet again.
                 for &byte in bytes {
@@ -950,7 +962,7 @@ pub fn gdb_send(bytes: &[u8]) -> bool {
             core::hint::spin_loop();
             tries += 1;
         }
-        link.gdb_send(bytes, &mut |frame| card.send(frame))
+        link.gdb_send(bytes, crate::clock::monotonic() / 10_000_000, &mut |frame| card.send(frame))
     })
     .unwrap_or(false)
 }

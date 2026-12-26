@@ -9,7 +9,7 @@
 #
 #   usage: aarch64-netdebug-test.sh IMAGE DISK LOG
 #
-# Six boots:
+# Seven boots:
 #   1. QEMU's own tree (its bridge "dma-coherent"): the e1000 is kept by
 #      the kernel and not handed to init; init's network service gets the
 #      virtio-mmio card and its address; the host receives the boot's
@@ -37,7 +37,18 @@
 #      goes on to the end. The host's gdb is only for x86 unless it is
 #      gdb-multiarch, so the client speaks the protocol itself; with
 #      gdb-multiarch, gdb itself does the same after it (break, step,
-#      registers, memory).
+#      registers, memory). The session (k225-rest-2's third review) is
+#      the token's challenge and tagged datagrams: netdebug.py reads the
+#      token from a file, the client gives it on netdebug.py's TCP port
+#      (gdb-multiarch reaches it through its 0600 Unix socket instead);
+#      the token is in no log, the serial port's nor the host's.
+#   7. with ESP (the UEFI loader's partition, aarch64-esp's) and the
+#      Makefile's KERNEL_SIGN and KERNEL_KEY: the same gdb-stub kernel
+#      started by AAVMF and TheTaaJBoot, its command line the menu's
+#      (k225-rest-2's third review): the loader's "taaj,uefi" in
+#      /chosen makes the kernel ask the firmware about Secure Boot (off:
+#      it waits), where boot 6, QEMU's -kernel, has no firmware to ask;
+#      gdb-client.py's session the same.
 set -u
 IMAGE=$1
 DISK=$2
@@ -70,10 +81,14 @@ boot() {
     until [ -e "$log.ready" ] || [ $waited -gt 50 ]; do sleep 0.1; waited=$((waited + 1)); done
     [ -e "$log.ready" ] || fail "$name: the host's end did not start"
     # BOOT_IMAGE: another kernel (boot 6's); DEBUG_NET: more for the
-    # kernel's card's network (gdb's forwarded port).
+    # kernel's card's network (gdb's forwarded port). UEFI (boot 7): the
+    # loader's partition instead, the command line its menu's; SECONDS:
+    # the limit (UEFI firmware takes its time under TCG).
+    append="-append $LINE"
+    [ -z "${UEFI:-}" ] || append=
     UNTIL='^\[net\] this machine is' \
-        QEMU_ARGS="-append $LINE -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev user,id=debug${DEBUG_NET:+,$DEBUG_NET} -device ${DEBUG_CARD:-e1000},netdev=debug -netdev user,id=n0 -device virtio-net-device,netdev=n0 $*" \
-        "$HERE/aarch64-boot.sh" "${BOOT_IMAGE:-$IMAGE}" "$log" 60 > "$log.out" 2>&1
+        QEMU_ARGS="$append -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev user,id=debug${DEBUG_NET:+,$DEBUG_NET} -device ${DEBUG_CARD:-e1000},netdev=debug -netdev user,id=n0 -device virtio-net-device,netdev=n0 $*" \
+        "$HERE/aarch64-boot.sh" "${BOOT_IMAGE:-$IMAGE}" "$log" "${SECONDS_LIMIT:-60}" > "$log.out" 2>&1
     sleep 2
     kill $host 2> /dev/null || true
     wait $host 2> /dev/null || true
@@ -171,9 +186,11 @@ if [ -n "$GDB_IMAGE" ]; then
     [ -n "$BREAK" ] || fail "no kernel64::arch::aarch64::smp::start in the gdb kernel's symbols"
     UDP=$(python3 -I -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
     TCP=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-    # With a token (k225-rest-2's second review): the session starts
-    # with it, through netdebug.py --token.
+    # With a token (k225-rest-2's second and third reviews): the
+    # session is the host's proof that it has it, then tagged datagrams;
+    # netdebug.py reads it from a file of this user's alone.
     TOKEN=$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')
+    (umask 077 && printf '%s\n' "$TOKEN" > "$LOG.token")
     PLAIN_LINE=$LINE
     LINE="$PLAIN_LINE,token=$TOKEN"
     echo "Booting the gdb-stub kernel, gdb over the e1000 (UDP $UDP, gdb's TCP $TCP; log: $LOG.gdb)..."
@@ -182,10 +199,10 @@ if [ -n "$GDB_IMAGE" ]; then
     (
         waited=0
         until grep -aq '^\[gdb\] waiting for gdb over the network' "$LOG.gdb" 2> /dev/null || [ $waited -gt 1800 ]; do sleep 0.1; waited=$((waited + 1)); done
-        timeout 150 python3 -I "$HERE/gdb-client.py" "$TCP" "$BREAK" 120 > "$LOG.gdb.client" 2>&1
+        TAAJ_GDB_TOKEN=$TOKEN timeout 150 python3 -I "$HERE/gdb-client.py" "$TCP" "$BREAK" 120 > "$LOG.gdb.client" 2>&1
     ) &
     client=$!
-    BOOT_IMAGE=$GDB_IMAGE DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP --token $TOKEN" boot gdb
+    BOOT_IMAGE=$GDB_IMAGE DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP --token-file $LOG.token" boot gdb
     wait $client 2> /dev/null || true
     stopped gdb
     # k225-rest-2: the stub asks the firmware first; booted without UEFI
@@ -196,6 +213,11 @@ if [ -n "$GDB_IMAGE" ]; then
     serial gdb '^\[gdb\] going on$' "the kernel did not go on after gdb"
     serial gdb '^\[net\] this machine is' "the boot did not finish after gdb detached"
     host gdb '^\[gdb\] going on' "the log after gdb did not reach the host"
+    # The token (k225-rest-2's third review): hidden, and in no log.
+    serial gdb "command line +.*,token=\(hidden\)" "the kernel's command line line did not hide the token"
+    grep -aq "$TOKEN" "$LOG.gdb.text" && fail "gdb: the token is in the serial log"
+    grep -aq "$TOKEN" "$LOG.gdb.host.text" && fail "gdb: the token reached the host in the log's datagrams"
+    grep -aq ', 1 session(s), 0 datagram(s) refused' "$LOG.gdb.host.err" || fail "gdb: the host's end did not have one session with no datagram refused ($(tail -1 "$LOG.gdb.host.err"))"
     sed 's/^/  /' "$LOG.gdb.client"
     if command -v gdb-multiarch > /dev/null; then
         echo "gdb-multiarch found: the same with gdb itself (log: $LOG.gdbm)..."
@@ -204,12 +226,12 @@ if [ -n "$GDB_IMAGE" ]; then
             waited=0
             until grep -aq '^\[gdb\] waiting for gdb over the network' "$LOG.gdbm" 2> /dev/null || [ $waited -gt 1800 ]; do sleep 0.1; waited=$((waited + 1)); done
             timeout 150 gdb-multiarch -batch -nx -ex 'set pagination off' -ex 'set confirm off' -ex 'set remotetimeout 30' \
-                -ex "target remote 127.0.0.1:$TCP" -ex 'info registers pc sp' -ex 'x/2xg $sp' \
+                -ex "target remote | nc -U $LOG.gdb.sock" -ex 'info registers pc sp' -ex 'x/2xg $sp' \
                 -ex "break *0x$BREAK" -ex 'continue' -ex 'info registers pc' -ex 'stepi' -ex 'info registers pc' -ex 'bt 3' -ex 'detach' \
                 "$GDB_ELF" > "$LOG.gdbm.gdb" 2>&1
         ) &
         client=$!
-        BOOT_IMAGE=$GDB_IMAGE DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP --token $TOKEN" boot gdbm
+        BOOT_IMAGE=$GDB_IMAGE DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb-socket $LOG.gdb.sock --kernel 127.0.0.1:$UDP --token-file $LOG.token" boot gdbm
         wait $client 2> /dev/null || true
         grep -aEq "^Breakpoint 1, 0x0*$BREAK in kernel64::arch::aarch64::smp::start" "$LOG.gdbm.gdb" || fail "gdb-multiarch: no stop at the breakpoint ($(tail -3 "$LOG.gdbm.gdb" | tr '\n' ' '))"
         grep -aEq 'Detaching from program|detached' "$LOG.gdbm.gdb" || fail "gdb-multiarch: did not detach"
@@ -218,8 +240,42 @@ if [ -n "$GDB_IMAGE" ]; then
     else
         GDB_SAID="; no gdb-multiarch on this host: gdb's protocol by gdb-client.py only"
     fi
+    # 7. Through UEFI and TheTaaJBoot (k225-rest-2's third review).
+    UEFI_SAID="; no UEFI boot (no ESP)"
+    if [ -n "${ESP:-}" ]; then
+        [ -f "$ESP" ] || fail "no loader partition at $ESP"
+        echo "Booting the gdb-stub kernel through AAVMF and TheTaaJBoot, gdb over the e1000 (log: $LOG.uefi)..."
+        cp "$ESP" "$LOG.esp"
+        cp "$GDB_IMAGE" "$LOG.Gdb"
+        "${KERNEL_SIGN:?the Makefile gives KERNEL_SIGN}" sign "${KERNEL_KEY:?the Makefile gives KERNEL_KEY}" "$LOG.Gdb"
+        printf '# aarch64-netdebug-test.sh, boot 7\ntimeout 0\nentry TheTaaJ | \\kernel\\Gdb | %s\n' "$LINE" > "$LOG.menu"
+        mcopy -o -i "$LOG.esp" "$LOG.Gdb" ::/kernel/Gdb
+        mcopy -o -i "$LOG.esp" "$LOG.Gdb.sig" ::/kernel/Gdb.sig
+        mcopy -o -i "$LOG.esp" "$LOG.menu" ::/kernel/menu.cfg
+        rm -f "$LOG.Gdb" "$LOG.Gdb.sig" "$LOG.menu" "$LOG.uefi" "$LOG.uefi.client"
+        (
+            waited=0
+            until grep -aq '^\[gdb\] waiting for gdb over the network' "$LOG.uefi" 2> /dev/null || [ $waited -gt 3000 ]; do sleep 0.1; waited=$((waited + 1)); done
+            TAAJ_GDB_TOKEN=$TOKEN timeout 150 python3 -I "$HERE/gdb-client.py" "$TCP" "$BREAK" 120 > "$LOG.uefi.client" 2>&1
+        ) &
+        client=$!
+        UEFI=$LOG.esp SECONDS_LIMIT=300 DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP --token-file $LOG.token" boot uefi
+        wait $client 2> /dev/null || true
+        rm -f "$LOG.esp"
+        stopped uefi
+        serial uefi '^\[gdb\] Secure Boot: (off|the firmware has none)$' "the kernel started by TheTaaJBoot did not ask the firmware about Secure Boot (its taaj,uefi)"
+        grep -aq 'no UEFI firmware to ask' "$LOG.uefi.text" && fail "uefi: the kernel took a UEFI boot for QEMU's -kernel"
+        serial uefi '^\[gdb\] waiting for gdb over the network' "the kernel did not wait for gdb (UEFI)"
+        grep -aq 'gdb-client: detached' "$LOG.uefi.client" || fail "uefi: the scripted gdb failed: $(grep -a 'FAIL' "$LOG.uefi.client" | head -1) (all: $LOG.uefi.client)"
+        serial uefi '^\[gdb\] going on$' "the kernel did not go on after gdb (UEFI)"
+        serial uefi "command line +.*,token=\(hidden\)" "the kernel's command line line did not hide the token (UEFI)"
+        grep -aq "$TOKEN" "$LOG.uefi.text" && fail "uefi: the token is in the serial log"
+        grep -aq "$TOKEN" "$LOG.uefi.host.text" && fail "uefi: the token reached the host in the log's datagrams"
+        UEFI_SAID="; through AAVMF and TheTaaJBoot the same, the loader's taaj,uefi making the kernel ask the firmware (Secure Boot off)"
+    fi
+    rm -f "$LOG.token"
     LINE=$PLAIN_LINE
-    GDB_DONE=", and gdb over the e1000, its session begun with a token: the stub's registers, memory, a breakpoint, a register written, a step, detached, the boot finished${GDB_SAID}"
+    GDB_DONE=", and gdb over the e1000, its session the token's challenge and tagged datagrams, the token in no log: the stub's registers, memory, a breakpoint, a register written, a step, detached, the boot finished${GDB_SAID}${UEFI_SAID}"
 else
     GDB_DONE=", gdb not tried (no GDB_IMAGE)"
 fi

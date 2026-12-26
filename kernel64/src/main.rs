@@ -139,12 +139,6 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // For the gdb stub's Secure Boot question: anything but a BIOS boot
     // is taken for UEFI's (k225-rest-2's second review).
     efi::set_uefi_boot(info.boot_method != kernel64::bootinfo::BOOT_BIOS);
-    // CPUID leaf 1's "hypervisor present": gdb over the network then
-    // needs no token (k225-rest-2's second review, `netcons::gdb_allowed`).
-    #[allow(unused_unsafe)]
-    // SAFETY: CPUID has no effect; every 64-bit CPU has leaf 1.
-    let leaf1 = unsafe { core::arch::x86_64::__cpuid(1) };
-    netcons::set_virtual_machine(leaf1.ecx & kernel64::hypervisor::HYPERVISOR_PRESENT != 0);
     // The firmware's random bytes (boot-rng-1): copied, then zeroed in
     // the loader's buffer - before its memory may be reused, and so that
     // once in the generator's key they are nowhere else.
@@ -542,15 +536,10 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     if let Some(bytes) = tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.find("/chosen")).and_then(|chosen| chosen.property("taaj,crash-record")) {
         lastboot::keep(bytes);
     }
-    // Booted by UEFI (k225-rest-2's second review, for the gdb stub's
-    // Secure Boot question): TheTaaJBoot's UEFI loader puts at least one
-    // of its properties in /chosen, Linux's EFI stub its own. QEMU's
-    // `-kernel` and U-Boot's booti put none.
-    let chosen = tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.find("/chosen"));
-    // QEMU's `virt` (k225-rest-2's second review): gdb over the network
-    // then needs no token (`netcons::gdb_allowed`).
-    netcons::set_virtual_machine(tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.root()).is_some_and(|root| root.is_compatible("linux,dummy-virt")));
-    efi::set_uefi_boot(chosen.is_some_and(|chosen| kernel64::efiruntime::UEFI_CHOSEN.iter().any(|name| chosen.property(name).is_some())));
+    // Booted by UEFI? (k225-rest-2's third review, for the gdb stub's
+    // Secure Boot question): taken for so unless this is QEMU's `virt`
+    // with no marker of TheTaaJBoot's - its `-kernel` (`uefi_boot`).
+    efi::set_uefi_boot(kernel64::efiruntime::booted_by_uefi(tree.as_ref().and_then(|tree| tree.as_ref().ok())));
     // The firmware's runtime services, for the next crash record (K224):
     // the loader said where in /chosen; their tables made now, after
     // `mm::init`, as on a PC.
@@ -876,7 +865,9 @@ pub(crate) fn start_init(
     // gives it: init reads "recovery" from it.
     if let Some(line) = machine.command_line.get() {
         let mut message = b"cmdline".to_vec();
-        message.extend_from_slice(line.as_bytes());
+        // A token's value hidden: init has no use for it, and passes the
+        // line on (k225-rest-2's third review).
+        message.extend_from_slice(alloc::format!("{}", kernel64::netdebug::masked(line)).as_bytes());
         if let Err(error) = ipc::kernel_send(&to_init, &message, alloc::vec![]) {
             kprintln!("[kernel] the command line could not be handed to init: {error:?}");
         }
@@ -1045,9 +1036,11 @@ fn report_machine(address: u64, tree: &kernel64::devicetree::Tree, machine: &ker
     if let Some(model) = machine.model {
         kprintln!("[tree] machine     {model:?}");
     }
-    // As the PC's kernel says it (the boot menu's test looks for it).
+    // As the PC's kernel says it (the boot menu's test looks for it), a
+    // token's value hidden (k225-rest-2's third review).
     if let Some(line) = machine.command_line.get() {
-        kprintln!("  command line   {line}");
+        kprintln!("  command line   {}", kernel64::netdebug::masked(line));
+        say_if_cut(line);
         options(line);
     }
     for range in machine.memory() {
@@ -1286,6 +1279,15 @@ fn report_platform(p: &arch::platform::Report) {
     }
 }
 
+/// A line as long as a loader passes may have lost its last words
+/// (k225-rest-2's third review): said, so a missing option is not a
+/// mystery.
+fn say_if_cut(line: &str) {
+    if kernel64::netdebug::maybe_cut(line) {
+        kprintln!("  (the command line is {} bytes, as many as a loader passes: it may have been cut, and the words after lost)", line.len());
+    }
+}
+
 /// The kernel's own options on its command line; the rest is init's.
 /// Read before the first self-test and the first program.
 fn options(line: &str) {
@@ -1390,6 +1392,9 @@ fn start_init(info: &BootInfo) {
     // room; cut to what init reads.
     if let Some(line) = info.command_line() {
         let mut message = b"cmdline".to_vec();
+        // A token's value hidden: init has no use for it, and passes the
+        // line on (k225-rest-2's third review).
+        let line = alloc::format!("{}", kernel64::netdebug::masked(line));
         message.extend_from_slice(&line.as_bytes()[..line.len().min(abi::COMMAND_LINE_MAX)]);
         ipc::kernel_send(&to_init, &message, alloc::vec![]).expect("a new channel has room");
     }
@@ -1560,8 +1565,10 @@ fn report(info: &BootInfo) {
     if info.device_tree != 0 {
         kprintln!("  device tree    {:#x}", info.device_tree);
     }
+    // A token's value hidden (k225-rest-2's third review).
     if let Some(line) = info.command_line() {
-        kprintln!("  command line   {line}");
+        kprintln!("  command line   {}", kernel64::netdebug::masked(line));
+        say_if_cut(line);
         options(line);
     }
     if let Some(disk) = info.boot_disk() {

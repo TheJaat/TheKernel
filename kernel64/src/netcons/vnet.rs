@@ -31,7 +31,7 @@ use alloc::vec::Vec;
 use kernel64::pci::{Bar, ConfigSpace, Device};
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 use virtio::mmio;
-use virtio::modern::{self, Given, Mapped, Registers as _, Wanted};
+use virtio::modern::{self, Given, Mapped, Registers as _, Transport as _, Wanted};
 use virtio::net::{self, HEADER_SIZE_MODERN, QUEUE_RECEIVE, QUEUE_TRANSMIT};
 use virtio::{Buffer, Layout, Queue};
 
@@ -142,7 +142,11 @@ impl Card {
             let (receive, transmit) = match queues {
                 Ok(queues) => queues,
                 Err(why) => {
+                    // Failed, then reset: the receive queue's page number
+                    // may already be the card's (k225-rest-2's third
+                    // review); a reset forgets it.
                     outb(ports + legacy::STATUS, legacy::FAILED);
+                    outb(ports + legacy::STATUS, 0);
                     return Err(why);
                 }
             };
@@ -179,8 +183,18 @@ impl Card {
             Wanted { index: QUEUE_TRANSMIT, physical: physical + QUEUE_AREA as u64, room: QUEUE_AREA, vector: None },
         ];
         let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }; 2];
-        let accepted = modern::start(&mut pci, u64::from(net::FEATURE_MAC), &queues, &mut given)?;
+        // Refused, it is reset too: a first queue may already be enabled.
+        let accepted = modern::start(&mut pci, u64::from(net::FEATURE_MAC), &queues, &mut given).map_err(|why| {
+            pci.set_status(0);
+            why
+        })?;
+        // `modern::start` ended with DRIVER_OK: the card has its queues'
+        // addresses. A refusal from here resets it first (status 0), so
+        // nothing of the memory the caller frees is still the card's
+        // (k225-rest-2's third review) - bus mastering going off after is
+        // not the only stop.
         if given.iter().any(|given| usize::from(given.layout.size) > virtio::QUEUE_MAX) {
+            pci.set_status(0);
             return Err("a queue bigger than the crate keeps track of");
         }
         // SAFETY: each in its own QUEUE_AREA of the DMA memory, zeroed.
@@ -189,6 +203,7 @@ impl Card {
         for (given, slot) in given.iter().zip(notify.iter_mut()) {
             let at = u64::from(given.notify_off) * u64::from(structures.notify_multiplier);
             if at + 2 > u64::from(structures.notify.length) || u64::from(structures.notify.offset) + at + 2 > bar_size {
+                pci.set_status(0);
                 return Err("a queue's notify register is outside the notify area");
             }
             // SAFETY: inside the BAR (just checked), 2-aligned.
@@ -233,8 +248,16 @@ impl Card {
                     Wanted { index: QUEUE_TRANSMIT, physical: physical + QUEUE_AREA as u64, room: QUEUE_AREA, vector: None },
                 ];
                 let mut given = [Given { layout: Layout::legacy(2), notify_off: 0 }; 2];
-                let accepted = modern::start(&mut modern::Mmio(place), u64::from(net::FEATURE_MAC), &queues, &mut given)?;
+                let mut transport = modern::Mmio(place);
+                let accepted = modern::start(&mut transport, u64::from(net::FEATURE_MAC), &queues, &mut given).map_err(|why| {
+                    transport.set_status(0);
+                    why
+                })?;
+                // DRIVER_OK given: a refusal from here resets the card
+                // first, as `start_modern`'s (no bus mastering bit stops a
+                // virtio-mmio device).
                 if given.iter().any(|given| usize::from(given.layout.size) > virtio::QUEUE_MAX) {
+                    transport.set_status(0);
                     return Err("a queue bigger than the crate keeps track of");
                 }
                 // SAFETY: each in its own QUEUE_AREA of the DMA memory, zeroed.
@@ -273,7 +296,9 @@ impl Card {
                 let (receive, transmit) = match queues {
                     Ok(queues) => queues,
                     Err(why) => {
+                        // Failed, then reset: as `start_legacy`'s.
                         status(&mut place, legacy::FAILED);
+                        status(&mut place, 0);
                         return Err(why);
                     }
                 };
