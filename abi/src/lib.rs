@@ -2856,10 +2856,20 @@ pub mod startup {
     /// Bit 8, past the two flags that bring no handle: its handle comes
     /// last, after standard error's.
     pub const DESCRIPTORS: u64 = 1 << 8;
+    /// A channel to imaged's "build-code" (k261-cargo-2, the second
+    /// review's design): the one way a program loads an unsigned library
+    /// (a Rust proc-macro, `dlopen` of a file in target/). Only init hands
+    /// it, and only to the signed, dynamic /bin/rustc started on the
+    /// channel `carried.build-code` means (`init::CARRY_CODE`) - never
+    /// through the registry, so no namespace holds it and no program can
+    /// hand it on: it comes with SEND alone, without DUPLICATE or
+    /// TRANSFER. Its handle comes after DESCRIPTORS' (and before GROUP's,
+    /// which is always last).
+    pub const CODE: u64 = 1 << 12;
     /// The flags that each stand for one startup handle: the ones
-    /// below the two that do not, and DESCRIPTORS. (GROUP brings one
+    /// below the two that do not, DESCRIPTORS and CODE. (GROUP brings one
     /// too, always the last: see there.)
-    pub const HANDLES: u64 = (KEYBOARD - 1) | DESCRIPTORS;
+    pub const HANDLES: u64 = (KEYBOARD - 1) | DESCRIPTORS | CODE;
     /// No handle: the new program may write the kernel's log
     /// (call::DEBUG_WRITE, K111) - if its starter may, and asks for it
     /// here. The kernel's first process may; every other only so.
@@ -3575,6 +3585,45 @@ pub mod init {
     /// too, see REPLY.)
     pub const SHELL: u16 = 1 << 15;
 
+    /// In `flags`, not a startup flag (k261-cargo-2, the second review's
+    /// design): the program is the system's rustc, and is to be handed
+    /// build-code (startup::CODE) if init finds it may. init hands it
+    /// only if all four hold, checked by init itself on the very memory
+    /// object it starts:
+    ///   - the request came on `carried.build-code`'s channel (init's
+    ///     "carry.requests", registry service `build-code.carry`): the
+    ///     asker holds that name - only the shell and what it gives the
+    ///     name to (cargo, by its manifest) can send there;
+    ///   - this flag is set;
+    ///   - the object, a program's file (never a prepared image), is
+    ///     /bin/rustc as /bin/signed lists it, by the keys trusted at
+    ///     the root;
+    ///   - it is linked against shared libraries (a static rustc could
+    ///     not load a library anyway).
+    /// init then has imaged prepare that object and starts the image.
+    /// If any fails, the program is started all the same, without
+    /// build-code, and init's log says which failed. init takes the flag
+    /// off before the program starts.
+    pub const CARRY_CODE: u16 = 1 << 14;
+
+    /// The rights of the process handle init answers a start with when it
+    /// handed build-code (k261-cargo-2's third review): KILL - to wait
+    /// for it, end it, signal it and set when it runs, all a parent does
+    /// - and TRANSFER, without which init could not send it (a message's
+    /// handles need it, and keep their rights). Not DEBUG, with which the
+    /// asker could change rustc's memory and registers while it holds
+    /// build-code; not DUPLICATE. Handed on, it is that handle still: a
+    /// program it is handed to can wait for rustc and end it, no more.
+    pub const CODE_PROCESS_RIGHTS: u32 = crate::rights::KILL | crate::rights::TRANSFER;
+
+    /// init's answer to a start asking for build-code on
+    /// `carried.build-code`'s channel when it cannot check one more now
+    /// (k261-cargo-2's third review: every thread it checks starts on is
+    /// taken, or it is shutting down): sent on the asker's reply channel
+    /// with the request's handles, all but that channel, back in their
+    /// order - nothing started, nothing kept. The asker may ask again.
+    pub const BUSY: &[u8] = b"error: busy";
+
     /// `arguments` and `environment` as one Run's `arguments`, for a
     /// `kind` with ENVIRONMENT: the arguments' length in two bytes
     /// (little-endian), the arguments, the environment. Its length, or
@@ -3605,7 +3654,9 @@ pub mod init {
     /// Without GROUP, init starts the program in a group of its own
     /// among the sessions'. Two bytes since GROUP moved here from
     /// `kind`, which has no bit left for it: the startup flags' bits 8
-    /// to 15 are where any later request bit of this sort goes.
+    /// to 15 are where any later request bit of this sort goes: SHELL
+    /// (bit 15) and CARRY_CODE (bit 14) are two, never startup flags.
+    /// startup::CODE (bit 12) is never asked for: init alone hands it.
     pub struct Run<'a> {
         pub kind: u8,
         pub flags: u16,
@@ -3625,6 +3676,11 @@ pub mod init {
         /// Whether a shell asks (SHELL in `flags`): for init's log only.
         pub fn for_shell(&self) -> bool {
             self.flags & SHELL != 0
+        }
+
+        /// Whether build-code is asked for (CARRY_CODE in `flags`).
+        pub fn carries_code(&self) -> bool {
+            self.flags & CARRY_CODE != 0
         }
 
         /// Whether it is to start stopped, for the asker to debug (STOPPED).
@@ -9164,6 +9220,16 @@ mod tests {
         assert_eq!(super::ProcessEntry::default().name(), "");
     }
 
+    /// k261-cargo-2's third review: the process handle of a program
+    /// given build-code lets its asker wait and end it, nothing more -
+    /// and init send it (TRANSFER).
+    #[test]
+    fn a_process_given_build_code_cannot_be_debugged() {
+        use crate::rights::{KILL, TRANSFER};
+        assert_eq!(crate::init::CODE_PROCESS_RIGHTS, KILL | TRANSFER, "no DEBUG, no DUPLICATE: a copy can only narrow");
+        assert!(crate::init::BUSY.starts_with(b"error: "), "an error to an asker that does not retry");
+    }
+
     #[test]
     fn startup_handles_are_found_past_the_flags_that_bring_none() {
         use super::startup::*;
@@ -9178,6 +9244,12 @@ mod tests {
         assert_eq!(index(flags, KEYBOARD), None); // not a handle
         let all = HANDLES | KEYBOARD | SCREEN;
         assert_eq!(index(all, DESCRIPTORS), Some(6));
+        // build-code's (k261-cargo-2): after the descriptors', and GROUP
+        // still brings none of HANDLES' - its handle stays the last.
+        assert_eq!(index(all, CODE), Some(7));
+        assert_eq!(index(STDOUT | SERVICES | CODE | GROUP, CODE), Some(2));
+        assert_eq!(index(STDOUT | SERVICES, CODE), None);
+        assert_eq!(GROUP & HANDLES, 0);
     }
 
     #[test]

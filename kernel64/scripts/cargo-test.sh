@@ -224,7 +224,10 @@ steps="$steps $(step build 'with programs cargo build --offline' 'target/debug/h
 steps="$steps $(step again 'with programs cargo build --offline')"
 steps="$steps $(step edited 'with files append src/main.rs "// edited"' 'with programs cargo build --offline' 'target/debug/hello')"
 steps="$steps $(step cold 'with files append src/main.rs "// cold"' 'with programs cargo build --offline --config profile.dev.incremental=false' 'target/debug/hello')"
-steps="$steps $(step test 'with programs cargo test --offline')"
+# By name (k261-cargo-2's second review): its manifest's names, and
+# carried.build-code - so its rustc is asked on that channel, and init's
+# check that the program is dynamic is the one that refuses it.
+steps="$steps $(step test 'cargo test --offline')"
 steps="$steps $(keys 'echo == end ==') ret ~"
 
 echo "Booting $ARCH: cargo builds a project there (log: $LOG)..."
@@ -247,6 +250,19 @@ grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$WORK/log" && fai
 grep -aq 'panicked at' "$WORK/log" && fail "a program panicked: $(grep -a -A1 'panicked at' "$WORK/log" | tail -1)"
 has version '^cargo 1\.100\.0' "cargo -V did not say 1.100.0"
 has version '^rustc 1\.100\.0' "rustc -V did not say 1.100.0"
+# k261-cargo-2, second review: this rustc is the static one (libc.a from
+# before posix_spawn withheld build-code from a holder's children), run
+# by name and signed - the shell gives build-code only to a dynamic image.
+part version | grep -a '\[registry\] shell gave rustc:' | grep -q . || fail "the shell gave rustc no names of its own (its manifest's)"
+part version | grep -a '\[registry\] shell gave rustc:' | grep -aq 'build-code' && fail "the static rustc was given build-code: $(part version | grep -a 'shell gave rustc' | head -1)"
+# And cargo's rustc - the same static one, signed - is refused build-code
+# by init (the second review's design, init's checks on the object it
+# starts): started `with programs`, cargo holds no carried.build-code, so
+# nothing is asked (the third review); started by name, it is, and a
+# static program is refused - it could not load a library anyway.
+part build | grep -aq '^\[init\] build-code' && fail "build-code was decided for the rustc of cargo started with programs: $(part build | grep -a 'init\] build-code' | head -2)"
+has test "^\\[init\\] build-code not handed to rustc: the program is not linked against shared libraries" "init did not refuse build-code to cargo's static rustc: $(part test | grep -a 'init\\] build-code' | head -2)"
+grep -aq '^\[init\] build-code handed' "$WORK/log" && fail "init handed build-code to the static rustc: $(grep -a 'init\] build-code' "$WORK/log" | head -2)"
 has build 'Compiling itoa v1\.' "cargo did not compile itoa from vendor/"
 has build 'Compiling hello v0\.1\.0 \(/hello\)' "cargo did not compile hello"
 has build 'Finished `dev` profile' "cargo build did not finish"
