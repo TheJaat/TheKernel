@@ -44,6 +44,15 @@ static S3_CR4: AtomicU64 = AtomicU64::new(0);
 static S3_XCR0: AtomicU64 = AtomicU64::new(0);
 #[no_mangle]
 static S3_XSAVE: AtomicU8 = AtomicU8::new(0);
+/// IA32_XSS before the sleep, and whether to write it back (the switch
+/// saves with XSAVES, small-kernel-1): a reset clears it, and a block
+/// holding a supervisor part that IA32_XSS lacks is a #GP for XRSTORS.
+/// Today it is 0 (`xstate::SUPERVISOR`), as the reset leaves it; written
+/// back anyway, so turning a part on needs nothing more here.
+#[no_mangle]
+static S3_XSS: AtomicU64 = AtomicU64::new(0);
+#[no_mangle]
+static S3_XSS_ON: AtomicU8 = AtomicU8::new(0);
 
 /// The stack the trampoline calls `s3_wake` on: it switches to the
 /// saved one at once (`hibernate_resume`), so a little is enough.
@@ -63,6 +72,12 @@ global_asm!(
     "    mov eax, [rip + S3_XCR0]",
     "    mov edx, [rip + S3_XCR0 + 4]",
     "    xsetbv",
+    "    cmp byte ptr [rip + S3_XSS_ON], 0",
+    "    je 1f",
+    "    mov ecx, 0xDA0", // IA32_XSS
+    "    mov eax, [rip + S3_XSS]",
+    "    mov edx, [rip + S3_XSS + 4]",
+    "    wrmsr",
     "1:  jmp hibernate_resume",
 );
 
@@ -230,6 +245,12 @@ global_asm!(
     "    mov eax, [rip + S3_XCR0]",
     "    mov edx, [rip + S3_XCR0 + 4]",
     "    xsetbv",
+    "    cmp byte ptr [rip + S3_XSS_ON], 0",
+    "    je 1f",
+    "    mov ecx, 0xDA0", // IA32_XSS
+    "    mov eax, [rip + S3_XSS]",
+    "    mov edx, [rip + S3_XSS + 4]",
+    "    wrmsr",
     "1:  jmp context_resume",
 );
 
@@ -538,6 +559,11 @@ fn note_control() {
         unsafe { core::arch::asm!("xgetbv", in("ecx") 0, out("eax") lo, out("edx") hi, options(nomem, nostack)) };
         S3_XCR0.store(u64::from(hi) << 32 | u64::from(lo), Ordering::Relaxed);
         S3_XSAVE.store(1, Ordering::Relaxed);
+    }
+    if super::context::uses_xsaves() {
+        // SAFETY: the CPU has XSAVES (the switch uses it), so IA32_XSS.
+        S3_XSS.store(unsafe { super::mmu::read_msr(0xDA0) }, Ordering::Relaxed);
+        S3_XSS_ON.store(1, Ordering::Relaxed);
     }
 }
 

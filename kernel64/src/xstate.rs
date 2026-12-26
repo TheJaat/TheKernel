@@ -93,6 +93,21 @@ pub struct Cpuid {
     pub can: u64,
     /// Leaf 0xD, sub-leaf 1: EAX (XSAVEOPT, XSAVEC, ...).
     pub leaf13_1_eax: u32,
+    /// Leaf 0's vendor is AMD ("AuthenticAMD").
+    pub amd: bool,
+    /// Leaf 1's family, with its extension (`energy::Cpuid::from_leaf1`).
+    pub family: u32,
+}
+
+/// AMD's erratum 1386: on family 17h (Zen 1 and Zen 2) XSAVES may fail
+/// to save the XMM registers' state in some conditions, and not every
+/// part has the microcode that fixes it; Linux clears XSAVES on every
+/// family-17h AMD CPU for it ("x86/cpu/amd: Disable XSAVES on AMD family
+/// 0x17", 2023). Those parts have no supervisor state, so XSAVEC or
+/// XSAVEOPT lose nothing. (Hygon's family 18h, also Zen 1, is not
+/// recognized as AMD here, so not covered: it keeps XSAVES.)
+pub fn xsaves_erratum(cpuid: &Cpuid) -> bool {
+    cpuid.amd && cpuid.family == 0x17
 }
 
 /// The parts XCR0 is to have: x87 and SSE, AVX where the CPU has it,
@@ -113,11 +128,22 @@ pub fn parts(cpuid: &Cpuid) -> u64 {
 /// XSAVEOPT (it skips the parts unchanged since they were loaded as well
 /// as the initial ones), else XSAVEC (the initial ones only), else
 /// XSAVE, else (no XSAVE at all) FXSAVE.
+///
+/// Not XSAVES on a CPU with AMD's erratum 1386 (`xsaves_erratum`).
 pub fn how(cpuid: &Cpuid) -> How {
+    if cpuid.leaf1_ecx & CPUID_XSAVE != 0 && cpuid.leaf13_1_eax & CPUID_XSAVES != 0 && !xsaves_erratum(cpuid) {
+        How::Xsaves
+    } else {
+        how_without_xsaves(cpuid)
+    }
+}
+
+/// `how`'s choice among the others: what a CPU whose XSAVES is not
+/// used (the erratum, or a size CPUID does not add up to - `xsaves_area`)
+/// saves with.
+pub fn how_without_xsaves(cpuid: &Cpuid) -> How {
     if cpuid.leaf1_ecx & CPUID_XSAVE == 0 {
         How::Fxsave
-    } else if cpuid.leaf13_1_eax & CPUID_XSAVES != 0 {
-        How::Xsaves
     } else if cpuid.leaf13_1_eax & CPUID_XSAVEOPT != 0 {
         How::Xsaveopt
     } else if cpuid.leaf13_1_eax & CPUID_XSAVEC != 0 {
@@ -133,10 +159,48 @@ pub fn how(cpuid: &Cpuid) -> How {
 /// IA32_XSS's parts - XSAVEC writes only XCR0's, which fit). Never below
 /// what the form itself needs.
 pub fn area(how: How, standard: u32, compacted: u32) -> u64 {
+    area_of(how, standard, u64::from(compacted))
+}
+
+/// The compacted form's size for `parts` (XCR0 | IA32_XSS), added up
+/// from each part's own CPUID sub-leaf (SDM vol. 1, 13.4.3): the legacy
+/// area and the header (576 bytes), then each part i >= 2 that `parts`
+/// has, in order - `sub(i)` gives sub-leaf i's EAX (its size) and ECX
+/// (bit 1: it starts on a 64-byte boundary in the compacted form).
+pub fn compacted_size(parts: u64, sub: impl Fn(u32) -> (u32, u32)) -> u64 {
+    let mut end = HEADER_END;
+    for i in 2..63 {
+        if parts & (1 << i) == 0 {
+            continue;
+        }
+        let (size, ecx) = sub(i);
+        if ecx & 2 != 0 {
+            end = end.next_multiple_of(64);
+        }
+        end += u64::from(size);
+    }
+    end
+}
+
+/// The XSAVES block's size: CPUID 0xD,1:EBX (`reported`, read with XCR0
+/// and IA32_XSS set) checked against the parts' own sizes added up
+/// (`computed`, `compacted_size`) - the larger, rounded to 64. None (do
+/// not use XSAVES) if EBX is 0 or smaller than the parts need: a CPUID
+/// (a hypervisor's, say) that does not add up is not trusted with a
+/// block XSAVES would write past.
+pub fn xsaves_area(reported: u32, computed: u64) -> Option<u64> {
+    let reported = u64::from(reported);
+    if reported == 0 || reported < computed {
+        return None;
+    }
+    Some(reported.max(computed).max(HEADER_END).next_multiple_of(64))
+}
+
+fn area_of(how: How, standard: u32, compacted: u64) -> u64 {
     let size = match how {
         How::Fxsave => LEGACY_AREA,
         How::Xsave | How::Xsaveopt => u64::from(standard).max(HEADER_END),
-        How::Xsavec | How::Xsaves => u64::from(compacted).max(HEADER_END),
+        How::Xsavec | How::Xsaves => compacted.max(HEADER_END),
     };
     size.next_multiple_of(64)
 }
@@ -194,8 +258,53 @@ pub fn init_block(block: &mut [u8], how: How, xcr0: u64) {
 mod tests {
     use super::*;
 
-    const SKYLAKE_CLIENT: Cpuid = Cpuid { leaf1_ecx: CPUID_XSAVE | CPUID_AVX, can: X87 | SSE | AVX, leaf13_1_eax: 0b1111 };
-    const SERVER_512: Cpuid = Cpuid { leaf1_ecx: CPUID_XSAVE | CPUID_AVX, can: X87 | SSE | AVX | AVX512, leaf13_1_eax: 0b0111 };
+    const SKYLAKE_CLIENT: Cpuid = Cpuid { leaf1_ecx: CPUID_XSAVE | CPUID_AVX, can: X87 | SSE | AVX, leaf13_1_eax: 0b1111, amd: false, family: 6 };
+    const SERVER_512: Cpuid = Cpuid { leaf1_ecx: CPUID_XSAVE | CPUID_AVX, can: X87 | SSE | AVX | AVX512, leaf13_1_eax: 0b0111, amd: false, family: 6 };
+
+    #[test]
+    fn no_xsaves_on_amd_family_17h() {
+        let zen2 = Cpuid { amd: true, family: 0x17, ..SKYLAKE_CLIENT };
+        assert!(xsaves_erratum(&zen2));
+        assert_eq!(how(&zen2), How::Xsaveopt, "erratum 1386: XSAVEOPT instead");
+        let zen3 = Cpuid { amd: true, family: 0x19, ..SKYLAKE_CLIENT };
+        assert_eq!(how(&zen3), How::Xsaves, "Zen 3 (19h) keeps XSAVES");
+        let zen1_no_opt = Cpuid { leaf13_1_eax: 0b1010, ..zen2 };
+        assert_eq!(how(&zen1_no_opt), How::Xsavec, "then XSAVEC");
+        let intel_17 = Cpuid { amd: false, family: 0x17, ..SKYLAKE_CLIENT };
+        assert_eq!(how(&intel_17), How::Xsaves, "AMD's erratum only");
+        assert_eq!(how_without_xsaves(&SKYLAKE_CLIENT), How::Xsaveopt);
+        assert_eq!(how_without_xsaves(&Cpuid::default()), How::Fxsave);
+    }
+
+    #[test]
+    fn the_xsaves_size_adds_up() {
+        // AVX (part 2): 256 bytes, no alignment - right after the header.
+        let avx = |i: u32| match i {
+            2 => (256, 0),
+            _ => panic!("sub-leaf {i} asked for a part not in the set"),
+        };
+        assert_eq!(compacted_size(X87 | SSE | AVX, avx), 832);
+        assert_eq!(compacted_size(X87 | SSE, avx), 576, "x87 and SSE: the legacy area and the header");
+        // AVX-512 (5: 64, 6: 512, 7: 1024), as Skylake-SP: 832 + 64 +
+        // 512 + 1024 = 2432; with part 5 aligned (bit 1) 832 is already
+        // a multiple of 64. A part after an odd end, aligned: rounded.
+        let server = |i: u32| match i {
+            2 => (256, 0),
+            5 => (64, 0),
+            6 => (512, 0),
+            7 => (1024, 0),
+            8 => (8, 0),
+            9 => (8, 2),
+            _ => panic!("sub-leaf {i}"),
+        };
+        assert_eq!(compacted_size(X87 | SSE | AVX | AVX512, server), 2432);
+        assert_eq!(compacted_size(X87 | SSE | AVX | AVX512 | (1 << 8) | (1 << 9), server), 2432 + 8 + 56 + 8, "part 9 starts on 64");
+        assert_eq!(xsaves_area(832, 832), Some(832));
+        assert_eq!(xsaves_area(2440, 2432), Some(2496), "the larger, rounded to 64");
+        assert_eq!(xsaves_area(0, 832), None, "EBX 0: not trusted");
+        assert_eq!(xsaves_area(800, 832), None, "EBX short of the parts: not trusted");
+        assert_eq!(xsaves_area(576, 576), Some(576));
+    }
 
     #[test]
     fn the_cpu_decides_the_instruction_and_the_parts() {

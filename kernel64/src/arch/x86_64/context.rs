@@ -162,23 +162,42 @@ pub unsafe fn enable_fpu() {
         leaf1_ecx: leaf1.ecx,
         can: u64::from(leaf13.eax) | (u64::from(leaf13.edx) << 32),
         leaf13_1_eax: core::arch::x86_64::__cpuid_count(13, 1).eax,
+        // AMD's erratum 1386 (`xstate::xsaves_erratum`): the vendor and
+        // the family, as the energy counters read them.
+        amd: super::energy::cpuid().amd,
+        family: kernel64::energy::Cpuid::from_leaf1(leaf1.eax).0,
     };
     let xcr0 = kernel64::xstate::parts(&cpuid);
     // SAFETY: CR4.OSXSAVE is on (above), and XCR0 holds only parts the
     // CPU says it can save, x87 among them - what XSETBV requires.
     unsafe { set_xcr0(xcr0) };
-    let how = kernel64::xstate::how(&cpuid);
+    let mut how = kernel64::xstate::how(&cpuid);
     // XSAVES: the supervisor parts it is to save, before the size is
     // read - sub-leaf 1's EBX counts XCR0's and IA32_XSS's parts.
+    let mut compacted = core::arch::x86_64::__cpuid_count(13, 1).ebx;
     if how == How::Xsaves {
         // SAFETY: CPUID 0xD,1:EAX bit 3 says IA32_XSS is there; SUPERVISOR
         // holds only parts the kernel manages (none, so far).
         unsafe { super::mmu::write_msr(IA32_XSS, kernel64::xstate::SUPERVISOR) };
+        let reported = core::arch::x86_64::__cpuid_count(13, 1).ebx;
+        let parts = xcr0 | kernel64::xstate::SUPERVISOR;
+        let computed = kernel64::xstate::compacted_size(parts, |i| {
+            let sub = core::arch::x86_64::__cpuid_count(13, i);
+            (sub.eax, sub.ecx)
+        });
+        match kernel64::xstate::xsaves_area(reported, computed) {
+            Some(size) => compacted = size as u32,
+            None => {
+                // Not trusted with a block XSAVES might write past.
+                how = kernel64::xstate::how_without_xsaves(&cpuid);
+                kprintln!("[cpu] XSAVES not used: CPUID gives its block {reported} bytes, its parts add up to {computed}");
+            }
+        }
     }
     // The block's size for the parts XCR0 (and IA32_XSS) have now:
-    // leaf 13's EBX for the standard form, sub-leaf 1's EBX for the
-    // compacted.
-    let size = kernel64::xstate::area(how, core::arch::x86_64::__cpuid_count(13, 0).ebx, core::arch::x86_64::__cpuid_count(13, 1).ebx);
+    // leaf 13's EBX for the standard form; for the compacted, sub-leaf
+    // 1's EBX (XSAVES: checked against the parts' sizes, above).
+    let size = kernel64::xstate::area(how, core::arch::x86_64::__cpuid_count(13, 0).ebx, compacted);
     AREA.store(size, Ordering::Relaxed);
     XCR0.store(xcr0, Ordering::Relaxed);
     let byte = match how {
@@ -219,6 +238,12 @@ unsafe fn set_xcr0(value: u64) {
     unsafe {
         asm!("xsetbv", in("ecx") 0u32, in("eax") value as u32, in("edx") (value >> 32) as u32, options(nomem, nostack));
     }
+}
+
+/// Whether the switch saves with XSAVES: the S3 wake then writes
+/// IA32_XSS back before anything is loaded (suspend.rs, `S3_XSS`).
+pub(super) fn uses_xsaves() -> bool {
+    XSAVE.load(Ordering::Relaxed) == SAVE_XSAVES
 }
 
 /// What the switches save, for the log: "XSAVEOPT x87 SSE AVX (832
