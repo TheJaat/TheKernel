@@ -166,7 +166,10 @@ fn jit() {
     };
     let steps = process::code_cache_steps();
     #[cfg(target_arch = "mips64")]
-    let synced = crate::arch::smp::CODE_SYNCED.load(core::sync::atomic::Ordering::Relaxed);
+    let (synced, here) = (
+        crate::arch::smp::CODE_SYNCED.load(core::sync::atomic::Ordering::Relaxed),
+        crate::arch::smp::CODE_HERE.load(core::sync::atomic::Ordering::Relaxed),
+    );
     run(true);
     run(false);
     // Two pages made code: one step each on ARMv7, PowerPC64, MIPS64 and
@@ -179,7 +182,14 @@ fn jit() {
     let others = {
         let others = crate::arch::smp::started().len() as u64 - 1;
         let synced = crate::arch::smp::CODE_SYNCED.load(core::sync::atomic::Ordering::Relaxed) - synced;
-        assert_eq!(synced, 2 * others, "code was made without every other CPU's instruction cache dropped");
+        let here = crate::arch::smp::CODE_HERE.load(core::sync::atomic::Ordering::Relaxed) - here;
+        // A request each MEMORY_PROTECT to code and each program loaded
+        // (jitrun twice): the asking CPU's own cache first, then each
+        // other's (ports-64-jit-1, from review: the asker may not be
+        // the CPU that ran the `synci`s).
+        let asked = if others > 0 { 4 } else { 0 };
+        assert_eq!(here, asked, "code was made without the asking CPU's own instruction cache dropped");
+        assert_eq!(synced, asked * others, "code was made without every other CPU's instruction cache dropped");
         others
     };
     threads::yield_now();

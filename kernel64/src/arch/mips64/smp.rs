@@ -246,6 +246,10 @@ pub static FORGOTTEN: AtomicU64 = AtomicU64::new(0);
 /// CODE requests answered (ports-64-jit-1): calls that made code, times
 /// the other CPUs that dropped their instruction caches.
 pub static CODE_SYNCED: AtomicU64 = AtomicU64::new(0);
+/// Instruction caches dropped by the asking CPU itself before a CODE
+/// request (ports-64-jit-1, from review): a call that made code, when
+/// other CPUs run.
+pub static CODE_HERE: AtomicU64 = AtomicU64::new(0);
 
 /// The CPUs in `cpus` but this one forget `start..end` - under `asid`,
 /// or every ASID (None); returns once each has. This CPU's own part is
@@ -259,8 +263,21 @@ pub fn forget_on(cpus: CpuSet, start: u64, end: u64, asid: Option<u16>) {
 /// Every other CPU running drops its whole instruction cache
 /// (`mmu::instruction_cache_dropped`); returns once each has. As
 /// `forget_on`, it answers what is asked of it while it waits.
+///
+/// This CPU drops its own first, with interrupts off across it and the
+/// request (ports-64-jit-1, from review): the caller's `synci`s ran
+/// with interrupts on, perhaps on another CPU - a thread moved from A to
+/// B after them would ask "the others" from B, and B's own stale lines
+/// were never dropped.
 pub fn code_on_others() {
+    if !loongson::on() || others_in(CpuSet::ALL).next().is_none() {
+        return; // one CPU: its own `synci`s were the caller's
+    }
+    let were_enabled = super::disable_interrupts();
+    mmu::instruction_cache_dropped();
+    CODE_HERE.fetch_add(1, Ordering::Relaxed);
     ask(ipi::CODE, CpuSet::ALL, 0, 0, None);
+    super::restore_interrupts(were_enabled);
 }
 
 /// A request (`what`: FORGET or CODE) to the CPUs in `cpus` but this

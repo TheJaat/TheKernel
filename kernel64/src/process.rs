@@ -2598,6 +2598,12 @@ fn load_from(
         private_mappings: AtomicUsize::new(0),
     });
     ALL.lock().push(Arc::downgrade(&process));
+    // MIPS64: its code pages were `synci`'d on this CPU only, and the
+    // frames may have held other code before - every other CPU drops its
+    // instruction cache before the program runs anywhere (ports-64-jit-1,
+    // from review). No lock is held here.
+    #[cfg(target_arch = "mips64")]
+    mmu::code_written_on_others();
     Ok(Loaded { process, entry: image.entry })
 }
 
@@ -2679,6 +2685,9 @@ pub fn map_image(process: &Arc<Process>, object: &Arc<MemoryObject>) -> Result<u
             return Err(error);
         }
     };
+    // MIPS64: as for a program loaded (`load_from`), with no lock held.
+    #[cfg(target_arch = "mips64")]
+    mmu::code_written_on_others();
     let give_back_pages = |pages: &[ReadyPage]| {
         let own: Vec<PhysAddr> = pages.iter().filter(|page| page.own).map(|page| page.frame).collect();
         mm::with_frames(|frames| own.iter().for_each(|&frame| frames.free(frame)));
