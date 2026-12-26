@@ -11,7 +11,8 @@
 //! OpenBIOS (firmware.rs); programs (k173-5: user mode, a program's
 //! register windows, system calls, a context per process, its FPU).
 //! Device interrupts: interrupt vectors from the PCI bridge (k173-5,
-//! controller.rs). Not yet: PCI's own devices.
+//! controller.rs); PCI's cards on the bridge's bus B, their pins on
+//! its lines (k173-6, pci.rs).
 //!
 //! Registers with a meaning of the kernel's choosing: in the alternate
 //! globals, %g6 and %g7 are the window spills' scratch (entry.rs). %g7
@@ -23,10 +24,7 @@ mod controller;
 mod entry;
 mod firmware;
 pub mod mmu;
-/// PCI Express through ECAM: AArch64's code, as LoongArch and MIPS use
-/// it. sun4u has no ECAM (its Sabre bridge is configured through its own
-/// registers), so nothing here starts it yet.
-#[path = "../aarch64/pci.rs"]
+/// The Sabre bridge's PCI bus (k173-6): the cards on bus B.
 pub mod pci;
 pub mod smp;
 pub mod spec;
@@ -66,6 +64,36 @@ fn uart_read(register: u64) -> u8 {
 fn uart_write(register: u64, value: u8) {
     // SAFETY: as `uart_read`.
     unsafe { asm!("stba {v}, [{a}] {asi}", a = in(reg) UART + register, v = in(reg) value, asi = const asi::PHYS_BYPASS_EC_E, options(nostack, preserves_flags)) };
+}
+
+// ---- the date: the M48T59's clock, through the EBus's ports (k173-7) ----
+
+/// A byte of the M48T59's NVRAM (kernel64::sparc64::m48t59): at its
+/// address from the chip's place in the bus's ports, physical and
+/// uncached, as the 16550 is.
+fn nvram_read(address: u16) -> u8 {
+    use kernel64::sparc64::{m48t59, sabre};
+    let value: u8;
+    // SAFETY: a byte of the NVRAM, physical; reading it changes nothing.
+    // Called once at boot, on the only CPU.
+    unsafe { asm!("lduba [{a}] {asi}, {v}", a = in(reg) sabre::PORTS + m48t59::PORT + u64::from(address), v = out(reg) value, asi = const asi::PHYS_BYPASS_EC_E, options(nostack, preserves_flags)) };
+    value
+}
+
+/// Seconds since 1970 the board's clock says, or None if what it says
+/// is not a date: its eight registers read until two reads agree.
+pub fn rtc_seconds() -> Option<u64> {
+    use kernel64::sparc64::m48t59;
+    let read_all = || core::array::from_fn::<u8, 8, _>(|n| nvram_read(m48t59::CLOCK + n as u16));
+    let mut last = read_all();
+    for _ in 0..10 {
+        let now = read_all();
+        if now == last {
+            return m48t59::date(&now)?.unix_seconds();
+        }
+        last = now;
+    }
+    None
 }
 
 /// The console: the 16550 OpenBIOS has set up already (its own console
@@ -525,7 +553,10 @@ pub mod fault_tests {
     }
 }
 
-/// A line for a PCI pin wired to `gsi` (K14): not here.
-pub fn wire_pci(_gsi: u32, _level: bool, _active_low: bool) -> Option<&'static crate::interrupts::InterruptLine> {
-    None
+/// A line for a PCI pin wired to `gsi` (K14; k173-6): `gsi` is Sabre's
+/// line (INO), the route pci.rs gave. Level or edge is the same here: the
+/// line is off from its vector until its driver waits.
+pub fn wire_pci(gsi: u32, _level: bool, _active_low: bool) -> Option<&'static crate::interrupts::InterruptLine> {
+    use crate::arch::irq::InterruptController;
+    controller::CONTROLLER.wired(gsi, false)
 }

@@ -8,7 +8,13 @@
 //! through the TLB, filled by the kernel's own refill (entry.rs) from two
 //! roots, as LoongArch's PGDL and PGDH: `TLB_ROOTS`. So a change to a
 //! table needs only the TLB told: `tlbp` and `tlbwi`, which reach this
-//! CPU only (Malta has one).
+//! CPU only. With more than one CPU (k173-8, loongson3-virt), a mapping
+//! taken away is forgotten on the others too, by request (smp.rs's
+//! `forget_on`, from `forget_everywhere` and tlb.rs's shootdown); a
+//! mapping added is not - another CPU holding the address's pair as
+//! invalid takes one fault for it, which finds the page mapped and
+//! forgets the pair (traps.rs: the program's `Filled`, the kernel's
+//! spurious fault).
 //!
 //! Before the kernel's tables, the memory manager writes its first
 //! tables and its frame bitmap at their physical addresses
@@ -28,6 +34,7 @@ use kernel64::mips64::{
     is_kernel_mapped, leaf, status, CACHED_PHYSICAL, KERNEL_MAPPED, KERNEL_WINDOW, TEXT_OFFSET, UNCACHED_WINDOW, WINDOW_SIZE,
 };
 use kernel64::paging::{Flags, PageSize, PageTables};
+use kernel64::smp::{CpuSet, MAX_CPUS};
 
 use super::entry::TLB_ROOTS;
 use crate::mm;
@@ -35,16 +42,17 @@ use crate::mm;
 /// The TLB's size, read from Config1 once (`init`).
 static TLB_ENTRIES: AtomicU64 = AtomicU64::new(0);
 
-/// The ASID the running process's entries carry (k173-5): its space's
-/// tag (spaces.rs), 0 for the kernel's own threads and a space without
-/// one. EntryHi holds it whenever nothing else is being looked up.
-static ASID: AtomicU64 = AtomicU64::new(0);
+/// The ASID the running process's entries carry on each CPU (k173-5): its
+/// space's tag (spaces.rs), 0 for the kernel's own threads and a space
+/// without one. EntryHi holds it whenever nothing else is being looked
+/// up.
+static ASID: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
 /// EntryHi's ASID field.
 const ASID_MASK: u64 = 0xFF;
 
 fn asid() -> u64 {
-    ASID.load(Ordering::Relaxed)
+    ASID[super::cpu()].load(Ordering::Relaxed)
 }
 
 /// Reads Config1's MMU size (bits 30-25, entries less one); PageMask 4
@@ -223,6 +231,14 @@ fn cpu_roots() -> &'static [AtomicU64; 2] {
     &TLB_ROOTS[super::cpu()]
 }
 
+/// CPU `cpu`'s roots before it starts (k173-8): the kernel's tree, as
+/// this CPU's, and no process's - its refill can then fill its stack's
+/// pages (xkseg) from its first instruction.
+pub fn prepare_cpu(cpu: usize) {
+    TLB_ROOTS[cpu][0].store(0, Ordering::Relaxed);
+    TLB_ROOTS[cpu][1].store(cpu_roots()[1].load(Ordering::Relaxed), Ordering::Release);
+}
+
 /// Makes the tree at physical `root` the kernel's half (xkseg), and
 /// ends the boot window: ERL clear. No process's tree yet. Every TLB
 /// entry forgotten.
@@ -279,7 +295,7 @@ pub unsafe fn activate_space(root: u64, tag: u16, forget: bool, _user_root: u64)
     if forget || asid == 0 {
         forget_asid(asid);
     }
-    ASID.store(asid, Ordering::Relaxed);
+    ASID[super::cpu()].store(asid, Ordering::Relaxed);
     // SAFETY: the ASID the refill's entries and the program's accesses
     // carry from now on; the kernel's own are unmapped or global.
     unsafe { asm!("dmtc0 {}, $10", "ehb", in(reg) asid, options(nomem, nostack, preserves_flags)) };
@@ -303,25 +319,94 @@ pub fn flush_pages(pages: &[u64]) {
 
 /// Instructions were written to memory: MIPS's instruction cache does
 /// not see data stores, so each line is synchronised (`synci`, release
-/// 2), between two `sync`s. The line size is the CPU's (`rdhwr $1`,
-/// SYNCI_Step); 0 means no caches to keep in step.
+/// 2), between two `sync`s, and then an instruction hazard barrier
+/// (`jr.hb`, ports-64-jit-1): what this CPU fetches next is fetched
+/// after the lines were dropped. The line size is the CPU's (`rdhwr $1`,
+/// SYNCI_Step); 0 means no caches to keep in step. This CPU's caches
+/// only: `code_written_everywhere` for every CPU's.
 pub fn code_written(start: *const u8, length: usize) {
     let step: u64;
     // SAFETY: reading a hardware register, allowed in kernel mode.
     unsafe { asm!(".set push", ".set noat", ".set push", ".set mips64r2", "rdhwr {}, $1", ".set pop", ".set pop", out(reg) step, options(nomem, nostack, preserves_flags)) };
-    let start = start as u64;
-    let end = start + length as u64;
     // SAFETY: barriers, and cache operations on lines the caller wrote.
     unsafe {
         asm!("sync", options(nostack, preserves_flags));
-        if step != 0 {
-            let mut line = start & !(step - 1);
-            while line < end {
+        if step.is_power_of_two() {
+            for line in kernel64::cachelines::lines(start as u64, length as u64, step) {
                 asm!(".set push", ".set noat", "synci 0({})", ".set pop", in(reg) line, options(nostack, preserves_flags));
-                line += step;
             }
         }
         asm!("sync", options(nostack, preserves_flags));
+        hazard_barrier();
+    }
+}
+
+/// An instruction hazard barrier (release 2's `jr.hb`, as Linux's
+/// `instruction_hazard`): a jump to the next instruction that clears
+/// every hazard, the instruction fetch's included.
+///
+/// # Safety
+/// Kernel mode; touches nothing but t9 ($25), a scratch register.
+unsafe fn hazard_barrier() {
+    // SAFETY: the caller's promise; a jump to the label just after it.
+    unsafe {
+        asm!(
+            ".set push",
+            ".set noreorder",
+            ".set noat",
+            ".set mips64r2",
+            "dla $25, 2f",
+            "jr.hb $25",
+            "nop",
+            "2:",
+            ".set pop",
+            out("$25") _,
+            options(nostack, preserves_flags)
+        )
+    };
+}
+
+/// Code was written and made runnable: every other CPU running drops
+/// its whole instruction cache (`instruction_cache_dropped`) and answers
+/// before this returns (smp.rs's CODE request, loongson3-virt; Malta has
+/// one CPU). `synci` reaches only its own CPU's instruction cache on the
+/// cores here, so a JIT's code run on another CPU after MEMORY_PROTECT
+/// could otherwise be stale lines; the data cache lines are written back
+/// already (this CPU's `synci`, `code_written`). Called with no lock
+/// held: a CPU spinning on a lock with interrupts off never answers.
+pub fn code_written_on_others() {
+    super::smp::code_on_others();
+}
+
+/// This CPU's whole instruction cache dropped, by index - Index
+/// Invalidate I over every set and way of Config1's geometry
+/// (`kernel64::mips64::instruction_cache`), from ckseg0 (unmapped, so
+/// no TLB entry is needed) - then a `sync` and an instruction hazard
+/// barrier. For the other CPUs' half of code made at run time.
+pub fn instruction_cache_dropped() {
+    let config1: u64;
+    // SAFETY: reading a CP0 register, allowed in kernel mode.
+    unsafe { asm!(".set push", ".set noat", "mfc0 {}, $16, 1", ".set pop", out(reg) config1, options(nomem, nostack, preserves_flags)) };
+    let prid: u64;
+    // SAFETY: reading a CP0 register, allowed in kernel mode.
+    unsafe { asm!(".set push", ".set noat", "mfc0 {}, $15", ".set pop", out(reg) prid, options(nomem, nostack, preserves_flags)) };
+    if let Some(cache) = kernel64::mips64::instruction_cache(config1 as u32) {
+        // Loongson-3 takes the way from the index's lowest bits (as
+        // Linux's waybit 0); elsewhere from above the way's size. The
+        // instruction cache is taken to have no aliases that an index
+        // walk would miss: a release 2 core's is virtually indexed, but
+        // an index operation names the set, not an address.
+        let loongson = kernel64::mips64::is_loongson64(prid as u32);
+        for at in kernel64::mips64::index_addresses(cache, kernel64::mips64::KERNEL_WINDOW, loongson) {
+            // SAFETY: an index operation on this CPU's instruction cache:
+            // it reads and writes no memory.
+            unsafe { asm!(".set push", ".set noat", ".set mips64r2", "cache 0x00, 0({})", ".set pop", in(reg) at, options(nostack, preserves_flags)) };
+        }
+    }
+    // SAFETY: a barrier, and a jump to the next instruction.
+    unsafe {
+        asm!("sync", options(nostack, preserves_flags));
+        hazard_barrier();
     }
 }
 
@@ -341,10 +426,45 @@ pub fn commit_mappings() {
 /// Beyond this many pages a range is forgotten whole.
 const PAGE_BY_PAGE: u64 = 64;
 
-/// This CPU forgets what it remembered of `start..end` (the only CPU).
+/// Every CPU forgets what it remembered of `start..end`, under every
+/// ASID; returns when they have (k173-8: the others by request).
 pub fn forget_everywhere(start: u64, end: u64) {
+    // Interrupts off across both halves (ports-64-jit-1, from review):
+    // "the others" are those other than the CPU asking, so a thread moved
+    // between the two would leave the CPU it forgot on first, or the one
+    // it moved to, unforgotten.
+    let were_enabled = super::disable_interrupts();
+    forget_here(start, end, None);
+    super::smp::forget_on(CpuSet::ALL, start, end, None);
+    super::restore_interrupts(were_enabled);
+}
+
+/// The CPUs in `cpus` but this one forget `start..end` - under `asid`,
+/// or every ASID; returns when they have (tlb.rs's shootdown).
+pub fn forget_on(cpus: CpuSet, start: u64, end: u64, asid: Option<u16>) {
+    super::smp::forget_on(cpus, start, end, asid);
+}
+
+/// This CPU forgets `start..end` - under `asid` (None: whatever it
+/// runs), page by page if they are few, else everything of the ASID
+/// (or everything). A request for an ASID this CPU no longer runs
+/// needs nothing: the process moved to a new generation first, and this
+/// CPU forgets its tag before it runs it again (spaces.rs).
+pub fn forget_here(start: u64, end: u64, asid: Option<u16>) {
+    let were_enabled = super::disable_interrupts();
+    let running = asid.is_none_or(|tag| u64::from(tag) & ASID_MASK == self::asid());
+    if running {
+        forget_range(start, end, asid);
+    }
+    super::restore_interrupts(were_enabled);
+}
+
+fn forget_range(start: u64, end: u64, asid: Option<u16>) {
     if end.saturating_sub(start) / PAGE_SIZE > PAGE_BY_PAGE {
-        forget_all();
+        match asid {
+            Some(tag) => forget_asid(u64::from(tag) & ASID_MASK),
+            None => forget_all(),
+        }
         return;
     }
     // From the pair's even page: a range starting on an odd page and
@@ -511,6 +631,62 @@ pub fn selftest() {
         first.as_u64(),
         second.as_u64()
     );
+    other_asid_selftest();
+}
+
+/// A kernel page read under one ASID - a program's, say - and taken away
+/// under another (ports-64-jit-1, from review): `flush` probes under its
+/// own ASID only, so the pair must be global for it to be found. The
+/// page's odd neighbour is unmapped, as a stack's guard is: before the
+/// refill set G on both halves of xkseg's pairs, the pair was entered
+/// under the reader's ASID and the reader then read the freed frame.
+fn other_asid_selftest() {
+    /// EntryHi's ASID, set for this CPU alone with interrupts off.
+    fn run_as(asid: u64) {
+        // SAFETY: only the ASID the TLB matches against; the kernel's
+        // image is in ckseg0, its other memory refilled under any ASID.
+        unsafe { asm!("dmtc0 {}, $10", "ehb", in(reg) asid, options(nomem, nostack, preserves_flags)) };
+    }
+    const FIRST: u64 = 0x6f74_6865_7231;
+    const SECOND: u64 = 0x6f74_6865_7232;
+    let ours = asid();
+    let reader = (ours + 1) & ASID_MASK;
+    let were_enabled = super::disable_interrupts();
+    let (old, new) = mm::with_memory(|tables, frames| {
+        let first = frames.allocate().expect("no free frame");
+        let second = frames.allocate().expect("no free frame");
+        let flags = Flags::GLOBAL | Flags::NO_EXECUTE;
+        // SAFETY: both frames are fresh, written through the direct map
+        // and read at TEST_PAGE, mapped to one of them each time; the
+        // address is the kernel's own.
+        let read = unsafe {
+            phys_to_virt(first).as_mut_ptr::<u64>().write_volatile(FIRST);
+            phys_to_virt(second).as_mut_ptr::<u64>().write_volatile(SECOND);
+            tables.map(VirtAddr::new(TEST_PAGE), first, PageSize::Size4K, flags, frames).expect("mapping the test page");
+            commit_mappings();
+            run_as(reader);
+            let before = (TEST_PAGE as *const u64).read_volatile();
+            run_as(ours);
+            assert_eq!(tables.unmap(VirtAddr::new(TEST_PAGE)), Some(first));
+            flush(TEST_PAGE);
+            tables.map(VirtAddr::new(TEST_PAGE), second, PageSize::Size4K, flags, frames).expect("mapping the test page");
+            user_page_added(TEST_PAGE);
+            run_as(reader);
+            let after = (TEST_PAGE as *const u64).read_volatile();
+            run_as(ours);
+            assert_eq!(tables.unmap(VirtAddr::new(TEST_PAGE)), Some(second));
+            // Whatever was left, under any ASID.
+            commit_mappings();
+            (before, after)
+        };
+        frames.free(first);
+        frames.free(second);
+        read
+    });
+    super::restore_interrupts(were_enabled);
+    assert_eq!(old, FIRST, "the test page under ASID {reader}");
+    assert_eq!(new, SECOND, "a kernel page read under ASID {reader}, taken away under {ours}: the old frame still read");
+    kprintln!("[paging] a kernel page read under ASID {reader}, taken away and mapped again under {ours}: read again, the new page");
 }
 
 /// The kernel touching programs' memory through their addresses is not

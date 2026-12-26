@@ -40,7 +40,7 @@ pub enum Bus {
     /// the interrupt the tree names for it, if any. `mapped`: where the
     /// kernel sees its registers (mapped once, when the places were
     /// looked at), for the reset at its driver's end (virtio-reset-1).
-    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+    #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
     Mmio { start: u64, size: u64, interrupt: Option<u32>, edge: bool, mapped: u64 },
     /// A place in memory a firmware table describes, its registers and
     /// nothing else (tpmd-1: the TPM's TIS page, from ACPI's TPM2 -
@@ -56,7 +56,8 @@ pub enum Bus {
     /// kept by the kernel (arch/s390x/sclp.rs) until its driver reads
     /// them (abi::device::CONSOLE_READ); its line fires when some come.
     /// For init's terminal, as a serial port's registers are elsewhere.
-    #[cfg(target_arch = "s390x")]
+    /// PowerPC64's vty the same way (k171-2, arch/powerpc64/vty.rs).
+    #[cfg(any(target_arch = "s390x", target_arch = "powerpc64"))]
     Console,
 }
 
@@ -211,7 +212,7 @@ fn switch_bus_master(device: &Device, on: bool) {
         // master lock (`BusMaster::drop`), so a new driver's claim waits
         // for it - a reset never lands on a device a new driver has set
         // up.
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
         Bus::Mmio { start, mapped, .. } => {
             if on {
                 // Nothing to switch: the new driver sets its queues up.
@@ -232,7 +233,7 @@ fn switch_bus_master(device: &Device, on: bool) {
                 crate::arch::css::reset(id);
             }
         }
-        #[cfg(target_arch = "s390x")]
+        #[cfg(any(target_arch = "s390x", target_arch = "powerpc64"))]
         Bus::Console => {}
     }
 }
@@ -319,11 +320,13 @@ impl Device {
     fn dma_pieces(&self, pages: u64) -> Result<(MemoryObject, Vec<(u64, u64)>), Error> {
         let address = match self.bus {
             Bus::Pci(address) => address,
-            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
             Bus::Mmio { .. } => return Err(Error::NotFound),
             Bus::Fixed { .. } => return Err(Error::NotFound),
             #[cfg(target_arch = "s390x")]
             Bus::Subchannel { .. } | Bus::Console => return Err(Error::NotFound),
+            #[cfg(target_arch = "powerpc64")]
+            Bus::Console => return Err(Error::NotFound),
         };
         if crate::devices::config_read(address, 0x0B, 1) != Ok(3) {
             return Err(Error::NotFound);
@@ -340,6 +343,11 @@ impl Device {
             self.screen_pages.fetch_sub(pages, Ordering::AcqRel);
             Error::OutOfMemory
         })?;
+        #[cfg(target_arch = "x86")]
+        if !runs.iter().all(|&(physical, run)| kernel64::i686::dma::reachable(physical, run)) {
+            self.screen_pages.fetch_sub(pages, Ordering::AcqRel);
+            return Err(Error::OutOfMemory);
+        }
         if !self.coherent {
             // (Every frame of it, whatever the run.)
             uncached_for_device(&mut memory, runs[0].0, pages);
@@ -401,6 +409,13 @@ impl Device {
             self.dma_pages.fetch_sub(pages, Ordering::AcqRel);
             Error::OutOfMemory
         })?;
+        // The 32-bit PC (k175-7): a run a device's 32-bit address cannot
+        // reach is refused, not handed out (kernel64::i686::dma).
+        #[cfg(target_arch = "x86")]
+        if !kernel64::i686::dma::reachable(physical, pages) {
+            self.dma_pages.fetch_sub(pages, Ordering::AcqRel);
+            return Err(Error::OutOfMemory);
+        }
         if !self.coherent {
             uncached_for_device(&mut memory, physical, pages);
         }
@@ -465,11 +480,11 @@ fn uncached_for_device(memory: &mut MemoryObject, physical: u64, pages: u64) {
 /// Whether `arch::dma_sync` writes the caches back - not only orders:
 /// a RISC-V CPU does with Zicbom only (k206-1). AArch64's always does;
 /// the PC never gets here.
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 fn caches_written_back() -> bool {
     kernel64::riscv64::cbom::block() != 0
 }
-#[cfg(not(target_arch = "riscv64"))]
+#[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32")))]
 fn caches_written_back() -> bool {
     true
 }
@@ -664,11 +679,13 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         op::POWER => match device.bus {
             Bus::Pci(_) => crate::devices::set_power(&device, argument),
             // A place in memory has no power states the kernel knows.
-            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
             Bus::Mmio { .. } => Err(Error::NotFound),
             Bus::Fixed { .. } => Err(Error::NotFound),
             #[cfg(target_arch = "s390x")]
             Bus::Subchannel { .. } | Bus::Console => Err(Error::NotFound),
+            #[cfg(target_arch = "powerpc64")]
+            Bus::Console => Err(Error::NotFound),
         },
         op::PIN_AT_ROOT => crate::devices::pin_at_root(&device, argument),
         op::PCI_PATH => crate::devices::pci_path(&device),
@@ -701,21 +718,26 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         },
         op::ROUTE => match device.bus {
             Bus::Pci(_) => device.set_route(argument).map(|()| 0),
-            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
             Bus::Mmio { .. } => Err(Error::InvalidArgument),
             Bus::Fixed { .. } => Err(Error::InvalidArgument),
             #[cfg(target_arch = "s390x")]
             Bus::Subchannel { .. } | Bus::Console => Err(Error::InvalidArgument),
+            #[cfg(target_arch = "powerpc64")]
+            Bus::Console => Err(Error::InvalidArgument),
         },
         #[cfg(target_arch = "s390x")]
         op::CHANNEL_START | op::CHANNEL_STATUS | op::CHANNEL_NOTIFY => channel_call(&process, &device, which, argument, out),
-        #[cfg(target_arch = "s390x")]
+        #[cfg(any(target_arch = "s390x", target_arch = "powerpc64"))]
         op::CONSOLE_READ => {
             let Bus::Console = device.bus else { return Err(Error::InvalidArgument) };
             let mut bytes = [0u8; 256];
             let room = (argument as usize).min(bytes.len());
             crate::process::check_writable(out, room as u64)?;
+            #[cfg(target_arch = "s390x")]
             let taken = crate::arch::sclp::read(&mut bytes[..room]);
+            #[cfg(target_arch = "powerpc64")]
+            let taken = crate::arch::vty::read(&mut bytes[..room]);
             crate::process::copy_to_user(out, &bytes[..taken])?;
             Ok(taken as u64)
         }
@@ -748,18 +770,20 @@ fn config_read(device: &Device, argument: u64) -> Result<u64, Error> {
     match device.bus {
         Bus::Pci(address) => crate::devices::config_read(address, argument & 0xFFFF, argument >> 16),
         // A place in memory has no configuration space: its registers are all.
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
         Bus::Mmio { .. } => Err(Error::InvalidArgument),
         Bus::Fixed { .. } => Err(Error::InvalidArgument),
         #[cfg(target_arch = "s390x")]
         Bus::Subchannel { .. } | Bus::Console => Err(Error::InvalidArgument),
+        #[cfg(target_arch = "powerpc64")]
+        Bus::Console => Err(Error::InvalidArgument),
     }
 }
 
 fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
     match device.bus {
         Bus::Pci(_) => crate::devices::bar(device, n),
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
         Bus::Mmio { .. } => crate::mmio_devices::bar(device, n),
         // Its registers, uncached: BAR 0 only.
         Bus::Fixed { start, size } if n == 0 => {
@@ -770,13 +794,15 @@ fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
         // No registers: its driver's commands go through the handle.
         #[cfg(target_arch = "s390x")]
         Bus::Subchannel { .. } | Bus::Console => Err(Error::NotFound),
+        #[cfg(target_arch = "powerpc64")]
+        Bus::Console => Err(Error::NotFound),
     }
 }
 
 fn new_interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static InterruptLine, Error> {
     match device.bus {
         Bus::Pci(_) => crate::devices::interrupt(device, kind, index),
-        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+        #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
         Bus::Mmio { .. } => crate::mmio_devices::interrupt(device, kind, index),
         // No interrupt: its driver polls (tpm2::tis).
         Bus::Fixed { .. } => Err(Error::NotFound),
@@ -784,6 +810,10 @@ fn new_interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static Inte
         Bus::Subchannel { id } => crate::arch::css::line(id, kind, index),
         #[cfg(target_arch = "s390x")]
         Bus::Console if kind == op::WIRED && index == 0 => crate::arch::sclp::line().ok_or(Error::NotFound),
+        #[cfg(target_arch = "powerpc64")]
+        Bus::Console if kind == op::WIRED && index == 0 => crate::arch::vty::line().ok_or(Error::NotFound),
+        #[cfg(target_arch = "powerpc64")]
+        Bus::Console => Err(Error::InvalidArgument),
         #[cfg(target_arch = "s390x")]
         Bus::Console => Err(Error::InvalidArgument),
     }

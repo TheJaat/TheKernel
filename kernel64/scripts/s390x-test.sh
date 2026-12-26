@@ -28,7 +28,17 @@
 #             card on subchannel 0, no disk)
 #   smp2      two CPUs: the second started by sigp with a prefix area of
 #             its own (k172-4), counting together with the first, both
-#             running threads (selftest smp) and poking each other
+#             running threads (selftest smp) and poking each other; the
+#             second taken offline - stopped by sigp stop - and started
+#             again (K256), and an I/O interruption taken by it with the
+#             boot CPU's masked: they are every CPU's (k172-5); and the
+#             SCLP's service signal (the console's input) likewise taken
+#             by CPU 1 with CPU 0's masked (k172-6)
+#             The vector facility (k172-6): "max" has it, and the
+#             kernel turns it on and keeps v0-v31 at every switch - the
+#             FP self-test checks 32 vector registers in two threads.
+#   novx      "max" without the vector facility (vx=off): f0-f15 and
+#             the FPC kept instead, the self-test checking 16
 #   disk      a virtio-blk-ccw disk (disk-pattern.py's image): blk and
 #             blkcheck on it, and the image read back from outside
 #   init      the checks, then keeper and init with the serial driver on
@@ -44,9 +54,14 @@
 #             (virtio-net-ccw, user networking) is driven by nic over
 #             virtio-ccw (k172-4): the network service takes DHCP's
 #             address, and `ping 10.0.2.2 3` is answered by QEMU's
-#             gateway. The other boots say `loadparm=NOINIT`, read
-#             from the SCLP (no command line reaches an ELF loaded at
-#             1 MiB): they end after the checks.
+#             gateway. On two CPUs (k172-5), and then clib, the C
+#             library's big check, run from /bin: all its checks pass
+#             (about 4 minutes under TCG), its vector checks among them
+#             (k172-6: v0-v31 each thread's own, on one CPU and on two,
+#             and kept across a signal handler). The other boots say
+#             `loadparm=NOINIT`, read from the SCLP (no command line
+#             reaches an ELF loaded at 1 MiB): they end after the
+#             checks.
 set -eu
 
 ELF=$1
@@ -76,7 +91,9 @@ EXPECT='Hello from TheTaaJ!
 [selftest] interrupts: 5 taken with a known value in each of 13 registers, none changed
 [selftest] interrupts masked for 35 ms: no tick arrived
 [selftest] threads: sleep(5) took
-[selftest] user: hello exited 42, spin and heapcheck exited 0, peek, cli and memro were killed
+[selftest] fpu: new threads start with the reset FP state; two threads on one CPU kept their
+[selftest] user: hello exited 42, spin, heapcheck and regscheck exited 0, peek, cli and memro were killed
+[selftest] jit: a program'"'"'s page writable and runnable refused (S390x); jitrun with the jit handle ran code written at run time, from read-write and from read-only, and it stayed code; without it every READ_EXECUTE refused; a serialisation only (z/Architecture'"'"'s fetches follow stores); nothing leaked
 [selftest] ipc: echo service and client
 [selftest] files: fs and fscheck, twice - every check passed
 [selftest] kill: spinning, yielding, sleeping, waiting and not yet started
@@ -94,7 +111,7 @@ boot() {
     rm -f "$log" "$log.text"
     # The kernel switches the machine off itself; the timeout is for a
     # kernel that does not get that far.
-    if ! timeout -k 10 120 "$QEMU" -M s390-ccw-virtio,loadparm=NOINIT -cpu max -m 512M -nographic -monitor none -no-reboot "$@" -kernel "$ELF" < /dev/null > "$log" 2>&1; then
+    if ! timeout -k 10 120 "$QEMU" -M s390-ccw-virtio,loadparm=NOINIT -cpu "${CPU:-max}" -m 512M -nographic -monitor none -no-reboot "$@" -kernel "$ELF" < /dev/null > "$log" 2>&1; then
         echo "s390x-test: $name: QEMU did not end by itself (the kernel never switched it off) - see $log"
         failed=1
         return
@@ -120,14 +137,38 @@ CHECK
         failed=1
         return
     fi
+    # The vectors (k172-6): on where the CPU has them, kept by every
+    # switch; f0-f15 alone where it has not.
+    if [ "$name" = novx ]; then
+        vectors="vectors no|kept their 16 vector registers"
+    else
+        vectors="vectors yes, v0-v31 on and kept at every switch|[cpu] a switch's save and load: f0-f15|kept their 32 vector registers"
+    fi
+    old_ifs=$IFS
+    IFS='|'
+    set -f
+    for want in $vectors; do
+        grep -qF "$want" "$log.text" || { IFS=$old_ifs; set +f; echo "s390x-test: $name: missing: $want"; failed=1; return; }
+    done
+    set +f
+    IFS=$old_ifs
     case $name in
     smp2)
         for want in "[smp] CPU 1 awake: CPU address 1" \
             "[smp] 2 CPUs awake: CPU 1 (address 1, lowcore at" \
             "[smp] counting together: 2 CPUs reached 200000 of 200000 with a lock" \
             "[smp] 2 CPUs run threads" \
-            "[selftest] smp: threads ran on all 2 CPUs at once"; do
+            "[selftest] smp: threads ran on all 2 CPUs at once" \
+            "[selftest] CPU 1 taken offline and back (K256): stopped (sigp stop to itself) and started again by sigp restart" \
+            "[css] 1 subchannel(s) with a device, each enabled in interruption subclass 3, let in on 2 of 2 CPU(s)"; do
             grep -qF "$want" "$log.text" || { echo "s390x-test: $name: missing: $want"; failed=1; return; }
+        done
+        # The masked CPU is the one the boot thread is on: CPU 0 most
+        # often, CPU 1 if the scheduler moved it there (k172-6: seen
+        # once). Either way the other CPU must take the interruption.
+        for want in "\[selftest\] I/O interruptions on every CPU: with CPU (0's masked, subchannel 0x10000's was taken by CPU 1|1's masked, subchannel 0x10000's was taken by CPU 0)$" \
+            "\[selftest\] service signals on every CPU: with CPU (0's masked, the SCLP's answer was taken by CPU 1|1's masked, the SCLP's answer was taken by CPU 0)$"; do
+            grep -qE "$want" "$log.text" || { echo "s390x-test: $name: missing: $want"; failed=1; return; }
         done ;;
     esac
     # The disk check: only the disk boot has a disk.
@@ -167,7 +208,7 @@ init_boot() {
         cp "$DISK" "$OUT/init.img"
         set -- -drive file="$OUT/init.img",if=none,format=raw,id=d0 -device virtio-blk-ccw,drive=d0
     fi
-    "$QEMU" -M s390-ccw-virtio -cpu max -m 512M -nographic -monitor none -no-reboot "$@" -kernel "$ELF" < "$keys" > "$log" 2>&1 &
+    "$QEMU" -M s390-ccw-virtio -cpu max -smp 2 -m 512M -nographic -monitor none -no-reboot "$@" -kernel "$ELF" < "$keys" > "$log" 2>&1 &
     qemu=$!
     exec 3> "$keys"
     waited=0
@@ -194,6 +235,14 @@ init_boot() {
                 waited=$((waited + 1))
             done
         done
+        # clib, the C library's big check, on both CPUs (k172-5): minutes
+        # under TCG (4 here; 40 allowed); its last line says how it went.
+        printf 'with programs clib\r' >&3 2>/dev/null || true
+        waited=0
+        until grep -aq "^library: [0-9]* \(checks, all passed\|of [0-9]* checks failed\)" "$log" 2>/dev/null || grep -aq "KERNEL PANIC" "$log" 2>/dev/null || [ $waited -ge 2400 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
     fi
     exec 3>&-
     trap - PIPE
@@ -202,6 +251,7 @@ init_boot() {
     rm -f "$keys" "$OUT/init.img"
     tr -d '\r' < "$log" > "$log.text"
     for want in "[kernel] the SCLP's VT220 console: its input handed to init, for a driver" \
+        "[sclp] the console's input: service signals let in on 2 of 2 CPU(s)" \
         "[serial] serial port ready: keys in, text out" \
         "[init] started: registry" \
         "[shell] ready" \
@@ -224,6 +274,17 @@ init_boot() {
             "56 bytes from 10.0.2.2: seq=1" "56 bytes from 10.0.2.2: seq=3"; do
             grep -qF "$want" "$log.text" || { echo "s390x-test: init: the network: missing: $want - see $log"; failed=1; return; }
         done
+        grep -qF "[smp] 2 CPUs run threads" "$log.text" || { echo "s390x-test: init: not on two CPUs - see $log"; failed=1; return; }
+        grep -q "^library: vectors: v0-v31 kept across [0-9]* switches on CPU 0" "$log.text" || {
+            echo "s390x-test: init: clib: the vector registers were not kept - see $log"
+            failed=1
+            return
+        }
+        grep -q "^library: [0-9]* checks, all passed" "$log.text" || {
+            echo "s390x-test: init: clib: $(grep -a "^library: [0-9]* of\|^clib: \|FAILED" "$log.text" | head -5 | tr '\n' ' ')- see $log"
+            failed=1
+            return
+        }
     fi
     for bad in "KERNEL PANIC" "panicked" "kernel stack overflow" "unexpected external" "unexpected I/O" "Guest crashed"; do
         if grep -qF "$bad" "$log.text"; then
@@ -237,6 +298,7 @@ init_boot() {
 
 boot plain
 boot smp2 -smp 2
+CPU=max,vx=off boot novx
 "$HERE/disk-pattern.py" make "$OUT/disk.img" 6143
 boot disk -drive file="$OUT/disk.img",if=none,format=raw,id=d0 -device virtio-blk-ccw,drive=d0
 rm -f "$OUT/disk.img"

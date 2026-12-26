@@ -447,73 +447,93 @@ impl Process {
                 file_fault(self, page, false);
             }
         }
+        // Whatever was written, the CPUs are told on every way out - an
+        // error at a later page too (ports-64-jit-1, from review: the `?`s
+        // returned before the shootdown and the caches' steps, for the
+        // pages already written).
         let mut copied = false;
+        let mut written = false;
         let mut guard = self.tables.lock();
         let tables = guard.as_mut().ok_or(Error::BadAddress)?;
-        let mut at = address;
-        while at < end {
-            let chunk = ((PAGE_SIZE - at % PAGE_SIZE).min(end - at)) as usize;
-            let Some(translation) = tables.translate(VirtAddr::new(at)) else {
-                // One of its file pages (J29 part 2), in memory: mapped
-                // now, and looked at again - a write then makes the
-                // program's own copy, as of any shared page.
-                if let Some(touch) = file_page_now(self, tables, at) {
-                    match touch {
-                        FileTouch::Mapped => continue,
-                        FileTouch::NoTable => return Err(Error::OutOfMemory),
-                        FileTouch::NotThere => return Err(Error::BadAddress),
+        let mut walk = || -> Result<(), Error> {
+            let mut at = address;
+            while at < end {
+                let chunk = ((PAGE_SIZE - at % PAGE_SIZE).min(end - at)) as usize;
+                let Some(translation) = tables.translate(VirtAddr::new(at)) else {
+                    // One of its file pages (J29 part 2), in memory: mapped
+                    // now, and looked at again - a write then makes the
+                    // program's own copy, as of any shared page.
+                    if let Some(touch) = file_page_now(self, tables, at) {
+                        match touch {
+                            FileTouch::Mapped => continue,
+                            FileTouch::NoTable => return Err(Error::OutOfMemory),
+                            FileTouch::NotThere => return Err(Error::BadAddress),
+                        }
                     }
-                }
-                // A page of its .bss or stack not touched yet (spawn-4):
-                // zeroes to read; a frame of its own, zeroed, to write,
-                // as its own write would get one.
-                if !(self.stack.contains(&at) || self.zero_fill.iter().any(|range| range.contains(&at))) {
+                    // A page of its .bss or stack not touched yet (spawn-4):
+                    // zeroes to read; a frame of its own, zeroed, to write,
+                    // as its own write would get one.
+                    if !(self.stack.contains(&at) || self.zero_fill.iter().any(|range| range.contains(&at))) {
+                        return Err(Error::BadAddress);
+                    }
+                    if !write {
+                        let done = (at - address) as usize;
+                        bytes[done..done + chunk].fill(0);
+                        at += chunk as u64;
+                        continue;
+                    }
+                    self.zeroed_page(tables, at)?;
+                    continue;
+                };
+                if !translation.flags.contains(Flags::USER) {
                     return Err(Error::BadAddress);
                 }
-                if !write {
-                    let done = (at - address) as usize;
-                    bytes[done..done + chunk].fill(0);
-                    at += chunk as u64;
-                    continue;
+                let done = (at - address) as usize;
+                let mut physical = translation.physical;
+                // A page it may only read and does not own is shared - a sealed
+                // program file's (J29), or a memory object mapped read-only. A
+                // breakpoint there would change it for everyone: the program's
+                // own pages get a copy of their own first; in the mapping area,
+                // the write is refused.
+                if write && !translation.flags.contains(Flags::OWNED) && !translation.flags.contains(Flags::WRITABLE) {
+                    if at >= MAPPING_AREA.start {
+                        return Err(Error::AccessDenied);
+                    }
+                    let mut flags = translation.flags;
+                    if self.cow.iter().any(|range| range.contains(&at)) {
+                        flags |= Flags::WRITABLE; // its own now: K87's copy, made early
+                    }
+                    // The copy's frame, at the same place in the page.
+                    let frame = self.own_copy(tables, at, translation.physical, flags)?;
+                    physical = PhysAddr::new(frame.as_u64() + at % PAGE_SIZE);
+                    copied = true;
                 }
-                self.zeroed_page(tables, at)?;
-                continue;
-            };
-            if !translation.flags.contains(Flags::USER) {
-                return Err(Error::BadAddress);
+                // SAFETY: `chunk` bytes of one of the process's pages, through
+                // the direct map or a temporary mapping (high memory, k175-8);
+                // the tables' lock keeps it mapped.
+                mm::with_page(physical, |there| unsafe {
+                    if write {
+                        core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), there, chunk);
+                        written = true;
+                        // Code written through another address than the
+                        // program's (ports-64-jit-1, from review): the bytes'
+                        // data cache lines to where instructions are fetched
+                        // from, and the instruction caches told - AArch64's
+                        // DC CVAU and IC IALLUIS, ARMv7's DCCMVAU and
+                        // ICIALLUIS, PowerPC64's dcbst and icbi, MIPS64's
+                        // synci (this CPU's; the others below), SPARC64's
+                        // flush. Nothing on the PC; RISC-V's fence.i below.
+                        #[cfg(not(any(target_arch = "riscv64", target_arch = "riscv32")))]
+                        mmu::code_written(there, chunk);
+                    } else {
+                        core::ptr::copy_nonoverlapping(there, bytes[done..].as_mut_ptr(), chunk);
+                    }
+                });
+                at += chunk as u64;
             }
-            let done = (at - address) as usize;
-            let mut physical = translation.physical;
-            // A page it may only read and does not own is shared - a sealed
-            // program file's (J29), or a memory object mapped read-only. A
-            // breakpoint there would change it for everyone: the program's
-            // own pages get a copy of their own first; in the mapping area,
-            // the write is refused.
-            if write && !translation.flags.contains(Flags::OWNED) && !translation.flags.contains(Flags::WRITABLE) {
-                if at >= MAPPING_AREA.start {
-                    return Err(Error::AccessDenied);
-                }
-                let mut flags = translation.flags;
-                if self.cow.iter().any(|range| range.contains(&at)) {
-                    flags |= Flags::WRITABLE; // its own now: K87's copy, made early
-                }
-                // The copy's frame, at the same place in the page.
-                let frame = self.own_copy(tables, at, translation.physical, flags)?;
-                physical = PhysAddr::new(frame.as_u64() + at % PAGE_SIZE);
-                copied = true;
-            }
-            let there = phys_to_virt(physical).as_mut_ptr::<u8>();
-            // SAFETY: `chunk` bytes of one of the process's pages,
-            // through the direct map; the tables' lock keeps it mapped.
-            unsafe {
-                if write {
-                    core::ptr::copy_nonoverlapping(bytes[done..].as_ptr(), there, chunk);
-                } else {
-                    core::ptr::copy_nonoverlapping(there, bytes[done..].as_mut_ptr(), chunk);
-                }
-            }
-            at += chunk as u64;
-        }
+            Ok(())
+        };
+        let walked = walk();
         drop(guard);
         if copied {
             // Every CPU forgets the shared frame (tlb.rs): all of the
@@ -521,22 +541,21 @@ impl Process {
             mmu::commit_mappings();
             crate::tlb::shootdown(self, 0..u64::MAX);
         }
-        // Code written through another address than the program's: on
-        // AArch64 the instruction cache must forget what it held.
-        #[cfg(target_arch = "aarch64")]
-        if write {
-            // SAFETY: cache maintenance only.
-            unsafe { core::arch::asm!("dsb ish", "ic ialluis", "dsb ish", "isb", options(nostack)) };
+        // MIPS64's synci above was this CPU's own: every other CPU drops
+        // its instruction cache, with no lock held (ports-64-jit-1).
+        #[cfg(target_arch = "mips64")]
+        if written {
+            mmu::code_written_on_others();
         }
         // On RISC-V (K169) every hart's instruction fetches must be told,
         // with `fence.i` here and the SBI's on the others: a debugger's
         // breakpoint was otherwise not seen by a hart that had already
         // fetched the bytes it replaced.
-        #[cfg(target_arch = "riscv64")]
-        if write {
+        #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
+        if written {
             mmu::code_written(core::ptr::null(), bytes.len());
         }
-        Ok(())
+        walked
     }
 
     /// Gives the page at `at` - of the stack or .bss, never touched - a
@@ -556,8 +575,8 @@ impl Process {
             uncharge();
             return Err(Error::OutOfMemory);
         };
-        // SAFETY: a fresh frame, through the direct map.
-        unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+        // A fresh frame, perhaps high memory (k175-8).
+        mm::zero_page(frame);
         let flags = Flags::USER | Flags::OWNED | Flags::WRITABLE | mm::no_execute();
         if tables.map(VirtAddr::new(at & !(PAGE_SIZE - 1)), frame, PageSize::Size4K, flags, &mut mm::LockedFrames).is_err() {
             mm::with_frames(|frames| frames.free(frame));
@@ -577,23 +596,46 @@ impl Process {
         }
         let page = VirtAddr::new(at & !(PAGE_SIZE - 1));
         let copied = mm::with_frames(|frames| {
-            let frame = frames.allocate_for_program()?;
-            // SAFETY: a fresh frame and the shared one, through the direct
-            // map; nothing else refers to the fresh one yet.
-            unsafe {
-                phys_to_virt(frame)
-                    .as_mut_ptr::<u8>()
-                    .copy_from_nonoverlapping(phys_to_virt(shared.align_down(PAGE_SIZE)).as_ptr::<u8>(), PAGE_SIZE as usize)
-            };
+            let frame = frames.allocate_anywhere_for_program()?;
+            // A fresh frame and the shared one, either of them perhaps
+            // high memory (k175-8); nothing else refers to the fresh one.
+            mm::copy_page(shared.align_down(PAGE_SIZE), frame);
+            // A copy of code, written as data through the kernel's
+            // mapping (ports-64-jit-1, from review): its cache lines to
+            // where instructions are fetched from before it is mapped to
+            // be run - the bytes the debugger writes next are only part
+            // of the page.
+            if !flags.contains(Flags::NO_EXECUTE) {
+                mm::with_page(frame, |copy| mmu::code_written(copy, PAGE_SIZE as usize));
+            }
+            let shared_flags = tables.translate(page).map(|found| found.flags);
             tables.unmap(page);
             mmu::flush(page.as_u64());
             // The page's tables are there (it was mapped): this takes no
-            // frame and cannot fail.
-            let _ = tables.map(page, frame, PageSize::Size4K, flags | Flags::OWNED, frames);
-            Some(frame)
+            // frame. It can still be refused - a copy both writable and
+            // runnable (W^X: a sealed file's page of code inside a K87
+            // range) - and then the shared page goes back as it was and
+            // the copy is freed (ports-64-jit-1, from review: the refusal
+            // was ignored, the frame leaked, and the debugger wrote into a
+            // page nobody mapped).
+            Some(match tables.map(page, frame, PageSize::Size4K, flags | Flags::OWNED, frames) {
+                Ok(()) => Ok(frame),
+                Err(_) => {
+                    if let Some(shared_flags) = shared_flags {
+                        // As it was mapped: the same tables, no frame taken.
+                        let _ = tables.map(page, shared.align_down(PAGE_SIZE), PageSize::Size4K, shared_flags, frames);
+                    }
+                    frames.free(frame);
+                    Err(Error::AccessDenied)
+                }
+            })
         });
         match copied {
-            Some(frame) => Ok(frame),
+            Some(Ok(frame)) => Ok(frame),
+            Some(Err(error)) => {
+                self.uncharge_own(1);
+                Err(error)
+            }
             None => {
                 self.uncharge_own(1);
                 Err(Error::OutOfMemory)
@@ -1182,8 +1224,10 @@ pub fn debug_allocate(process: &Arc<Process>, size: u64, access: u64) -> Result<
             give_back(&frames);
             return Err(Error::OutOfMemory);
         };
-        // SAFETY: a fresh frame, through the direct map.
-        unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().write_bytes(0, PAGE_SIZE as usize) };
+        // SAFETY: a fresh frame, through the direct map or a temporary
+        // mapping - high memory on 32 bits (k175-8: `program_frame`
+        // gives it first; stack-night-1 joined k262-4 with it).
+        mm::with_page(frame, |there| unsafe { there.write_bytes(0, PAGE_SIZE as usize) });
         frames.push(frame);
     }
     let mut flags = Flags::USER | Flags::OWNED;
@@ -1235,19 +1279,10 @@ pub fn debug_free(process: &Arc<Process>, start: u64) -> Result<u64, Error> {
     unmap_memory_of(process, start)
 }
 
-/// The flags of a touched page of reserved memory with `access`. A
-/// page with no access keeps its frame, mapped for the kernel only:
-/// without USER the CPU refuses the program any access, and every
-/// system call refuses it too (`user_pages` asks for USER) - and its
-/// bytes are still there when access comes back.
+/// The flags of a touched page of reserved memory with `access`
+/// (protections.rs, `Access::page_flags`).
 fn reserved_flags(access: Access) -> Flags {
-    let mut flags = Flags::OWNED | mm::no_execute();
-    match access {
-        Access::None => {}
-        Access::Read => flags |= Flags::USER,
-        Access::ReadWrite => flags |= Flags::USER | Flags::WRITABLE,
-    }
-    flags
+    access.page_flags(mm::no_execute())
 }
 
 /// The pages `start..start+length` of the current process, checked:
@@ -1268,10 +1303,24 @@ fn reserved_range(mappings: &Regions<Mapping>, start: u64, length: u64) -> Resul
 /// pages already touched get new flags at once, keeping their frames.
 /// Then every CPU forgets the old ones (tlb.rs), since a thread on
 /// another CPU may still have a page's old access cached.
-pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error> {
+///
+/// Code (jit-1, READ_EXECUTE): only with `jit`, the jit handle, and as
+/// the record allows (`Protections::check`: from read or read and write,
+/// and never out of code again). Writable pages are made read-only
+/// first and every CPU told - from then on no thread can write them -
+/// then the instruction caches are made right for what was written, and
+/// only then are the pages mapped to be run, and every CPU told again.
+/// No page is ever writable and runnable at once, on any CPU: not even
+/// through an old translation another CPU still holds. The range is
+/// marked as walked through both steps, so a fault there, another
+/// MEMORY_PROTECT of it or its unmapping waits for the end.
+pub fn protect_memory(start: u64, length: u64, access: u64, jit: u64) -> Result<u64, Error> {
     let access = Access::from_abi(access).ok_or(Error::InvalidArgument)?;
+    if access == Access::ReadExecute && !crate::ipc::holds_jit(jit) {
+        return Err(Error::AccessDenied);
+    }
     let process = current().ok_or(Error::InvalidArgument)?;
-    let range = {
+    let (range, writable) = {
         let mut mappings = begin_walk(&process, start, length)?;
         // Every big page in the range in pages of 4 KiB first (K91), before
         // anything changes: the walk below changes pages one by one.
@@ -1287,20 +1336,73 @@ pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error
             protections.end_walk();
             return Err(error);
         }
-        protections.set(start..start + length, access);
-        start..start + length
+        let range = start..start + length;
+        // Code stays code; code only from what could be read (jit-1).
+        if protections.check(range.clone(), access).is_err() {
+            protections.end_walk();
+            return Err(Error::AccessDenied);
+        }
+        let writable = protections.any_in(range.clone(), |was| was == Access::ReadWrite);
+        protections.set(range.clone(), access);
+        (range, writable)
     };
-    // The pages already touched get the new flags - a chunk at a time,
-    // the locks let go between (K?-long-unmap); a fault in the range
-    // waits meanwhile. Only the pages that are there (`next_page`), and
-    // without the frame allocator's lock: no frame is taken here
-    // (K?-oom-stall). Both were held for the whole walk - every page of
-    // a 64 GiB `mmap(PROT_NONE)`, seconds under emulation with
-    // interrupts off.
+    if access == Access::ReadExecute {
+        // Step 1: no CPU may write them any more.
+        if writable {
+            retag(&process, range.clone(), Access::Read);
+        }
+        // Step 2: the caches, then runnable. AArch64 and ARMv7 clean
+        // each page's data cache lines to where instructions are fetched
+        // from, page by page below, and drop every instruction cache
+        // (`ic ialluis`; ARMv7's ICIALLUIS and BPIALLIS - all CPUs);
+        // PowerPC64, MIPS64 and SPARC64 work by address too, page by
+        // page below (`code_page`). RISC-V's `fence.i` (RV64 and RV32),
+        // here and on every other hart through the SBI, and LoongArch's
+        // `ibar` need no address: once, before any page can be run. The
+        // PC (x86_64, i686) keeps instruction fetches coherent with
+        // writes: nothing beyond the shootdowns. So does s390x
+        // (ports-64-jit-1): z/Architecture has no cache instruction at
+        // all - a store into the instruction stream is seen by every
+        // CPU once it serialises, and each CPU that runs the page has
+        // serialised by then (the shootdown's purge, the return to the
+        // program); its step is a serialisation here, `bcr 15,0`.
+        #[cfg(not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc64", target_arch = "mips64", target_arch = "sparc64")))]
+        {
+            mmu::code_written(core::ptr::null(), 0);
+            CODE_CACHE_STEPS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+    retag(&process, range, access);
+    end_walk(&process, start);
+    // MIPS64 (ports-64-jit-1): `synci` (each page, `code_page`) is this
+    // CPU's own, so every other CPU drops its instruction cache and
+    // answers before the call returns - after the walk, with no lock
+    // held: a CPU spinning on the tables' lock with interrupts off (a
+    // fault of another thread) would never answer.
+    #[cfg(target_arch = "mips64")]
+    if access == Access::ReadExecute {
+        mmu::code_written_on_others();
+    }
+    Ok(0)
+}
+
+/// The pages of `range` already touched get the flags of `access` - a
+/// chunk at a time, the locks let go between (K?-long-unmap); a fault in
+/// the range waits meanwhile, as the caller marked it walked. Only the
+/// pages that are there (`next_page`), and without the frame allocator's
+/// lock: no frame is taken here (K?-oom-stall). Both were held for the
+/// whole walk - every page of a 64 GiB `mmap(PROT_NONE)`, seconds under
+/// emulation with interrupts off. Every CPU has forgotten the old flags
+/// when this returns.
+///
+/// Made code (jit-1): each page's frame is first given to `code_page`,
+/// AArch64's cache maintenance. The shared zero page (K92) - a page read
+/// but never written - is never run: it stays read-only, not runnable.
+fn retag(process: &Arc<Process>, range: core::ops::Range<u64>, access: Access) {
     let flags = reserved_flags(access);
     let mut changed = false;
     // `changed` is set with each page told, so it is what in_chunks says.
-    let _ = in_chunks(&process, range.clone(), |tables, at, forget| {
+    let _ = in_chunks(process, range.clone(), |tables, at, forget| {
         if let Some(frame) = tables.unmap(VirtAddr::new(at)) {
             // Forgotten when the chunk ends (AArch64, `Forget`) or by the
             // shootdown below (elsewhere, `in_chunks`): the same frame
@@ -1309,8 +1411,16 @@ pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error
             // the old access, as it may until any change is forgotten.
             forget.page(at);
             // The zero page (K92) stays read-only and not owned,
-            // whatever the access: a write still gets its own frame.
-            let flags = if frame == mm::zero_frame() { flags.without(Flags::OWNED).without(Flags::WRITABLE) } else { flags };
+            // whatever the access: a write still gets its own frame. And
+            // never code: nothing was written there.
+            let flags = if frame == mm::zero_frame() {
+                flags.without(Flags::OWNED).without(Flags::WRITABLE) | mm::no_execute()
+            } else {
+                if access == Access::ReadExecute {
+                    code_page(frame);
+                }
+                flags
+            };
             // The tables for this page are there (it was mapped), so
             // mapping it again takes no frame and cannot fail.
             let _ = tables.map(VirtAddr::new(at), frame, PageSize::Size4K, flags, &mut mm::LockedFrames);
@@ -1320,10 +1430,57 @@ pub fn protect_memory(start: u64, length: u64, access: u64) -> Result<u64, Error
         at + PAGE_SIZE
     });
     if changed {
-        crate::tlb::shootdown(&process, range);
+        crate::tlb::shootdown(process, range);
     }
-    end_walk(&process, start);
-    Ok(0)
+}
+
+/// A page about to be run (jit-1), written as data: on AArch64 and
+/// ARMv7 its data cache lines go to where instructions are fetched from
+/// (DC CVAU; ARMv7's DCCMVAU) and every CPU's instruction cache forgets
+/// what it held (`mmu::code_written`). Through the kernel's own mapping
+/// of the frame - the direct map, or on ARMv7 a temporary one for a
+/// frame of high memory (`mm::with_page`): the data cache behaves as
+/// physically tagged, and the instruction caches are dropped whole.
+///
+/// The 64-bit ports by address too (ports-64-jit-1), each through
+/// `mmu::code_written` on the kernel's mapping of the frame:
+/// - PowerPC64: `dcbst` per line, `sync`, `icbi` per line, `sync`,
+///   `isync`. `icbi` is performed on every CPU's instruction cache (the
+///   ISA's coherence-required storage), and every other CPU enters the
+///   program through `rfid`, which is context-synchronising - so this
+///   CPU's steps are every CPU's.
+/// - MIPS64: `synci` per line (SYNCI_Step) - the data cache line
+///   written back, this CPU's instruction cache line dropped - between
+///   `sync`s, then an instruction hazard barrier (`jr.hb`). `synci` is
+///   only this CPU's on the cores here: the other CPUs drop their
+///   instruction caches once the walk is over (`protect_memory`).
+/// - SPARC64: `flush` every 8 bytes - each doubleword's instruction
+///   fetches made consistent with the stores, the pipeline's too
+///   (UltraSPARC's instruction cache follows stores, but the V9 manual
+///   asks for the FLUSH all the same).
+///
+/// Elsewhere nothing per page (`protect_memory` fenced once).
+fn code_page(frame: PhysAddr) {
+    #[cfg(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc64", target_arch = "mips64", target_arch = "sparc64"))]
+    {
+        mm::with_page(frame, |page| mmu::code_written(page, PAGE_SIZE as usize));
+        CODE_CACHE_STEPS.fetch_add(1, Ordering::Relaxed);
+    }
+    #[cfg(not(any(target_arch = "aarch64", target_arch = "arm", target_arch = "powerpc64", target_arch = "mips64", target_arch = "sparc64")))]
+    let _ = frame;
+}
+
+/// The instruction-cache steps made for code made at run time since
+/// boot (ports-32-jit-1): one per page made code on AArch64, ARMv7,
+/// PowerPC64, MIPS64 and SPARC64, one per MEMORY_PROTECT to code
+/// elsewhere (s390x's included). selftest's `jit` check
+/// counts them - a step left out is otherwise invisible under QEMU,
+/// whose translated code follows writes by itself.
+static CODE_CACHE_STEPS: AtomicU64 = AtomicU64::new(0);
+
+/// CODE_CACHE_STEPS's count.
+pub fn code_cache_steps() -> u64 {
+    CODE_CACHE_STEPS.load(Ordering::Relaxed)
 }
 
 /// MEMORY_DISCARD: gives back the frames of the pages
@@ -2125,16 +2282,21 @@ fn fill_big(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTab
     if !tables.window_is_empty(VirtAddr::new(window)) || !process.charge_own(BIG / PAGE_SIZE) {
         return false;
     }
+    // High memory first (k175-8), as a program's single pages.
     let block = mm::with_frames(|frames| {
-        if frames.program_can_take(BIG_PAGE_FRAMES) { frames.allocate_block(BIG_PAGE_ORDER) } else { None }
+        frames.allocate_high_block(BIG_PAGE_ORDER).or_else(|| {
+            if frames.program_can_take(BIG_PAGE_FRAMES) { frames.allocate_block(BIG_PAGE_ORDER) } else { None }
+        })
     });
     let Some(block) = block else {
         process.uncharge_own(BIG / PAGE_SIZE);
         return false;
     };
-    // SAFETY: a fresh block, through the direct map. Zeroed, as every
-    // page a program is given.
-    unsafe { phys_to_virt(block).as_mut_ptr::<u8>().write_bytes(0, BIG as usize) };
+    // Zeroed, as every page a program is given - page by page, each
+    // through a temporary mapping where the block is high memory.
+    for page in 0..BIG_PAGE_FRAMES as u64 {
+        mm::zero_page(PhysAddr::new(block.as_u64() + page * PAGE_SIZE));
+    }
     if tables.map(VirtAddr::new(window), block, PageSize::Size2M, flags, &mut mm::LockedFrames).is_err() {
         mm::with_frames(|frames| frames.free_block(block, BIG_PAGE_ORDER));
         process.uncharge_own(BIG / PAGE_SIZE);
@@ -2368,25 +2530,36 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         return Fault::NotOurs;
     }
     let writable = access == Access::ReadWrite;
+    // Code made at run time (jit-1): a page of a reservation made
+    // read-and-run before it was ever touched is mapped runnable when
+    // first touched - not with NO_EXECUTE as a data page (ports-64-jit-1,
+    // from review: an instruction fetch there faulted, found the page
+    // present and "filled", and faulted again for ever).
+    let code = access == Access::ReadExecute;
     let page = address & !(PAGE_SIZE - 1);
-    let mut flags = Flags::USER | Flags::OWNED | mm::no_execute();
-    if writable {
-        flags |= Flags::WRITABLE;
-    }
+    let flags = access.page_flags(mm::no_execute());
     // Two threads may touch the same new page at once: both fault, and
     // the second to get here finds it filled.
     if let Some(translation) = tables.translate(VirtAddr::new(page)) {
         // A write where the page is mapped read-only though the memory
         // is writable: the zero page, or a debugger's copy of it.
         if write && writable && !translation.flags.contains(Flags::WRITABLE) {
-            return written_at_last(process, tables, page, translation.physical, flags, prepaid, shoot);
+            return written_at_last(process, tables, page, translation.physical, flags, prepaid, false, shoot);
+        }
+        // Code whose page is still the shared zero page, which is never
+        // run (`retag`): read before it was made code, it can only fault
+        // now by being run - it gets a zeroed frame of its own, runnable,
+        // as a write would have given it one.
+        if code && translation.physical.align_down(PAGE_SIZE) == mm::zero_frame() {
+            return written_at_last(process, tables, page, translation.physical, flags, prepaid, true, shoot);
         }
         return Fault::Filled;
     }
     // A read of memory never written (K92): the shared zero page,
     // read-only, which costs no frame and is not charged. The first
-    // write gives the page a frame of its own.
-    if !write {
+    // write gives the page a frame of its own. Not code: the zero page
+    // is never run, so code takes a zeroed frame of its own below.
+    if !write && !code {
         let zero = flags.without(Flags::OWNED).without(Flags::WRITABLE);
         if tables.map(VirtAddr::new(page), mm::zero_frame(), PageSize::Size4K, zero, &mut mm::LockedFrames).is_err() {
             return Fault::NoMemory; // no frame left for a page table
@@ -2394,7 +2567,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
         mmu::user_page_added(page);
         return Fault::Filled;
     }
-    if fill_big(process, mappings, tables, address, access, flags) {
+    if !code && fill_big(process, mappings, tables, address, access, flags) {
         return Fault::Filled;
     }
     // .bss was charged when the program was loaded (spawn-4).
@@ -2406,6 +2579,11 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
     // had time (spawn-6) - without the allocator's lock (K69), which only
     // a new page table takes.
     let mapped = mm::zeroed_program_frame().and_then(|frame| {
+        // Zeroes written as data, about to be run: the caches as for any
+        // code made at run time.
+        if code {
+            code_page(frame);
+        }
         if tables.map(VirtAddr::new(page), frame, PageSize::Size4K, flags, &mut mm::LockedFrames).is_err() {
             mm::with_frames(|frames| frames.free(frame)); // no frame left for a page table
             return None;
@@ -2427,7 +2605,10 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
 /// a frame the program already owns (a debugger's copy of the zero page)
 /// is only made writable.
 /// `prepaid`: the page is .bss, charged when the program was loaded.
-fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physical: PhysAddr, flags: Flags, prepaid: bool, shoot: &mut bool) -> Fault {
+/// `code`: the zero page is replaced for being run, not written
+/// (ports-64-jit-1): the new frame's caches made right first.
+#[allow(clippy::too_many_arguments)]
+fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physical: PhysAddr, flags: Flags, prepaid: bool, code: bool, shoot: &mut bool) -> Fault {
     let page_address = VirtAddr::new(page);
     if physical.align_down(PAGE_SIZE) != mm::zero_frame() {
         tables.unmap(page_address);
@@ -2448,6 +2629,9 @@ fn written_at_last(process: &Process, tables: &mut PageTables, page: u64, physic
         }
         return Fault::NoMemory;
     };
+    if code {
+        code_page(frame);
+    }
     tables.unmap(page_address);
     mmu::flush(page);
     let _ = tables.map(page_address, frame, PageSize::Size4K, flags, &mut mm::LockedFrames);
@@ -2708,7 +2892,7 @@ fn load_from(
 
     // SAFETY: frames are reached through the direct map.
     let mut tables = mm::with_memory(|kernel, frames| unsafe {
-        PageTables::new_user(frames, mm::DIRECT_MAP, kernel)
+        PageTables::new_user(frames, mm::PHYSICAL_OFFSET, kernel)
     })
     .ok_or(LoadError::OutOfMemory)?;
     // Its table for user mode, if the kernel keeps its tables from
@@ -2961,6 +3145,12 @@ fn load_from(
     }
     drop(file);
     ALL.lock().push(Arc::downgrade(&process));
+    // MIPS64: its code pages were `synci`'d on this CPU only, and the
+    // frames may have held other code before - every other CPU drops its
+    // instruction cache before the program runs anywhere (ports-64-jit-1,
+    // from review). No lock is held here.
+    #[cfg(target_arch = "mips64")]
+    mmu::code_written_on_others();
     Ok(Loaded { process, entry: image.entry })
 }
 
@@ -3111,6 +3301,9 @@ pub fn map_image(process: &Arc<Process>, object: &Arc<MemoryObject>) -> Result<u
             return Err(error);
         }
     };
+    // MIPS64: as for a program loaded (`load_from`), with no lock held.
+    #[cfg(target_arch = "mips64")]
+    mmu::code_written_on_others();
     let give_back_pages = |pages: &[ReadyPage]| {
         let own: Vec<PhysAddr> = pages.iter().filter(|page| page.own).map(|page| page.frame).collect();
         mm::with_frames(|frames| own.iter().for_each(|&frame| frames.free(frame)));
@@ -3856,7 +4049,7 @@ impl Process {
 /// The flags of the leaf that maps `address` in the running process's
 /// tables now, if one does: for a fault on a page that is mapped
 /// (RISC-V's spurious faults, rv-fill-fence-1).
-#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))]
+#[cfg_attr(not(any(target_arch = "riscv64", target_arch = "riscv32")), allow(dead_code))]
 pub fn user_leaf(address: u64) -> Option<Flags> {
     let process = current()?;
     let tables = process.tables.lock();
@@ -4826,15 +5019,17 @@ pub fn copy_between(to: &Arc<Process>, into: u64, from: u64, length: u64) -> Res
                     let (s_phys, s_len) = sources[s];
                     let (t_phys, t_len) = targets[t];
                     let n = (s_len - s_off).min(t_len - t_off);
-                    let source = phys_to_virt(PhysAddr::new(s_phys + s_off as u64)).as_ptr::<u8>();
-                    let target = phys_to_virt(PhysAddr::new(t_phys + t_off as u64)).as_mut_ptr::<u8>();
                     // SAFETY: both pages are user memory of their processes
                     // (checked, never the kernel's), mapped while both
                     // processes' locks are held; read and written through
-                    // the direct map; different processes, so different
-                    // frames written than read unless they share memory,
-                    // which `copy` allows.
-                    unsafe { core::ptr::copy(source, target, n) };
+                    // the direct map or temporary mappings (k175-8: two
+                    // slots, two pointers); different processes, so
+                    // different frames written than read unless they share
+                    // memory, which `copy` allows (one frame in two slots
+                    // is still one frame).
+                    mm::with_page(PhysAddr::new(s_phys + s_off as u64), |source| {
+                        mm::with_page(PhysAddr::new(t_phys + t_off as u64), |target| unsafe { core::ptr::copy(source, target, n) })
+                    });
                     s_off += n;
                     t_off += n;
                     if s_off == s_len {
@@ -4871,10 +5066,11 @@ pub fn copy_from_user(pointer: u64, length: u64) -> Result<Vec<u8>, Error> {
     bytes.try_reserve_exact(length).map_err(|_| Error::OutOfMemory)?;
     with_user_pages(pointer, length as u64, false, |pieces| {
         for &(physical, length) in pieces {
-            let source = phys_to_virt(PhysAddr::new(physical)).as_ptr::<u8>();
             // SAFETY: the page is mapped (checked) and stays so while
-            // the locks are held; read through the direct map.
-            bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(source, length) });
+            // the locks are held; read through the direct map or a
+            // temporary mapping (k175-8). The room was reserved: nothing
+            // is allocated with the mapping held.
+            mm::with_page(PhysAddr::new(physical), |source| bytes.extend_from_slice(unsafe { core::slice::from_raw_parts(source, length) }));
         }
     })?;
     Ok(bytes)
@@ -4893,11 +5089,10 @@ pub unsafe fn copy_from_user_to(pointer: u64, target: *mut u8, length: usize) ->
     with_user_pages(pointer, length as u64, false, |pieces| {
         let mut offset = 0;
         for &(physical, n) in pieces {
-            let source = phys_to_virt(PhysAddr::new(physical)).as_ptr::<u8>();
             // SAFETY: the source page is mapped for the program (checked)
             // and stays so while the locks are held; the target is the
             // caller's promise. `copy`: the two may be the same frame.
-            unsafe { core::ptr::copy(source, target.add(offset), n) };
+            mm::with_page(PhysAddr::new(physical), |source| unsafe { core::ptr::copy(source, target.add(offset), n) });
             offset += n;
         }
     })
@@ -4931,9 +5126,25 @@ pub fn check_writable_waiting(pointer: u64, length: u64) -> Result<(), Error> {
 
 /// `copy_to_user` for a call that holds no lock: its pages waited for
 /// first (`check_writable_waiting`).
+///
+/// The check and the copy are two steps, each taking the locks itself:
+/// a page taken away between them (swapped, discarded) fails the copy,
+/// and the pages are waited for again - a few times, then the copy's
+/// error (ports-64-jit-1, from review: `dispatch_block`'s write-back
+/// lost a message taken already when the copy failed once).
 pub fn copy_to_user_waiting(pointer: u64, bytes: &[u8]) -> Result<(), Error> {
-    check_writable_waiting(pointer, bytes.len() as u64)?;
-    copy_to_user(pointer, bytes)
+    /// Each round needs a page to be taken away again between its two
+    /// steps: a few are as good as an endless loop, without the risk.
+    const ROUNDS: usize = 8;
+    let mut last = Error::BadAddress;
+    for _ in 0..ROUNDS {
+        check_writable_waiting(pointer, bytes.len() as u64)?;
+        match copy_to_user(pointer, bytes) {
+            Ok(()) => return Ok(()),
+            Err(error) => last = error,
+        }
+    }
+    Err(last)
 }
 
 /// `check_writable` for a call holding IrqLocks (a channel's receive),
@@ -4956,10 +5167,9 @@ pub fn copy_to_user(pointer: u64, bytes: &[u8]) -> Result<(), Error> {
     with_user_pages(pointer, bytes.len() as u64, true, |pieces| {
         let mut offset = 0;
         for &(physical, length) in pieces {
-            let target = phys_to_virt(PhysAddr::new(physical)).as_mut_ptr::<u8>();
             // SAFETY: as above, and the page is user memory - never the
             // kernel's own - so writing it cannot corrupt the kernel.
-            unsafe { target.copy_from_nonoverlapping(bytes[offset..].as_ptr(), length) };
+            mm::with_page(PhysAddr::new(physical), |target| unsafe { target.copy_from_nonoverlapping(bytes[offset..].as_ptr(), length) });
             offset += length;
         }
     })
@@ -4977,9 +5187,10 @@ fn with_user_word<R>(pointer: u64, write: bool, work: impl FnOnce(&core::sync::a
     }
     with_user_pages(pointer, 4, write, |pieces| {
         // SAFETY: an aligned u32 of user memory, mapped for this process
-        // - never the kernel's own - reached through the direct map, and
-        // kept mapped by the locks while `work` runs.
-        pieces.first().map(|&(physical, _)| work(unsafe { &*phys_to_virt(PhysAddr::new(physical)).as_ptr() }))
+        // - never the kernel's own - reached through the direct map or a
+        // temporary mapping (k175-8), and kept mapped by the locks while
+        // `work` runs.
+        pieces.first().map(|&(physical, _)| mm::with_page(PhysAddr::new(physical), |word| work(unsafe { &*word.cast() })))
     })?
     .ok_or(Error::BadAddress)
 }

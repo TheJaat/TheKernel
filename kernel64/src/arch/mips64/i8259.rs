@@ -9,7 +9,8 @@
 //! is edge-triggered (the ELCR at reset): an edge that comes while the
 //! line is masked is kept in the request register and asks once it is
 //! unmasked, so nothing is lost between the driver's last read and its
-//! wait.
+//! wait. The PCI pins' IRQ 10 and 11 are level-triggered (k173-6,
+//! pci.rs): a pin still up when its line is unmasked asks again.
 
 use kernel64::mips64::i8259::{end_of, mask_bytes, polled, setup, with_line, ALL_MASKED, CASCADE, END_OF_INTERRUPT, MASTER_COMMAND, MASTER_DATA, POLL, SLAVE_COMMAND, SLAVE_DATA};
 use kernel64::mips64::{ISA_IO, UNCACHED_WINDOW};

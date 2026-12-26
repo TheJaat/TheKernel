@@ -10,23 +10,38 @@
 //! `syscall`, faults, `rdhwr` for the thread pointer, the FPU on first
 //! use). Device interrupts through Malta's i8259 pair (k173-4: the serial
 //! port's, for init's terminal). PCI behind the GT-64120 (k173-5: a
-//! virtio disk, polled).
+//! virtio disk; k173-6: its pin through the PIIX4's routing).
 //!
 //! The kernel runs in kernel mode with no firmware under it: QEMU's
 //! boot code jumps to the kernel and is done.
 //!
-//! Registers with a meaning of the kernel's choosing: none - the CPU's
-//! number is EBase.CPUNum, read when wanted; k0 and k1 are the
-//! architecture's, for the refill and the trap entry.
+//! Two boards, one image (k173-8): Malta, and QEMU's `loongson3-virt` -
+//! more than one CPU (smp.rs: started through their IPI mailboxes),
+//! the LIOINTC for device interrupts, a PCI Express host (pci.rs),
+//! the Goldfish clock (loongson.rs). Which one, `loongson::choose` says
+//! at the first line of `kernel_main`.
+//!
+//! Registers with a meaning of the kernel's choosing: CP0 Context's
+//! software bits (63-23) hold the CPU's number (k173-8, as Linux keeps
+//! it there: EBase.CPUNum is not 0 for loongson3-virt's boot CPU); k0
+//! and k1 are the architecture's, for the refill and the trap entry.
 
+pub mod cmos;
 pub mod context;
 pub mod energy;
 mod controller;
 mod entry;
 mod i8259;
+/// loongson3-virt's devices (k173-8).
+pub mod loongson;
 pub mod mmu;
-/// Malta's PCI bus, behind the GT-64120 (k173-5).
+/// Malta's PCI bus, behind the GT-64120 (k173-5); loongson3-virt's
+/// through `ecam` (k173-8).
 pub mod pci;
+/// PCI Express through ECAM: AArch64's code, as RISC-V and LoongArch use
+/// it - loongson3-virt's host is QEMU's generic one (k173-8).
+#[path = "../aarch64/pci.rs"]
+mod ecam;
 pub mod smp;
 pub mod spec;
 pub mod thermal;
@@ -51,10 +66,12 @@ use core::sync::atomic::{AtomicU64, Ordering};
 
 use kernel64::mips64::{interrupt as line, status, UART};
 
-/// The console: Malta's 16550, through ckseg1. Malta has no device tree,
-/// so it is always QEMU's port: false, "not named by a tree".
+/// The console: the board's 16550, through ckseg1 - Malta's at ISA
+/// 0x3f8, loongson3-virt's at 0x1FE0_01E0 (both below 512 MiB). No
+/// device tree on either, so it is always QEMU's port: false, "not
+/// named by a tree".
 pub fn init_early_console(_serial: Option<kernel64::devicetree::Serial>) -> bool {
-    let registers = mmu::map_early_device(UART);
+    let registers = mmu::map_early_device(if loongson::on() { kernel64::mips64::loongson::UART } else { UART });
     // SAFETY: Malta's 16550 is there, reached uncached.
     unsafe { uart::init(registers) };
     false
@@ -103,6 +120,12 @@ pub fn init_cpu() {
 pub fn breakpoint() {
     let changed = traps::round_trip();
     assert!(changed == 0, "{changed} of 28 registers were changed by an exception that should have restored them all");
+}
+
+/// The kernel's faults on its own pages that another CPU had mapped
+/// (k173-8, traps.rs).
+pub fn spurious_faults() -> u64 {
+    traps::SPURIOUS.load(Ordering::Relaxed)
 }
 
 pub fn interrupts_enabled() -> bool {
@@ -159,12 +182,13 @@ pub fn frame_pointer() -> u64 {
     0
 }
 
-/// This CPU's number: EBase.CPUNum.
+/// This CPU's number: Context's software bits (k173-8), set at its
+/// first instruction (entry.rs).
 pub fn cpu() -> usize {
-    let ebase: u64;
+    let context: u64;
     // SAFETY: reads a register.
-    unsafe { asm!(".set push", ".set noat", "mfc0 {}, $15, 1", ".set pop", out(reg) ebase, options(nomem, nostack, preserves_flags)) };
-    (ebase & 0x3FF) as usize
+    unsafe { asm!(".set push", ".set noat", "dmfc0 {}, $4", ".set pop", out(reg) context, options(nomem, nostack, preserves_flags)) };
+    kernel64::mips64::cpu_number(context) as usize
 }
 
 pub fn interrupt_controller() -> &'static dyn crate::arch::irq::InterruptController {
@@ -341,9 +365,10 @@ pub fn dma_sync(_virt: u64, _length: u64, _to_device: bool) {
     unsafe { asm!("sync", options(nostack, preserves_flags)) };
 }
 
-/// Measures Count's rate and starts the timer. No device interrupts yet
-/// (controller.rs). Interrupts stay masked. None if the rate cannot be
-/// measured.
+/// Measures Count's rate and starts the timer; the board's interrupt
+/// controller, every line held (Malta's i8259 pair, loongson3-virt's
+/// LIOINTC); loongson3-virt's IPIs. Interrupts stay masked. None if the
+/// rate cannot be measured.
 ///
 /// # Safety
 /// Once, on the boot CPU, after `mm::init`, interrupts masked.
@@ -354,6 +379,15 @@ pub unsafe fn init_interrupts(_machine: &kernel64::devicetree::Machine) -> Optio
     }
     // SAFETY: the caller's promises are `init`'s.
     unsafe { timer::init(hz) };
+    if loongson::on() {
+        // The LIOINTC (k173-8), every input held and routed to this
+        // CPU's IP2; and this CPU's IPIs on IP6, once smp.rs knows the
+        // registers' layout (`smp::start`).
+        loongson::liointc_init();
+        // SAFETY: IP2 is the LIOINTC's; no input of it is enabled.
+        unsafe { let_in(line::LIOINTC << status::IM_SHIFT) };
+        return Some(Interrupts { timer_hz: hz });
+    }
     // The i8259 pair (k173-4), every line masked: IP2 let in, and a
     // line through only when a driver is given it (controller.rs).
     i8259::init();
@@ -366,7 +400,7 @@ static UNEXPECTED: AtomicU64 = AtomicU64::new(0);
 
 static DEVICE_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 
-/// Device interrupts taken (the i8259 pair's lines).
+/// Device interrupts taken (the i8259 pair's lines, the LIOINTC's).
 pub fn device_interrupts() -> u64 {
     DEVICE_INTERRUPTS.load(Ordering::Relaxed)
 }
@@ -376,8 +410,16 @@ pub fn device_interrupts() -> u64 {
 /// nothing asked for. Then the scheduler may take the CPU
 /// (`interrupt_done`), as on the other CPUs.
 fn interrupt(pending: u64) {
+    // A started CPU not yet in the scheduler (k173-8): an IPI that ends
+    // its wait, nothing more.
+    if loongson::on() && !smp::joined() {
+        smp::early_interrupt();
+        return;
+    }
     crate::interrupts::handler_entered_for(if pending & line::TIMER != 0 {
         kernel64::irqtime::Source::Timer
+    } else if pending & line::IPI != 0 && loongson::on() {
+        kernel64::irqtime::Source::Reschedule
     } else if pending & line::I8259 != 0 {
         kernel64::irqtime::Source::Device
     } else {
@@ -387,7 +429,22 @@ fn interrupt(pending: u64) {
     if pending & line::TIMER != 0 {
         timer::on_interrupt();
     }
-    if pending & line::I8259 != 0 {
+    if pending & line::IPI != 0 && loongson::on() {
+        // Another CPU's (k173-8): what it asked, cleared, then done.
+        smp::on_ipi(loongson::ipi_take());
+    }
+    if pending & line::LIOINTC != 0 && loongson::on() {
+        // A device's: held by `liointc_next`, then counted - its driver
+        // lets it through again when it waits (`rearm`).
+        while let Some(source) = loongson::liointc_next() {
+            if crate::interrupts::source_fired(source) {
+                DEVICE_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+            } else {
+                UNEXPECTED.fetch_add(1, Ordering::Relaxed);
+                kprintln!("[irq] unexpected interrupt from LIOINTC input {source}: held");
+            }
+        }
+    } else if pending & line::I8259 != 0 {
         // A device's: masked and acknowledged by `next`, then counted -
         // its driver lets it through again when it waits (`rearm`).
         while let Some(source) = i8259::next() {
@@ -399,7 +456,7 @@ fn interrupt(pending: u64) {
             }
         }
     }
-    let other = pending & !(line::TIMER | line::I8259);
+    let other = pending & !(line::TIMER | line::I8259 | if loongson::on() { line::IPI } else { 0 });
     if other != 0 {
         UNEXPECTED.fetch_add(1, Ordering::Relaxed);
         kprintln!("[irq] unexpected interrupt, lines {other:#x}");
@@ -510,6 +567,7 @@ pub fn report() -> Report {
 
 /// No device tree on Malta: QEMU makes none for it (`-machine dumpdtb`
 /// says so), and the board describes itself by YAMON's arguments.
+/// loongson3-virt neither: LEFI's tables (loongson.rs).
 pub fn device_tree(_physical: u64) -> Option<&'static [u8]> {
     None
 }
@@ -551,7 +609,10 @@ pub mod fault_tests {
     }
 }
 
-/// A line for a PCI pin wired to `gsi` (K14): not here, as on LoongArch.
-pub fn wire_pci(_gsi: u32, _level: bool, _active_low: bool) -> Option<&'static crate::interrupts::InterruptLine> {
-    None
+/// A line for a PCI pin wired to `gsi` (K14; k173-6): `gsi` is the
+/// i8259 line pci.rs routed the pin to, level-triggered in the ELCR - or
+/// on loongson3-virt the LIOINTC input (k173-8).
+pub fn wire_pci(gsi: u32, _level: bool, _active_low: bool) -> Option<&'static crate::interrupts::InterruptLine> {
+    use crate::arch::irq::InterruptController;
+    controller::CONTROLLER.wired(gsi, false)
 }

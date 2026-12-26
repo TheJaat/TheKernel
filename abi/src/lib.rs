@@ -35,6 +35,10 @@
 /// time (the C library's `time` and `gettimeofday`).
 pub const TICKS_PER_SECOND: u64 = 100;
 
+/// 64-bit atomics through locks, for RV32 (K175): the libcalls' work,
+/// shared by the kernel and the programs.
+pub mod atomic64;
+
 /// The system log's ring, shared by the kernel and the log service
 /// (TheTaaJ K136).
 pub mod log;
@@ -326,10 +330,16 @@ pub mod call {
     /// an `id` of 0, the process's pid. InvalidArgument for an `id`
     /// above 2^31 - 1 (C's pid_t).
     pub const PROCESS_NOTIFY: u64 = 42;
-    /// memory_protect(start, length, access) - what this process may do
-    /// with the pages of `start..start+length` in its reserved memory
-    /// (MEMORY_RESERVE): one of `access`'s values - nothing, read, or
-    /// read and write; never run. Pages already touched keep their bytes
+    /// memory_protect(start, length, access, jit) - what this process may
+    /// do with the pages of `start..start+length` in its reserved memory
+    /// (MEMORY_RESERVE): one of `access`'s values - nothing, read, read
+    /// and write, or read and run (READ_EXECUTE, code made at run time:
+    /// jit-1). Never written and run at once. READ_EXECUTE needs `jit`,
+    /// the kernel's jit handle (`access::READ_EXECUTE` says who has it;
+    /// AccessDenied without it); `jit` is read for nothing else. A page
+    /// that became code stays code: any other access asked for it is
+    /// AccessDenied, as is READ_EXECUTE for a page with no access. Pages
+    /// already touched keep their bytes
     /// whatever the access: a page with no access is still the
     /// program's, only out of its reach (and of every system call's)
     /// until it is given access again. `start` and `length` whole pages,
@@ -886,8 +896,49 @@ pub mod call {
     /// taken on branches not yet merged - 108 k100-weight-1, 109
     /// k45-k253-1, 110 k88-restart-1, 111 k251-rings-1, 112 and 113
     /// k251-regs-1, 114 held for TheJat-WSL's j79 lane (mail 480). In
-    /// the night stack stack-night-1: 108 and 109 are in, 110-114 not.)
+    /// the night stack stack-night-1: 108, 109, 112 and 113 are in
+    /// (k251-regs-1 came with ports-64-jit-1); 110, 111 and 114 not.)
     pub const MEMORY_SAME_ACCOUNT: u64 = 115;
+    /// channel_call_regs(handle, length, w0, w1, w2, w3) - channel_call
+    /// with its request and its answer in registers (K251, register
+    /// messages; k251-regs-1): no memory of the program's read or
+    /// written. The request is `length` bytes (at most regs::MAX), the
+    /// first in the low byte of w0, as regs::pack puts them; no handles,
+    /// no deadline. Sent on `handle` (SEND and RECEIVE, as channel_call),
+    /// then the answer waited for at the same end. Returns the answer's
+    /// length, its bytes in the registers w0 to w3 came in (regs::unpack),
+    /// and in `length`'s register regs::SENT or regs::NOT_SENT: whether
+    /// the request went (an error after it went is the wait's; the answer
+    /// still comes, for a receive). An answer longer than regs::MAX, or
+    /// carrying handles, is left at the end with BufferTooSmall, for a
+    /// channel_receive to take. Every other rule is channel_call's: the
+    /// request lends the caller's priority (K65) and the server is
+    /// switched to straight (K251's direct switch); a request a receiver
+    /// already waits for goes straight to it, in its registers or into its
+    /// buffer, with nothing queued; else it is queued, charged to the
+    /// caller (K103), as any message. A signal: Interrupted. The registers
+    /// (`regs` says which, per CPU) are only written back by a kernel whose
+    /// CPU's code returns them: elsewhere UnknownCall, nothing done.
+    /// (112: 108 to 111 are taken on unmerged branches - k100-weight-1's
+    /// SCHED_GROUP_WEIGHT, k45-k253-1's JOB_TERMINAL, k88-restart-1's
+    /// MEMORY_ATTACH, and one kept for jit-1.)
+    pub const CHANNEL_CALL_REGS: u64 = 112;
+    /// channel_reply_receive_regs(handle, length, w0, w1, w2, w3) - a
+    /// server's answer in registers and its wait for the next request in
+    /// registers, in one call (K251, register messages; k251-regs-1): the
+    /// answer of `length` bytes (w0-w3, as channel_call_regs's request)
+    /// sent on `handle` (SEND) - a `length` of regs::NO_ANSWER sends none
+    /// (a server's first wait) - then the next message at the same end
+    /// waited for (RECEIVE), as channel_reply_receive with `reply_end` the
+    /// same end: the shape of a server answering channel_call. Returns as
+    /// channel_call_regs: the request's length, its bytes in w0-w3,
+    /// regs::SENT in `length`'s register if the answer went or there was
+    /// none, regs::NOT_SENT if it was refused (its error returned, nothing
+    /// waited for). A request longer than regs::MAX or with handles: left
+    /// at the end, BufferTooSmall, for a channel_receive. The answer wakes
+    /// its caller as channel_reply_receive's does (K199, the direct
+    /// switch); the request taken lends its sender's priority (K65).
+    pub const CHANNEL_REPLY_RECEIVE_REGS: u64 = 113;
     /// THERMAL_INFO(system, out, capacity) (K243): the CPU's
     /// temperature - abi::thermal's HEADER_WORDS words, then each CPU's
     /// reading, `capacity` of them at most (at most 256) - on the
@@ -1011,7 +1062,8 @@ pub mod call {
     /// fuzz's check named the newest call, 97, and could not see one
     /// added after it).
     /// (MEMORY_SAME_ACCOUNT, 115, swap-limits-1: the highest; 109 is
-    /// JOB_TERMINAL, 108 SCHED_GROUP_WEIGHT; 110-114 free in this stack.)
+    /// JOB_TERMINAL, 108 SCHED_GROUP_WEIGHT, 112 and 113 K251's register
+    /// calls; 110, 111 and 114 free in this stack.)
     pub const LAST: u64 = MEMORY_SAME_ACCOUNT;
     /// job_terminal(handle, op, value) (K45, k45-k253-1, k45-2): a job's
     /// place at its terminal, which its shell keeps on the job's group of
@@ -1951,6 +2003,21 @@ pub mod access {
     pub const READ: u64 = 1;
     /// Read and write.
     pub const READ_WRITE: u64 = 2;
+    /// Read and run, never written (jit-1, the user's option A for code
+    /// made at run time - a JIT's: LLVM's for llvmpipe and lavapipe, a
+    /// browser's JavaScript). Only with the jit handle, which the kernel
+    /// offers init ("jit") and init serves only to programs whose
+    /// manifest says `uses jit`; libc finds it by that name. Only for
+    /// reserved memory - never a memory object, a file's mapping, a late
+    /// image - and only from read or read and write: a writable page is
+    /// made read-only on every CPU first, then code, its instruction
+    /// cache made right (AArch64, RISC-V, LoongArch). One way: the page
+    /// never becomes writable, read-only or out of reach again - only
+    /// unmapping the reservation ends it. A page not yet touched when it
+    /// is made code is zeros, and stays out of the CPU's reach for
+    /// running (a fetch there faults): only what the program wrote
+    /// before is code.
+    pub const READ_EXECUTE: u64 = 3;
 }
 
 /// The most RANDOM gives in one call.
@@ -3434,6 +3501,146 @@ pub const CALL_REPLY_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
 /// channel_call's, and the word the kernel writes 0 to if the answer was
 /// not sent.
 pub const REPLY_RECEIVE_REQUEST_WORDS: usize = CALL_REQUEST_WORDS + 1;
+/// Register messages (K251, k251-regs-1): channel_call_regs and
+/// channel_reply_receive_regs carry a message of at most MAX bytes in
+/// WORDS registers, both ways, with no memory read or written. The
+/// registers are the system call's arguments 2 to 6 (argument 1 is the
+/// handle) - written back by the kernel on the way out:
+///
+/// ```text
+///              length   w0    w1    w2    w3     (in and out)
+///   x86_64     RSI      RDX   R10   R8    R9
+///   AArch64    x1       x2    x3    x4    x5
+///   RISC-V 64  a1       a2    a3    a4    a5
+///   LoongArch  a1       a2    a3    a4    a5
+///   PowerPC64  r4       r5    r6    r7    r8     (ports-64-jit-1)
+///   s390x      r3       r4    r5    r6    r7
+///   MIPS64     a1 (r5)  a2    a3    a4    a5 (r9)
+///   SPARC64    %o1      %o2   %o3   %o4   %o5
+///   i686, ARMv7, RV32: the argument block's words 1 to 5 (abi::Arguments)
+/// ```
+///
+/// A 32-bit CPU takes its six arguments as a block of u64s in memory
+/// (abi::Arguments): there the "registers" are the block's words, and
+/// the kernel writes words 1 to 5 back into it on the way out
+/// (`BLOCK_OUT`, `block_out`; ports-32-jit-1) - the whole message, 8
+/// bytes a word, as on the 64-bit CPUs. The block must be writable: a
+/// block the kernel cannot write is BadAddress, before anything is sent.
+///
+/// Byte i of a message is byte i % 8 (the lowest first) of word i / 8:
+/// the same bytes a little-endian CPU has in memory, so a message sent in
+/// registers and received into a buffer (or the other way) is the same
+/// message.
+pub mod regs {
+    /// Registers of message.
+    pub const WORDS: usize = 4;
+    /// The longest message in them, in bytes.
+    pub const MAX: u64 = WORDS as u64 * 8;
+    /// channel_reply_receive_regs's length for no answer: only the wait.
+    pub const NO_ANSWER: u64 = u64::MAX;
+    /// In the length's register on the way out: the message went (or,
+    /// for channel_reply_receive_regs, there was none to send).
+    pub const SENT: u64 = 1;
+    /// In the length's register on the way out: it did not; its error is
+    /// the call's, and nothing was waited for.
+    pub const NOT_SENT: u64 = 0;
+
+    /// Where a 32-bit CPU's answer goes (ports-32-jit-1): the argument
+    /// block's words 1 to 5 (the length's, then w0 to w3), bytes 8 to 48
+    /// of the block.
+    pub const BLOCK_OUT: core::ops::Range<usize> = 1..6;
+
+    /// The bytes the kernel writes at the argument block's byte
+    /// `BLOCK_OUT.start * 8` on a 32-bit CPU: `args`' words 1 to 5,
+    /// little-endian (the block's byte order: every 32-bit CPU here is
+    /// little-endian).
+    pub fn block_out(args: &[u64; super::ARGUMENTS]) -> [u8; 40] {
+        let mut bytes = [0u8; 40];
+        for (chunk, word) in bytes.chunks_exact_mut(8).zip(&args[BLOCK_OUT]) {
+            chunk.copy_from_slice(&word.to_le_bytes());
+        }
+        bytes
+    }
+
+    /// `bytes` (at most MAX of them; any more are not taken) as the
+    /// registers carry them; the bytes past the message are 0.
+    pub fn pack(bytes: &[u8]) -> [u64; WORDS] {
+        let mut words = [0u64; WORDS];
+        for (i, &byte) in bytes.iter().take(MAX as usize).enumerate() {
+            words[i / 8] |= u64::from(byte) << (8 * (i % 8));
+        }
+        words
+    }
+
+    /// The first `length` bytes the registers carry, into `out`; how
+    /// many were written (`length`, at most MAX and `out`'s length).
+    pub fn unpack(words: &[u64; WORDS], length: u64, out: &mut [u8]) -> usize {
+        let n = (length.min(MAX) as usize).min(out.len());
+        for (i, byte) in out[..n].iter_mut().enumerate() {
+            *byte = (words[i / 8] >> (8 * (i % 8))) as u8;
+        }
+        n
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn bytes_go_in_as_a_little_endian_cpu_has_them_in_memory() {
+            let bytes: [u8; 32] = core::array::from_fn(|i| i as u8 + 1);
+            let words = pack(&bytes);
+            for (n, word) in words.iter().enumerate() {
+                assert_eq!(word.to_le_bytes(), bytes[n * 8..n * 8 + 8]);
+            }
+            assert_eq!(pack(&[0xab]), [0xab, 0, 0, 0]);
+            assert_eq!(pack(&[1, 2, 3, 4, 5, 6, 7, 8, 9]), [0x0807_0605_0403_0201, 9, 0, 0]);
+        }
+
+        #[test]
+        fn a_message_comes_out_as_it_went_in_and_no_further() {
+            for length in 0..=MAX as usize {
+                let bytes: [u8; 32] = core::array::from_fn(|i| (i * 7 + 3) as u8);
+                let words = pack(&bytes[..length]);
+                // Nothing past the message.
+                let mut all = [0u8; 32];
+                unpack(&words, MAX, &mut all);
+                assert_eq!(&all[..length], &bytes[..length]);
+                assert!(all[length..].iter().all(|&b| b == 0), "length {length}");
+                let mut out = [0xeeu8; 40];
+                assert_eq!(unpack(&words, length as u64, &mut out), length);
+                assert_eq!(&out[..length], &bytes[..length]);
+                assert!(out[length..].iter().all(|&b| b == 0xee), "written past {length}");
+            }
+            // Never more than MAX, nor than `out` holds.
+            let mut short = [0u8; 3];
+            assert_eq!(unpack(&[u64::MAX; WORDS], 100, &mut short), 3);
+            let mut long = [0u8; 64];
+            assert_eq!(unpack(&[u64::MAX; WORDS], 100, &mut long), 32);
+            assert_eq!(pack(&[0xff; 40]), [u64::MAX; WORDS]);
+        }
+
+        #[test]
+        fn a_32_bit_block_gets_words_1_to_5_back_where_they_came_from() {
+            let args: [u64; crate::ARGUMENTS] = core::array::from_fn(|i| 0x1111_1111_1111_1111 * (i as u64 + 1));
+            let out = block_out(&args);
+            // The block as a program has it: six words; the kernel's
+            // bytes over words 1 to 5 leave word 0 (the handle) alone.
+            let mut block = [0u8; crate::ARGUMENTS * 8];
+            block[BLOCK_OUT.start * 8..BLOCK_OUT.end * 8].copy_from_slice(&out);
+            for n in 0..crate::ARGUMENTS {
+                let word = u64::from_le_bytes(block[n * 8..n * 8 + 8].try_into().unwrap());
+                assert_eq!(word, if n == 0 { 0 } else { args[n] }, "word {n}");
+            }
+            // A message comes back as it went in, through the block.
+            let message: [u8; 32] = core::array::from_fn(|i| (i * 11 + 5) as u8);
+            let words = pack(&message);
+            let out = block_out(&[9, SENT, words[0], words[1], words[2], words[3]]);
+            assert_eq!(u64::from_le_bytes(out[..8].try_into().unwrap()), SENT);
+            assert_eq!(&out[8..], &message[..]);
+        }
+    }
+}
 /// The u64s port_reply_receive's request is made of (K251,
 /// k251-port-1): `port_request` names them.
 pub const PORT_REPLY_RECEIVE_REQUEST_WORDS: usize = 12;

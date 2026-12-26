@@ -12,6 +12,15 @@
 //! neighbour, or as the reservation, are merged or dropped - so the list
 //! never grows from changing a range back.
 //!
+//! Code made at run time (jit-1, the user's option A): a page may become
+//! read and execute (`Access::ReadExecute`) - for a program holding the
+//! jit handle, checked by the caller - and then it is code for good. No
+//! change takes a page out of ReadExecute: it is never writable again,
+//! nor read-only (from which it could be made writable), nor out of
+//! reach. Only unmapping the reservation ends it. And a page becomes
+//! code only from an access that could read it: read, or read and
+//! write. `check` is the rule; `set` only records.
+//!
 //! The page tables say what the CPU allows for pages already touched;
 //! this says it for every page, touched or not, and is what a fault on
 //! an untouched page asks (process.rs). Kept apart from the kernel's
@@ -20,12 +29,26 @@
 use alloc::vec::Vec;
 use core::ops::Range;
 
+use crate::paging::Flags;
+
 /// What a page allows (abi::access's values).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Access {
     None,
     Read,
     ReadWrite,
+    /// Read and run, never written (jit-1): one way.
+    ReadExecute,
+}
+
+/// Why a change of access is refused (jit-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Refused {
+    /// A page in the range is code: it stays code (one way).
+    CodeStaysCode,
+    /// A page in the range has no access: code is made only from pages
+    /// the program could read - what it wrote.
+    NotReadable,
 }
 
 impl Access {
@@ -35,7 +58,24 @@ impl Access {
             abi::access::NONE => Some(Access::None),
             abi::access::READ => Some(Access::Read),
             abi::access::READ_WRITE => Some(Access::ReadWrite),
+            abi::access::READ_EXECUTE => Some(Access::ReadExecute),
             _ => None,
+        }
+    }
+
+    /// The flags of a touched page with this access - `no_execute` is
+    /// the CPU's NO_EXECUTE, or nothing on a PC without it. A page with
+    /// no access keeps its frame, mapped for the kernel only: without
+    /// USER the CPU refuses the program any access, and every system
+    /// call refuses it too - and its bytes are still there when access
+    /// comes back. Only ReadExecute leaves NO_EXECUTE off, and it is
+    /// never WRITABLE (jit-1: never written and run at once).
+    pub fn page_flags(self, no_execute: Flags) -> Flags {
+        match self {
+            Access::None => Flags::OWNED | no_execute,
+            Access::Read => Flags::OWNED | Flags::USER | no_execute,
+            Access::ReadWrite => Flags::OWNED | Flags::USER | Flags::WRITABLE | no_execute,
+            Access::ReadExecute => Flags::OWNED | Flags::USER,
         }
     }
 
@@ -43,7 +83,7 @@ impl Access {
     pub fn allows(self, write: bool) -> bool {
         match self {
             Access::None => false,
-            Access::Read => !write,
+            Access::Read | Access::ReadExecute => !write,
             Access::ReadWrite => true,
         }
     }
@@ -116,7 +156,44 @@ impl Protections {
         Some(self.at(range.start))
     }
 
-    /// Gives `range` the access `access`.
+    /// Whether any page of `range` has an access `which` says yes to.
+    pub fn any_in(&self, range: Range<u64>, which: impl Fn(Access) -> bool) -> bool {
+        if range.is_empty() {
+            return false;
+        }
+        let mut at = range.start;
+        for (piece, access) in &self.changed {
+            if piece.end <= range.start {
+                continue;
+            }
+            if piece.start >= range.end {
+                break;
+            }
+            // A gap before this piece: the reservation's own access.
+            if piece.start > at && which(self.usual) {
+                return true;
+            }
+            if which(*access) {
+                return true;
+            }
+            at = piece.end;
+        }
+        at < range.end && which(self.usual)
+    }
+
+    /// Whether `range` may be given `access` (jit-1): never out of
+    /// ReadExecute, and into it only from read or read and write.
+    pub fn check(&self, range: Range<u64>, access: Access) -> Result<(), Refused> {
+        if access != Access::ReadExecute && self.any_in(range.clone(), |a| a == Access::ReadExecute) {
+            return Err(Refused::CodeStaysCode);
+        }
+        if access == Access::ReadExecute && self.any_in(range, |a| a == Access::None) {
+            return Err(Refused::NotReadable);
+        }
+        Ok(())
+    }
+
+    /// Gives `range` the access `access`. The caller has asked `check`.
     pub fn set(&mut self, range: Range<u64>, access: Access) {
         if range.is_empty() {
             return;
@@ -237,7 +314,9 @@ mod tests {
         assert_eq!(Access::from_abi(abi::access::NONE), Some(Access::None));
         assert_eq!(Access::from_abi(abi::access::READ), Some(Access::Read));
         assert_eq!(Access::from_abi(abi::access::READ_WRITE), Some(Access::ReadWrite));
-        assert_eq!(Access::from_abi(3), None);
+        assert_eq!(Access::from_abi(abi::access::READ_EXECUTE), Some(Access::ReadExecute));
+        assert_eq!(Access::from_abi(4), None);
+        assert!(Access::ReadExecute.allows(false) && !Access::ReadExecute.allows(true), "code is read, never written");
         assert!(!Access::None.allows(false) && !Access::None.allows(true));
         assert!(Access::Read.allows(false) && !Access::Read.allows(true));
         assert!(Access::ReadWrite.allows(false) && Access::ReadWrite.allows(true));
@@ -274,5 +353,64 @@ mod tests {
         // Changing access meanwhile leaves the mark alone.
         p.set(30 * P..32 * P, Access::None);
         assert!(p.walked(31 * P));
+    }
+
+    /// jit-1: code is made from what could be read - read-only pages or
+    /// writable ones - and then stays code: nothing takes it back to
+    /// writable, read-only or none, the pages around it unchanged.
+    #[test]
+    fn code_is_one_way() {
+        let mut p = Protections::new(Access::ReadWrite);
+        assert_eq!(p.check(0..4 * P, Access::ReadExecute), Ok(()), "from read and write");
+        p.set(0..4 * P, Access::ReadExecute);
+        p.set(4 * P..6 * P, Access::Read);
+        assert_eq!(p.check(4 * P..6 * P, Access::ReadExecute), Ok(()), "from read-only");
+        for to in [Access::ReadWrite, Access::Read, Access::None] {
+            assert_eq!(p.check(0..4 * P, to), Err(Refused::CodeStaysCode), "code to {to:?}");
+            assert_eq!(p.check(3 * P..4 * P, to), Err(Refused::CodeStaysCode), "one page of it to {to:?}");
+            assert_eq!(p.check(3 * P..9 * P, to), Err(Refused::CodeStaysCode), "a range ending past it, to {to:?}");
+        }
+        assert_eq!(p.check(0..P, Access::ReadExecute), Ok(()), "code again: nothing changes");
+        assert_eq!(p.check(4 * P..10 * P, Access::ReadWrite), Ok(()), "the pages after it are free");
+        p.set(8 * P..9 * P, Access::None);
+        assert_eq!(p.check(6 * P..10 * P, Access::ReadExecute), Err(Refused::NotReadable), "never from no access");
+        assert_eq!(p.check(9 * P..10 * P, Access::ReadExecute), Ok(()));
+    }
+
+    /// jit-1: the flags of each access - only code may be run, and code
+    /// is never writable; with NO_EXECUTE or (a PC without it) none.
+    #[test]
+    fn only_code_runs_and_code_is_never_written() {
+        for nx in [Flags::NO_EXECUTE, Flags::NONE] {
+            for access in [Access::None, Access::Read, Access::ReadWrite, Access::ReadExecute] {
+                let flags = access.page_flags(nx);
+                assert!(flags.contains(Flags::OWNED), "{access:?}: the process's own frame");
+                assert_eq!(flags.contains(Flags::USER), access != Access::None, "{access:?}: the program's");
+                assert_eq!(flags.contains(Flags::WRITABLE), access == Access::ReadWrite, "{access:?}: writable");
+                if nx == Flags::NO_EXECUTE {
+                    assert_eq!(flags.contains(Flags::NO_EXECUTE), access != Access::ReadExecute, "{access:?}: run");
+                }
+            }
+        }
+    }
+
+    /// `any_in` finds an access in the gaps between changed ranges (the
+    /// reservation's own) as well as in them.
+    #[test]
+    fn any_in_sees_gaps_and_pieces() {
+        let mut p = Protections::new(Access::Read);
+        p.set(2 * P..3 * P, Access::ReadWrite);
+        p.set(5 * P..6 * P, Access::ReadExecute);
+        assert!(p.any_in(0..P, |a| a == Access::Read), "before every piece");
+        assert!(!p.any_in(2 * P..3 * P, |a| a == Access::Read), "inside one piece only");
+        assert!(p.any_in(2 * P..4 * P, |a| a == Access::Read), "the gap after it");
+        assert!(p.any_in(0..3 * P, |a| a == Access::Read), "the gap before a piece the range ends with");
+        assert!(p.any_in(2 * P..6 * P, |a| a == Access::Read), "the gap between two pieces");
+        assert!(p.any_in(4 * P..5 * P + 1, |a| a == Access::ReadExecute), "the piece's first byte");
+        assert!(!p.any_in(0..5 * P, |a| a == Access::ReadExecute), "ending where it starts");
+        assert!(p.any_in(6 * P..7 * P, |a| a == Access::Read), "after every piece");
+        assert!(!p.any_in(3 * P..3 * P, |_| true), "an empty range has nothing");
+        let only = Protections::new(Access::ReadWrite);
+        assert!(only.any_in(0..P, |a| a == Access::ReadWrite) && !only.any_in(0..P, |a| a == Access::Read));
     }
 }

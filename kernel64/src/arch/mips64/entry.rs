@@ -63,8 +63,13 @@ global_asm!(
     .set noat
     .global _start
 _start:
-    move    $16, $6                 // s0 = envp
-    move    $17, $7                 // s1 = the memory size
+    move    $16, $6                 // s0 = envp (Malta), the LEFI tables (loongson3-virt)
+    move    $17, $7                 // s1 = the memory size (Malta)
+    move    $18, $4                 // s2 = argc
+    move    $19, $5                 // s3 = argv (loongson3-virt's command line)
+    // This CPU's number for the kernel (k173-8): 0, in Context's
+    // software bits.
+    dmtc0   $zero, $4
 
     // 1. The vectors, while BEV is set; Cause clear (IV 0: interrupts
     // through the general entry too).
@@ -96,10 +101,38 @@ _start:
     move    $30, $zero
     move    $31, $zero
     move    $4, $17
+    move    $6, $18
+    move    $7, $19
     jal     kernel_main
     move    $5, $16
 .Lhang:
     wait
+    b       .Lhang
+    nop
+
+    // ---- another CPU (k173-8, loongson3-virt) ----------------------------
+    // The boot ROM brings it here from its mailbox (arch/mips64/smp.rs):
+    // sp its own stack's top (in xkseg: its TLB_ROOTS were filled
+    // first), a1 the kernel's number for it. Status as the ROM left it -
+    // ERL and BEV set - so EBASE first, as on the first CPU; then
+    // Status, its number, and Rust.
+    .global secondary_start
+secondary_start:
+    lui     $8, %hi(exception_vectors)
+    daddiu  $8, $8, %lo(exception_vectors)
+    mtc0    $8, $15, 1
+    mtc0    $zero, $13
+    ehb
+    li      $8, {status_kernel}
+    mtc0    $8, $12
+    ehb
+    dsll    $8, $5, {cpu_shift}
+    dmtc0   $8, $4
+    ehb
+    move    $30, $zero
+    move    $31, $zero
+    jal     secondary_main
+    move    $4, $5
     b       .Lhang
     nop
 
@@ -127,8 +160,8 @@ exception_vectors:
 
     // ---- the XTLB refill -------------------------------------------------
 xtlb_refill:
-    mfc0    $k1, $15, 1             // this CPU's roots
-    andi    $k1, $k1, 0x3ff
+    dmfc0   $k1, $4                 // this CPU's roots, by its number
+    dsrl    $k1, $k1, {cpu_shift}   // (Context's software bits)
     dsll    $k1, $k1, 4
     lui     $k0, %hi({roots})
     daddiu  $k0, $k0, %lo({roots})
@@ -199,6 +232,24 @@ xtlb_refill:
     dmtc0   $k0, $2
     ld      $k0, 8($k1)
     dsrl    $k0, $k0, 6
+    dmtc0   $k0, $3
+
+.Lglobal:
+    // xkseg's pairs are global, both halves (ports-64-jit-1, from
+    // review): a pair's G is the AND of its halves', and an empty leaf
+    // is 0 - a kernel page beside an unmapped one (a stack beside its
+    // guard) was entered under the running ASID, where `flush`, probing
+    // under another, never found it, and a later mapping there read the
+    // freed frame. G on an invalid half changes nothing else.
+    dmfc0   $k1, $8
+    bgez    $k1, .Lfill             // xuseg: the process's own
+    nop
+    ehb
+    dmfc0   $k0, $2
+    ori     $k0, $k0, 1
+    dmtc0   $k0, $2
+    dmfc0   $k0, $3
+    ori     $k0, $k0, 1
     b       .Lfill
     dmtc0   $k0, $3
 
@@ -221,6 +272,7 @@ xtlb_refill:
     // Nothing mapped: an invalid pair, so that the access raises TLBL or
     // TLBS through the general entry.
     dmtc0   $zero, $2
+    b       .Lglobal
     dmtc0   $zero, $3
 .Lfill:
     ehb
@@ -239,6 +291,7 @@ __boot_stack_guard:
 boot_stack_top:
 "#,
     status_kernel = const status::KERNEL,
+    cpu_shift = const kernel64::mips64::CPU_NUMBER_SHIFT,
     roots = sym TLB_ROOTS,
     xkphys_lui = const CACHED_PHYSICAL >> 48,
     page_size = const PAGE_SIZE,

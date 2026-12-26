@@ -29,6 +29,23 @@
 //! are refused before they would take them, so that the kernel's own
 //! heap and page tables always find frames, and a program that runs the
 //! machine out of memory is told so instead of the kernel panicking.
+//!
+//! **Low and high memory (K175, k175-8).** On a 32-bit kernel the direct
+//! map holds only the first part of the RAM ("low memory",
+//! `memory::windows`); a frame above it is reached through a temporary
+//! mapping only. `set_low_limit` says where low memory ends, and the
+//! allocator keeps the two apart:
+//! - everything the kernel itself asks for - `allocate`, `allocate_block`,
+//!   `allocate_contiguous` and their `_for_program` forms (a memory
+//!   object's frames, DMA) - is low memory, as before;
+//! - `allocate_anywhere_for_program` and `allocate_high_block`, for a
+//!   program's own pages, take high memory first, low memory (outside
+//!   the reserve) only when no high frame is left.
+//! - The reserve and `program_can_take` count low memory: high memory is
+//!   no use to the kernel's heap and tables.
+//! The limit is on a boundary of the biggest block, so no block is ever
+//! partly low and partly high. Without a limit (64 bits) all memory is
+//! low, and every answer is what it was before.
 
 use super::addr::{PhysAddr, BIG_PAGE_ORDER, PAGE_SIZE};
 
@@ -61,6 +78,15 @@ pub struct FrameAllocator {
     hints: [usize; ORDERS],
     /// Frames only the kernel may take (K85).
     reserve: usize,
+    /// Frames below this one are low memory (k175-8): `frames` when
+    /// there is no high memory.
+    low_frames: usize,
+    /// Free frames below `low_frames`.
+    free_low: usize,
+    /// Free blocks of each order at or above `low_frames`, and the
+    /// lowest word of each order's bitmap there that may hold one.
+    high_counts: [usize; ORDERS],
+    high_hints: [usize; ORDERS],
 }
 
 impl FrameAllocator {
@@ -89,7 +115,53 @@ impl FrameAllocator {
             *start = at;
             at += words(frames >> order);
         }
-        FrameAllocator { bits, starts, frames, free: 0, counts: [0; ORDERS], hints: [0; ORDERS], reserve: 0 }
+        FrameAllocator {
+            bits,
+            starts,
+            frames,
+            free: 0,
+            counts: [0; ORDERS],
+            hints: [0; ORDERS],
+            reserve: 0,
+            low_frames: frames,
+            free_low: 0,
+            high_counts: [0; ORDERS],
+            high_hints: [0; ORDERS],
+        }
+    }
+
+    /// Says that frames from `limit` on are high memory (k175-8): never
+    /// handed to the kernel, a program's first choice. Before any frame
+    /// is freed, and on a boundary of the biggest block (or at the end).
+    pub fn set_low_limit(&mut self, limit: usize) {
+        assert!(self.free == 0, "the low limit is set before memory is freed");
+        let limit = limit.min(self.frames);
+        assert!(limit == self.frames || limit.is_multiple_of(1 << MAX_ORDER), "low memory must end on a whole block");
+        self.low_frames = limit;
+        for order in 0..ORDERS {
+            self.high_hints[order] = (limit >> order) / 64;
+        }
+    }
+
+    /// The first block of `order` that is high memory.
+    fn high_from(&self, order: usize) -> usize {
+        self.low_frames >> order
+    }
+
+    /// Counts `n` frames from `index` as freed (`true`) or taken.
+    fn count(&mut self, index: usize, n: usize, freed: bool) {
+        let low = index < self.low_frames;
+        if freed {
+            self.free += n;
+            if low {
+                self.free_low += n;
+            }
+        } else {
+            self.free -= n;
+            if low {
+                self.free_low -= n;
+            }
+        }
     }
 
     fn is_used(&self, index: usize) -> bool {
@@ -117,11 +189,39 @@ impl FrameAllocator {
         self.bits[self.starts[order] + block / 64] |= 1 << (block % 64);
         self.counts[order] += 1;
         self.hints[order] = self.hints[order].min(block / 64);
+        if block >= self.high_from(order) {
+            self.high_counts[order] += 1;
+            self.high_hints[order] = self.high_hints[order].min(block / 64);
+        }
     }
 
     fn remove_head(&mut self, order: usize, block: usize) {
         self.bits[self.starts[order] + block / 64] &= !(1 << (block % 64));
         self.counts[order] -= 1;
+        if block >= self.high_from(order) {
+            self.high_counts[order] -= 1;
+        }
+    }
+
+    /// The lowest free block of `order` in high memory, if there is one.
+    fn lowest_high_head(&mut self, order: usize) -> Option<usize> {
+        if self.high_counts[order] == 0 {
+            return None;
+        }
+        let start = self.starts[order];
+        let from = self.high_from(order);
+        for word in self.high_hints[order].max(from / 64)..words(self.blocks(order)) {
+            let mut bits = self.bits[start + word];
+            // The word the limit is in: only the blocks at or above it.
+            if word == from / 64 {
+                bits &= u64::MAX << (from % 64);
+            }
+            if bits != 0 {
+                self.high_hints[order] = word;
+                return Some(word * 64 + bits.trailing_zeros() as usize);
+            }
+        }
+        unreachable!("order {order} counts {} high blocks and has none", self.high_counts[order]);
     }
 
     /// The lowest free block of `order`, if there is one.
@@ -169,7 +269,7 @@ impl FrameAllocator {
         }
         debug_assert_eq!(block, index);
         self.set_used(index);
-        self.free -= 1;
+        self.count(index, 1, false);
     }
 
     /// Marks every frame lying WHOLLY inside `start..end` free. Rounding
@@ -180,7 +280,7 @@ impl FrameAllocator {
         for index in first..last {
             if self.is_used(index) {
                 self.set_free(index);
-                self.free += 1;
+                self.count(index, 1, true);
                 self.join(index);
             }
         }
@@ -200,12 +300,34 @@ impl FrameAllocator {
 
     /// A block of 2^`order` frames on a boundary of its size, now in use:
     /// the lowest of the smallest free blocks big enough, split if it is
-    /// bigger. None if there is none.
+    /// bigger. None if there is none. Low memory only (k175-8): the
+    /// lowest head of an order is low memory if that order has any.
     pub fn allocate_block(&mut self, order: usize) -> Option<PhysAddr> {
         if order > MAX_ORDER {
             return None;
         }
-        let (mut from, mut block) = (order..ORDERS).find_map(|from| Some((from, self.lowest_head(from)?)))?;
+        let (from, block) = (order..ORDERS).find_map(|from| {
+            let block = self.lowest_head(from)?;
+            (block < self.high_from(from)).then_some((from, block))
+        })?;
+        Some(self.split_out(from, block, order))
+    }
+
+    /// A block of 2^`order` frames in high memory (k175-8), now in use -
+    /// None if high memory has none (or there is no high memory). For a
+    /// program's pages only: the kernel cannot reach it but through a
+    /// temporary mapping.
+    pub fn allocate_high_block(&mut self, order: usize) -> Option<PhysAddr> {
+        if order > MAX_ORDER {
+            return None;
+        }
+        let (from, block) = (order..ORDERS).find_map(|from| Some((from, self.lowest_high_head(from)?)))?;
+        Some(self.split_out(from, block, order))
+    }
+
+    /// Takes the free head `block` of order `from` and returns its first
+    /// 2^`order` frames, in use, the rest going back as smaller blocks.
+    fn split_out(&mut self, mut from: usize, mut block: usize, order: usize) -> PhysAddr {
         self.remove_head(from, block);
         while from > order {
             from -= 1;
@@ -216,8 +338,8 @@ impl FrameAllocator {
         for index in first..first + (1 << order) {
             self.set_used(index);
         }
-        self.free -= 1 << order;
-        Some(PhysAddr::new(first as u64 * PAGE_SIZE))
+        self.count(first, 1 << order, false);
+        PhysAddr::new(first as u64 * PAGE_SIZE)
     }
 
     /// A free frame, now marked in use - or None if none is left.
@@ -228,7 +350,9 @@ impl FrameAllocator {
     /// The highest free frame, now marked in use - or None if none is
     /// left. Nothing needs the top of memory in particular; this is for
     /// checking that the top of memory is really there and reachable,
-    /// which the lowest blocks first would never show.
+    /// which the lowest blocks first would never show. High memory too,
+    /// where there is some (k175-8): the self-test reaches it through a
+    /// temporary mapping.
     pub fn allocate_highest(&mut self) -> Option<PhysAddr> {
         for word in (0..words(self.frames)).rev() {
             // The bits past the last frame are always 1, so a 0 bit is
@@ -259,13 +383,14 @@ impl FrameAllocator {
             let first = (start.as_u64() / PAGE_SIZE) as usize;
             for index in first + count..first + (1 << order) {
                 self.set_free(index);
-                self.free += 1;
+                self.count(index, 1, true);
                 self.join(index);
             }
             return Some(start);
         }
+        // Low memory only, as every block (k175-8).
         let mut start = 0;
-        for index in 0..self.frames {
+        for index in 0..self.low_frames {
             if self.is_used(index) {
                 start = index + 1;
             } else if index + 1 - start == count {
@@ -290,7 +415,7 @@ impl FrameAllocator {
         assert!(index < self.frames, "freeing frame {frame:?} past the end of memory");
         assert!(self.is_used(index), "double free of frame {frame:?}");
         self.set_free(index);
-        self.free += 1;
+        self.count(index, 1, true);
         self.join(index);
     }
 
@@ -323,6 +448,18 @@ impl FrameAllocator {
         self.free
     }
 
+    /// Free frames of low memory (k175-8): what the kernel can still
+    /// have. All of them where there is no high memory.
+    pub fn free_low_frames(&self) -> usize {
+        self.free_low
+    }
+
+    /// Where high memory starts, as a frame number: the end of memory
+    /// where there is none.
+    pub fn low_limit(&self) -> usize {
+        self.low_frames
+    }
+
     /// Free blocks of each order, smallest first (for the boot's report
     /// and the tests).
     pub fn free_blocks(&self) -> [usize; ORDERS] {
@@ -338,10 +475,23 @@ impl FrameAllocator {
         self.reserve
     }
 
-    /// Whether `count` more frames can be taken for a program without
-    /// going into the kernel's reserve.
+    /// Whether `count` more frames of low memory can be taken for a
+    /// program without going into the kernel's reserve.
     pub fn program_can_take(&self, count: usize) -> bool {
-        self.free >= self.reserve.saturating_add(count)
+        self.free_low >= self.reserve.saturating_add(count)
+    }
+
+    /// Whether `count` more frames, high or low, can be taken for a
+    /// program's pages without going into the kernel's reserve (k175-8).
+    pub fn program_can_take_anywhere(&self, count: usize) -> bool {
+        (self.free - self.free_low) + self.free_low.saturating_sub(self.reserve) >= count
+    }
+
+    /// A frame for a program's own page (k175-8): high memory first,
+    /// else low memory outside the reserve, else None. The kernel reaches
+    /// the frame's contents through `memory::windows` only.
+    pub fn allocate_anywhere_for_program(&mut self) -> Option<PhysAddr> {
+        self.allocate_high_block(0).or_else(|| self.allocate_for_program())
     }
 
     /// A frame for a program's page: as `allocate`, but None rather than
@@ -600,5 +750,160 @@ mod tests {
     fn unaligned_free_is_caught() {
         let (_storage, mut a) = allocator(10);
         a.free(PhysAddr::new(0x1234));
+    }
+
+    // ---- low and high memory (k175-8) ----------------------------------
+
+    /// One block of the biggest order: where low memory may end.
+    const BLOCK: usize = 1 << MAX_ORDER;
+
+    /// 3 blocks of low memory and 2 of high, all free.
+    fn split_allocator() -> (Storage, FrameAllocator) {
+        let (storage, mut a) = allocator(5 * BLOCK);
+        a.set_low_limit(3 * BLOCK);
+        a.free_range(frame(0), frame(5 * BLOCK as u64));
+        (storage, a)
+    }
+
+    fn is_high(a: &FrameAllocator, f: PhysAddr) -> bool {
+        (f.as_u64() / PAGE_SIZE) as usize >= a.low_limit()
+    }
+
+    #[test]
+    fn the_kernel_never_gets_a_high_frame() {
+        let (_storage, mut a) = split_allocator();
+        assert_eq!((a.free_frames(), a.free_low_frames()), (5 * BLOCK, 3 * BLOCK));
+        // Every way the kernel asks, until low memory is gone.
+        let block = a.allocate_block(MAX_ORDER).unwrap();
+        assert!(!is_high(&a, block));
+        let run = a.allocate_contiguous(BLOCK / 2 + 1).unwrap();
+        assert!(!is_high(&a, run));
+        let mut taken = 0;
+        while let Some(f) = a.allocate() {
+            assert!(!is_high(&a, f), "the kernel got {f:?}, high memory");
+            taken += 1;
+        }
+        assert_eq!(taken, BLOCK + BLOCK / 2 - 1, "all of low memory, no more");
+        assert_eq!(a.free_low_frames(), 0);
+        assert_eq!(a.free_frames(), 2 * BLOCK, "high memory still free");
+        assert_eq!(a.allocate_block(0), None);
+        assert_eq!(a.allocate_contiguous(1), None);
+        assert_eq!(a.allocate_contiguous(BLOCK * 2), None, "a run past the biggest block, frame by frame, stays low too");
+        assert_eq!(a.allocate_for_program(), None);
+        assert!(!a.program_can_take(1), "low memory is gone: no object, no DMA run, no low page");
+        // A program still has high memory.
+        assert!(a.program_can_take_anywhere(2 * BLOCK) && !a.program_can_take_anywhere(2 * BLOCK + 1));
+        let f = a.allocate_anywhere_for_program().unwrap();
+        assert!(is_high(&a, f));
+    }
+
+    /// k175-9: the kernel's own frames (objects, tables, the heap) run
+    /// low memory under the pressure level while high memory is free:
+    /// the allocator's counts, as mm.rs gives them to `pressure::note`,
+    /// say memory is short; all free memory alone would not. Programs'
+    /// pages from high memory do not turn it on.
+    #[test]
+    fn the_kernel_filling_low_memory_is_pressure() {
+        use crate::memory::reclaim_level::{memory_short, short, swap_level};
+        let (_storage, mut a) = split_allocator();
+        a.set_reserve(BLOCK / 8);
+        let level = swap_level(a.reserve());
+        assert!(level < 3 * BLOCK);
+        let pressure = |a: &FrameAllocator| memory_short(a.free_frames(), a.free_low_frames(), a.reserve());
+        // Programs' pages: all of high memory but one frame, no pressure.
+        let mut programs = Vec::new();
+        for _ in 0..2 * BLOCK - 1 {
+            programs.push(a.allocate_anywhere_for_program().unwrap());
+            assert!(!pressure(&a));
+        }
+        programs.into_iter().for_each(|f| a.free(f));
+        // The kernel's frames, down to the level: then pressure.
+        let mut kernel = Vec::new();
+        while a.free_low_frames() >= level {
+            assert!(!pressure(&a), "pressure with {} low frames free", a.free_low_frames());
+            kernel.push(a.allocate().unwrap());
+        }
+        assert!(pressure(&a), "low memory under the level, and no pressure");
+        assert!(!short(a.free_frames(), a.reserve()), "all free memory is above the level");
+        assert_eq!(a.free_frames() - a.free_low_frames(), 2 * BLOCK, "high memory all free");
+        a.free(kernel.pop().unwrap());
+        assert!(!pressure(&a), "back at the level");
+    }
+
+    #[test]
+    fn a_programs_pages_come_from_high_memory_first() {
+        let (_storage, mut a) = split_allocator();
+        a.set_reserve(BLOCK);
+        let mut high = Vec::new();
+        for _ in 0..2 * BLOCK {
+            let f = a.allocate_anywhere_for_program().unwrap();
+            assert!(is_high(&a, f), "{f:?} is low memory while high memory was free");
+            high.push(f);
+        }
+        assert_eq!(a.free_low_frames(), 3 * BLOCK, "no low frame taken");
+        // Then low memory, but not the kernel's reserve.
+        for _ in 0..2 * BLOCK {
+            let f = a.allocate_anywhere_for_program().unwrap();
+            assert!(!is_high(&a, f));
+        }
+        assert_eq!(a.allocate_anywhere_for_program(), None, "the last block is the kernel's");
+        assert!(a.allocate().is_some(), "and the kernel has it");
+        // A high frame given back goes to the next program's page, and
+        // high memory joins whole again.
+        a.free(high[7]);
+        assert_eq!(a.allocate_anywhere_for_program(), Some(high[7]));
+        for f in high {
+            a.free(f);
+        }
+        assert_eq!(a.free_frames() - a.free_low_frames(), 2 * BLOCK);
+        let big = a.allocate_high_block(MAX_ORDER).unwrap();
+        assert!(is_high(&a, big) && big.is_aligned(BLOCK as u64 * PAGE_SIZE));
+        assert!(a.allocate_high_block(MAX_ORDER).is_some());
+        assert_eq!(a.allocate_high_block(0), None, "two blocks of high memory, both taken");
+    }
+
+    #[test]
+    fn low_and_high_blocks_never_join() {
+        // Low memory ends on a block boundary: the block below the limit
+        // and the one above are not buddies of a bigger block.
+        let (_storage, mut a) = allocator(4 * BLOCK);
+        a.set_low_limit(BLOCK);
+        a.free_range(frame(0), frame(4 * BLOCK as u64));
+        let low = a.allocate_block(MAX_ORDER).unwrap();
+        assert_eq!(low, frame(0));
+        assert_eq!(a.allocate_block(MAX_ORDER), None, "one block of low memory");
+        a.free_block(low, MAX_ORDER);
+        assert_eq!(a.free_blocks()[MAX_ORDER], 4, "each block whole, none bigger");
+        // The high search starts past the limit even inside the word of
+        // the bitmap the limit is in: of order 5 the limit is block 32,
+        // bit 32 of word 0, below which a low frame taken leaves a free
+        // block of that order (frames 32..64).
+        assert_eq!(a.allocate_block(0), Some(frame(0)));
+        assert!(!a.is_free(frame(0)) && a.is_free(frame(32)));
+        assert_eq!(a.allocate_high_block(5), Some(frame(BLOCK as u64)), "the lowest high block of order 5");
+        assert_eq!(a.allocate_high_block(0), Some(frame(BLOCK as u64 + 32)), "the lowest high frame left");
+        assert_eq!(a.allocate_block(5), Some(frame(32)), "low memory's block of order 5 is still there");
+        // Without a limit nothing is high (64 bits).
+        let (_s2, mut b) = allocator(2 * BLOCK);
+        b.free_range(frame(0), frame(2 * BLOCK as u64));
+        assert_eq!(b.allocate_high_block(0), None);
+        assert_eq!(b.free_low_frames(), 2 * BLOCK);
+        assert_eq!(b.allocate_anywhere_for_program(), Some(frame(0)));
+    }
+
+    #[test]
+    fn the_highest_frame_may_be_high() {
+        let (_storage, mut a) = split_allocator();
+        assert_eq!(a.allocate_highest(), Some(frame(5 * BLOCK as u64 - 1)));
+        assert_eq!(a.free_low_frames(), 3 * BLOCK, "counted as high");
+        a.free(frame(5 * BLOCK as u64 - 1));
+        assert_eq!(a.free_frames(), 5 * BLOCK);
+    }
+
+    #[test]
+    #[should_panic(expected = "whole block")]
+    fn low_memory_must_end_on_a_block() {
+        let (_storage, mut a) = allocator(4 * BLOCK);
+        a.set_low_limit(BLOCK + 1);
     }
 }

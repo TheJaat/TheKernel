@@ -106,9 +106,10 @@ pub fn report(at: Option<u64>, link: Option<u64>, frame: u64) {
         32,
         // SAFETY: `walk` reads only what may_read_stack allowed: a word of
         // the stack the walk started on, or of the kernel image's data.
-        |address| unsafe { (address as *const u64).read_volatile() },
+        // A word is the pointer's width (8 bytes, 4 on i686).
+        |address| unsafe { (address as *const usize).read_volatile() as u64 },
         // The whole record, both words, must be readable.
-        |from, to| crate::mm::may_read_stack(from, to) && crate::mm::may_read_stack(from, to + 8),
+        |from, to| crate::mm::may_read_stack(from, to) && crate::mm::may_read_stack(from, to + symbols::WORD),
         |returned_to| {
             line(n, returned_to, true);
             n += 1;

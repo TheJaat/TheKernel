@@ -92,6 +92,139 @@ pub fn user() {
         kprintln!("[selftest] speculation: branch guesses dropped {} times between programs (K110)", crate::arch::spec::DROPPED.load(Relaxed));
     }
     aslr();
+    #[cfg(any(
+        target_arch = "x86",
+        target_arch = "arm",
+        target_arch = "riscv32",
+        target_arch = "powerpc64",
+        target_arch = "s390x",
+        target_arch = "mips64",
+        target_arch = "sparc64"
+    ))]
+    jit();
+}
+
+/// Code made at run time (jit-1) on the 32-bit ports, whose boots have
+/// no disk of C programs for jitcheck (ports-32-jit-1). First the
+/// tables' own refusal: a program's page writable and runnable is
+/// refused by `PageTables::map` in this CPU's format, before any table
+/// is made for it. Then jitrun, started with the jit handle, writes
+/// code into reserved memory and runs it (from read-write straight to
+/// code, and from read-only) and finds code stays code; started
+/// without it, every READ_EXECUTE is refused. The instruction caches
+/// are made right on the way to code (`process::code_cache_steps`):
+/// once per page on ARMv7 (DCCMVAU, then ICIALLUIS and BPIALLIS), once
+/// per call on RV32 (`fence.i` here and the SBI's on the other harts)
+/// and on i686 (nothing to do: the PC's fetches follow writes). The
+/// 64-bit ports (ports-64-jit-1), whose boots run no jitcheck either:
+/// once per page on PowerPC64 (dcbst, sync, icbi, isync), MIPS64
+/// (synci and a hazard barrier; then each other CPU drops its
+/// instruction cache on an IPI, once a call) and SPARC64 (flush every
+/// 8 bytes), once per call on s390x (a
+/// serialisation: no cache instruction to give). Twice, and nothing may
+/// be left.
+#[cfg(any(
+    target_arch = "x86",
+    target_arch = "arm",
+    target_arch = "riscv32",
+    target_arch = "powerpc64",
+    target_arch = "s390x",
+    target_arch = "mips64",
+    target_arch = "sparc64"
+))]
+fn jit() {
+    use crate::ipc::Object;
+    use crate::{process, programs};
+    use kernel64::cap::Rights;
+    use kernel64::memory::addr::{PhysAddr, VirtAddr};
+    use kernel64::paging::{Flags, Format, MapError, PageSize};
+
+    // A program's page, writable and runnable: refused - with a frame
+    // no one uses, at a program's address, in the kernel's own tables
+    // (nothing is made there when the map is refused). Not on a PC CPU
+    // without NX (QEMU's qemu32): no entry can say "not executable"
+    // there, so every page a program may read it may also run, and
+    // there is nothing to refuse (i686-test's jit boot has NX).
+    let nx = mm::no_execute().contains(Flags::NO_EXECUTE);
+    if nx {
+        let refused = mm::with_memory(|tables, frames| {
+            let virt = VirtAddr::new(0x40_0000);
+            let answer = tables.map(virt, PhysAddr::new(0x10_0000), PageSize::Size4K, Flags::USER | Flags::WRITABLE, frames);
+            if answer.is_ok() {
+                let _ = tables.unmap(virt);
+            }
+            answer
+        });
+        assert_eq!(refused, Err(MapError::WritableAndExecutable), "W^X: a program's page writable and runnable was not refused");
+    }
+
+    let run = |with_jit: bool| {
+        let handles = if with_jit { alloc::vec![(Object::Jit, Rights(abi::rights::DUPLICATE | abi::rights::TRANSFER))] } else { Vec::new() };
+        let (jitrun, thread) = process::spawn("jitrun", programs::JITRUN, handles).expect("loading jitrun");
+        threads::join(thread);
+        assert_eq!(jitrun.exit_code(), Some(0), "jitrun failed, with the jit handle: {with_jit} (the code is the failed check's)");
+    };
+    let steps = process::code_cache_steps();
+    #[cfg(target_arch = "mips64")]
+    let (synced, here) = (
+        crate::arch::smp::CODE_SYNCED.load(core::sync::atomic::Ordering::Relaxed),
+        crate::arch::smp::CODE_HERE.load(core::sync::atomic::Ordering::Relaxed),
+    );
+    run(true);
+    run(false);
+    // Two pages made code: one step each on ARMv7, PowerPC64, MIPS64 and
+    // SPARC64, one a call elsewhere.
+    let made = process::code_cache_steps() - steps;
+    assert_eq!(made, 2, "the instruction caches were not made right for each piece of code");
+    // MIPS64: every other CPU's instruction cache dropped too, once a
+    // call (`synci` is each CPU's own).
+    #[cfg(target_arch = "mips64")]
+    let others = {
+        let others = crate::arch::smp::started().len() as u64 - 1;
+        let synced = crate::arch::smp::CODE_SYNCED.load(core::sync::atomic::Ordering::Relaxed) - synced;
+        let here = crate::arch::smp::CODE_HERE.load(core::sync::atomic::Ordering::Relaxed) - here;
+        // A request each MEMORY_PROTECT to code and each program loaded
+        // (jitrun twice): the asking CPU's own cache first, then each
+        // other's (ports-64-jit-1, from review: the asker may not be
+        // the CPU that ran the `synci`s).
+        // At least these: another program loaded meanwhile (a service,
+        // with init) asks too, and its answers count with them.
+        let asked = if others > 0 { 4 } else { 0 };
+        assert!(here >= asked, "code was made without the asking CPU's own instruction cache dropped ({here} of {asked})");
+        assert!(synced >= here * others, "code was made without every other CPU's instruction cache dropped ({synced} of {})", here * others);
+        others
+    };
+    threads::yield_now();
+    let frames = mm::unused_frames();
+    run(true);
+    run(false);
+    threads::yield_now();
+    assert_eq!(mm::unused_frames(), frames, "jitrun leaked frames");
+    #[cfg(not(target_arch = "mips64"))]
+    let how = if cfg!(target_arch = "arm") {
+        "each page's data cache cleaned (DCCMVAU) and the instruction caches dropped (ICIALLUIS)"
+    } else if cfg!(target_arch = "riscv32") {
+        "fence.i here and on the other harts (the SBI's)"
+    } else if cfg!(target_arch = "powerpc64") {
+        "each page's data cache lines stored (dcbst) and instruction cache lines dropped on every CPU (icbi), then isync"
+    } else if cfg!(target_arch = "sparc64") {
+        "each page flushed a doubleword at a time (flush)"
+    } else if cfg!(target_arch = "s390x") {
+        "a serialisation only (z/Architecture's fetches follow stores)"
+    } else {
+        "no instruction-cache step (the PC's fetches follow writes)"
+    };
+    #[cfg(target_arch = "mips64")]
+    let how = alloc::format!("each page's lines synchronised (synci) and a hazard barrier (jr.hb); {others} other CPU(s) dropped their instruction caches on an IPI");
+    let tables = if nx {
+        "a program's page writable and runnable refused"
+    } else {
+        "no NX on this CPU: no page can be kept from running, W^X not held by the tables"
+    };
+    kprintln!(
+        "[selftest] jit: {tables} ({:?}); jitrun with the jit handle ran code written at run time, from read-write and from read-only, and it stayed code; without it every READ_EXECUTE refused; {how}; nothing leaked",
+        Format::native()
+    );
 }
 
 /// K25: one program loaded eight times gets its stack, its memory and
@@ -344,7 +477,7 @@ pub fn kill() {
 /// restarting a crashed driver will be. Then nothing may be left; and
 /// the device must have interrupted, or the driver was not waiting for
 /// it but asking over and over.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "s390x"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm", target_arch = "s390x"))]
 pub fn disk(found: Option<&(abi::MmioDeviceInfo, alloc::sync::Arc<crate::device::Device>)>) {
     use crate::memory_object::MemoryObject;
     use crate::{arch, ipc, process, programs};

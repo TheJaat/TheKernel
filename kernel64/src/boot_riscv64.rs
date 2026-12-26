@@ -8,10 +8,14 @@
 //! mode, IPC, files, kill, a disk driver). Then init, which starts the
 //! serial port's driver and the shell - or, with `noinit` on the command
 //! line (the checks' boots), the machine is switched off.
+//!
+//! RV32 (K175, k175-rv32-1) starts here too, from entry32.rs (the three
+//! u64s in a0:a1, a2:a3 and a4:a5): only what it says of itself differs.
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_RESERVED, MEMORY_USABLE};
 use kernel64::devicetree::{Machine, Tree};
 use kernel64::memory::addr::{phys_to_virt, PhysAddr};
+#[cfg(target_arch = "riscv64")]
 use kernel64::riscv64::{KERNEL_WINDOW, TEXT_OFFSET};
 
 use crate::{arch, interrupts, logtap, mm, selftest, threads};
@@ -22,6 +26,7 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     arch::smp::set_boot_hart(hart);
     // The mode entry.rs's probe chose (k169-sv39-1), before any tree is
     // made: every satp and every new tree from here on in it.
+    #[cfg(target_arch = "riscv64")]
     let mode = arch::mmu::take_boot_mode();
 
     // The tree first, and silently: it says where the console is.
@@ -34,7 +39,10 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
 
     kprintln!();
     kprintln!("Hello from TheTaaJ!");
+    #[cfg(target_arch = "riscv64")]
     kprintln!("64-bit kernel on RISC-V, kernel_main at {:p}", kernel_main as *const ());
+    #[cfg(target_arch = "riscv32")]
+    kprintln!("32-bit kernel on RISC-V, kernel_main at {:p}", kernel_main as *const ());
 
     arch::init_cpu();
     kprintln!("[cpu] trap entry loaded");
@@ -51,24 +59,30 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
         cpu.architecture,
         cpu.implementation
     );
-    // The tree's mmu-type beside what the probe found: said, not obeyed
-    // (the probe is what the hart does; a tree can be wrong).
-    // (No heap yet: no format!, a word chosen from three.)
-    let (tree_says, said) = match machine.riscv.mmu {
-        Some(said) if said == mode => ("the tree agrees", None),
-        Some(said) => ("the probe decides; the tree says", Some(said)),
-        None => ("the tree names no mmu-type", None),
-    };
-    kprintln!(
-        "[cpu] {mode:?} on ({} levels; {tree_says}{}), the kernel loaded at {loaded_at:#x} and running at {:#x}",
-        mode.levels(),
-        match said {
-            Some(kernel64::riscv64::Mode::Sv39) => " Sv39",
-            Some(kernel64::riscv64::Mode::Sv48) => " Sv48",
-            None => "",
-        },
-        KERNEL_WINDOW + TEXT_OFFSET
-    );
+    // RV64's mode, from the probe (k169-sv39-1); RV32 is always Sv32.
+    #[cfg(target_arch = "riscv64")]
+    {
+        // The tree's mmu-type beside what the probe found: said, not obeyed
+        // (the probe is what the hart does; a tree can be wrong).
+        // (No heap yet: no format!, a word chosen from three.)
+        let (tree_says, said) = match machine.riscv.mmu {
+            Some(said) if said == mode => ("the tree agrees", None),
+            Some(said) => ("the probe decides; the tree says", Some(said)),
+            None => ("the tree names no mmu-type", None),
+        };
+        kprintln!(
+            "[cpu] {mode:?} on ({} levels; {tree_says}{}), the kernel loaded at {loaded_at:#x} and running at {:#x}",
+            mode.levels(),
+            match said {
+                Some(kernel64::riscv64::Mode::Sv39) => " Sv39",
+                Some(kernel64::riscv64::Mode::Sv48) => " Sv48",
+                None => "",
+            },
+            KERNEL_WINDOW + TEXT_OFFSET
+        );
+    }
+    #[cfg(target_arch = "riscv32")]
+    kprintln!("[cpu] Sv32 on (the 2/2 split), the kernel loaded and running at {loaded_at:#x}");
 
     kprintln!();
     match &tree {
@@ -247,6 +261,15 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
             threads::init();
             selftest::threads();
             arch::smp::release();
+            // RV32 (k175-rv32-2): the checks of several harts at once -
+            // threads on all of them, wake-ups across, idle harts
+            // without ticks, the last taken offline and back - as on the
+            // PC and i686.
+            #[cfg(target_arch = "riscv32")]
+            {
+                selftest::smp();
+                selftest::shootdown();
+            }
             selftest::wakeups();
             selftest::pressure();
 
@@ -260,6 +283,13 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
             selftest::ipc();
             selftest::files();
             selftest::kill();
+            // High memory with programs in it (k175-rv32-2, k175-8's
+            // check): riscv32-test's memory boots, with 2 and 3 GiB.
+            // `hmem`: as many as fit; `hmem=N`: N at most.
+            #[cfg(target_arch = "riscv32")]
+            if let Some(word) = machine.command_line.get().and_then(|line| line.split_ascii_whitespace().find(|word| *word == "hmem" || word.starts_with("hmem="))) {
+                selftest::high_memory_programs(word.strip_prefix("hmem=").and_then(|n| n.parse().ok()));
+            }
             kprintln!();
             selftest::disk(handed.iter().find(|(info, _)| info.device == virtio::mmio::DEVICE_BLOCK && info.version == 1));
             true
@@ -328,7 +358,10 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
     }
     kprintln!();
     if noinit {
+        #[cfg(target_arch = "riscv64")]
         kprintln!("[kernel] RISC-V: the checks done; no init (the command line says noinit)");
+        #[cfg(target_arch = "riscv32")]
+        kprintln!("[kernel] RISC-V 32: the checks done; no init (the command line says noinit)");
     } else {
         kprintln!("[kernel] RISC-V: no programs can run on this machine");
     }

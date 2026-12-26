@@ -110,6 +110,38 @@ pub fn control_set(n: u32, bits: u64) {
     }
 }
 
+/// Control register 0, whole.
+pub fn control0() -> u64 {
+    let mut value = 0u64;
+    // SAFETY: stores control register 0.
+    unsafe { asm!("stctg %c0, %c0, 0({})", in(reg_addr) &raw mut value, options(nostack)) };
+    value
+}
+
+/// Loads control register 0 whole: `value` must be one `control0` read,
+/// with only bits the caller has checked changed.
+pub fn control0_put(value: u64) {
+    // SAFETY: the caller's promise: the CPU's protections, subclasses
+    // and facilities as they were, but for bits it checked.
+    unsafe { asm!("lctlg %c0, %c0, 0({})", in(reg_addr) &raw const value, options(nostack)) };
+}
+
+/// Control register 6, the I/O interruption subclass masks (k172-5).
+pub fn control6() -> u64 {
+    let mut value = 0u64;
+    // SAFETY: stores control register 6.
+    unsafe { asm!("stctg %c6, %c6, 0({})", in(reg_addr) &raw mut value, options(nostack)) };
+    value
+}
+
+/// Loads control register 6: which I/O interruption subclasses this CPU
+/// takes (k172-5: let in on every CPU, `css::io_here`).
+pub fn control6_put(value: u64) {
+    // SAFETY: loads control register 6 from `value`; only its subclass
+    // masks mean anything to the CPU.
+    unsafe { asm!("lctlg %c6, %c6, 0({})", in(reg_addr) &raw const value, options(nostack)) };
+}
+
 /// The facility list (`stfle`), read once.
 static FACILITIES: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
 
@@ -138,6 +170,10 @@ pub fn init_cpu() {
         control_set(0, kernel64::s390x::cr0::EDAT);
         kernel64::paging::set_s390_big_pages(true);
     }
+    // The vector registers where the machine has them (k172-6): on in
+    // control register 0 before the other CPUs copy it, and kept for
+    // programs from the first switch.
+    context::vectors_init(has_facility(kernel64::s390x::facilities::VECTOR));
     traps::lowcore_write(lowcore::CPU, 0);
     // SAFETY: once, from kernel_main, on the only CPU running, with the
     // lowcore at 0 (the boot tables) and every interruption masked.
@@ -217,25 +253,33 @@ pub fn cpu_leaving(_cpu: usize) {}
 /// CPU `cpu` is back (K256). Nothing to move back.
 pub fn cpu_back(_cpu: usize) {}
 
-/// The PC's answers (K256): no CPU is switched off when offline.
+/// K256 on s390x (k172-5): a CPU taken offline stops itself (`sigp`
+/// stop) and is started again from the beginning by the boot CPU's
+/// orders (smp.rs) - wherever another CPU was started by sigp.
 pub fn can_power_off() -> bool {
-    false
+    smp::can_power_off()
 }
 
+/// Nothing to quiet: the stop masks everything, and the start again
+/// resets the CPU (control registers, clock comparator, pending
+/// interruptions).
 pub fn cpu_quiet() {}
 
 pub fn cpu_unquiet() {}
 
+/// This CPU stops itself. Returns only if it did not stop: why.
 pub fn power_off() -> kernel64::psci::Refusal {
-    kernel64::psci::Refusal::NotSupported
+    smp::power_off()
 }
 
-pub fn wait_until_off(_cpu: usize) -> Result<kernel64::psci::Power, kernel64::psci::Refusal> {
-    Err(kernel64::psci::Refusal::NotSupported)
+/// Whether CPU `cpu` has stopped, by `sigp` sense.
+pub fn wait_until_off(cpu: usize) -> Result<kernel64::psci::Power, kernel64::psci::Refusal> {
+    smp::wait_until_off(cpu)
 }
 
-pub fn power_on(_cpu: usize) -> Result<(), kernel64::psci::Refusal> {
-    Err(kernel64::psci::Refusal::NotSupported)
+/// CPU `cpu`, stopped, started again from the beginning.
+pub fn power_on(cpu: usize) -> Result<(), kernel64::psci::Refusal> {
+    smp::power_on(cpu)
 }
 
 pub fn timer_stop_ticks() {

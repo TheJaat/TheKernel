@@ -91,6 +91,23 @@ pub fn short(free: usize, reserve: usize) -> bool {
     free < swap_level(reserve)
 }
 
+/// Whether memory is short for the pressure signal (K86; k175-9):
+/// `short` of the free frames of low memory - `free_low`, the direct
+/// map's, which the kernel's heap, page tables, memory objects and DMA
+/// come from, and which the reserve is counted in (k175-8) - or of all
+/// free frames, `free`, whichever is fewer. A 32-bit kernel with high
+/// memory can run low memory out while most of `free` is programs'
+/// high memory; elsewhere the two are one count and this is `short`.
+///
+/// Reclaim (`wanted`) stays on `free`: it gives back programs' pages,
+/// which are high memory first, so with high memory free it would not
+/// bring low memory back to the aim and would run after every system
+/// call (swap-stall-1's crawl). The signal alone - caches giving back
+/// their objects, which are low memory - is what helps there.
+pub fn memory_short(free: usize, free_low: usize, reserve: usize) -> bool {
+    short(free.min(free_low), reserve)
+}
+
 /// What reclaim frees up to: the swap level + ABOVE.
 pub fn aim(reserve: usize) -> usize {
     swap_level(reserve).saturating_add(ABOVE)
@@ -164,6 +181,38 @@ mod tests {
         // Between 2 x reserve and the swap level: wanted now (hole B's
         // room), where it was not before swap-restart-1.
         assert!(wanted(2 * reserve + 10, reserve) > 0);
+    }
+
+    /// k175-9: with no high memory (every 64-bit kernel: low memory is
+    /// all memory) the signal's level is `short`'s, at every size.
+    #[test]
+    fn without_high_memory_the_signal_is_as_it_was() {
+        for reserve in [0, 1, 1024, 1404, 16384] {
+            let level = swap_level(reserve);
+            for free in [0, reserve, 2 * reserve, level.saturating_sub(1), level, level + 1, aim(reserve), usize::MAX] {
+                assert_eq!(memory_short(free, free, reserve), short(free, reserve), "reserve {reserve}, free {free}");
+            }
+        }
+    }
+
+    /// k175-9: low memory short with much high memory free (i686 at
+    /// 3 GiB: a 10091-frame reserve, 458752 frames of high memory) turns
+    /// the signal on; reclaim, which frees programs' high pages, stays
+    /// out. Low memory back above the level turns it off.
+    #[test]
+    fn low_memory_short_is_memory_short_though_high_memory_is_free() {
+        let reserve = 10091;
+        let level = swap_level(reserve);
+        let high = 458752;
+        assert!(memory_short(level - 1 + high, level - 1, reserve), "low memory under the level");
+        assert!(!short(level - 1 + high, reserve), "all memory is not");
+        assert_eq!(wanted(level - 1 + high, reserve), 0, "reclaim stays out");
+        assert!(!memory_short(level + high, level, reserve), "low memory at the level");
+        assert!(memory_short(high, 0, reserve), "low memory gone");
+        // High memory gone too: the fewer counts, as before.
+        assert!(memory_short(level - 1, level - 1, reserve));
+        // A count of low memory above all (never so) cannot hide a short.
+        assert!(memory_short(level - 1, usize::MAX, reserve));
     }
 
     /// swap-stall-1: memory is short - the pressure signal ready, caches

@@ -68,7 +68,7 @@ pub struct SaveArea {
 const AREA_SHIFT: u32 = 9;
 const _: () = assert!(core::mem::size_of::<SaveArea>() == 1 << AREA_SHIFT);
 
-/// Each CPU's save area, by its number (EBase.CPUNum).
+/// Each CPU's save area, by its number (Context's software bits).
 pub static SAVE_AREAS: [SaveArea; MAX_CPUS] =
     [const { SaveArea { words: [const { AtomicU64::new(0) }; FRAME_WORDS], kernel_stack: AtomicU64::new(0) } }; MAX_CPUS];
 
@@ -81,8 +81,8 @@ global_asm!(
 
     .global general_exception
 general_exception:
-    mfc0    $k0, $15, 1             // EBase: this CPU's number
-    andi    $k0, $k0, 0x3ff
+    dmfc0   $k0, $4                 // this CPU's number: Context's
+    dsrl    $k0, $k0, {cpu_shift}   // software bits (k173-8)
     dsll    $k0, $k0, {area_shift}
     lui     $k1, %hi({areas})
     daddiu  $k1, $k1, %lo({areas})
@@ -148,8 +148,8 @@ trap_return:
     and     $8, $8, $9
     mtc0    $8, $12                 // interrupts off
     ehb
-    mfc0    $1, $15, 1
-    andi    $1, $1, 0x3ff
+    dmfc0   $1, $4
+    dsrl    $1, $1, {cpu_shift}
     dsll    $1, $1, {area_shift}
     lui     $2, %hi({areas})
     daddiu  $2, $2, %lo({areas})
@@ -313,6 +313,7 @@ interrupt_round_trip:
     frame_words = const FRAME_WORDS,
     area_shift = const AREA_SHIFT,
     areas = sym SAVE_AREAS,
+    cpu_shift = const kernel64::mips64::CPU_NUMBER_SHIFT,
     kernel_stack = const core::mem::offset_of!(SaveArea, kernel_stack),
     trap = sym trap,
     ksu_mask = const status::KSU_MASK,
@@ -337,6 +338,37 @@ pub fn set_kernel_stack(top: u64) {
 /// The top this CPU's area names, for `enter_user`.
 pub fn kernel_stack() -> u64 {
     SAVE_AREAS[super::cpu()].kernel_stack.load(Ordering::Relaxed)
+}
+
+/// The kernel's faults on its own pages that another CPU had mapped
+/// (k173-8), forgotten and run again.
+pub static SPURIOUS: AtomicU64 = AtomicU64::new(0);
+
+/// Each CPU's last spurious kernel fault - its address and EPC - and how
+/// many times in a row it has come, each within a tick of the one
+/// before (ports-64-jit-1, from review). A pair `flush` cannot forget
+/// faults for ever, many times a tick: SPURIOUS_BOUND in a row is fatal.
+/// One repeat is not - a program churning threads may get a stack
+/// address again, and a CPU that refilled it invalid meanwhile faults
+/// on it at the same instruction; a run of SPURIOUS_BOUND such, each
+/// needing another CPU to take the page away and map it again between
+/// two, within a tick each, it cannot make.
+static LAST_SPURIOUS: [[AtomicU64; 4]; MAX_CPUS] =
+    [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; MAX_CPUS];
+const SPURIOUS_BOUND: u64 = 8;
+
+/// Whether this spurious fault makes SPURIOUS_BOUND in a row on this
+/// CPU (`kernel64::mips64::spurious_run`); notes it.
+fn spurious_again(badvaddr: u64, epc: u64) -> bool {
+    let [address, at, tick, run] = &LAST_SPURIOUS[super::cpu()];
+    let now = crate::interrupts::ticks();
+    let last = (address.load(Ordering::Relaxed), at.load(Ordering::Relaxed), tick.load(Ordering::Relaxed));
+    let count = kernel64::mips64::spurious_run(last, run.load(Ordering::Relaxed), (badvaddr, epc, now));
+    address.store(badvaddr, Ordering::Relaxed);
+    at.store(epc, Ordering::Relaxed);
+    tick.store(now, Ordering::Relaxed);
+    run.store(count, Ordering::Relaxed);
+    count >= SPURIOUS_BOUND
 }
 
 /// Breakpoints taken (`break`), for the round-trip check.
@@ -398,6 +430,18 @@ extern "C" fn trap(frame: &mut Frame) {
             BREAKPOINTS.fetch_add(1, Ordering::Relaxed);
             frame.epc += 4;
         }
+        // A pair the refill wrote invalid before another CPU mapped the
+        // page (k173-8): mappings added are not sent to the other CPUs,
+        // so the kernel's tables are asked - mapped there, the pair is
+        // forgotten and the access runs again.
+        _ if code::is_page_fault(which)
+            && kernel64::mips64::is_kernel_mapped(frame.badvaddr)
+            && super::mmu::cpu_translate(frame.badvaddr, code::is_write(which)).is_some()
+            && !spurious_again(frame.badvaddr, frame.epc) =>
+        {
+            SPURIOUS.fetch_add(1, Ordering::Relaxed);
+            super::mmu::flush(frame.badvaddr);
+        }
         _ => fatal(frame),
     }
 }
@@ -417,9 +461,14 @@ fn from_program(frame: &mut Frame) {
             crate::signals::on_return(frame);
             return;
         }
-        let args = [frame.r[4], frame.r[5], frame.r[6], frame.r[7], frame.r[8], frame.r[9]];
+        let mut args = [frame.r[4], frame.r[5], frame.r[6], frame.r[7], frame.r[8], frame.r[9]];
         let number = frame.r[2];
-        frame.r[2] = crate::syscall::dispatch(number, args);
+        frame.r[2] = crate::syscall::dispatch_returning_args(number, &mut args);
+        // A register message's answer (K251, abi::regs; ports-64-jit-1):
+        // back in a1 to a5 (r5 to r9).
+        if crate::syscall::returns_args(number) {
+            frame.r[5..10].copy_from_slice(&args[1..6]);
+        }
         crate::signals::deliver_pending(frame);
         return;
     }

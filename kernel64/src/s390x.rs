@@ -202,6 +202,9 @@ pub mod sigp {
     pub const STATUS_INVALID_ORDER: u32 = 0x0000_0002;
     pub const STATUS_INCORRECT_STATE: u32 = 0x0000_0200;
     pub const STATUS_INVALID_PARAMETER: u32 = 0x0000_0100;
+    /// SENSE's status bit for a CPU in the stopped state (k172-5: a CPU
+    /// taken offline stops itself, and is waited for by this).
+    pub const STATUS_STOPPED: u32 = 0x0000_0040;
 
     /// What came of an order.
     #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -225,6 +228,13 @@ pub mod sigp {
         }
     }
 
+    /// Whether SENSE's answer says the CPU is stopped: refused, with the
+    /// stopped bit in its status. A running CPU accepts SENSE with no
+    /// status (condition code 0); a busy one is asked again.
+    pub fn stopped(sense: Answer) -> bool {
+        matches!(sense, Answer::Refused(status) if status & STATUS_STOPPED != 0)
+    }
+
     /// Where a prefix area may be: 8 KiB aligned, in the first 2 GiB
     /// (the prefix register's bits 33-50).
     pub fn prefix_ok(address: u64) -> bool {
@@ -233,9 +243,10 @@ pub mod sigp {
 
     /// Control register 0 for a CPU being started, from the boot CPU's:
     /// the same protections and facilities, and the emergency signal let
-    /// in (the pokes); the service signal left to the CPU that asked for
-    /// the console's input (sclp.rs), the clock comparator to the CPU's
-    /// own timer, once released.
+    /// in (the pokes); the service signal let in later, on every CPU
+    /// once the console's input is wanted (k172-6, sclp.rs's
+    /// `service_here`), the clock comparator to the CPU's own timer,
+    /// once released.
     pub fn secondary_control0(boot: u64) -> u64 {
         (boot | cr0::EMERGENCY_SIGNAL) & !(cr0::SERVICE_SIGNAL | cr0::CLOCK_COMPARATOR | cr0::EXTERNAL_CALL)
     }
@@ -264,6 +275,10 @@ pub mod cr0 {
     /// The additional floating-point registers (f1, f3, f5, f7-f15) and
     /// the FPC's own instructions.
     pub const AFP: u64 = 1 << (63 - 45);
+    /// The vector registers (v0-v31) and the vector instructions, where
+    /// the machine has the vector facility (k172-6). Off, a vector
+    /// instruction is a data exception (DXC 0xFE).
+    pub const VECTOR: u64 = 1 << (63 - 46);
     /// External interruption subclasses.
     pub const EMERGENCY_SIGNAL: u64 = 1 << (63 - 49);
     pub const EXTERNAL_CALL: u64 = 1 << (63 - 50);
@@ -277,6 +292,18 @@ pub mod cr0 {
 pub mod cr6 {
     pub const fn subclass(n: u32) -> u64 {
         1 << (63 - 32 - n)
+    }
+
+    /// The eight subclass masks; the rest of the register is reserved.
+    pub const SUBCLASSES: u64 = 0xFF << (63 - 39);
+
+    /// Control register 6 from `current` with only `wanted`'s subclasses
+    /// let in (k172-5: every CPU the same - an I/O interruption is
+    /// floating, and taken by any CPU that lets its subclass in - or one
+    /// CPU's masked, for the check that another takes it). Bits outside
+    /// the masks are kept as they are.
+    pub const fn with_subclasses(current: u64, wanted: u64) -> u64 {
+        (current & !SUBCLASSES) | (wanted & SUBCLASSES)
     }
 }
 
@@ -455,6 +482,55 @@ pub mod facilities {
     pub const EXECUTE_PROTECTION: usize = 130;
     /// The vector facility (z13).
     pub const VECTOR: usize = 129;
+}
+
+/// Linux's AT_HWCAP bits on s390x (arch/s390/include/asm/elf.h) for
+/// what programs here may use: ZARCH (2), STFLE (4), LDISP (16), EIMM
+/// (32) and HIGH_GPRS (512) on every machine (z10, k172-1); VXRS (2048)
+/// where the kernel keeps v0-v31 for them (k172-6: the vector facility
+/// found, control register 0's bit set, the registers saved at every
+/// switch). libc's signal entry reads it to keep the vectors too.
+pub mod hwcap {
+    pub const ZARCH: u64 = 2;
+    pub const STFLE: u64 = 4;
+    pub const LDISP: u64 = 16;
+    pub const EIMM: u64 = 32;
+    pub const HIGH_GPRS: u64 = 512;
+    pub const VXRS: u64 = 2048;
+
+    pub const fn word(vectors: bool) -> u64 {
+        let base = ZARCH | STFLE | LDISP | EIMM | HIGH_GPRS;
+        if vectors {
+            base | VXRS
+        } else {
+            base
+        }
+    }
+}
+
+/// A thread's floating-point and vector registers while it is not
+/// running (k172-6): v0-v31, 16 bytes each, in register order, then the
+/// FPC. f0-f15 are v0-v15's leftmost 8 bytes, so a machine without the
+/// vector facility keeps f`n` where v`n`'s first half would be, and the
+/// area is laid out the same on both: `vstm` stores v0-v15 at 0 and
+/// v16-v31 at 256, `std` f`n` at `16 * n`, `stfpc` the FPC at 512.
+pub mod fp_area {
+    /// Doublewords: 64 for the vectors, one for the FPC (its 4 bytes
+    /// first, as `stfpc` stores them; the rest 0).
+    pub const WORDS: usize = 65;
+    /// Byte offsets.
+    pub const HIGH_VECTORS: usize = 256;
+    pub const FPC: usize = 512;
+
+    /// Where f`n` (v`n`'s leftmost half) is, in bytes.
+    pub const fn fp(n: usize) -> usize {
+        16 * n
+    }
+
+    /// Where v`n` is, in bytes.
+    pub const fn vector(n: usize) -> usize {
+        16 * n
+    }
 }
 
 /// The service-call logical processor (SCLP): the machine's own
@@ -772,7 +848,38 @@ mod tests {
         assert!(!sigp::prefix_ok(0) && !sigp::prefix_ok(0x1000) && !sigp::prefix_ok(1 << 31));
         let boot = cr0::AFP | cr0::LOW_ADDRESS_PROTECTION | cr0::CLOCK_COMPARATOR | cr0::SERVICE_SIGNAL | 0xE0;
         assert_eq!(sigp::secondary_control0(boot), cr0::AFP | cr0::LOW_ADDRESS_PROTECTION | cr0::EMERGENCY_SIGNAL | 0xE0);
+        // k172-6: the vectors, where the boot CPU has them on, on every CPU.
+        assert_eq!(sigp::secondary_control0(boot | cr0::VECTOR), cr0::AFP | cr0::VECTOR | cr0::LOW_ADDRESS_PROTECTION | cr0::EMERGENCY_SIGNAL | 0xE0);
         assert_eq!((sigp::SET_PREFIX, sigp::RESTART, sigp::INITIAL_CPU_RESET, sigp::EMERGENCY_SIGNAL), (0x0D, 6, 0x0B, 3));
+    }
+
+    #[test]
+    fn a_stopped_cpu_by_sense() {
+        assert_eq!(sigp::STOP, 5);
+        // Stopped: refused, the stopped bit stored - alone, or with others.
+        assert!(sigp::stopped(sigp::answer(1, 0x40)));
+        assert!(sigp::stopped(sigp::answer(1, 0x40 | sigp::STATUS_INCORRECT_STATE)));
+        // Running, busy, refused for another reason, or no CPU: not stopped.
+        assert!(!sigp::stopped(sigp::answer(0, 0x40)));
+        assert!(!sigp::stopped(sigp::answer(2, 0x40)));
+        assert!(!sigp::stopped(sigp::answer(1, sigp::STATUS_INCORRECT_STATE | 0x80)));
+        assert!(!sigp::stopped(sigp::answer(3, 0x40)));
+    }
+
+    #[test]
+    fn io_subclasses_in_control_register_6() {
+        assert_eq!(cr6::subclass(0), 0x8000_0000);
+        assert_eq!(cr6::subclass(3), 0x1000_0000);
+        assert_eq!(cr6::subclass(7), 0x0100_0000);
+        assert_eq!(cr6::SUBCLASSES, 0xFF00_0000);
+        // Let in on a CPU whose register was 0, and the rest kept.
+        assert_eq!(cr6::with_subclasses(0, cr6::subclass(3)), 0x1000_0000);
+        assert_eq!(cr6::with_subclasses(0xFFFF_FFFF_00FF_FFFF, cr6::subclass(3)), 0xFFFF_FFFF_10FF_FFFF);
+        // Masked again: only that subclass's bit goes.
+        assert_eq!(cr6::with_subclasses(0x1000_0001, 0), 1);
+        assert_eq!(cr6::with_subclasses(0x9000_0000, cr6::subclass(0)), 0x8000_0000);
+        // A wanted bit outside the masks is not set.
+        assert_eq!(cr6::with_subclasses(0, 0x1_0000_0000 | 1), 0);
     }
 
     #[test]
@@ -828,6 +935,27 @@ mod tests {
         assert!(facility(&list, 130));
         assert!(!facility(&list, 129));
         assert!(!facility(&list, 500));
+    }
+
+    #[test]
+    fn the_vector_registers_bits_and_area() {
+        // Control register 0's bit 46, right of AFP's 45 (Principles of
+        // Operation, "Vector Enablement Control").
+        assert_eq!(cr0::VECTOR, 0x0002_0000);
+        assert_eq!(cr0::AFP, cr0::VECTOR << 1);
+        // The facility's bit: 129, doubleword 2's second from the left.
+        assert!(facility(&[0, 0, 0x4000_0000_0000_0000], facilities::VECTOR));
+        assert!(!facility(&[0, 0, 0x8000_0000_0000_0000], facilities::VECTOR));
+        // AT_HWCAP: VXRS only where the kernel keeps the vectors.
+        assert_eq!(hwcap::word(false), 2 | 4 | 16 | 32 | 512);
+        assert_eq!(hwcap::word(true), hwcap::word(false) | 2048);
+        assert_eq!(hwcap::VXRS, 1 << 11);
+        // The area: f_n in v_n's first half, v16 where `vstm`'s second
+        // store begins, the FPC after the last vector, all in WORDS.
+        assert_eq!((fp_area::fp(0), fp_area::fp(1), fp_area::fp(15)), (0, 16, 240));
+        assert_eq!(fp_area::vector(16), fp_area::HIGH_VECTORS);
+        assert_eq!(fp_area::vector(31) + 16, fp_area::FPC);
+        assert_eq!(fp_area::FPC / 8 + 1, fp_area::WORDS);
     }
 
     #[test]

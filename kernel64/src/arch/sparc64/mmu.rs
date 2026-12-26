@@ -20,6 +20,17 @@
 //! spills and fills of a program's windows go through it. A switch to a
 //! process keeps what the TLB holds of it, unless the tag was another
 //! space's since (`forget`): then that context is demapped first.
+//!
+//! The TSB (k173-6): a table in memory of the walk's answers, which the
+//! miss handler looks in before it walks (entry.rs) - a direct-mapped
+//! cache of TTEs by page, tagged with the address and context the MMU's
+//! tag access register gives (kernel64::sparc64::tsb). What makes the
+//! TLB forget makes the TSB forget too: a page's demap clears its entry
+//! (`flush`), a context's or everything's clears all of it. The miss
+//! handler reads and writes it physically; the kernel writes it so too
+//! (`tsb_clear`), never through the image's window - the UltraSPARC's
+//! data cache is virtually indexed, and the handler's accesses bypass
+//! it.
 
 use core::arch::asm;
 use core::ops::Range;
@@ -28,13 +39,61 @@ use core::sync::atomic::Ordering;
 use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE};
 use kernel64::memory::frame::FrameAllocator;
 use kernel64::paging::{Flags, PageSize, PageTables};
-use kernel64::sparc64::{asi, index, leaf, tte, tte_of_big, tte_of_leaf, window_of, window_physical, Window, IDENTITY_SIZE, KERNEL_WINDOW, LEVELS, TLB_ENTRIES};
+use kernel64::sparc64::{asi, index, leaf, tsb, tte, tte_of_big, tte_of_leaf, window_of, window_physical, Window, IDENTITY_SIZE, KERNEL_WINDOW, LEVELS, TLB_ENTRIES};
 
 use super::entry::TLB_ROOTS;
 use crate::mm;
 
 pub fn init() {
     forget_all();
+    TLB_ROOTS[5].store(kernel_physical(TSB.as_ptr() as u64), Ordering::Relaxed);
+}
+
+/// The TSB: ENTRIES pairs of (tag, TTE). A tag of 0 is no entry: address
+/// 0 in context 0 is never walked (the boot identity window answers it,
+/// then nothing does).
+static TSB: [core::sync::atomic::AtomicU64; 2 * tsb::ENTRIES as usize] = [const { core::sync::atomic::AtomicU64::new(0) }; 2 * tsb::ENTRIES as usize];
+
+/// The TSB's tag at entry `entry` made 0 - physically, as the miss
+/// handler reads it.
+fn tsb_clear(entry: u64) {
+    let at = kernel_physical(TSB.as_ptr() as u64) + 16 * entry;
+    // SAFETY: a doubleword of the TSB, physical: only the miss handler
+    // reads it, which then walks.
+    unsafe { asm!("stxa %g0, [{a}] {asi}", a = in(reg) at, asi = const asi::PHYS_USE_EC, options(nostack, preserves_flags)) };
+}
+
+/// Whether the TSB holds a TTE for `virt`'s page in context 0 (the
+/// kernel's), read physically as the miss handler does.
+fn tsb_holds(virt: u64) -> bool {
+    let at = kernel_physical(TSB.as_ptr() as u64) + 16 * tsb::entry(virt);
+    let (tag, data): (u64, u64);
+    // SAFETY: reads of the TSB, physical.
+    unsafe {
+        asm!(
+            "ldxa [{a}] {asi}, {t}",
+            "ldxa [{b}] {asi}, {d}",
+            a = in(reg) at,
+            b = in(reg) at + 8,
+            t = out(reg) tag,
+            d = out(reg) data,
+            asi = const asi::PHYS_USE_EC,
+            options(nostack, preserves_flags, readonly),
+        )
+    };
+    tag == virt & !(PAGE_SIZE - 1) && data & tte::VALID != 0
+}
+
+/// The whole TSB forgotten.
+fn tsb_forget_all() {
+    for entry in 0..tsb::ENTRIES {
+        tsb_clear(entry);
+    }
+}
+
+/// The entry that could hold `virt`'s page forgotten, in any context.
+fn tsb_forget_page(virt: u64) {
+    tsb_clear(tsb::entry(virt));
 }
 
 pub fn tlb_entries() -> u64 {
@@ -47,6 +106,7 @@ pub fn tlb_entries() -> u64 {
 /// set to 0 first).
 fn forget_all() {
     let were_enabled = super::disable_interrupts();
+    tsb_forget_all();
     for entry in 0..TLB_ENTRIES {
         let at = entry << 3;
         let (data, instruction): (u64, u64);
@@ -244,6 +304,8 @@ pub fn current_context() -> u64 {
 /// way of the secondary register, put back after).
 fn forget_context(context: u64) {
     let were_enabled = super::disable_interrupts();
+    // The TSB's entries are not kept by context: all of it.
+    tsb_forget_all();
     let before = current_context();
     // SAFETY: only remembered translations are discarded; the secondary
     // context is the running process's again afterwards.
@@ -289,17 +351,20 @@ pub fn flush_pages(pages: &[u64]) {
 /// Instructions were written to memory: the UltraSPARC's instruction
 /// cache is kept coherent with stores by `flush`, a doubleword at a
 /// time (the IIi's I-cache snoops stores; the flush also empties the
-/// pipeline).
+/// pipeline). Every 8 bytes, as the V9 manual's FLUSH says (its
+/// doubleword; ports-64-jit-1: it stepped by 32, three doublewords of
+/// four left out).
 pub fn code_written(start: *const u8, length: usize) {
-    let start = start as u64 & !7;
-    let end = start + length as u64;
-    let mut at = start;
-    while at < end {
+    // The end from the unrounded start (kernel64::cachelines; rounded
+    // first, an unaligned breakpoint's last doubleword was left out).
+    for at in kernel64::cachelines::lines(start as u64, length as u64, FLUSH_STRIDE) {
         // SAFETY: an instruction-cache synchronisation; touches nothing.
         unsafe { asm!("flush {}", in(reg) at, options(nostack, preserves_flags)) };
-        at += 32;
     }
 }
+
+/// What one `flush` covers: a doubleword (SPARC V9, FLUSH).
+const FLUSH_STRIDE: u64 = 8;
 
 /// A page added where there was none: the TLB never holds "nothing
 /// here" (a miss is not remembered), so nothing to forget - but a
@@ -332,6 +397,7 @@ pub fn forget_everywhere(start: u64, end: u64) {
 /// secondary (the running process's) and the nucleus.
 pub fn flush(virt: u64) {
     let page = virt & !(PAGE_SIZE - 1);
+    tsb_forget_page(page);
     // SAFETY: only discards remembered translations.
     unsafe {
         asm!(
@@ -454,6 +520,92 @@ pub fn selftest() {
         "[paging] one address mapped to the page at {:#x}, then to the one at {:#x}: the CPU reads the new page there",
         first.as_u64(),
         second.as_u64()
+    );
+    tsb_selftest();
+}
+
+/// Pages swept by the TSB's check: more than the TLB holds, fewer than
+/// the TSB, so every access misses the TLB and, the second time round,
+/// finds its TTE in the TSB.
+const SWEPT: u64 = 3 * TLB_ENTRIES;
+const ROUNDS: u64 = 16;
+
+/// The TSB checked and measured (k173-6): SWEPT pages mapped at
+/// TEST_PAGE, each holding its own number, read ROUNDS times over -
+/// every read a TLB miss - with the TSB off (every miss walks) and on
+/// (after the first round, every miss is the TSB's). Then a page mapped
+/// to another frame and flushed reads the new frame: the TSB forgot it.
+fn tsb_selftest() {
+    let root = TLB_ROOTS[5].load(Ordering::Relaxed);
+    let frames_used: alloc::vec::Vec<PhysAddr> = mm::with_memory(|tables, frames| {
+        (0..SWEPT)
+            .map(|n| {
+                let frame = frames.allocate().expect("no free frame");
+                // SAFETY: a fresh frame, through the direct map.
+                unsafe { phys_to_virt(frame).as_mut_ptr::<u64>().write_volatile(n) };
+                tables.map(VirtAddr::new(TEST_PAGE + n * PAGE_SIZE), frame, PageSize::Size4K, Flags::GLOBAL | Flags::NO_EXECUTE, frames).expect("mapping a TSB test page");
+                frame
+            })
+            .collect()
+    });
+    let sweep = || {
+        let start = super::clock();
+        for _ in 0..ROUNDS {
+            for n in 0..SWEPT {
+                // SAFETY: mapped above, holding n.
+                let read = unsafe { ((TEST_PAGE + n * PAGE_SIZE) as *const u64).read_volatile() };
+                assert_eq!(read, n, "a TSB test page read another's number");
+            }
+        }
+        super::clock() - start
+    };
+    // Each way three times, alternately, the fastest of each kept: the
+    // clock is QEMU's, and the host's other work shows in it.
+    let (mut walked, mut cached, mut kept) = (u64::MAX, u64::MAX, 0);
+    for _ in 0..3 {
+        TLB_ROOTS[5].store(0, Ordering::Relaxed);
+        forget_all();
+        walked = walked.min(sweep());
+        TLB_ROOTS[5].store(root, Ordering::Relaxed);
+        forget_all();
+        cached = cached.min(sweep());
+        // Every page swept has its TTE in the TSB now, under its own tag.
+        kept = (0..SWEPT).filter(|n| tsb_holds(TEST_PAGE + n * PAGE_SIZE)).count() as u64;
+        assert_eq!(kept, SWEPT, "the TSB lost a page's TTE that nothing made it forget");
+    }
+    // One page to a new frame: its old TTE is in the TSB, which `flush`
+    // must make it forget.
+    let fresh = mm::with_memory(|tables, frames| {
+        let fresh = frames.allocate().expect("no free frame");
+        // SAFETY: a fresh frame, through the direct map.
+        unsafe { phys_to_virt(fresh).as_mut_ptr::<u64>().write_volatile(0x7473_6221) };
+        assert_eq!(tables.unmap(VirtAddr::new(TEST_PAGE)), Some(frames_used[0]));
+        flush(TEST_PAGE);
+        frames.free(frames_used[0]);
+        tables.map(VirtAddr::new(TEST_PAGE), fresh, PageSize::Size4K, Flags::GLOBAL | Flags::NO_EXECUTE, frames).expect("mapping a TSB test page");
+        user_page_added(TEST_PAGE);
+        fresh
+    });
+    // SAFETY: mapped just now.
+    let read = unsafe { (TEST_PAGE as *const u64).read_volatile() };
+    assert_eq!(read, 0x7473_6221, "after a flush the TSB still gave the old page's TTE");
+    mm::with_memory(|tables, frames| {
+        for n in 0..SWEPT {
+            let page = TEST_PAGE + n * PAGE_SIZE;
+            let frame = tables.unmap(VirtAddr::new(page)).expect("a TSB test page went missing");
+            flush(page);
+            frames.free(frame);
+        }
+    });
+    let _ = fresh;
+    let misses = SWEPT * ROUNDS;
+    kprintln!(
+        "[paging] the TSB ({} entries): {misses} TLB misses over {SWEPT} pages took {} ticks walking the tables, {} with the TSB ({} and {} a miss); {kept} pages' TTEs kept there; a page flushed is forgotten there",
+        tsb::ENTRIES,
+        walked,
+        cached,
+        walked / misses,
+        cached / misses
     );
 }
 

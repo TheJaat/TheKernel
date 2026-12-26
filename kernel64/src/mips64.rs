@@ -46,6 +46,11 @@ pub const UNCACHED_WINDOW: u64 = 0xFFFF_FFFF_A000_0000;
 /// address, with no TLB - the direct map.
 pub const CACHED_PHYSICAL: u64 = 0x9800_0000_0000_0000;
 
+/// xkphys with cache mode 2 (uncached): every physical address, for
+/// device registers past ckseg1's 512 MiB (k173-8: loongson3-virt's
+/// interrupt controller and mailboxes at 0x3FF0_xxxx).
+pub const UNCACHED_PHYSICAL: u64 = 0x9000_0000_0000_0000;
+
 /// xkseg, the kernel's mapped half: bits 63-62 both set (EntryHi.R 3).
 pub const KERNEL_MAPPED: u64 = 0xC000_0000_0000_0000;
 
@@ -149,6 +154,11 @@ pub mod interrupt {
     pub const SOFTWARE: u64 = 3;
     /// IP2: Malta's i8259 pair (through the GT-64120).
     pub const I8259: u64 = 1 << 2;
+    /// IP2 on loongson3-virt (k173-8): its LIOINTC, every input routed
+    /// there.
+    pub const LIOINTC: u64 = 1 << 2;
+    /// IP6 on loongson3-virt: the core's IPI status word.
+    pub const IPI: u64 = 1 << 6;
     /// IP7: the CP0 timer (Count reached Compare).
     pub const TIMER: u64 = 1 << 7;
 }
@@ -286,6 +296,71 @@ pub mod leaf {
     }
 }
 
+/// The primary instruction cache's geometry, from Config1 (CP0 16,
+/// select 1): IL (bits 21-19) the line, 2 << IL bytes, 0 for no cache;
+/// IS (24-22) the sets a way, 64 << IS (7: 32); IA (18-16) the ways,
+/// IA + 1. None without an instruction cache. What an index operation
+/// must step over to reach every set of every way (ports-64-jit-1:
+/// `mmu::instruction_cache_dropped`, through `index_addresses`).
+pub const fn instruction_cache(config1: u32) -> Option<CacheGeometry> {
+    let il = (config1 >> 19) & 7;
+    if il == 0 {
+        return None;
+    }
+    let line = 2u64 << il;
+    let is = (config1 >> 22) & 7;
+    let sets = if is == 7 { 32 } else { 64u64 << is };
+    let ways = ((config1 >> 16) & 7) as u64 + 1;
+    Some(CacheGeometry { line, sets, ways })
+}
+
+/// A cache's line in bytes, its sets a way and its ways.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct CacheGeometry {
+    pub line: u64,
+    pub sets: u64,
+    pub ways: u64,
+}
+
+impl CacheGeometry {
+    pub const fn size(self) -> u64 {
+        self.line * self.sets * self.ways
+    }
+}
+
+/// Whether PRId (CP0 15) names a Loongson-3 (Loongson64: legacy company
+/// 0, implementation 0x61, 0x63 or 0xC0 - Linux's PRID_IMP_LOONGSON_64R,
+/// 64C and 64G), whose index cache operations take the way from the
+/// address's lowest bits, not from above the way's size.
+pub const fn is_loongson64(prid: u32) -> bool {
+    let (company, implementation) = ((prid >> 16) & 0xFF, (prid >> 8) & 0xFF);
+    company == 0 && matches!(implementation, 0x61 | 0x63 | 0xC0)
+}
+
+/// The addresses, from `base`, an index operation is given to reach
+/// every set of every way once (ports-64-jit-1, from review). The
+/// release 2 rule: the way is the index's next bits above the set, so
+/// the whole cache is one run of lines. Loongson-3's (Linux's c-r4k.c,
+/// `waybit = 0`): each set's address with the way in its lowest bits -
+/// the run above reached way 0 only there.
+pub fn index_addresses(cache: CacheGeometry, base: u64, loongson: bool) -> impl Iterator<Item = u64> {
+    let way_size = cache.line * cache.sets;
+    let (ways, way_step, way_span) = if loongson { (cache.ways, 1, way_size) } else { (1, 0, cache.size()) };
+    (0..ways).flat_map(move |way| (0..way_span / cache.line).map(move |n| base + n * cache.line + way * way_step))
+}
+
+/// How many spurious kernel faults in a row (traps.rs): `last` the one
+/// before as (address, EPC, tick) and `run` its count, `this` the new
+/// one. The same address and EPC within a tick of the last adds one;
+/// anything else starts a run of one.
+pub const fn spurious_run(last: (u64, u64, u64), run: u64, this: (u64, u64, u64)) -> u64 {
+    if last.0 == this.0 && last.1 == this.1 && this.2.wrapping_sub(last.2) <= 1 {
+        run.saturating_add(1)
+    } else {
+        1
+    }
+}
+
 /// EntryHi's region bits (R, 63-62) for an address: 0 xuseg, 3 xkseg -
 /// which root the refill walks.
 pub const fn is_kernel_mapped(address: u64) -> bool {
@@ -362,6 +437,14 @@ pub const fn compare_after(now: u64, ticks: u64) -> u32 {
     now.wrapping_add(ticks) as u32
 }
 
+/// Whether Count (`count`) has already passed `compare`, so that the
+/// interrupt would come only after a whole turn: the two within half a
+/// turn of each other, and Compare not ahead (k173-8). Equal is passed:
+/// the match may have been missed in the very write.
+pub const fn compare_passed(compare: u32, count: u32) -> bool {
+    (compare.wrapping_sub(count) as i32) <= 0
+}
+
 /// A 64-bit count from the 32-bit Count register: `last` the previous
 /// 64-bit value (from this CPU), `count` what Count says now. Correct
 /// while it is read at least once per 2^32 ticks (21 s at 200 MHz) -
@@ -382,6 +465,27 @@ pub const fn rdhwr_user_local(word: u32) -> Option<u32> {
     } else {
         None
     }
+}
+
+/// The second board, QEMU's `loongson3-virt` (k173-8): SMP, a PCI
+/// Express host, LEFI's tables.
+pub mod loongson;
+
+/// The kernel's number for a CPU, kept in CP0 Context's PTEBase field
+/// (bits 63-23, which software owns: the CPU writes only BadVPN2 below
+/// them), as Linux's MIPS SMP keeps it there - not EBase.CPUNum, which on
+/// loongson3-virt is not 0 for the boot CPU (k173-8: QEMU makes its CPUs
+/// last first). Set at each CPU's first instruction.
+pub const CPU_NUMBER_SHIFT: u32 = 23;
+
+/// Context's value for CPU `number`.
+pub const fn context_for(number: u64) -> u64 {
+    number << CPU_NUMBER_SHIFT
+}
+
+/// The CPU number in a Context value.
+pub const fn cpu_number(context: u64) -> u64 {
+    context >> CPU_NUMBER_SHIFT
 }
 
 /// Malta's interrupt controllers (k173-4): the PIIX4's i8259 pair, the
@@ -463,6 +567,65 @@ pub mod i8259 {
     }
 }
 
+/// Malta's PCI pins (k173-6): the four PCI interrupt lines, PIRQA-D,
+/// reach the i8259 pair through the PIIX4's routing registers, and the
+/// board wires each slot's pins to them (`pirq`). Linux and YAMON route
+/// A and B to IRQ 10, C and D to 11; the kernel does the same, and makes
+/// those two lines level-triggered in the ELCR - a PCI pin is a level,
+/// shared, and an edge would be lost while another device holds it up.
+pub mod piix4 {
+    /// The PIIX4's ISA bridge, bus 0's device 10, function 0; its four
+    /// routing registers (PIRQRC[A:D]), each an IRQ in bits 3-0 and
+    /// bit 7 set to route nothing.
+    pub const DEVICE: u8 = 10;
+    pub const PIRQ_ROUTE: u8 = 0x60;
+    pub const NOT_ROUTED: u8 = 0x80;
+    /// The IRQ each of PIRQA-D is routed to.
+    pub const ROUTE: [u8; 4] = [10, 10, 11, 11];
+    /// The two edge/level control registers (the master's, the slave's):
+    /// a set bit makes that IRQ level-triggered.
+    pub const ELCR_MASTER: u64 = 0x4D0;
+    pub const ELCR_SLAVE: u64 = 0x4D1;
+
+    /// Which PIRQ (0-3: A-D) `pin` (1-4: INTA#-INTD#) of bus 0's `slot`
+    /// is wired to, as Malta's board does it: the PIIX4's USB (slot 10)
+    /// to D, the on-board Ethernet (11) to B, the audio (12) to C; the
+    /// four PCI slots (18-21) rotated, a slot's INTA# on its own PIRQ;
+    /// anything else straight through. None for no pin.
+    pub const fn pirq(slot: u8, pin: u8) -> Option<u8> {
+        if pin == 0 || pin > 4 {
+            return None;
+        }
+        Some(match slot {
+            10 => 3,
+            11 => 1,
+            12 => 2,
+            18..=21 => (slot - 18 + pin - 1) & 3,
+            _ => pin - 1,
+        })
+    }
+
+    /// The IRQ `slot`'s `pin` arrives on, once routed.
+    pub const fn irq(slot: u8, pin: u8) -> Option<u8> {
+        match pirq(slot, pin) {
+            Some(pirq) => Some(ROUTE[pirq as usize]),
+            None => None,
+        }
+    }
+
+    /// The ELCR pair with ROUTE's lines level-triggered as well as what
+    /// `master` and `slave` had: (master's byte, slave's byte).
+    pub const fn elcr(master: u8, slave: u8) -> (u8, u8) {
+        let mut bits = (master as u16) | (slave as u16) << 8;
+        let mut i = 0;
+        while i < ROUTE.len() {
+            bits |= 1 << ROUTE[i];
+            i += 1;
+        }
+        (bits as u8, (bits >> 8) as u8)
+    }
+}
+
 /// Malta's PCI bus (k173-5): the GT-64120 system controller is its host
 /// bridge. Configuration cycles through its two registers, as a PC's
 /// 0xCF8/0xCFC; its windows put the bus's ports and memory in the CPU's
@@ -513,6 +676,15 @@ pub mod gt64120 {
         ((start >> 21) as u32, ((start + size - 1) >> 21) as u32)
     }
 
+    /// A configuration word with `width` bytes (1 or 2) at `offset`'s
+    /// lanes replaced by `value`: the data register takes only words, so
+    /// a narrow write is the word read, merged, and written (k173-6).
+    pub const fn merge(word: u32, offset: u8, width: u8, value: u32) -> u32 {
+        let shift = (offset & (4 - width)) as u32 * 8;
+        let mask = if width == 1 { 0xFF } else { 0xFFFF };
+        (word & !(mask << shift)) | (value & mask) << shift
+    }
+
     /// Whether `device` on bus 0 is the board's own.
     pub fn is_board_device(device: u8) -> bool {
         BOARD_DEVICES.contains(&device)
@@ -530,6 +702,7 @@ mod tests {
         // xkphys: bits 63-62 = 2, the cache mode in 61-59 (3).
         assert_eq!(CACHED_PHYSICAL >> 62, 2);
         assert_eq!((CACHED_PHYSICAL >> 59) & 7, 3);
+        assert_eq!((UNCACHED_PHYSICAL >> 62, (UNCACHED_PHYSICAL >> 59) & 7), (2, 2), "xkphys, uncached");
         assert!(is_kernel_mapped(KERNEL_MAPPED) && is_kernel_mapped(0xC000_C000_0000_0000));
         assert!(!is_kernel_mapped(0x7FFF_FFFF_0000) && !is_kernel_mapped(CACHED_PHYSICAL));
         // ckseg0 is not xkseg: it never reaches the refill.
@@ -544,6 +717,46 @@ mod tests {
         assert_eq!(index(0x0000_7FFF_FFFF_0000, 4), 0xFF, "the user stack's top: the low half");
         assert_eq!(index(0x40_0000, 2), 2);
         assert_eq!(index(0x40_3000, 1), 3);
+    }
+
+    #[test]
+    fn a_narrow_configuration_write_is_a_word_merged() {
+        let word = 0x8080_8080;
+        assert_eq!(gt64120::merge(word, 0x60, 1, 10), 0x8080_800A);
+        assert_eq!(gt64120::merge(word, 0x61, 1, 10), 0x8080_0A80);
+        assert_eq!(gt64120::merge(word, 0x63, 1, 0x1FF), 0xFF80_8080, "a byte's value: its low eight bits");
+        assert_eq!(gt64120::merge(word, 0x60, 1, 0x1FF), 0x8080_80FF, "nothing of the value past its width reaches the next lane");
+        assert_eq!(gt64120::merge(word, 0x04, 2, 0x1_0001), 0x8080_0001);
+        assert_eq!(gt64120::merge(word, 0x04, 2, 0x0547), 0x8080_0547);
+        assert_eq!(gt64120::merge(word, 0x06, 2, 0xFFFF), 0xFFFF_8080);
+        assert_eq!(gt64120::merge(word, 0x07, 2, 0x1234), 0x1234_8080, "a half-word at its even lanes");
+        assert_eq!(gt64120::merge(0, 0x3D, 1, 1), 0x0000_0100);
+    }
+
+    #[test]
+    fn the_pci_pins_are_routed() {
+        // QEMU's malta_pci_slot_get_pirq, and the board's.
+        assert_eq!(piix4::pirq(19, 1), Some(1), "slot 19 (00:13.0), the test's disk: INTA# on PIRQB");
+        assert_eq!(piix4::pirq(18, 1), Some(0));
+        assert_eq!(piix4::pirq(18, 4), Some(3));
+        assert_eq!(piix4::pirq(21, 1), Some(3));
+        assert_eq!(piix4::pirq(21, 2), Some(0), "rotated past D back to A");
+        assert_eq!(piix4::pirq(10, 4), Some(3));
+        assert_eq!(piix4::pirq(11, 1), Some(1));
+        assert_eq!(piix4::pirq(12, 1), Some(2));
+        assert_eq!(piix4::pirq(5, 3), Some(2), "straight through");
+        assert_eq!(piix4::pirq(19, 0), None);
+        assert_eq!(piix4::pirq(19, 5), None);
+        assert_eq!(piix4::irq(19, 1), Some(10));
+        assert_eq!(piix4::irq(18, 3), Some(11));
+        assert_eq!(piix4::irq(20, 2), Some(11), "slot 20's INTB#: PIRQD");
+        assert_eq!(piix4::irq(19, 0), None);
+        for irq in piix4::ROUTE {
+            assert!(i8259::is_device_line(u32::from(irq)) && irq >= 8, "on the slave, a device line");
+        }
+        // IRQ 10 and 11 are the slave's bits 2 and 3; the master's left.
+        assert_eq!(piix4::elcr(0, 0), (0, 0x0C));
+        assert_eq!(piix4::elcr(0x20, 0x01), (0x20, 0x0D));
     }
 
     #[test]
@@ -623,6 +836,16 @@ mod tests {
     }
 
     #[test]
+    fn a_compare_count_has_passed_is_known() {
+        assert!(!compare_passed(1500, 1000));
+        assert!(compare_passed(1000, 1500), "Count went past while the write waited");
+        assert!(compare_passed(1000, 1000));
+        assert!(!compare_passed(0x10, 0xFFFF_FFF0), "ahead, past the 32-bit top");
+        assert!(compare_passed(0xFFFF_FFF0, 0x10), "behind, Count wrapped");
+        assert!(!compare_passed(compare_after(5, 0x7FFF_FFFF), 5), "the farthest compare_after sets is still ahead");
+    }
+
+    #[test]
     fn the_count_is_extended_to_64_bits() {
         assert_eq!(extend_count(0, 5), 5);
         assert_eq!(extend_count(0x1_0000_0010, 0x20), 0x1_0000_0020);
@@ -637,6 +860,69 @@ mod tests {
         assert_eq!(rdhwr_user_local(0x7C04_E83B), Some(4));
         assert_eq!(rdhwr_user_local(0x7C03_103B), None, "rdhwr $3, $2: the counter, not UserLocal");
         assert_eq!(rdhwr_user_local(0), None);
+    }
+
+    #[test]
+    fn the_cpus_number_is_in_contexts_software_bits() {
+        assert_eq!(context_for(3), 3 << 23);
+        assert_eq!(cpu_number(context_for(5) | 0x7F_FFF0), 5, "BadVPN2, the CPU's half, does not change it");
+        assert_eq!(cpu_number(context_for(255)), 255);
+        assert_eq!(cpu_number(0), 0);
+    }
+
+    /// Config1's instruction cache (ports-64-jit-1): Loongson-3A's 64 KiB,
+    /// four ways of 512 sets of 32-byte lines (IS 3, IL 4, IA 3); IS 7
+    /// is 32 sets; IL 0 is no cache, whatever the rest says.
+    #[test]
+    fn config1_gives_the_instruction_cache() {
+        let geometry = |config1| instruction_cache(config1).map(|cache| (cache.line, cache.size()));
+        assert_eq!(geometry(3 << 22 | 4 << 19 | 3 << 16), Some((32, 64 << 10)));
+        assert_eq!(geometry(7 << 22 | 1 << 19), Some((4, 4 * 32)), "IS 7: 32 sets; IA 0: one way");
+        assert_eq!(geometry(5 << 22 | 2 << 16), None, "IL 0: no instruction cache");
+        assert_eq!(geometry(0xFFFF_FFFF & !(7 << 19)), None);
+        assert_eq!(geometry(2 << 22 | 5 << 19 | 1 << 16 | 0x8000_0000), Some((64, 64 * 256 * 2)), "the bits around are not read");
+        assert_eq!(instruction_cache(3 << 22 | 4 << 19 | 3 << 16), Some(CacheGeometry { line: 32, sets: 512, ways: 4 }));
+    }
+
+    /// ports-64-jit-1 (from review): a run of spurious faults grows only
+    /// at the same address and EPC, a tick apart at most.
+    #[test]
+    fn spurious_faults_counted_in_a_row() {
+        let mut run = 0;
+        let mut last = (0, 0, 0);
+        for tick in [5, 5, 6, 6, 7, 8, 8, 9] {
+            run = spurious_run(last, run, (0xC000_0000_1000, 0x8000_2000, tick));
+            last = (0xC000_0000_1000, 0x8000_2000, tick);
+        }
+        assert_eq!(run, 8);
+        assert_eq!(spurious_run(last, run, (0xC000_0000_2000, 0x8000_2000, 9)), 1, "another address");
+        assert_eq!(spurious_run(last, run, (0xC000_0000_1000, 0x8000_2004, 9)), 1, "another instruction");
+        assert_eq!(spurious_run(last, run, (0xC000_0000_1000, 0x8000_2000, 11)), 1, "two ticks later");
+        assert_eq!(spurious_run((0, 0, 0), 0, (0, 0, 0)), 1, "the first is a run of one");
+        assert_eq!(spurious_run(last, u64::MAX, last), u64::MAX);
+    }
+
+    /// ports-64-jit-1 (from review): every set of every way once - the
+    /// release 2 way bits above the set, Loongson-3's in the lowest bits.
+    #[test]
+    fn index_operations_reach_every_way() {
+        use alloc::vec::Vec;
+        let cache = CacheGeometry { line: 32, sets: 4, ways: 4 };
+        let r2: Vec<u64> = index_addresses(cache, 0x1000, false).collect();
+        assert_eq!(r2.len(), 16);
+        assert_eq!((r2[0], r2[4], r2[15]), (0x1000, 0x1000 + 4 * 32, 0x1000 + 15 * 32), "way n from n times the way's size");
+        let loongson: Vec<u64> = index_addresses(cache, 0x1000, true).collect();
+        assert_eq!(loongson.len(), 16);
+        for way in 0..4 {
+            for set in 0..4 {
+                assert!(loongson.contains(&(0x1000 + set * 32 + way)), "Loongson-3: set {set} of way {way}");
+            }
+        }
+        assert!(loongson.iter().all(|&at| at < 0x1000 + 4 * 32), "never past one way's size");
+        assert!(is_loongson64(0x6305), "QEMU's Loongson-3A1000");
+        assert!(is_loongson64(0x6308) && is_loongson64(0xC001) && is_loongson64(0x6100));
+        assert!(!is_loongson64(0x0001_8000), "a MIPS 4Kc: company 1");
+        assert!(!is_loongson64(0x0001_9300), "a 24K");
     }
 
     #[test]

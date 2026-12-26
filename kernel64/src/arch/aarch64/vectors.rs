@@ -612,8 +612,14 @@ fn handle(vector: u64, frame: &mut Frame) {
                 crate::signals::on_return(frame);
                 return;
             }
-            let args = [frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5]];
-            frame.x[0] = crate::syscall::dispatch(frame.x[8], args);
+            let number = frame.x[8];
+            let mut args = [frame.x[0], frame.x[1], frame.x[2], frame.x[3], frame.x[4], frame.x[5]];
+            frame.x[0] = crate::syscall::dispatch_returning_args(number, &mut args);
+            // A register message's answer (K251, abi::regs): back in x1
+            // to x5, before a signal's entry saves them.
+            if crate::syscall::returns_args(number) {
+                frame.x[1..6].copy_from_slice(&args[1..6]);
+            }
             crate::signals::deliver_pending(frame);
             // A debugger's step over this `svc`: it stops here (K262).
             crate::debug::after_syscall(frame);

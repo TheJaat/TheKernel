@@ -253,8 +253,14 @@ fn program_trap(frame: &mut Frame) {
             crate::signals::on_return(frame);
             return;
         }
-        let args = [frame.o[0], frame.o[1], frame.o[2], frame.o[3], frame.o[4], frame.o[5]];
-        frame.o[0] = crate::syscall::dispatch(frame.g[1], args);
+        let mut args = [frame.o[0], frame.o[1], frame.o[2], frame.o[3], frame.o[4], frame.o[5]];
+        let number = frame.g[1];
+        frame.o[0] = crate::syscall::dispatch_returning_args(number, &mut args);
+        // A register message's answer (K251, abi::regs; ports-64-jit-1):
+        // back in %o1 to %o5.
+        if crate::syscall::returns_args(number) {
+            frame.o[1..6].copy_from_slice(&args[1..6]);
+        }
         crate::signals::deliver_pending(frame);
         return;
     }

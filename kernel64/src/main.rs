@@ -29,7 +29,7 @@
 #![cfg_attr(target_arch = "aarch64", allow(dead_code))]
 // RISC-V 64 (K169) has come less far still: no programs yet, so more of
 // the shared modules go unused there.
-#![cfg_attr(target_arch = "riscv64", allow(dead_code, unused_imports, unused_variables))]
+#![cfg_attr(any(target_arch = "riscv64", target_arch = "riscv32"), allow(dead_code, unused_imports, unused_variables))]
 // LoongArch64 (K170) is at its first step: one CPU, no programs.
 #![cfg_attr(target_arch = "loongarch64", allow(dead_code, unused_imports, unused_variables))]
 // MIPS64 (K173) likewise; and MIPS's `asm!` is not stable yet.
@@ -42,6 +42,10 @@
 #![cfg_attr(target_arch = "x86", allow(dead_code, unused_imports, unused_variables))]
 // s390x (K172) likewise: one CPU, no devices.
 #![cfg_attr(target_arch = "s390x", allow(dead_code, unused_imports, unused_variables))]
+// PowerPC64 (K171) likewise: one CPU, no devices.
+#![cfg_attr(target_arch = "powerpc64", allow(dead_code, unused_imports, unused_variables))]
+// ARMv7-A (K175, k175-armv7-1): one CPU, the checks' boots.
+#![cfg_attr(target_arch = "arm", allow(dead_code, unused_imports, unused_variables))]
 
 // Box, Vec, String and friends - backed by the heap in mm.rs.
 extern crate alloc;
@@ -82,9 +86,9 @@ mod pressure;
 mod reclaim;
 mod process;
 mod signals;
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
 mod mmio_devices;
-#[cfg(target_arch = "riscv64")]
+#[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 mod boot_riscv64;
 #[cfg(target_arch = "loongarch64")]
 mod boot_loongarch64;
@@ -96,6 +100,10 @@ mod boot_sparc64;
 mod boot_i686;
 #[cfg(target_arch = "s390x")]
 mod boot_s390x;
+#[cfg(target_arch = "powerpc64")]
+mod boot_powerpc64;
+#[cfg(target_arch = "arm")]
+mod boot_armv7;
 mod programs;
 mod random;
 mod selftest;
@@ -805,8 +813,8 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
 /// ramfb too (rv-screen-1), and its power the SBI's. And on MIPS64
 /// (k173-4): Malta's 16550 (on the i8259 pair's line 4), no screen, no
 /// power handle yet; on SPARC64 (k173-5) sun4u's 16550, on the PCI
-/// bridge's line 0x2B.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "mips64", target_arch = "sparc64"))]
+/// bridge's line 0x2B. RV32 and ARMv7-A (K175) as RISC-V 64 and AArch64.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm", target_arch = "mips64", target_arch = "sparc64"))]
 pub(crate) fn start_init(
     machine: &kernel64::devicetree::Machine,
     screen: Option<(abi::FramebufferInfo, memory_object::MemoryObject)>,
@@ -883,11 +891,14 @@ pub(crate) fn start_init(
     }
     #[cfg(target_arch = "aarch64")]
     power::offer(&to_init, machine.firmware_call);
-    #[cfg(target_arch = "riscv64")]
+    #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
     power::offer(&to_init);
+    #[cfg(target_arch = "arm")]
+    power::offer(&to_init, machine.firmware_call);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     ipc::offer_linker(&to_init);
+    ipc::offer_jit(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
     // keeper's (K147): init's handles, which it hands each init it
@@ -924,7 +935,7 @@ pub(crate) fn start_init(
 
 /// The screen's size. The PC's loader picks the same, so that both
 /// machines show the same console.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32"))]
 const SCREEN: (u32, u32) = (1024, 768);
 
 /// A screen, if QEMU was asked for one (`-device ramfb`): memory for
@@ -932,7 +943,7 @@ const SCREEN: (u32, u32) = (1024, 768);
 /// None, and a line saying why, if there is no fw_cfg device, no
 /// "etc/ramfb" in it, or no memory. AArch64's and RISC-V's `virt` both
 /// have the fw_cfg device (`qemu,fw-cfg-mmio`) and take `-device ramfb`.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32"))]
 pub(crate) fn ramfb(tree: &kernel64::devicetree::Tree) -> Option<(abi::FramebufferInfo, memory_object::MemoryObject)> {
     use core::sync::atomic::{fence, Ordering};
     use kernel64::fwcfg;
@@ -1176,7 +1187,7 @@ pub(crate) fn read_madt(memory: &impl kernel64::acpi::PhysicalMemory, rsdp: u64)
 /// through a pointer of its own, and every reference to the tree made
 /// before is dead by then. The tree is read again afterwards, through
 /// the direct map, and finds zeroes in those properties.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
 pub(crate) fn take_tree_seed(device_tree: u64) -> kernel64::bootseed::Seed {
     use kernel64::memory::addr::{phys_to_virt, PhysAddr};
     let mut seed = kernel64::bootseed::Seed::new();
@@ -1435,6 +1446,7 @@ fn start_init(info: &BootInfo) {
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     ipc::offer_linker(&to_init);
+    ipc::offer_jit(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
     // keeper's (K147): init's handles, which it hands each init it
@@ -1700,6 +1712,8 @@ const _: &[u8] = include_bytes!("../linker.ld");
 const _: &[u8] = include_bytes!("../linker-aarch64.ld");
 #[cfg(target_arch = "riscv64")]
 const _: &[u8] = include_bytes!("../linker-riscv64.ld");
+#[cfg(target_arch = "riscv32")]
+const _: &[u8] = include_bytes!("../linker-riscv32.ld");
 #[cfg(target_arch = "loongarch64")]
 const _: &[u8] = include_bytes!("../linker-loongarch64.ld");
 #[cfg(target_arch = "mips64")]
@@ -1710,3 +1724,7 @@ const _: &[u8] = include_bytes!("../linker-sparc64.ld");
 const _: &[u8] = include_bytes!("../linker-i686.ld");
 #[cfg(target_arch = "s390x")]
 const _: &[u8] = include_bytes!("../linker-s390x.ld");
+#[cfg(target_arch = "powerpc64")]
+const _: &[u8] = include_bytes!("../linker-powerpc64le.ld");
+#[cfg(target_arch = "arm")]
+const _: &[u8] = include_bytes!("../linker-armv7.ld");

@@ -82,7 +82,7 @@ static GATE: kernel64::sync::SpinLock<pci::Gate> = kernel64::sync::SpinLock::new
 /// queues. Until the IOMMU is decided (iommu.rs), no other function's
 /// bus mastering goes on. Returns where its registers (BAR 0) are, if
 /// that BAR is a memory one of at least `size` bytes.
-#[cfg_attr(not(target_arch = "riscv64"), allow(dead_code))] // (an IOMMU kept is RISC-V's only, so far)
+#[cfg_attr(not(any(target_arch = "riscv64", target_arch = "riscv32")), allow(dead_code))] // (an IOMMU kept is RISC-V's only, so far)
 pub fn keep_iommu(device: &pci::Device, size: u64) -> Option<u64> {
     GATE.lock().keep_iommu(device.address);
     let mut config = Config;
@@ -181,6 +181,14 @@ pub fn offer(to_init: &Object) {
             kprintln!("[iommu] {}: no domain left - it will reach nothing", d.address);
         }
         let device = Arc::new(Device::new(Bus::Pci(d.address), bus::coherent()));
+        // A bus with no firmware tables to say where a pin arrives
+        // (Malta's, sun4u's; k173-6): the kernel knows the board's
+        // wiring, and routes the pin itself, as the power service does
+        // from ACPI.
+        #[cfg(any(target_arch = "mips64", target_arch = "sparc64"))]
+        if let Some((gsi, level, active_low)) = bus::route(&mut config, d.address) {
+            let _ = device.set_route(abi::device::route(gsi, level, active_low));
+        }
         // A display controller's screens' budget comes back when their
         // memory is freed (K232): checked here, before its driver asks.
         if d.class == 3 {
@@ -586,17 +594,8 @@ fn msix_to_new_line(config: &mut Config, address: Address, index: u16) -> Option
     if u64::from(msix.table_offset) + entry + pci::MSIX_ENTRY_SIZE > size {
         return None;
     }
-    let (line, message_address, message_data) = crate::arch::interrupt_controller().message(usize::from(index), address.requester())?;
-
-    // The table: in the BAR's memory, device registers, uncached.
-    let table = mm::map_mmio(base + u64::from(msix.table_offset) + entry, pci::MSIX_ENTRY_SIZE) as *mut u32;
-    // SAFETY: entry `index` of the table, just mapped; volatile, as for
-    // any device register. The vector control word last: it unmasks.
+    let (line, message_address) = msix_entry_to_new_line(address, index, msix.entries, base + u64::from(msix.table_offset) + entry)?;
     // (Turning MSI-X on again for a second entry changes nothing.)
-    let entry = MsixEntry { table: table as u64, address: message_address, data: message_data };
-    // SAFETY: as just said.
-    unsafe { entry.write() };
-    MSIX_WRITTEN.lock().push(entry);
     pci::enable_msix(config, address, &msix);
     if index > 0 {
         // The more entries (K79) said once each, with where their
@@ -604,6 +603,38 @@ fn msix_to_new_line(config: &mut Config, address: Address, index: u16) -> Option
         kprintln!("[pci] {address}: MSI-X entry {index}, a line of its own, message to {message_address:#x}");
     }
     Some(line)
+}
+
+/// Entry `index` of a function's MSI-X table, at physical `at`: a new
+/// line from the interrupt controller, its message written into the
+/// entry (and kept, for `restore_msix`), the entry unmasked. The line,
+/// and where its message goes.
+#[cfg(not(target_arch = "powerpc64"))]
+fn msix_entry_to_new_line(address: Address, index: u16, _entries: u16, at: u64) -> Option<(&'static interrupts::InterruptLine, u64)> {
+    let (line, message_address, message_data) = crate::arch::interrupt_controller().message(usize::from(index), address.requester())?;
+    // The table: in the BAR's memory, device registers, uncached.
+    let table = mm::map_mmio(at, pci::MSIX_ENTRY_SIZE) as *mut u32;
+    let entry = MsixEntry { table: table as u64, address: message_address, data: message_data };
+    // SAFETY: entry `index` of the table, just mapped; volatile, as for
+    // any device register. The vector control word last: it unmasks.
+    unsafe { entry.write() };
+    MSIX_WRITTEN.lock().push(entry);
+    Some((line, message_address))
+}
+
+/// PAPR's (k171-3): the partition may not write a message itself - the
+/// hypervisor gives the function its messages (RTAS's `ibm,change-msi`,
+/// arch/powerpc64/pci.rs, which also routes each one's XICS source to a
+/// new line) and writes them into the table. The kernel only unmasks
+/// the entry. (No `restore_msix` either: pseries has no sleep.)
+#[cfg(target_arch = "powerpc64")]
+fn msix_entry_to_new_line(address: Address, index: u16, entries: u16, at: u64) -> Option<(&'static interrupts::InterruptLine, u64)> {
+    let (line, source) = bus::msix_line(address, index, entries)?;
+    let table = mm::map_mmio(at, pci::MSIX_ENTRY_SIZE) as *mut u32;
+    // SAFETY: entry `index` of the table, just mapped; its vector control
+    // word, volatile: unmasked.
+    unsafe { table.add(3).write_volatile(0) };
+    Some((line, u64::from(source)))
 }
 
 /// One MSI-X table entry the kernel wrote: where (its mapping, kept

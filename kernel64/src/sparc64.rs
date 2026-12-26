@@ -328,6 +328,105 @@ pub mod sabre {
     pub const ASI_DATA: u8 = 0x7F;
     pub const DATA_0: u64 = 0x40;
     pub const BUSY: u64 = 1 << 5;
+
+    // ---- the bridge's PCI bus (k173-6) ----
+
+    /// Configuration space, physical: 16 MiB, a function's 256 bytes at
+    /// `config_offset`. Little-endian, as PCI is: read and written
+    /// through the little-endian physical ASI.
+    pub const CONFIG: u64 = 0x1FE_0100_0000;
+    /// The bus's ports, physical: port `p` at PORTS + p.
+    pub const PORTS: u64 = 0x1FE_0200_0000;
+    /// The bus's 32-bit memory space, physical: bus address `a` at
+    /// MEMORY + a (4 GiB).
+    pub const MEMORY: u64 = 0x1FF_0000_0000;
+    pub const MEMORY_SIZE: u64 = 0x1_0000_0000;
+    /// The IOMMU's control register (from REGISTERS): bit 0 turns
+    /// translation on. Off, a device's address is the physical one.
+    pub const IOMMU_CONTROL: u64 = 0x200;
+    pub const IOMMU_ENABLE: u64 = 1;
+    /// The physical little-endian ASI (ASI_PHYS_BYPASS_EC_E_LITTLE).
+    pub const ASI_PHYS_LITTLE: u8 = 0x1D;
+    /// The Simba bridges on bus 0: device 1, function 0 is bus B's (the
+    /// slots left for cards: QEMU's `bus=pciB`), function 1 bus A's (the
+    /// board's own: the EBus with the console, the NIC, the IDE, VGA).
+    pub const SIMBA_DEVICE: u8 = 1;
+    pub const SIMBA_B: u8 = 0;
+    pub const SIMBA_A: u8 = 1;
+    pub const SIMBA_IDS: u32 = 0x5000_108E;
+    /// A bridge's secondary bus number, in its configuration space.
+    pub const SECONDARY_BUS: u8 = 0x19;
+
+    /// A function's configuration register `offset`, from CONFIG: the
+    /// bus, device and function as a PCI configuration address.
+    pub const fn config_offset(address: crate::pci::Address, offset: u8) -> u64 {
+        (address.bus as u64) << 16 | ((address.device & 0x1F) as u64) << 11 | ((address.function & 7) as u64) << 8 | offset as u64
+    }
+
+    /// The line (INO) a card's pin (1-4: INTA#-INTD#) on bus B arrives
+    /// on: each of bus B's slots has four, from 0x10. None for no pin or
+    /// a slot past the four the bus has.
+    pub const fn bus_b_line(slot: u8, pin: u8) -> Option<u32> {
+        if pin == 0 || pin > 4 || slot > 3 {
+            return None;
+        }
+        Some(0x10 + ((slot as u32) << 2) + (pin as u32 - 1))
+    }
+}
+
+/// The TSB (k173-6): the miss handler's table of the walk's answers
+/// (arch/sparc64/mmu.rs), looked in before it walks. Direct-mapped by
+/// page: entry `entry(address)` holds (tag, TTE), the tag the MMU's tag
+/// access register's value for the miss - the page's address and the
+/// context - so one page in two contexts, or two pages ENTRIES apart,
+/// take turns in one entry. The kernel computes the entry itself rather
+/// than through the MMU's TSB pointer registers: the handler reads the
+/// table physically, and the same code serves both TLBs.
+/// The board's clock (k173-7): an M48T59 - 8 KiB of NVRAM whose last
+/// eight bytes are a clock, in BCD - on the EBus. OpenBIOS's tree says
+/// where (`/pci/pci@1,1/ebus@1/eeprom`, model "mk48t59"): `reg` 0x14
+/// 0x2000 0x2000, 8 KiB at 0x2000 of the EBus's port BAR, which is at 0
+/// of the bus's ports (`sabre::PORTS`, where the 16550's 0x3f8 is too) -
+/// each byte at its own address, read as memory. The year is two digits
+/// from 1968, Sun's base (Solaris and Linux read it so).
+pub mod m48t59 {
+    use crate::rtc::{from_bcd, Date};
+
+    /// The NVRAM's first byte, in the bus's ports.
+    pub const PORT: u64 = 0x2000;
+    /// The clock's eight bytes, from here: control, seconds, minutes,
+    /// hours, the day of the week, the day, the month, the year.
+    pub const CLOCK: u16 = 0x1FF8;
+    /// The year that is 00.
+    pub const BASE_YEAR: u32 = 1968;
+
+    /// The date the clock's eight bytes say, or None if they are not
+    /// one. The seconds' top bit is the oscillator's stop bit, and the
+    /// day of the week's and the hours' top bits are flags: masked.
+    pub fn date(clock: &[u8; 8]) -> Option<Date> {
+        let bcd = |byte: u8| (byte >> 4 <= 9 && byte & 0xF <= 9).then(|| u32::from(from_bcd(byte)));
+        let date = Date {
+            second: bcd(clock[1] & 0x7F)?,
+            minute: bcd(clock[2] & 0x7F)?,
+            hour: bcd(clock[3] & 0x3F)?,
+            day: bcd(clock[5] & 0x3F)?,
+            month: bcd(clock[6] & 0x1F)?,
+            year: BASE_YEAR + bcd(clock[7])?,
+        };
+        let valid = (1..=12).contains(&date.month) && date.day >= 1 && date.day <= crate::rtc::days_in_month(date.year, date.month) && date.hour < 24 && date.minute < 60 && date.second < 60;
+        valid.then_some(date)
+    }
+}
+
+pub mod tsb {
+    /// Entries: 16 KiB of them. A power of two, its mask an immediate
+    /// (13 bits signed) in the handler's `and`.
+    pub const ENTRIES: u64 = 1024;
+
+    /// The entry `address`'s page has (8 KiB pages).
+    pub const fn entry(address: u64) -> u64 {
+        (address >> 13) & (ENTRIES - 1)
+    }
 }
 
 /// The MMU context (13 bits) a program's address-space tag runs under
@@ -697,6 +796,32 @@ mod tests {
     use super::*;
 
     #[test]
+    fn the_m48t59s_clock_is_read_from_1968() {
+        // 2026-12-25 11:29:50, a Friday (5), the stop bit clear.
+        let clock = [0x40, 0x50, 0x29, 0x11, 0x05, 0x25, 0x12, 0x58];
+        let date = m48t59::date(&clock).unwrap();
+        assert_eq!((date.year, date.month, date.day, date.hour, date.minute, date.second), (2026, 12, 25, 11, 29, 50));
+        assert_eq!(date.unix_seconds(), Some(1_798_198_190));
+        // The flags in the top bits are not the number.
+        let flagged = [0x00, 0xD0, 0x29, 0xD1, 0x45, 0xE5, 0x12, 0x58];
+        let date = m48t59::date(&flagged).unwrap();
+        assert_eq!((date.day, date.hour, date.second), (25, 11, 50));
+        // 1968 and 2067, the two ends.
+        assert_eq!(m48t59::date(&[0, 0, 0, 0, 1, 0x01, 0x01, 0x00]).unwrap().year, 1968);
+        assert_eq!(m48t59::date(&[0, 0, 0, 0, 1, 0x31, 0x12, 0x99]).unwrap().year, 2067);
+        // The month's top three bits are not the number either.
+        assert_eq!(m48t59::date(&[0, 0, 0, 0, 1, 0x25, 0x32, 0x58]).unwrap().month, 12);
+        // Not BCD (0x1A would be 20 taken as BCD), or not a date: none.
+        assert_eq!(m48t59::date(&[0, 0, 0x1A, 0, 1, 0x01, 0x01, 0x58]), None);
+        assert_eq!(m48t59::date(&[0, 0x60, 0, 0, 1, 0x01, 0x01, 0x58]), None);
+        assert_eq!(m48t59::date(&[0, 0, 0, 0x24, 1, 0x01, 0x01, 0x58]), None);
+        assert_eq!(m48t59::date(&[0, 0, 0, 0, 1, 0x00, 0x01, 0x58]), None);
+        assert_eq!(m48t59::date(&[0, 0, 0, 0, 1, 0x31, 0x11, 0x58]), None);
+        assert_eq!(m48t59::date(&[0, 0, 0, 0, 1, 0x01, 0x13, 0x58]), None);
+        assert_eq!(m48t59::date(&[0, 0, 0x60, 0, 1, 0x01, 0x01, 0x58]), None);
+    }
+
+    #[test]
     fn trap_table_entries_are_where_the_cpu_looks() {
         assert_eq!(trap_offset(0, 0), 0);
         assert_eq!(trap_offset(trap::DATA_MISS, 0), 0x68 * 32);
@@ -914,5 +1039,44 @@ mod tests {
         assert_eq!(sabre::mapping_value(false), 0);
         assert_eq!(sabre::ino_of((0x1F << 6) | 0x2B), 0x2B, "QEMU's IGN 0x1F");
         assert_eq!(sabre::ino_of(0xFFFF_FFC0), 0);
+    }
+
+    #[test]
+    fn the_tsb_is_found_by_page() {
+        assert!(tsb::ENTRIES.is_power_of_two());
+        assert!(tsb::ENTRIES - 1 < 4096, "the mask fits the handler's 13-bit immediate");
+        assert_eq!(tsb::entry(0), 0);
+        assert_eq!(tsb::entry(0x1FFF), 0, "an 8 KiB page: one entry");
+        assert_eq!(tsb::entry(0x2000), 1);
+        assert_eq!(tsb::entry(0x40_0000), 0x200);
+        assert_eq!(tsb::entry(tsb::ENTRIES << 13), 0, "ENTRIES pages apart: the same entry");
+        assert_eq!(tsb::entry(((tsb::ENTRIES - 1) << 13) | 0x1234), tsb::ENTRIES - 1);
+        assert_eq!(tsb::entry(0xFFFF_D000_0020_0000), (0xFFFF_D000_0020_0000u64 >> 13) & 1023, "the kernel's half by its bits too");
+        assert_eq!(tsb::entry(0xFFFF_FFFF_FFFF_E000), tsb::ENTRIES - 1);
+    }
+
+    #[test]
+    fn the_bridges_pci_bus_is_found() {
+        use crate::pci::Address;
+        assert_eq!(sabre::config_offset(Address { bus: 0, device: 0, function: 0 }, 0), 0);
+        assert_eq!(sabre::config_offset(Address { bus: 2, device: 0, function: 0 }, 0x10), 0x2_0010);
+        assert_eq!(sabre::config_offset(Address { bus: 0, device: 1, function: 1 }, 0x19), 0x919);
+        assert_eq!(sabre::config_offset(Address { bus: 0xFF, device: 31, function: 7 }, 0xFF), 0xFF_FFFF);
+        assert_eq!(sabre::config_offset(Address { bus: 0, device: 0x3F, function: 0xF }, 0), 0xFF00, "the device and function masked");
+        assert_eq!(sabre::bus_b_line(0, 1), Some(0x10), "slot 0's INTA#: OpenBIOS's interrupt-map says 0x10 too");
+        assert_eq!(sabre::bus_b_line(0, 4), Some(0x13));
+        assert_eq!(sabre::bus_b_line(1, 1), Some(0x14));
+        assert_eq!(sabre::bus_b_line(3, 4), Some(0x1F));
+        assert_eq!(sabre::bus_b_line(4, 1), None);
+        assert_eq!(sabre::bus_b_line(0, 0), None);
+        assert_eq!(sabre::bus_b_line(0, 5), None);
+        for slot in 0..4 {
+            for pin in 1..=4 {
+                let line = sabre::bus_b_line(slot, pin).unwrap();
+                assert!(sabre::is_line(line) && line >= 0x10 && line < sabre::PCI_END);
+                assert_eq!(sabre::mapping(line), Some(0xC00 + 8 * (4 + u64::from(slot))), "a slot's own mapping register");
+            }
+        }
+        assert_eq!(sabre::MEMORY + sabre::MEMORY_SIZE, 0x200_0000_0000, "the 41-bit physical space's top");
     }
 }

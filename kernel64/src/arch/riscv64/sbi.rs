@@ -16,25 +16,28 @@ pub fn call(eid: u64, fid: u64, a0: u64, a1: u64, a2: u64) -> (i64, u64) {
 }
 
 /// As `call`, with five arguments (the remote fences take four).
+///
+/// On RV32 (K175) the registers are 32 bits: each argument is cut to
+/// them, and the answers widened (the error signed).
 pub fn call5(eid: u64, fid: u64, arguments: [u64; 5]) -> (i64, u64) {
-    let (error, value): (i64, u64);
+    let (error, value): (isize, usize);
     // SAFETY: the SBI's calling convention: a0-a5 in, a0-a1 out, the
     // rest of the registers kept. The firmware touches no memory of the
     // kernel's for the calls this kernel makes.
     unsafe {
         asm!(
             "ecall",
-            inlateout("a0") arguments[0] => error,
-            inlateout("a1") arguments[1] => value,
-            in("a2") arguments[2],
-            in("a3") arguments[3],
-            in("a4") arguments[4],
-            in("a6") fid,
-            in("a7") eid,
+            inlateout("a0") arguments[0] as usize => error,
+            inlateout("a1") arguments[1] as usize => value,
+            in("a2") arguments[2] as usize,
+            in("a3") arguments[3] as usize,
+            in("a4") arguments[4] as usize,
+            in("a6") fid as usize,
+            in("a7") eid as usize,
             options(nostack),
         );
     }
-    (error, value)
+    (error as i64, value as u64)
 }
 
 /// Whether the firmware has extension `eid`.
@@ -51,8 +54,14 @@ pub fn putchar(byte: u8) {
 
 /// Sets this hart's timer to interrupt when `time` reaches `at` (and
 /// clears one that is waiting). For a CPU without Sstc.
+///
+/// On RV32 the time is in two registers, its low half in a0 and its
+/// high one in a1 (the SBI's rule for a u64 argument).
 pub fn set_timer(at: u64) {
+    #[cfg(target_arch = "riscv64")]
     let _ = call(TIMER, 0, at, 0, 0);
+    #[cfg(target_arch = "riscv32")]
+    let _ = call(TIMER, 0, at & 0xFFFF_FFFF, at >> 32, 0);
 }
 
 /// A software interrupt to each hart whose bit is set in `mask`, the

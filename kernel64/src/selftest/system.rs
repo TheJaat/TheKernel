@@ -132,6 +132,102 @@ pub fn smp() {
     }
 }
 
+/// A kernel page changed under every CPU (k175-rv32-2): one thread on
+/// each CPU reads a page, so each remembers its translation; the page
+/// is then mapped to another frame and `tlb::kernel_unmapped` called;
+/// each CPU reads again and must see the new frame, not the old one it
+/// remembered. Where a CPU's own fence reaches no other (RISC-V's
+/// `sfence.vma`), only the remote fence (the SBI's RFENCE) makes it so.
+/// Only RV32's boot runs it so far: built for every CPU.
+#[cfg_attr(not(target_arch = "riscv32"), allow(dead_code))]
+pub fn shootdown() {
+    use core::sync::atomic::{AtomicU32, AtomicUsize};
+    use kernel64::memory::addr::{phys_to_virt, VirtAddr, PAGE_SIZE};
+    use kernel64::paging::{Flags, PageSize};
+
+    const OLD: u32 = 0x01D0_01D0;
+    const NEW: u32 = 0x0E70_0E70;
+    let cpus = threads::cpus();
+    if cpus < 2 {
+        return;
+    }
+    let (old, new) = mm::with_frames(|frames| (frames.allocate(), frames.allocate()));
+    let (Some(old), Some(new)) = (old, new) else { panic!("shootdown: no frames") };
+    // SAFETY: two frames just taken, through the direct map.
+    unsafe {
+        (phys_to_virt(old).as_mut_ptr::<u32>()).write_volatile(OLD);
+        (phys_to_virt(new).as_mut_ptr::<u32>()).write_volatile(NEW);
+    }
+    // A page of its own, every CPU told of it.
+    let virt = mm::map_mmio(old.as_u64(), PAGE_SIZE);
+
+    // Each thread: on its CPU, read (phase 1), wait, read again (phase 2).
+    let phase = Arc::new(AtomicUsize::new(0));
+    let done = Arc::new(AtomicUsize::new(0));
+    let seen: Arc<Vec<[AtomicU32; 2]>> = Arc::new((0..cpus).map(|_| [AtomicU32::new(0), AtomicU32::new(0)]).collect());
+    let readers: Vec<_> = (0..cpus)
+        .map(|cpu| {
+            let (phase, done, seen) = (Arc::clone(&phase), Arc::clone(&done), Arc::clone(&seen));
+            let id = threads::spawn("tlb reader", move || {
+                while arch::cpu() != cpu {
+                    threads::sleep(1);
+                }
+                for round in 0..2 {
+                    while phase.load(Ordering::Acquire) < round + 1 {
+                        core::hint::spin_loop();
+                    }
+                    // Interrupts off: read on this CPU, not after a move.
+                    let were = arch::disable_interrupts();
+                    let here = arch::cpu();
+                    // SAFETY: the page is mapped for as long as the test runs.
+                    let value = unsafe { (virt as *const u32).read_volatile() };
+                    arch::restore_interrupts(were);
+                    seen[cpu][round].store(if here == cpu { value } else { 0 }, Ordering::Relaxed);
+                    done.fetch_add(1, Ordering::AcqRel);
+                }
+            });
+            threads::set_affinity(id, 1 << cpu);
+            id
+        })
+        .collect();
+    let wait_for = |count: usize| {
+        let start = interrupts::ticks();
+        while done.load(Ordering::Acquire) < count && interrupts::ticks() < start + 2000 {
+            threads::sleep(1);
+        }
+    };
+    phase.store(1, Ordering::Release);
+    wait_for(cpus);
+    // The new frame at the same address, and every CPU told.
+    mm::with_memory(|tables, frames| {
+        assert_eq!(tables.unmap(VirtAddr::new(virt)), Some(old), "shootdown: the test page moved");
+        let flags = Flags::WRITABLE | Flags::GLOBAL | mm::no_execute();
+        tables.map(VirtAddr::new(virt), new, PageSize::Size4K, flags, frames).expect("shootdown: mapping the new frame");
+    });
+    crate::tlb::kernel_unmapped(virt, virt + PAGE_SIZE);
+    phase.store(2, Ordering::Release);
+    wait_for(2 * cpus);
+    for id in readers {
+        threads::join(id);
+    }
+    let first: Vec<u32> = seen.iter().map(|s| s[0].load(Ordering::Relaxed)).collect();
+    let second: Vec<u32> = seen.iter().map(|s| s[1].load(Ordering::Relaxed)).collect();
+    assert!(first.iter().all(|&v| v == OLD), "shootdown: a CPU did not read the first frame: {first:x?}");
+    let stale: Vec<usize> = (0..cpus).filter(|&c| second[c] != NEW).collect();
+    if stale.is_empty() {
+        kprintln!("[selftest] shootdown: a kernel page moved to another frame under {cpus} CPUs; each, having read the old one, read the new one after");
+    } else {
+        kprintln!("[selftest] shootdown: FAILED - CPU(s) {stale:?} still read the old frame (or none): {second:x?}");
+    }
+    // The page left unmapped (its address is not used again), the frames back.
+    mm::with_memory(|tables, _| tables.unmap(VirtAddr::new(virt)));
+    crate::tlb::kernel_unmapped(virt, virt + PAGE_SIZE);
+    mm::with_frames(|frames| {
+        frames.free(old);
+        frames.free(new);
+    });
+}
+
 /// K256: the last CPU taken offline while every CPU has a spinning
 /// thread, and back. Offline, it runs none of them for 50 ticks while
 /// the others share them; back, it runs one again. Refused first: CPU 0
@@ -172,6 +268,7 @@ fn offline_and_back(cpus: usize) {
     let gone = threads::cpu_offline(last).expect("the last CPU taken offline");
     // Where the firmware can (PSCI on AArch64), switched off; else idling.
     let how = match gone {
+        kernel64::hotplug::State::Off if cfg!(target_arch = "s390x") => "stopped (sigp stop to itself) and started again by sigp restart",
         kernel64::hotplug::State::Off => "switched off by the firmware (PSCI CPU_OFF) and started again",
         kernel64::hotplug::State::Idling => "idling offline (not switched off here)",
         other => panic!("CPU {last} offline, but {other:?}"),

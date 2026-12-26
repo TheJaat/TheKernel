@@ -42,8 +42,20 @@ extern "C" fn kernel_main(loaded_at: u64) -> ! {
         report.id,
         if report.edat { "yes" } else { "no" },
         if report.execute_protection { "yes" } else { "no" },
-        if report.vector { "yes (not used)" } else { "no" }
+        if report.vector { "yes, v0-v31 on and kept at every switch" } else { "no" }
     );
+    if report.vector {
+        // Always or at a first use (k172-6): what each costs a switch.
+        const ROUNDS: u32 = 2000;
+        let ns = |units: u64| units * 1000 / (arch::clock_hz() / 1_000_000) / u64::from(ROUNDS);
+        let [fp, vector, control] = arch::context::measure(ROUNDS);
+        kprintln!(
+            "[cpu] a switch's save and load: f0-f15 {} ns, v0-v31 {} ns; control register 0 loaded twice (a first-use scheme's) {} ns",
+            ns(fp),
+            ns(vector),
+            ns(control)
+        );
+    }
     kprintln!("[cpu] translation on, loaded at {loaded_at:#x} and running at {:#x}", KERNEL_WINDOW + TEXT_OFFSET);
 
     kprintln!();
@@ -105,6 +117,8 @@ extern "C" fn kernel_main(loaded_at: u64) -> ! {
     // a driver in user mode (blk over virtio-ccw) with the device found.
     kprintln!();
     let found = arch::css::find();
+    arch::css::selftest_io_on_other_cpus(&found);
+    arch::sclp::selftest_service_on_other_cpus();
     let handed = arch::css::hand_out(&found);
     selftest::disk(handed.iter().find(|(info, _)| info.device == VIRTIO_BLOCK));
 
@@ -137,7 +151,7 @@ extern "C" fn kernel_main(loaded_at: u64) -> ! {
 ///      which is the same console
 ///   4  the channel of devices: each virtio device on a subchannel, as
 ///      `css::hand_out` describes it, with its device handle; the log,
-///      the trace rings and the linker
+///      the trace rings, the linker and the jit handle
 ///   5  the system handle
 /// False, and why said, if the console takes no input.
 fn start_init(devices: alloc::vec::Vec<(abi::MmioDeviceInfo, alloc::sync::Arc<crate::device::Device>)>) -> bool {
@@ -167,6 +181,10 @@ fn start_init(devices: alloc::vec::Vec<(abi::MmioDeviceInfo, alloc::sync::Arc<cr
     crate::logtap::offer(&to_init);
     crate::tracing::offer(&to_init);
     ipc::offer_linker(&to_init);
+    // The jit handle (jit-1), as on every other machine
+    // (ports-64-jit-1): init serves it to the programs whose manifest
+    // says `uses jit`.
+    ipc::offer_jit(&to_init);
     drop(to_init); // what was sent stays readable; the kernel keeps nothing
 
     let handles = alloc::vec![
