@@ -226,8 +226,10 @@ pcr9() { # the PCR 9 the loader said it measured: the first whole value -
     # measured ... PCR 9 is 3342..."), which a check anchored at the
     # line's start missed (j102-kernel-1's final run); and the copies can
     # cut the words too ("PCR 9 is 9 is 9a22...", the third review's run):
-    # the first 64 hex digits after "PCR " and anything up to " is "
-    grep -aoE 'PCR ([^ ]* )*is [0-9a-f]{64}' "$1.text" | head -1 | grep -oE '[0-9a-f]{64}$'
+    # the first 64 hex digits after "PCR " and anything up to " is " -
+    # or "is  " (j102-pkg-1's run: "PCR 9 is  measured ... PCR 9 is
+    # 640e...", a cut copy's space left before the value)
+    grep -aoE 'PCR ([^ ]* )*is +[0-9a-f]{64}' "$1.text" | head -1 | grep -oE '[0-9a-f]{64}$'
 }
 
 A=$(sha "$KERNEL")
