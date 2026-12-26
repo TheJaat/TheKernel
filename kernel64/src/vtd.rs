@@ -557,7 +557,8 @@ pub struct Held {
 /// window). Unlike the window's it keeps a bound: the window's runs are
 /// at most one more than the mappings alive, which the device's budget
 /// bounds, while held runs come from frees, which nothing bounds while
-/// a driver runs. 4096 records are at most 96 KiB of heap a domain.
+/// a driver runs. 4096 records are at most about 192 KiB of heap a
+/// domain: `runs` and `used` may each grow to 4096 entries of 24 bytes.
 pub const HELD_RUNS_MAX: usize = 4096;
 
 impl Held {
