@@ -766,20 +766,35 @@ pub struct Window {
     free: Vec<(u64, u64)>,
     /// Where it starts and ends, for `give_own`.
     bounds: (u64, u64),
+    /// Runs it may keep: no bound but memory (usize::MAX); smaller in the
+    /// tests, which stand it in for memory running out.
+    runs_max: usize,
 }
 
-/// Free runs a window keeps at most (k221-rest-2's second review): its
-/// list made once, whole, so that taking and giving never allocate - and
-/// never panic under `iommu`'s lock.
-pub const WINDOW_RUNS_MAX: usize = 256;
+/// Free runs a window has room for from the start (k221-rest-2's second
+/// review): its list grows past this only as it needs to, and fallibly
+/// (`room`) - never a panic under `iommu`'s lock.
+///
+/// Not a bound (the third review: a fixed cap of 256 runs drained a
+/// window for good under ordinary DMA_MAP churn - each run cut in two
+/// with no room lost a part). The runs are at most one more than the
+/// pieces out of it - live mappings, held and reserved memory - which
+/// memory itself bounds.
+pub const WINDOW_RUNS_RESERVED: usize = 256;
 
 impl Window {
     /// None with no memory for its list.
     pub fn new(start: u64, end: u64) -> Option<Window> {
         let mut free = Vec::new();
-        free.try_reserve_exact(WINDOW_RUNS_MAX).ok()?;
+        free.try_reserve_exact(WINDOW_RUNS_RESERVED).ok()?;
         free.push((start, end));
-        Some(Window { free, bounds: (start, end) })
+        Some(Window { free, bounds: (start, end), runs_max: usize::MAX })
+    }
+
+    /// Room for one more run: false only if memory ran out (or, in the
+    /// tests, `runs_max`).
+    fn room(&mut self) -> bool {
+        self.free.len() < self.runs_max && self.free.try_reserve(1).is_ok()
     }
 
     /// `pages` pages at an address whose end is at most `limit`; None
@@ -797,8 +812,8 @@ impl Window {
     }
 
     /// Gives back what `take` gave. False if it touches no free run and
-    /// WINDOW_RUNS_MAX are kept: then it stays out for good (addresses
-    /// DMA_MAP no longer lends - never one lent twice).
+    /// there is no memory for one more: then it stays out for good
+    /// (addresses DMA_MAP no longer lends - never one lent twice).
     pub fn give(&mut self, start: u64, pages: u64) -> bool {
         let end = start + pages * 4096;
         let n = self.free.partition_point(|&(s, _)| s < start);
@@ -812,7 +827,7 @@ impl Window {
             (true, false) => self.free[n - 1].1 = end,
             (false, true) => self.free[n].0 = start,
             (false, false) => {
-                if self.free.len() >= WINDOW_RUNS_MAX {
+                if !self.room() {
                     return false;
                 }
                 self.free.insert(n, (start, end));
@@ -825,8 +840,7 @@ impl Window {
     /// in them: memory mapped one to one (a device's own DMA memory) is
     /// never given out again. In place (k221-rest-2's second review: a
     /// new list each time). False if a run cut in two had no room for
-    /// both parts, past WINDOW_RUNS_MAX: the smaller then stays out for
-    /// good.
+    /// both parts (no memory): the smaller then stays out for good.
     pub fn remove(&mut self, start: u64, end: u64) -> bool {
         let mut n = self.free.partition_point(|&(_, e)| e <= start);
         while n < self.free.len() && self.free[n].0 < end {
@@ -847,7 +861,7 @@ impl Window {
                     // Nothing past it reaches [start, end): runs are
                     // sorted, apart. With no room for both parts, the
                     // bigger is kept.
-                    if self.free.len() >= WINDOW_RUNS_MAX {
+                    if !self.room() {
                         self.free[n] = if e - end > start - s { (end, e) } else { (s, start) };
                         return false;
                     }
@@ -1539,26 +1553,26 @@ mod tests {
     }
 
     #[test]
-    fn a_window_keeps_at_most_its_runs_and_never_grows_its_list() {
+    fn a_window_with_no_room_for_a_run_never_lends_an_address_twice() {
         let (start, end) = (0x100_0000u64, 0x1100_0000u64);
         let mut window = Window::new(start, end).unwrap();
-        let capacity = window.free.capacity();
-        // Every other page taken out: far more runs than are kept.
+        // Memory for 256 runs only (as if allocation failed past them).
+        const MAX: usize = 256;
+        window.runs_max = MAX;
+        // Every other page taken out: far more runs than there is room for.
         for n in 0..1000u64 {
             let at = start + 0x1000 + n * 0x2000;
             window.remove(at, at + 0x1000);
-            assert!(window.free.len() <= WINDOW_RUNS_MAX);
+            assert!(window.free.len() <= MAX);
         }
-        assert_eq!(window.free.capacity(), capacity, "never grown: never allocated");
-        assert!(window.free_bytes() > (end - start) / 2, "the bigger part kept when full");
+        assert!(window.free_bytes() > (end - start) / 2, "the bigger part kept with no room");
         // Pages given back apart from every run: kept only while there is room.
         let mut seen = alloc::vec::Vec::new();
         for n in 0..1000u64 {
             let at = start + 0x1000 + n * 0x2000;
             window.give(at, 1);
-            assert!(window.free.len() <= WINDOW_RUNS_MAX);
+            assert!(window.free.len() <= MAX);
         }
-        assert_eq!(window.free.capacity(), capacity);
         assert!(window.free.windows(2).all(|w| w[0].1 < w[1].0), "sorted, apart");
         while let Some(at) = window.take(1, u64::MAX) {
             seen.push(at);
@@ -1568,6 +1582,53 @@ mod tests {
         seen.dedup();
         assert_eq!(seen.len(), count, "no address handed out twice");
         assert!(seen.iter().all(|&at| (start..end).contains(&at)));
+    }
+
+    #[test]
+    fn a_window_grows_its_list_as_it_needs() {
+        let (start, end) = (0x100_0000u64, 0x1100_0000u64);
+        let mut window = Window::new(start, end).unwrap();
+        for n in 0..1000u64 {
+            let at = start + 0x1000 + n * 0x2000;
+            assert!(window.remove(at, at + 0x1000));
+        }
+        assert_eq!(window.free.len(), 1001, "every part kept");
+        for n in 0..1000u64 {
+            assert!(window.give(start + 0x1000 + n * 0x2000, 1));
+        }
+        assert_eq!(window.free, [(start, end)], "whole again");
+    }
+
+    #[test]
+    fn a_window_under_dma_map_churn_comes_back_whole() {
+        // The third review's churn: a thousand mappings live at once,
+        // of 1 to 8 pages, freed and made again at random for many
+        // rounds; every one given back at the end, the window is whole.
+        let (start, end) = (0x100_0000u64, 0x1_0000_0000u64);
+        let mut window = Window::new(start, end).unwrap();
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let mut live: alloc::vec::Vec<(u64, u64)> = alloc::vec::Vec::new();
+        for _ in 0..1000 {
+            let pages = 1 + next() % 8;
+            live.push((window.take(pages, u64::MAX).unwrap(), pages));
+        }
+        for _ in 0..400_000 {
+            let n = (next() % live.len() as u64) as usize;
+            let (at, pages) = live[n];
+            assert!(window.give(at, pages), "given back whole");
+            let pages = 1 + next() % 8;
+            live[n] = (window.take(pages, u64::MAX).expect("room: a thousand small mappings"), pages);
+        }
+        for (at, pages) in live {
+            assert!(window.give(at, pages), "given back whole");
+        }
+        assert_eq!(window.free, [(start, end)], "whole again");
     }
 
     #[test]
