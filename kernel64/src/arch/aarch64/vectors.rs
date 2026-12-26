@@ -386,7 +386,8 @@ pub fn interrupted_round_trip(ticks: &core::sync::atomic::AtomicU64, wait: u64) 
 /// Once per CPU, before anything can raise an exception on purpose.
 pub unsafe fn init() {
     // With separate tables (K94) the trampoline's table, whose slots
-    // lead here (split.rs); on every CPU alike.
+    // lead here (split.rs): this CPU's, which differs only on a CPU with
+    // Qualcomm's erratum 1003.
     let table = if super::split::decided() { super::split::vectors() as *const u8 } else { &raw const exception_vectors };
     // SAFETY: the table is in the kernel's text, mapped and complete;
     // `isb` makes the new value apply to the very next instruction.
