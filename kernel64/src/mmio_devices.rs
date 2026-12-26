@@ -157,7 +157,10 @@ pub fn find(machine: &Machine) -> Vec<Found> {
         kprintln!("[virtio] the places are spread over {} KiB: not looked at", (end - start) / 1024);
         return found;
     }
-    let mapped = mm::map_mmio(start, end - start);
+    let Some(mapped) = mm::try_map_mmio(start, end - start) else {
+        kprintln!("[virtio] the places are past this machine's addresses: not looked at");
+        return found;
+    };
 
     let mut empty = 0;
     for slot in slots {

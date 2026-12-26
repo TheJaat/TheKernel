@@ -34,6 +34,7 @@ pub mod cap;
 pub mod channel;
 pub mod devicetree;
 pub mod dtthermal;
+pub mod platform_check;
 pub mod display;
 pub mod elf;
 pub mod ends;

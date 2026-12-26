@@ -294,10 +294,12 @@ fn pages_for(bytes: usize) -> Result<(*mut u8, u64, usize), &'static str> {
     Ok((base, physical.as_u64(), pages))
 }
 
-/// A memory BAR, mapped uncached: where, and how long.
+/// A memory BAR, mapped uncached: where, and how long. None too for a
+/// BAR past this machine's addresses (platform-dev-1's `try_map_mmio`:
+/// a BAR the kernel does not believe is never mapped).
 fn mapped(bar: Option<Bar>) -> Option<(*mut u8, usize)> {
     match bar {
-        Some(Bar::Memory { base, size, .. }) if base != 0 && size != 0 => Some((crate::mm::map_mmio(base, size) as *mut u8, size as usize)),
+        Some(Bar::Memory { base, size, .. }) if base != 0 && size != 0 => Some((crate::mm::try_map_mmio(base, size)? as *mut u8, size as usize)),
         _ => None,
     }
 }

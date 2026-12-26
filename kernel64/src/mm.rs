@@ -938,6 +938,9 @@ pub fn init(memory: &BootMemory) {
 
     let layout = kernel_layout();
     let kernel = mmu::kernel_physical(layout.text.start)..mmu::kernel_physical(layout.data.end);
+    // Memory and the kernel's image: never a platform device's
+    // (platform-dev-1).
+    crate::platform_devices::note_memory(regions, kernel.clone());
     // Everything that is not free, whatever kind of region it is in:
     // what the caller listed, the kernel, and whatever the map calls
     // by any name but "usable".
@@ -983,6 +986,10 @@ pub fn init(memory: &BootMemory) {
     if mmu::five_levels() {
         kernel64::paging::Format::use_five_levels();
     }
+    // No page past the CPU's addresses is mapped from here on
+    // (platform-dev-1): refused, not masked to another.
+    #[cfg(target_arch = "x86_64")]
+    kernel64::paging::set_physical_limit(crate::arch::platform::address_limit());
     let format = kernel64::paging::Format::native();
     kprintln!("[memory] page tables of {} levels ({:?}), pages of {} KiB", format.levels(), format, PAGE_SIZE / 1024);
 
@@ -1461,9 +1468,24 @@ static MMIO_NEXT: IrqLock<u64> = IrqLock::new(MMIO_START);
 /// (write-back) caching: a read could be answered from the cache instead
 /// of the device, and writes could be delayed or merged. Registers need
 /// every access to reach the device, in order.
+///
+/// The kernel's own devices, without which it cannot go on (its
+/// interrupt controllers, its clock): an address past the machine's is
+/// a firmware's lie it cannot work around, and it stops, saying so. A
+/// device it can do without is mapped with `try_map_mmio`.
 pub fn map_mmio(physical: u64, size: u64) -> u64 {
+    try_map_mmio(physical, size).unwrap_or_else(|| panic!("MMIO mapping of {physical:#x} ({size:#x} bytes): past this machine's physical addresses"))
+}
+
+/// `map_mmio`, or None - nothing mapped - for registers past this
+/// machine's physical addresses (`paging::set_physical_limit`) or that
+/// wrap: refused, never masked to some other page (platform-dev-1).
+pub fn try_map_mmio(physical: u64, size: u64) -> Option<u64> {
     let start = align_down(physical, PAGE_SIZE);
-    let end = align_up(physical + size, PAGE_SIZE);
+    let end = align_up(physical.checked_add(size)?, PAGE_SIZE);
+    if !kernel64::paging::Format::native().holds_physical(start, end - start) {
+        return None;
+    }
     let flags = Flags::WRITABLE | Flags::NO_CACHE | Flags::WRITE_THROUGH | Flags::GLOBAL | no_execute();
 
     let mut next = MMIO_NEXT.lock();
@@ -1478,7 +1500,7 @@ pub fn map_mmio(physical: u64, size: u64) -> u64 {
     });
     mmu::commit_mappings();
     *next += end - start;
-    virt + (physical - start)
+    Some(virt + (physical - start))
 }
 
 /// Physical memory as the ACPI parser reads it: through the direct map,

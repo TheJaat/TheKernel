@@ -61,6 +61,12 @@ const BAR_MAX: u64 = 256 << 20;
 /// see - so it is done once, before any driver runs).
 static BARS: kernel64::sync::SpinLock<Vec<(Address, [Option<Bar>; 6])>> = kernel64::sync::SpinLock::new(Vec::new());
 
+/// What else on the buses answers memory cycles, enumerated but not a
+/// BAR of a function handed out: PCI-to-PCI bridges' windows and
+/// expansion ROMs (platform-dev-1: no platform device may be given
+/// them). CPU addresses.
+static OTHER_RANGES: kernel64::sync::SpinLock<Vec<core::ops::Range<u64>>> = kernel64::sync::SpinLock::new(Vec::new());
+
 /// Every function handed out, as found, with its device - for
 /// `machine_info`'s list of them and their drivers (K227).
 static OFFERED: kernel64::sync::SpinLock<Vec<(PciDeviceInfo, Arc<Device>)>> = kernel64::sync::SpinLock::new(Vec::new());
@@ -86,6 +92,9 @@ static GATE: kernel64::sync::SpinLock<pci::Gate> = kernel64::sync::SpinLock::new
 pub fn keep_iommu(device: &pci::Device, size: u64) -> Option<u64> {
     GATE.lock().keep_iommu(device.address);
     let mut config = Config;
+    // Its ROM (and a bridge's windows) among the ranges no platform
+    // device is given, as a function handed out has (the fifth review).
+    note_other_ranges(&mut config, device);
     let bars = size_bars(&mut config, device);
     BARS.lock().push((device.address, bars));
     let registers = match bars[kernel64::riscviommu::PCI_REGISTERS_BAR] {
@@ -110,6 +119,7 @@ pub fn keep_iommu(device: &pci::Device, size: u64) -> Option<u64> {
 pub fn keep(device: &pci::Device) -> [Option<Bar>; 6] {
     GATE.lock().keep(device.address);
     let mut config = Config;
+    note_other_ranges(&mut config, device);
     let bars = size_bars(&mut config, device);
     BARS.lock().push((device.address, bars));
     // Ports decoded only where a port BAR has a place (size_bars gives
@@ -182,6 +192,7 @@ pub fn offer(to_init: &Object) {
             kprintln!("[pci] {}: kept by the kernel (its IOMMU, or its card for debugging), not handed to init", d.address);
             continue;
         }
+        note_other_ranges(&mut config, d);
         let bars = size_bars(&mut config, d);
         if d.class == 0x03 {
             say_display(&mut config, d, &bars);
@@ -285,6 +296,35 @@ fn say_display(config: &mut Config, d: &pci::Device, bars: &[Option<Bar>; 6]) {
     );
 }
 
+/// A bridge's windows and a function's expansion ROM, as the CPU sees
+/// them, into OTHER_RANGES. A range the CPU cannot reach is left out:
+/// nothing a platform device could be given answers there.
+fn note_other_ranges(config: &mut Config, device: &pci::Device) {
+    let mut found = Vec::new();
+    if device.header_type & 0x7F == 1 {
+        found.extend(pci::bridge_windows(config, device.address));
+    }
+    found.extend(pci::rom_bar(config, device.address, device.header_type));
+    let cpu = found.into_iter().filter_map(|r| {
+        let start = bus::to_cpu(r.start)?;
+        Some(start..start.saturating_add(r.end - r.start))
+    });
+    OTHER_RANGES.lock().extend(cpu);
+}
+
+/// A memory BAR the kernel will not believe (`pci::bar_lie`): said, and
+/// dropped - its driver is not given it, so never the memory it names.
+fn believed(device: &pci::Device, index: u8, bar: Bar) -> Option<Bar> {
+    if let Bar::Memory { base, size, .. } = bar {
+        let range = base..base.wrapping_add(size);
+        if let Some(why) = pci::bar_lie(&range, &crate::platform_devices::usable_memory(), crate::platform_devices::address_limit()) {
+            kprintln!("[pci] {}: BAR {index} at {base:#x} ({size:#x} bytes) is {why}: not believed, not given", device.address);
+            return None;
+        }
+    }
+    Some(bar)
+}
+
 /// Every BAR of an ordinary device (header type 0); a bridge's are the
 /// bus's, not a driver's, and it gets none. A 64-bit memory BAR takes
 /// two slots: the second is not one of its own. A memory BAR's base is
@@ -318,13 +358,56 @@ fn size_bars(config: &mut Config, device: &pci::Device) -> [Option<Bar>; 6] {
                 Bar::Io { base: at as _, size }
             }),
             other => other,
-        };
+        }
+        .and_then(|bar| believed(device, index, bar));
         index += if wide { 2 } else { 1 };
     }
     bars
 }
 
 /// A PCI device's address on the bus; None for any other device.
+/// Every memory BAR of every function handed out (platform-dev-1: a
+/// platform device's pages may overlap none).
+pub fn bar_ranges() -> Vec<core::ops::Range<u64>> {
+    let mut ranges: Vec<core::ops::Range<u64>> = BARS.lock()
+        .iter()
+        .flat_map(|(_, bars)| bars.iter().filter_map(|bar| match *bar {
+            Some(Bar::Memory { base, size, .. }) if size > 0 => Some(base..base.saturating_add(size)),
+            _ => None,
+        }))
+        .collect();
+    ranges.extend(OTHER_RANGES.lock().iter().cloned());
+    ranges
+}
+
+/// Each Intel display controller's OpRegion, the whole pages its ASLS
+/// (configuration 0xFC) points at - its driver's, never a platform
+/// device's (platform-dev-1; MaK-WSL's k217 OPREGION hands them out).
+/// None for an ASLS of 0 or all ones.
+pub fn opregions() -> Vec<core::ops::Range<u64>> {
+    const ASLS: u64 = 0xFC;
+    const SIZE: u64 = 0x2000;
+    let page = kernel64::memory::addr::PAGE_SIZE;
+    OFFERED
+        .lock()
+        .iter()
+        .filter(|(info, _)| info.vendor_id == kernel64::display::INTEL && info.class == 3)
+        .filter_map(|(info, _)| {
+            let address = Address { bus: info.bus, device: info.device, function: info.function };
+            match config_read(address, ASLS, 4) {
+                Ok(asls) if asls != 0 && asls != 0xFFFF_FFFF => Some((asls & !(page - 1))..(asls + SIZE).next_multiple_of(page)),
+                _ => None,
+            }
+        })
+        .collect()
+}
+
+/// Whether a function's pin was told to arrive at GSI `gsi` (ROUTE):
+/// that line is its, even before its driver asks (platform-dev-1).
+pub fn routed_to(gsi: u32) -> bool {
+    OFFERED.lock().iter().any(|(_, device)| device.route().is_some_and(|(at, _, _)| at == gsi))
+}
+
 fn pci_address(device: &Device) -> Option<Address> {
     #[allow(unreachable_patterns)] // a PC has no other kind
     match device.bus {
@@ -585,6 +668,11 @@ pub fn interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static inte
         op::WIRED if index == 0 => {
             let pin = config.read8(address, pci::INTERRUPT_PIN);
             match (device.route(), pin) {
+                // A platform device's line (platform-dev-1) is its alone.
+                (Some((gsi, _, _)), _) if crate::platform_devices::holds_line(gsi) => {
+                    kprintln!("[pci] {address}: GSI {gsi} is a platform device's - not wired");
+                    None
+                }
                 (Some((gsi, level, active_low)), 1..=4) => {
                     let line = crate::arch::wire_pci(gsi, level, active_low);
                     if line.is_some() {
@@ -644,7 +732,7 @@ fn msix_to_new_line(config: &mut Config, address: Address, index: u16) -> Option
 fn msix_entry_to_new_line(address: Address, index: u16, _entries: u16, at: u64) -> Option<(&'static interrupts::InterruptLine, u64)> {
     let (line, message_address, message_data) = crate::arch::interrupt_controller().message(usize::from(index), address.requester())?;
     // The table: in the BAR's memory, device registers, uncached.
-    let table = mm::map_mmio(at, pci::MSIX_ENTRY_SIZE) as *mut u32;
+    let table = mm::try_map_mmio(at, pci::MSIX_ENTRY_SIZE)? as *mut u32;
     let entry = MsixEntry { table: table as u64, address: message_address, data: message_data };
     // SAFETY: entry `index` of the table, just mapped; volatile, as for
     // any device register. The vector control word last: it unmasks.
@@ -661,7 +749,7 @@ fn msix_entry_to_new_line(address: Address, index: u16, _entries: u16, at: u64) 
 #[cfg(target_arch = "powerpc64")]
 fn msix_entry_to_new_line(address: Address, index: u16, entries: u16, at: u64) -> Option<(&'static interrupts::InterruptLine, u64)> {
     let (line, source) = bus::msix_line(address, index, entries)?;
-    let table = mm::map_mmio(at, pci::MSIX_ENTRY_SIZE) as *mut u32;
+    let table = mm::try_map_mmio(at, pci::MSIX_ENTRY_SIZE)? as *mut u32;
     // SAFETY: entry `index` of the table, just mapped; its vector control
     // word, volatile: unmasked.
     unsafe { table.add(3).write_volatile(0) };

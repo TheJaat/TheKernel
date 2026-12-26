@@ -164,6 +164,8 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
     pic::disable();
 
     let local = mm::map_mmio(madt.local_apic_address, 4096);
+    // Never a platform device's (platform-dev-1): the controllers' frames.
+    crate::platform_devices::note_controller(madt.local_apic_address & !0xFFF, 4096);
     // One mode for every CPU (`kernel64::smp::apic_mode`): the x2APIC
     // wherever the CPU has one (sched-27), with the ways back.
     use kernel64::smp::{ApicAsked, ApicMode, ApicWhy};
@@ -221,6 +223,7 @@ pub unsafe fn init(madt: &Madt, hz: u64) -> Report {
         let mut io_apics = IO_APICS.lock();
         for io in &madt.io_apics {
             let base = mm::map_mmio(io.address, 4096);
+            crate::platform_devices::note_controller(io.address & !0xFFF, 4096);
             let apic = apic::IoApic::new(base, io.id, io.gsi_base);
             report.io_apics.push((io.id, io.address, io.gsi_base, apic.inputs));
             io_apics.push(apic);
@@ -689,6 +692,18 @@ pub fn wire_gsi(gsi: u32, level: bool, active_low: bool) -> Option<&'static inte
     Some(line)
 }
 
+/// Whether an I/O APIC has input `gsi` (platform-dev-1: a platform
+/// device's line must be one).
+pub fn gsi_exists(gsi: u32) -> bool {
+    IO_APICS.lock().iter().any(|io| io.handles(gsi))
+}
+
+/// Where the MADT routes ISA IRQ `irq` (platform-dev-1: the timer's,
+/// the keyboard's, COM1's and the mouse's GSIs are the kernel's).
+pub fn isa_gsi(irq: u8) -> Option<u32> {
+    ISA_ROUTES.lock().get(usize::from(irq)).map(|route| route.gsi)
+}
+
 /// Switches I/O APIC input `gsi` off or on.
 pub fn set_masked(gsi: u32, masked: bool) {
     if let Some(io) = IO_APICS.lock().iter().find(|io| io.handles(gsi)) {
@@ -787,4 +802,38 @@ pub fn kvmclock_stable() -> bool {
 /// rough, how closely the windows used agreed).
 pub fn pit_windows() -> (u64, u64, u64, u64, bool, Option<u64>) {
     apic::windows_kept()
+}
+
+/// The first physical address past this machine's (the review of
+/// platform-dev-1): MAXPHYADDR, less AMD's C-bit and the bits SME/SEV
+/// take, less TME-MK's key-id bits - `platform_check::x86_address_limit`
+/// on what the CPU says.
+pub fn address_limit() -> u64 {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    // CPUID is on every x86_64 CPU; leaves past the highest one the CPU
+    // reports are not read.
+    let extended = __cpuid(0x8000_0000).eax;
+    let maxphyaddr = if extended >= 0x8000_0008 { (__cpuid(0x8000_0008).eax & 0xFF) as u8 } else { 0 };
+    // AMD's encryption, only where it is on (the fourth review). SYSCFG
+    // is read on a machine of its own only (a hypervisor need not have
+    // it); SEV_STATUS is there wherever the leaf says SEV.
+    let leaf = (extended >= 0x8000_001F).then(|| __cpuid(0x8000_001F)).map(|leaf| (leaf.eax, leaf.ebx));
+    let guest = __cpuid(1).ecx & (1 << 31) != 0;
+    // SAFETY: SYSCFG is there on an AMD CPU whose leaf says SME.
+    let syscfg = leaf.filter(|&(eax, _)| eax & 1 != 0 && !guest).map(|_| unsafe { super::mmu::read_msr(0xC001_0010) });
+    // SAFETY: SEV_STATUS is there where the leaf says SEV.
+    let sev_status = leaf.filter(|&(eax, _)| eax & 2 != 0).map(|_| unsafe { super::mmu::read_msr(0xC001_0131) });
+    let encryption = kernel64::platform_check::amd_encryption(leaf, syscfg, sev_status);
+    let basic = __cpuid(0).eax;
+    let tme = basic >= 7 && __cpuid_count(7, 0).ecx & (1 << 13) != 0;
+    // IA32_TME_ACTIVATE (0x982), there when CPUID says TME: its key-id
+    // bits [35:32], used once enabled (bit 1).
+    let keyid_bits = if tme {
+        // SAFETY: the MSR exists where CPUID.7.0:ECX[13] says TME.
+        let activate = unsafe { super::mmu::read_msr(0x982) };
+        if activate & 0b10 != 0 { ((activate >> 32) & 0xF) as u8 } else { 0 }
+    } else {
+        0
+    };
+    kernel64::platform_check::x86_address_limit(maxphyaddr, encryption, keyid_bits)
 }

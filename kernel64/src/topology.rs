@@ -219,6 +219,10 @@ pub struct Srat {
     pub processors: Vec<(u32, u32)>,
     /// (base, length, domain)
     pub memory: Vec<(u64, u64, u32)>,
+    /// The reading ended early: an entry too short, or one, or the
+    /// table, cut short - what follows is not known (platform-dev-1's
+    /// fourth review: memory there is not known to be memory).
+    pub cut: bool,
 }
 
 impl Srat {
@@ -229,14 +233,16 @@ impl Srat {
         if table.len() < FIRST || &table[..4] != b"SRAT" {
             return None;
         }
-        let length = (u32::from_le_bytes(table[4..8].try_into().ok()?) as usize).min(table.len());
+        let said = u32::from_le_bytes(table[4..8].try_into().ok()?) as usize;
+        let length = said.min(table.len());
         let u32_at = |at: usize| u32::from_le_bytes([table[at], table[at + 1], table[at + 2], table[at + 3]]);
         let u64_at = |at: usize| u64::from(u32_at(at)) | u64::from(u32_at(at + 4)) << 32;
-        let mut srat = Srat::default();
+        let mut srat = Srat { cut: said > table.len(), ..Srat::default() };
         let mut at = FIRST;
         while at + 2 <= length {
             let (kind, size) = (table[at], usize::from(table[at + 1]));
             if size < 2 || at + size > length {
+                srat.cut = true;
                 break;
             }
             match (kind, size) {
@@ -746,6 +752,17 @@ mod tests {
         let mut table = srat();
         // Its length cut in the middle of the third processor.
         table[4..8].copy_from_slice(&(48u32 + 16 * 2 + 8).to_le_bytes());
-        assert_eq!(Srat::parse(&table).unwrap().processors.len(), 2);
+        let cut = Srat::parse(&table).unwrap();
+        assert_eq!(cut.processors.len(), 2);
+        assert!(cut.cut, "said to be cut");
+        assert!(!Srat::parse(&srat()).unwrap().cut);
+        // A table shorter than its header says (ending where an entry
+        // does), and an entry of size 0.
+        let mut table = srat();
+        table.truncate(48 + 16);
+        assert!(Srat::parse(&table).unwrap().cut);
+        let mut table = srat();
+        table[49] = 0;
+        assert!(Srat::parse(&table).unwrap().cut);
     }
 }

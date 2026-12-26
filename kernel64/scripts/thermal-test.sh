@@ -109,7 +109,7 @@ python3 -I "$TOOL" "$LOG.battery.aml" --battery 1,30000,45000,10000 --ac 0 || fa
 python3 -I "$TOOL" "$LOG.flat.aml" --battery 1,1350,45000,10000 --ac 0 || fail "the flat battery SSDT could not be made"
 python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 --tss 1 --cpc 1 --psd 1 || fail "the C-states SSDT could not be made"
 python3 -I "$TOOL" "$LOG.trip.aml" --battery 1,30000,45000,10000 --ac 0 --drain 1000,26000 || fail "the notifying battery's SSDT could not be made"
-python3 -I "$TOOL" "$LOG.touchpad.aml" --touchpad 1 || fail "the touchpad's SSDT could not be made"
+python3 -I "$TOOL" "$LOG.touchpad.aml" --touchpad 1 --pins 1 || fail "the touchpad's SSDT could not be made"
 python3 -I "$TOOL" "$LOG.tznotify.aml" --tmp 50 --crt 100 --psv 60 --tz-notify 3,62 || fail "the notifying zone's SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
@@ -295,7 +295,9 @@ off=$(grep -n 'battery critical: 3% - switching off' "$LOG.8" | head -1 | cut -d
 
 echo "Booting on a battery that notifies at its trip (log: $LOG.9)..."
 STEPS="see~~:notify,at,24750 ~ $(keys 'poweroff') ret"
-DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.trip.aml -acpitable file=$LOG.touchpad.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.9" 180 > /dev/null 2> "$LOG.9.err"
+# AMD's touchpad: AMD's I2C window is given on an AMD PC only (the
+# sixth review of platform-dev-1), and QEMU's host bridge is Intel's.
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.trip.aml -acpitable file=$LOG.touchpad.aml -cpu ${TAAJ_CPU:-qemu64},vendor=AuthenticAMD" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.9" 180 > /dev/null 2> "$LOG.9.err"
 # Each read drains 1000: the first says 29000 (64 %), and the trip is
 # set where the reading next moves - under 60 %.
 has "$LOG.9" '\[power\] battery \\_SB_\.BAT0: FAKE1 at 64%, 29000 of 45000 mWh \(design 50000\), discharging at 10000 mW$' "the notifying battery was not read"
@@ -314,10 +316,30 @@ text "$LOG.9" | grep -aq '_BTP) failed' && fail "the battery's _BTP failed"
 # controller at 00:15.1, as a laptop's firmware says it - found by power
 # with its address, speed, HID descriptor register, GPIO pin and the
 # controller's counts; the one switched off (TPD1) not. QEMU has no
-# such controller, so init starts no i2chid. Matched anywhere in a line.
+# such controller on PCI; i2chid (started on any ACPI PC since
+# platform-dev-1) must find no working controller. Matched anywhere in
+# a line.
 has "$LOG.9" '\[power\] I2C-HID: \\_SB_\.PCI0\.I2C1\.TPD0 at 0x15, 400 kHz, on PCI 00:15\.1; HID descriptor at 0x20; GPIO pin 0x55; the firmware.s SCL counts$' "power did not find the firmware's touchpad"
 text "$LOG.9" | grep -aq 'I2C-HID: .*TPD1' && fail "power took the touchpad that is switched off"
-text "$LOG.9" | grep -aq '\[i2chid\]' && fail "i2chid ran on a machine with no I2C controller"
+text "$LOG.9" | grep -aq '\[i2chid\] .*a DesignWare controller' && fail "i2chid found an I2C controller on a machine with none"
+# The controllers only ACPI describes (k220-k245-1, `--pins 1` in the
+# same SSDT): AMD's I2C controller with a touchpad on it, AMD's and
+# Intel's GPIO controllers, each with its registers and interrupt, and
+# each touchpad's interrupt pin with its trigger; the GPIO controller
+# switched off (GPO2) not said. Nothing is at those addresses; since
+# platform-dev-1 power asks the kernel for each (abi::device::PLATFORM),
+# and what the kernel answers depends on the machine (a line may be a
+# PCI link's): either is said, and platform64-test checks the answers.
+# Intel's is not asked for at all: its three communities leave
+# 0xfdad0000 between them, which one grant of their hull would give
+# (platform-dev-1's third review).
+has "$LOG.9" '\[power\] ACPI-only: \\_SB_\.GPO0 \(INT344B\): Intel.s GPIO controller \(Sunrise Point-LP\) at 0xfdaf0000 \(0x10000 bytes\), 0xfdae0000 \(0x10000 bytes\), 0xfdac0000 \(0x10000 bytes\); GSI 14 \(level, active low\) - its memory ranges leave pages between them, which one grant would give too - not asked' "power did not say Intel's GPIO controller, not asked for (its communities leave 0xfdad0000 between them)"
+has "$LOG.9" '\[power\] ACPI-only: \\_SB_\.GPO1 \(AMDI0030\): AMD.s GPIO controller at 0xfed81500 \(0x400 bytes\); GSI 7 \(level, active low\)' "power did not say AMD's GPIO controller"
+has "$LOG.9" '\[power\] ACPI-only: \\_SB_\.I2CA \(AMDI0010\): AMD.s I2C controller, 150 MHz at 0xfedc2000 \(0x1000 bytes\); GSI 10 \(level, active high\)' "power did not say AMD's I2C controller"
+text "$LOG.9" | grep -aq 'ACPI-only: .*GPO2' && fail "power said the GPIO controller that is switched off"
+has "$LOG.9" '\[power\] I2C-HID: \\_SB_\.I2CA\.TPD2 at 0x2c, 1000 kHz, on a controller not on PCI; HID descriptor at 0x1; GPIO pin 0x9; SCL counts from the clock$' "power did not find the touchpad on AMD's controller"
+has "$LOG.9" '\[power\] I2C-HID: \\_SB_\.PCI0\.I2C1\.TPD0.s interrupt: pin 0x55 of \\_SB_\.GPO0 \(Intel.s GPIO controller \(Sunrise Point-LP\)\), level, active low$' "power did not say the touchpad's interrupt pin"
+has "$LOG.9" '\[power\] I2C-HID: \\_SB_\.I2CA\.TPD2.s interrupt: pin 0x9 of \\_SB_\.GPO1 \(AMD.s GPIO controller\), edge, both edges$' "power did not say the AMD touchpad's interrupt pin"
 
 echo "Booting with a zone that notifies (log: $LOG.10)..."
 STEPS="see~~:cap:,94% ~ $(keys 'poweroff') ret"

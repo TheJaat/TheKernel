@@ -45,9 +45,13 @@ pub enum Bus {
     /// A place in memory a firmware table describes, its registers and
     /// nothing else (tpmd-1: the TPM's TIS page, or its CRB page with
     /// the buffers in it (tpm-crb-1), from ACPI's TPM2 - kernel64::tpm2
-    /// checks it is the PC's TPM range): one BAR, no
-    /// interrupt, no DMA, no bus mastering, no configuration space.
-    Fixed { start: u64, size: u64 },
+    /// checks it is the PC's TPM range): one BAR, no DMA, no bus
+    /// mastering, no configuration space. A platform device
+    /// (abi::device::PLATFORM, platform-dev-1: an ACPI-only controller,
+    /// a tree's node; platform_devices.rs) is one too, with the wired
+    /// line it was granted with, if any: INTERRUPT(WIRED, 0) gives it.
+    /// The TPM's has none (its driver polls).
+    Fixed { start: u64, size: u64, interrupt: Option<kernel64::platform_check::Line> },
     /// A subchannel of s390x's channel subsystem (k172-3): no registers,
     /// no configuration space - its driver starts channel commands
     /// through the handle (arch/s390x/css.rs). `id`: the subchannel's id.
@@ -603,13 +607,23 @@ fn window_call(process: &crate::process::Process, window: &ConfigWindow, which: 
 /// call::DEVICE.
 pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Error> {
     let process = crate::process::current().ok_or(Error::InvalidHandle)?;
-    let device = match process.handles.lock().get(handle, Rights(0))? {
-        Object::Device(device) => Arc::clone(device),
-        Object::ConfigWindow(window) => {
-            let window = Arc::clone(window);
-            return window_call(&process, &window, which, argument);
+    // The handle table's lock is let go of before any call below takes
+    // it again (a platform grant inserts the new handle): held through
+    // the match, it would wait on itself.
+    let target = {
+        let handles = process.handles.lock();
+        match handles.get(handle, Rights(0))? {
+            Object::Device(device) => Ok(Arc::clone(device)),
+            Object::ConfigWindow(window) => Err(Some(Arc::clone(window))),
+            // The platform handle (platform-dev-1): PLATFORM alone.
+            Object::Platform => Err(None),
+            _ => return Err(Error::WrongType),
         }
-        _ => return Err(Error::WrongType),
+    };
+    let device = match target {
+        Ok(device) => device,
+        Err(Some(window)) => return window_call(&process, &window, which, argument),
+        Err(None) => return crate::platform_devices::call(&process, which, argument, out),
     };
     if process.handles.lock().room() == 0
         && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER | op::DMA_MAP | op::DMA_PIECES | op::CONFIG_WINDOW | op::OPREGION)
@@ -717,6 +731,9 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             Bus::Mmio { .. } => Err(Error::NotFound),
             Bus::Fixed { .. } => Err(Error::NotFound),
         },
+        // Only a platform handle asks for platform devices: a device's
+        // own handle never does (platform-dev-1).
+        op::PLATFORM => Err(Error::AccessDenied),
         op::ROUTE => match device.bus {
             Bus::Pci(_) => device.set_route(argument).map(|()| 0),
             #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
@@ -787,7 +804,7 @@ fn bar(device: &Device, n: u64) -> Result<(Object, Bar), Error> {
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
         Bus::Mmio { .. } => crate::mmio_devices::bar(device, n),
         // Its registers, uncached: BAR 0 only.
-        Bus::Fixed { start, size } if n == 0 => {
+        Bus::Fixed { start, size, .. } if n == 0 => {
             let registers = MemoryObject::device(start, size, kernel64::paging::Flags::NO_CACHE | kernel64::paging::Flags::WRITE_THROUGH);
             Ok((Object::Memory(Arc::new(registers)), Bar { base: start, size, io: false }))
         }
@@ -805,8 +822,9 @@ fn new_interrupt(device: &Device, kind: u64, index: u16) -> Result<&'static Inte
         Bus::Pci(_) => crate::devices::interrupt(device, kind, index),
         #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
         Bus::Mmio { .. } => crate::mmio_devices::interrupt(device, kind, index),
-        // No interrupt: its driver polls (tpm2::tis).
-        Bus::Fixed { .. } => Err(Error::NotFound),
+        // A platform device's line; none for the TPM, whose driver
+        // polls (tpm2::tis).
+        Bus::Fixed { .. } => crate::platform_devices::interrupt(device, kind, index),
         #[cfg(target_arch = "s390x")]
         Bus::Subchannel { id } => crate::arch::css::line(id, kind, index),
         #[cfg(target_arch = "s390x")]

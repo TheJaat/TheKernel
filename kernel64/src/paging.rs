@@ -408,6 +408,43 @@ pub fn set_x86_giant_pages(on: bool) {
     X86_GIANT.store(on, core::sync::atomic::Ordering::Relaxed);
 }
 
+/// The first physical address past this machine's (platform-dev-1): no
+/// leaf is made for a page that reaches it. The arch sets it at boot
+/// (a PC's MAXPHYADDR less encryption's bits); until then, and on a
+/// machine that does not say, only what each format's entries hold.
+#[cfg_attr(test, allow(dead_code))]
+static PHYSICAL_LIMIT: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(u64::MAX);
+
+// A host test's limit is its own thread's: one test lowering it never
+// changes what another, running beside it, maps (the fifth review).
+#[cfg(test)]
+extern crate std;
+#[cfg(test)]
+std::thread_local! {
+    static TEST_LIMIT: core::cell::Cell<u64> = const { core::cell::Cell::new(u64::MAX) };
+}
+
+/// Sets `PHYSICAL_LIMIT`, once at boot, before any device is mapped.
+pub fn set_physical_limit(limit: u64) {
+    #[cfg(test)]
+    TEST_LIMIT.with(|l| l.set(limit));
+    #[cfg(not(test))]
+    PHYSICAL_LIMIT.store(limit, core::sync::atomic::Ordering::Relaxed);
+}
+
+fn physical_limit() -> u64 {
+    #[cfg(test)]
+    return TEST_LIMIT.with(|l| l.get());
+    #[cfg(not(test))]
+    PHYSICAL_LIMIT.load(core::sync::atomic::Ordering::Relaxed)
+}
+
+/// Whether `size` bytes at `phys` are this machine's addresses: below
+/// `PHYSICAL_LIMIT`.
+fn within_limit(phys: u64, size: u64) -> bool {
+    phys.checked_add(size).is_some_and(|end| end <= physical_limit())
+}
+
 /// Whether `Format::native()` is five levels (K205).
 static FIVE_LEVELS: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
 
@@ -578,6 +615,14 @@ impl Format {
     /// before any tree is made.
     pub fn use_three_levels() {
         THREE_LEVELS.store(true, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// Whether every page of `size` bytes at `phys` is an address this
+    /// format's leaves hold and below this machine's limit: what `map`
+    /// would refuse with BeyondAddress, asked before anything is done.
+    pub fn holds_physical(self, phys: u64, size: u64) -> bool {
+        let end = phys.checked_add(size.max(1) - 1);
+        end.is_some_and(|last| (phys | last) & !(self.address_mask() | (PAGE_SIZE - 1)) == 0) && within_limit(phys, size)
     }
 
     /// From now on `native()` is five levels. Called once, at boot, when
@@ -957,8 +1002,53 @@ impl Format {
         if self.is_x86() && !pae_root { entry | Flags::USER.bits() } else { entry }
     }
 
-    /// The entry that maps a page of `size` at `phys` with `flags`.
-    fn leaf_entry(self, phys: PhysAddr, size: PageSize, flags: Flags) -> u64 {
+    /// The bits of an entry that hold a physical address, for this
+    /// format: x86's 12-51, AArch64's 12-47, RISC-V's page number at bit
+    /// 10 (44 bits: addresses below 2^56), LoongArch's 12-47.
+    fn address_mask(self) -> u64 {
+        match self {
+            Format::X86_64 | Format::X86_64La57 | Format::X86Pae => ADDRESS_MASK,
+            Format::AArch64 => a64::ADDRESS_MASK,
+            Format::ArmLpae => a64::LPAE_ADDRESS_MASK,
+            Format::Sv39 | Format::Sv48 | Format::Sv57 => rv::PPN_MASK << 12,
+            Format::Sv32 => rv::SV32_PPN_MASK << 12,
+            Format::LoongArch => la::ADDRESS_MASK,
+            Format::Mips => mips::ADDRESS_MASK,
+            Format::Sparc => sparc::ADDRESS_MASK,
+            // A page's address is whole pages; s390x's real addresses are
+            // 64 bits, but the kernel's own bits sit in the low twelve.
+            Format::S390x => !0xFFF,
+            Format::Radix => radix::ADDRESS_MASK,
+        }
+    }
+
+    /// `phys` as a leaf holds it, for a page of `size`: refused if a bit
+    /// is past what the format holds - which the CPU would take as a
+    /// flag, ignore, or take as a reserved bit, an alias of a low address
+    /// (the review of platform-dev-1: bit 52 over the kernel's own page
+    /// mapped it) - or the page reaches past this machine's addresses.
+    /// Refused, never masked (the third review).
+    fn leaf_address(self, phys: PhysAddr, size: PageSize) -> Result<u64, MapError> {
+        if phys.as_u64() & !self.address_mask() != 0 || !within_limit(phys.as_u64(), size.bytes()) {
+            return Err(MapError::BeyondAddress);
+        }
+        Ok(phys.as_u64())
+    }
+
+    /// The entry that maps a page of `size` at `phys` with `flags`;
+    /// BeyondAddress for an address no entry of this machine may hold.
+    fn leaf_entry(self, phys: PhysAddr, size: PageSize, flags: Flags) -> Result<u64, MapError> {
+        let address = self.leaf_address(phys, size)?;
+        Ok(self.leaf_bits(PhysAddr::new(address), size, flags))
+    }
+
+    /// The entry's bits for a page of `size` at `phys` with `flags`, the
+    /// address taken as it is: only through `leaf_entry` (which refuses
+    /// an address past the format's or the machine's), or for a frame of
+    /// the kernel's own allocator (`page_entry`) and the tests of each
+    /// format's bits (stack-night-2: platform-dev-1's check over the
+    /// stack's eight more formats).
+    fn leaf_bits(self, phys: PhysAddr, size: PageSize, flags: Flags) -> u64 {
         match self {
             Format::X86_64 | Format::X86_64La57 | Format::X86Pae => {
                 let huge = match size {
@@ -1431,6 +1521,11 @@ pub enum MapError {
     /// The page would be both writable and executable by a program
     /// (jit-1: W^X, refused for every format).
     WritableAndExecutable,
+    /// The physical address has a bit past what the format's entries
+    /// hold, or the page reaches past this machine's addresses
+    /// (`set_physical_limit`): an alias of a low address, or none
+    /// (platform-dev-1: refused, never masked).
+    BeyondAddress,
 }
 
 /// Where page-table frames come from. A trait rather than the frame
@@ -1895,9 +1990,10 @@ impl PageTables {
         // Never global in tables that tag every entry (K94's AArch64 half),
         // before the leaf is made from the flags.
         let flags = if self.no_global { flags.without(Flags::GLOBAL) } else { flags };
-        // W^X (jit-1): checked on the entry itself, before any table is
-        // made for it.
-        let entry = self.format.leaf_entry(phys, size, flags);
+        // W^X (jit-1): checked on the entry itself, and the address
+        // (platform-dev-1: BeyondAddress), before any table is made for
+        // it.
+        let entry = self.format.leaf_entry(phys, size, flags)?;
         if self.format.user_writable_and_executable(entry) {
             return Err(MapError::WritableAndExecutable);
         }
@@ -1962,7 +2058,8 @@ impl PageTables {
     /// The entry `map` writes for a 4 KiB page of `phys` with `flags`
     /// (k175-8: what a temporary mapping's slot is given).
     pub fn page_entry(&self, phys: PhysAddr, flags: Flags) -> u64 {
-        self.format.leaf_entry(phys, PageSize::Size4K, flags)
+        // A frame of the kernel's own: within the machine's addresses.
+        self.format.leaf_bits(phys, PageSize::Size4K, flags)
     }
 
     /// Removes the 4 KiB mapping at `virt` and returns the frame it
@@ -2029,15 +2126,21 @@ impl PageTables {
         }
         let flags = format.flags(entry, true).without(Flags::HUGE);
         let first = format.address(entry) & !(format.big() - 1);
+        // The big page's own frames, which it maps already: checked
+        // before a frame is taken, so that no leaf below can be refused
+        // (platform-dev-1).
+        if !format.holds_physical(first, format.big()) {
+            return Err(MapError::BeyondAddress);
+        }
         // W^X (jit-1): the small pages are what the big one was - and
         // never a page a program may write and run.
-        if format.user_writable_and_executable(format.leaf_entry(PhysAddr::new(first), PageSize::Size4K, flags)) {
+        if format.user_writable_and_executable(format.leaf_entry(PhysAddr::new(first), PageSize::Size4K, flags)?) {
             return Err(MapError::WritableAndExecutable);
         }
         let frame = frames.allocate_block_of(format.table_order(1)).ok_or(MapError::OutOfFrames)?;
         let mut small = self.table_at(frame, 1);
         for n in 0..small.len() {
-            small.set(n, format.leaf_entry(PhysAddr::new(first + n as u64 * PAGE_SIZE), PageSize::Size4K, flags));
+            small.set(n, format.leaf_entry(PhysAddr::new(first + n as u64 * PAGE_SIZE), PageSize::Size4K, flags)?);
         }
         let (mut table, i) = self.window(virt).expect("found above");
         table.set(i, format.table_entry(frame, flags.contains(Flags::USER), 2));
@@ -2153,6 +2256,63 @@ mod tests {
         assert!(noncoherent_how(true, false).contains("no Zicbom") && !noncoherent_how(true, false).contains("Svpbmt"));
         assert!(noncoherent_how(false, true).contains("no Svpbmt") && !noncoherent_how(false, true).contains("Zicbom"));
         assert!(noncoherent_how(false, false).contains("no Svpbmt") && noncoherent_how(false, false).contains("no Zicbom"));
+    }
+
+    /// The review of platform-dev-1: bit 52 over the kernel's page made
+    /// an x86 entry that mapped the kernel's page (the CPU ignores the
+    /// bit). No format's leaf may hold a bit past its address: refused,
+    /// in a debug build and a release one alike, never masked (the
+    /// third review); and `map` makes no table for it.
+    #[test]
+    fn a_leaf_never_holds_a_bit_past_its_address() {
+        let low = 0x20_0000;
+        for (format, past) in [(Format::X86_64, 1u64 << 52), (Format::X86_64La57, 1 << 52), (Format::AArch64, 1 << 48), (Format::Sv39, 1 << 56), (Format::LoongArch, 1 << 48)] {
+            let entry = format.leaf_entry(PhysAddr::new(low), PageSize::Size4K, Flags::WRITABLE).unwrap();
+            assert_eq!(format.address(entry), low, "{format:?}");
+            for size in [PageSize::Size4K, PageSize::Size2M] {
+                assert_eq!(format.leaf_entry(PhysAddr::new(past | low), size, Flags::WRITABLE), Err(MapError::BeyondAddress), "{format:?}: {past:#x} | {low:#x}");
+            }
+        }
+        let (mut memory, mut tables) = setup(16);
+        let before = memory.next;
+        let got = tables.map(VirtAddr::new(0x40_0000), PhysAddr::new(1 << 52 | low), PageSize::Size4K, Flags::WRITABLE, &mut memory);
+        assert_eq!(got, Err(MapError::BeyondAddress));
+        assert_eq!(memory.next, before, "a table was made for an address refused");
+        assert_eq!(tables.translate(VirtAddr::new(0x40_0000)), None);
+    }
+
+    /// Past this machine's addresses (`set_physical_limit`, a PC's
+    /// MAXPHYADDR): refused, the last page below them mapped. The limit
+    /// is high enough that no other test's addresses reach it.
+    #[test]
+    fn a_page_past_the_machines_addresses_is_refused() {
+        let limit = 1u64 << 40;
+        set_physical_limit(limit);
+        let (mut memory, mut tables) = setup(16);
+        let rw = Flags::WRITABLE;
+        let past = tables.map(VirtAddr::new(0x40_0000), PhysAddr::new(limit), PageSize::Size4K, rw, &mut memory);
+        let last = tables.map(VirtAddr::new(0x80_0000), PhysAddr::new(limit - PAGE_SIZE), PageSize::Size4K, rw, &mut memory);
+        let last_big = tables.map(VirtAddr::new(0xC0_0000), PhysAddr::new(limit - BIG), PageSize::Size2M, rw, &mut memory);
+        let big_past = Format::X86_64.leaf_entry(PhysAddr::new(limit - PAGE_SIZE), PageSize::Size2M, rw);
+        let holds = [Format::X86_64.holds_physical(limit - PAGE_SIZE, PAGE_SIZE), Format::X86_64.holds_physical(limit - PAGE_SIZE, 2 * PAGE_SIZE), Format::X86_64.holds_physical(limit, PAGE_SIZE)];
+        // A big page mapped before the limit was lowered under it: not
+        // split, and no frame taken for it.
+        set_physical_limit(u64::MAX);
+        let (mut memory, mut tables) = setup(16);
+        let at = VirtAddr::new(0x40_0000);
+        tables.map(at, PhysAddr::new(limit), PageSize::Size2M, rw, &mut memory).unwrap();
+        let used = memory.used();
+        set_physical_limit(limit);
+        let split = tables.split(at, &mut memory);
+        let used_after = memory.used();
+        set_physical_limit(u64::MAX);
+        assert_eq!(past, Err(MapError::BeyondAddress));
+        assert_eq!(last, Ok(()));
+        assert_eq!(last_big, Ok(()));
+        assert_eq!(big_past, Err(MapError::BeyondAddress), "a big page reaching past the limit");
+        assert_eq!(holds, [true, false, false], "holds: the limit's last page, not one reaching past it");
+        assert_eq!(split, Err(MapError::BeyondAddress));
+        assert_eq!(used_after, used, "no frame taken for a split that is refused");
     }
 
     /// A few pages of "physical memory" for tests. Physical address p is
@@ -3465,7 +3625,7 @@ mod tests {
             let (size, phys) = if big { (PageSize::Size2M, 0x1234_5000_0000u64 & !0xF_FFFF) } else { (PageSize::Size4K, 0x1234_5678_9000) };
             for set in 0u32..1 << kinds.len() {
                 let flags = kinds.iter().enumerate().filter(|&(n, _)| set & 1 << n != 0).fold(Flags::NONE, |all, (_, &kind)| all | kind);
-                let entry = f.leaf_entry(PhysAddr::new(phys), size, flags);
+                let entry = f.leaf_bits(PhysAddr::new(phys), size, flags);
                 let mut expected = flags | Flags::PRESENT;
                 if big {
                     expected |= Flags::HUGE;
@@ -3509,11 +3669,11 @@ mod tests {
         // The one test that sets it: the others read only the kernel's
         // own copy of the bit.
         set_s390_no_execute(false);
-        let off = f.leaf_entry(PhysAddr::new(0x5000), PageSize::Size4K, Flags::NO_EXECUTE);
+        let off = f.leaf_bits(PhysAddr::new(0x5000), PageSize::Size4K, Flags::NO_EXECUTE);
         set_s390_no_execute(true);
-        let on = f.leaf_entry(PhysAddr::new(0x5000), PageSize::Size4K, Flags::NO_EXECUTE);
-        let big = f.leaf_entry(PhysAddr::new(0x50_0000), PageSize::Size2M, Flags::NO_EXECUTE);
-        let runnable = f.leaf_entry(PhysAddr::new(0x5000), PageSize::Size4K, Flags::NONE);
+        let on = f.leaf_bits(PhysAddr::new(0x5000), PageSize::Size4K, Flags::NO_EXECUTE);
+        let big = f.leaf_bits(PhysAddr::new(0x50_0000), PageSize::Size2M, Flags::NO_EXECUTE);
+        let runnable = f.leaf_bits(PhysAddr::new(0x5000), PageSize::Size4K, Flags::NONE);
         set_s390_no_execute(false);
         assert_eq!(off & 0x100, 0);
         assert_eq!((on & 0x100, big & 0x100, runnable & 0x100), (0x100, 0x100, 0));
@@ -3950,7 +4110,7 @@ mod tests {
             let (size, phys) = if big { (PageSize::Size2M, 0x1234_5660_0000u64) } else { (PageSize::Size4K, 0x1234_5678_9000) };
             for set in 0u32..1 << kinds.len() {
                 let flags = kinds.iter().enumerate().filter(|&(n, _)| set & 1 << n != 0).fold(Flags::NONE, |all, (_, &kind)| all | kind);
-                let entry = f.leaf_entry(PhysAddr::new(phys), size, flags);
+                let entry = f.leaf_bits(PhysAddr::new(phys), size, flags);
                 let mut expected = flags | Flags::PRESENT;
                 if big {
                     expected |= Flags::HUGE;
@@ -4664,7 +4824,7 @@ mod tests {
         // What leaf_entry writes for a program's data and code, read
         // back by each port's own bits.
         for format in [Format::X86Pae, Format::ArmLpae, Format::Sv32, Format::Mips, Format::Sparc, Format::S390x, Format::Radix] {
-            let leaf = |flags| format.leaf_entry(PhysAddr::new(0x7000), PageSize::Size4K, flags);
+            let leaf = |flags| format.leaf_bits(PhysAddr::new(0x7000), PageSize::Size4K, flags);
             assert!(!format.user_writable_and_executable(leaf(Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE)), "{format:?}: data");
             assert!(!format.user_writable_and_executable(leaf(Flags::USER)), "{format:?}: code");
             assert!(format.user_writable_and_executable(leaf(Flags::USER | Flags::WRITABLE)), "{format:?}: both");
@@ -4695,7 +4855,7 @@ mod tests {
             // it is left as it was.
             let other = VirtAddr::new(0x8000_0000);
             tables.map(other, PhysAddr::new(0x40_0000), PageSize::Size2M, code, &mut memory).unwrap();
-            let planted = format.leaf_entry(PhysAddr::new(0x40_0000), PageSize::Size2M, code | Flags::WRITABLE);
+            let planted = format.leaf_bits(PhysAddr::new(0x40_0000), PageSize::Size2M, code | Flags::WRITABLE);
             assert!(format.user_writable_and_executable(planted), "{format:?}");
             let (mut table, i) = tables.window(other).unwrap();
             table.set(i, planted);

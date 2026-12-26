@@ -316,7 +316,7 @@ pub(super) fn find(rsdp: u64) -> Option<Result<super::Units, &'static str>> {
 
 /// One unit set up: its root table taken, translation off.
 fn start(registers: u64, all: bool, (scope, below): (Vec<(u8, u8, u8)>, Vec<(u8, u8)>), dmar: &Dmar, slot: usize, io_apics: Vec<(u8, u16)>) -> Result<(Intel, String), &'static str> {
-    let base = mm::map_mmio(registers, PAGE);
+    let base = mm::try_map_mmio(registers, PAGE).ok_or("its registers are past this machine's addresses")?;
     let (version, cap, ecap) = (read32(base, reg::VERSION), read64(base, reg::CAPABILITY), read64(base, reg::EXTENDED));
     let levels = if reg::walks(cap, 4) {
         4

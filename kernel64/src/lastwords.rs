@@ -59,7 +59,10 @@ pub fn prepare(fb: &Framebuffer) {
     PITCH.store(fb.pitch as usize, Ordering::Relaxed);
     let size = u64::from(fb.pitch) * u64::from(fb.height);
     // Last: a non-zero BASE says all of the above is there.
-    BASE.store(crate::mm::map_mmio(fb.address, size), Ordering::Release);
+    // A framebuffer past the machine's addresses: no last words on it.
+    if let Some(base) = crate::mm::try_map_mmio(fb.address, size) {
+        BASE.store(base, Ordering::Release);
+    }
 }
 
 fn scale() -> usize {

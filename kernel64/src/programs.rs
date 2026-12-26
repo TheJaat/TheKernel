@@ -331,6 +331,15 @@ pub static VOLUMED: &[u8] = program!("volumed");
 /// The test device's driver (K27, K80): QEMU's edu, its DMA checked
 /// through the IOMMU - VT-d or AMD-Vi on the PC, the SMMUv3 on AArch64.
 pub static EDU: &[u8] = program!("edu");
+/// QEMU virt's GPIO controller's driver (platform-dev-1): a device-tree
+/// node granted as a platform device, its PrimeCell ID checked and its
+/// pins said as they fire.
+#[cfg(not(target_arch = "x86_64"))]
+pub static PL061: &[u8] = program!("pl061");
+/// A laptop's GPIO pin controllers (platform-dev-1, K220): the touchpad's
+/// interrupt pin, on the platform devices power was granted.
+#[cfg(target_arch = "x86_64")]
+pub static GPIO: &[u8] = program!("gpio");
 /// The virtio console's driver (K280): where logd writes the system's
 /// log under a hypervisor, a batch of lines a VM exit, instead of COM1.
 /// The PC's `virtio-serial-pci` and AArch64's `virtio-serial-device`.
@@ -611,6 +620,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("mixer", MIXER),
     ("volumed", VOLUMED),
     ("edu", EDU),
+    ("gpio", GPIO),
     ("vconsole", VCONSOLE),
     ("nic", NIC),
     ("net", NET),
@@ -680,6 +690,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("mixer", MIXER),
     ("volumed", VOLUMED),
     ("edu", EDU),
+    ("pl061", PL061),
     ("vconsole", VCONSOLE),
     ("vsound", VSOUND),
     ("nic", NIC),

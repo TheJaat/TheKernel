@@ -628,6 +628,29 @@ job fault-rodata fault rodata "writing to read-only data" "0x25: data abort" \
 job fault-nx fault nx "executing data" "0x21: instruction abort" \
     "kernel instruction fetch at 0xffffffff80[0-9a-f]{6}: protection violation \(at level 3\)"
 
+# platform-dev-1: QEMU virt's PL061 (its pin 3 the power key, a
+# gpio-keys node) is a device-tree node no virtio driver takes: init
+# asks the kernel for it on its platform handle (abi::device::PLATFORM)
+# and starts pl061, which reads its PrimeCell ID, finds its own device
+# handle refuses another node, and waits on its line - where QEMU's power
+# button, pressed over QMP, must arrive. INTID 39 is QEMU's (SPI 7,
+# level high).
+pl061_boot() {
+    rm -f "$OUT/pl061.qmp" "$OUT/pl061.log"
+    python3 "$HERE/scripts/qmp-when.py" "$OUT/pl061.log" '\[pl061\] waiting on line' "$OUT/pl061.qmp" system_powerdown 3600 &
+    local pressing=$!
+    boot "$@"
+    kill $pressing 2> /dev/null
+    wait $pressing 2> /dev/null
+}
+UNTIL="\[pl061\] pin 3 fired" QEMU_ARGS="-qmp unix:$OUT/pl061.qmp,server,nowait" ALSO="\[selftest\] platform: [0-9]+ refusals, each for its reason
+\[platform\] [0-9]+ device-tree nodes described to init \([0-9]+ the kernel's own\), and the platform handle
+\[init\] device-tree node [0-9]+ \(arm,pl061\) at 0x9030000: pl061, test 1 of 1 \(drivers.table\)
+\[pl061\] another platform device asked through its own device handle: refused, as it must be
+\[pl061\] a PL061 \(revision [0-9]+\) at 0x9030000, node [0-9]+: PrimeCell 0xb105f00d
+\[pl061\] waiting on line 39 for its pins
+\[pl061\] pin 3 fired" job pl061 pl061_boot pl061 1 512 1 2 hvc
+
 job fault-stack overflow stack "overflowing the boot stack" "the boot stack" "0xffffffff80[0-9a-f]+0[0-9a-f]{3}"
 job fault-thread-stack overflow thread-stack "overflowing a thread's stack" "a thread's stack" "0xffffd800[0-9a-f]+0[0-9a-f]{3}"
 

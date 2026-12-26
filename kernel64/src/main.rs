@@ -90,6 +90,7 @@ mod process;
 mod signals;
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
 mod mmio_devices;
+mod platform_devices;
 #[cfg(any(target_arch = "riscv64", target_arch = "riscv32"))]
 mod boot_riscv64;
 #[cfg(target_arch = "loongarch64")]
@@ -167,6 +168,12 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // For the gdb stub's Secure Boot question: anything but a BIOS boot
     // is taken for UEFI's (k225-rest-2's second review).
     efi::set_uefi_boot(info.boot_method != kernel64::bootinfo::BOOT_BIOS);
+    // Whether the loader's map can say where a platform device may be
+    // (platform-dev-1): whole, and with its kinds of its own; a loader
+    // older than that says neither, and no platform device is given.
+    if let Some(why) = kernel64::bootinfo::map_doubt(info.memory_map_flags()) {
+        platform_devices::note_cut(why);
+    }
     // The firmware's random bytes (boot-rng-1): copied, then zeroed in
     // the loader's buffer - before its memory may be reused, and so that
     // once in the generator's key they are nowhere else.
@@ -647,6 +654,9 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     let handed = mmio_devices::hand_out(&devices);
     // Its network cards, for netcons::start to look at (k225-rest-1).
     netcons::places(&devices);
+    // The tree's other devices and what the kernel keeps of it, for
+    // platform devices (platform-dev-1).
+    crate::platform_devices::note_tree(&machine, tree.as_ref().and_then(|tree| tree.as_ref().ok()));
     // A PCI Express bus, if the tree has one (K167): its functions go
     // to init as a PC's do.
     if let Some(host) = &machine.pci {
@@ -936,6 +946,9 @@ pub(crate) fn start_init(
             kprintln!("[iommu] translation on: each device reaches only the memory given to it");
         }
     }
+    // The tree's other nodes and the platform handle (platform-dev-1),
+    // once the BARs are known.
+    platform_devices::offer(&to_init);
     // The command line (K133's menu on AArch64), as the PC's kernel
     // gives it: init reads "recovery" from it.
     if let Some(line) = machine.command_line.get() {
@@ -1563,6 +1576,16 @@ fn start_init(info: &BootInfo) {
     power::offer(&to_init, info.acpi_rsdp);
     // The TPM, if ACPI's TPM2 says one is at the PC's place (tpmd-1).
     tpm::offer(&to_init, info.acpi_rsdp);
+    // The platform handle (platform-dev-1), after every fact it checks
+    // against - the BARs, the TPM, the firmware's runtime regions, the
+    // devices ACPI names and the console's framebuffer - is known.
+    let runtime = efi::regions();
+    platform_devices::note_firmware(&runtime);
+    if runtime.len() >= efi::REGIONS_MAX {
+        platform_devices::note_cut("the firmware's runtime regions were cut short");
+    }
+    platform_devices::note_pc(info.acpi_rsdp, info.framebuffer().map(|fb| fb.address..fb.address.saturating_add(u64::from(fb.pitch) * u64::from(fb.height))));
+    platform_devices::offer(&to_init);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
     ipc::offer_linker(&to_init);
