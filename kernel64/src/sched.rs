@@ -5465,9 +5465,9 @@ mod tests {
     }
 
     /// The idle loop as it was: the look made with interrupts on, then
-    /// `stop_ticks_while_idle`, then `wait_for_interrupt` (AArch64's
-    /// `msr daifclr` and `wfi`: an interrupt between the two returns to
-    /// the `wfi`).
+    /// `stop_ticks_while_idle`, then the old `wait_for_interrupt` (since
+    /// removed; on AArch64 `msr daifclr` and `wfi`: an interrupt between
+    /// the two returns to the `wfi`).
     fn old_idle_round(s: &Scheduler, cpu: usize, here: &mut IdleModel) {
         while here.write_queued() {
             here.between();
