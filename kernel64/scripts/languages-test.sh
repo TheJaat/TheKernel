@@ -27,6 +27,10 @@
 #   printf é in bold, italic, both
 #                            the terminal's bold and oblique faces,
 #                            loaded from /fonts when it is idle (term-14)
+#   ime kana &, echo, a Japanese sentence typed (x86_64; k234-k232-rest-1)
+#                            the kana method's words read at its first
+#                            key, the sentence cut into phrases: 1 the
+#                            first (私は), space the rest (学校に行きます)
 #
 # Each picture is then searched for the rows as the same code draws them
 # on the host (gui/examples/rows.rs, check-rows.py): every pixel. The
@@ -71,6 +75,16 @@ steps="$steps down right right x ctrl-s see:saved,languages ctrl-q see:window,2,
 # and so drawn by the faces.
 steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[1m\303\251 \033[3m\303\251 \033[22m\303\251\033[0m\n"') ret see~~:bold,and,italic,faces,loaded"
 steps="$steps $(keys 'echo done') ret ~"
+# A Japanese sentence (k234-k232-rest-1), x86_64's boot: `ime kana &`,
+# and with the kana method's words on this disk (put-fonts.sh puts them
+# with the fonts) "watashihagakkouniikimasu" is cut into 私は 学校に
+# 行きます: 1 commits the first phrase, space the rest converted; chuu
+# alone offers 宙 駐 注 忠 中, 5 commits 中. The shell runs the line.
+if [ "$ARCH" = x86_64 ]; then
+    steps="$steps $(keys 'ime kana') spc shift-7 ret see:Ctrl+Space,turns,it,on $(keys 'echo') spc ctrl-spc see:[ime],on"
+    steps="$steps $(keys 'watashihagakkouniikimasu') 1 see:[ime],committed,\"私は\" spc see:[ime],committed,\"学校に行きます\""
+    steps="$steps $(keys 'chuu') 5 see:[ime],committed,\"中\" ctrl-spc !mouse_move,0,0 ret see:[shell],line:,\"echo,私は ~"
+fi
 
 echo "Booting $ARCH to show text in every language (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -100,6 +114,13 @@ grep -ao '\[term\] window [0-9]*: bold and italic faces loaded in [0-9]* ms' "$L
 said '\[edit\] opened languages: 8 lines, [0-9]+ bytes' "edit did not read languages"
 said '\[edit\] saved languages: [0-9]+ bytes, 8 lines' "the editor did not save languages"
 said '\[shell\] line: "echo done"' "the keys did not go back to the shell"
+if [ "$ARCH" = x86_64 ]; then
+    said '\[ime\] words: 88533 readings' "ime did not read the kana method's words (/fonts/ime/ipadic.imewords) at its first kana key"
+    grep -aqF '[ime] committed "私は"' "$LOG" || fail "kana's 1 did not commit 私は, the first phrase of \"watashihagakkouniikimasu\" (k234-k232-rest-1)"
+    grep -aqF '[ime] committed "学校に行きます"' "$LOG" || fail "kana's space did not commit 学校に行きます, the rest converted"
+    grep -aqF '[ime] committed "中"' "$LOG" || fail "kana did not offer 中 fifth for \"chuu\""
+    grep -aqF '[shell] line: "echo 私は学校に行きます中"' "$LOG" || fail "the shell did not get \"echo 私は学校に行きます中\" from the kana method"
+fi
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 
 # The x after the second cluster of line 2.
