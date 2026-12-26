@@ -5977,11 +5977,24 @@ pub mod audio {
     /// Reply payload: the card's description, as text.
     pub const INFO: u8 = 1;
     /// Payload: the rate in Hz (u32 LE), then the channels (1 byte: 1
-    /// or 2). The sound is silent until samples come.
+    /// or 2 for a driver; 1 to 8 for the audio service). The sound is
+    /// silent until samples come. A sixth byte asks for samples of 24
+    /// or 32 bits (K242). Ten bytes (audio-k239-k242-1): the sixth
+    /// byte, then the channels' layout - a u32 LE of `SPEAKER_*` bits,
+    /// one a channel, in the bits' order (WAVE_FORMAT_EXTENSIBLE's
+    /// channel mask); 0 is the default for the count (`default_layout`).
+    /// Without it the layout is that default - an old program's stereo
+    /// is stereo. A driver given a layout it cannot play (or from
+    /// before it: ten bytes) says UNSUPPORTED or BAD_REQUEST; the audio
+    /// service asks a card for its most channels that way and folds
+    /// every stream to them.
     pub const START: u8 = 2;
     /// Payload: samples. Answered once they are all in the card's ring
     /// - at most a fraction of a second ahead of what is being heard,
-    /// which is how a program keeps pace with the sound.
+    /// which is how a program keeps pace with the sound. A driver's
+    /// answer (K239) is `[status, ahead u32 LE]` - the bytes fed and
+    /// not yet played - and (audio-k239-k242-1) a u32 LE more, its
+    /// underruns since START: the audio service's POSITION.
     pub const SAMPLES: u8 = 3;
     /// Answered once everything sent has been played; then the sound
     /// stops.
@@ -6048,6 +6061,86 @@ pub mod audio {
     /// choice is kept by `volumed` from settingsd's `audio.output`
     /// (`KEPT_OUTPUT`), not by the service.
     pub const CHOOSE: u8 = 15;
+    /// The audio service's (audio-k239-k242-1, K239): `[PACE, ms]` -
+    /// this session's queue held to `ms` (1 to 255; 0 is the default,
+    /// `QUEUE_MOST` of the service, 400 ms). Its SAMPLES is then
+    /// answered only once the queue is under `ms`: when the service
+    /// has taken the sound out to mix it - at the card's pace. A
+    /// program that wants its sound heard soon (a game's, a synth's, a
+    /// key's click) writes a little, waits for the answer and writes
+    /// the next: the answer is its cue, as a frame callback is a
+    /// window's. Too short a queue for the program's own wake is
+    /// silence where it was late. A driver answers BAD_REQUEST.
+    pub const PACE: u8 = 16;
+    /// The audio service's (audio-k239-k242-1, K239): reply payload a
+    /// u32 LE - how many of the service's frames (48 kHz) are ahead of
+    /// the next one this session sends: its queue, the block the card
+    /// has not yet taken, and what of the card's ring was ahead of where
+    /// the controller said it was reading at the service's last answer,
+    /// less the time since. A sample sent now is heard about that long
+    /// from now - and the controller's FIFO and the codec after it: a
+    /// few samples on a PC, QEMU's own buffer under QEMU, the same for
+    /// every sample of a stream. `snd_pcm_delay`'s answer. A driver
+    /// answers BAD_REQUEST.
+    pub const DELAY: u8 = 17;
+    /// The audio service's (audio-k239-k242-1, for vplay's clock - TheJat-WSL's
+    /// mail 464): reply payload a `Position` - how many of this
+    /// session's frames, at its own START rate, have been played at the
+    /// card since its START, and the gaps it heard. Reckoned from the
+    /// card's own position (HD Audio's DMA position, the USB speaker's
+    /// packets, virtio-sound's buffers given back - what each driver's
+    /// SAMPLES answer says is still ahead of the card), the time since
+    /// that answer added: so as exact as the card's reporting, to the
+    /// block of the service in flight. It stands still while the card
+    /// plays the session's silence (its queue ran dry, or the card's
+    /// did), so the frames it says are heard ones; it never goes back.
+    /// A driver answers BAD_REQUEST.
+    pub const POSITION: u8 = 18;
+
+    /// Speaker positions (audio-k239-k242-1, K242's surround): START's
+    /// layout bits - WAVE_FORMAT_EXTENSIBLE's `dwChannelMask` (Microsoft's
+    /// SPEAKER_FRONT_LEFT and the rest), the same numbers as
+    /// `hda::mix::speaker`.
+    pub const SPEAKER_FL: u32 = 0x1;
+    pub const SPEAKER_FR: u32 = 0x2;
+    pub const SPEAKER_FC: u32 = 0x4;
+    pub const SPEAKER_LFE: u32 = 0x8;
+    pub const SPEAKER_BL: u32 = 0x10;
+    pub const SPEAKER_BR: u32 = 0x20;
+    pub const SPEAKER_FLC: u32 = 0x40;
+    pub const SPEAKER_FRC: u32 = 0x80;
+    pub const SPEAKER_BC: u32 = 0x100;
+    pub const SPEAKER_SL: u32 = 0x200;
+    pub const SPEAKER_SR: u32 = 0x400;
+    /// Every position START takes: the eleven above.
+    pub const SPEAKERS_KNOWN: u32 = 0x7FF;
+    /// 5.1 and 7.1, as WAVE and FLAC order them.
+    pub const LAYOUT_51: u32 = SPEAKER_FL | SPEAKER_FR | SPEAKER_FC | SPEAKER_LFE | SPEAKER_BL | SPEAKER_BR;
+    pub const LAYOUT_71: u32 = LAYOUT_51 | SPEAKER_SL | SPEAKER_SR;
+
+    /// The layout a START of `channels` without one means: the WAVE and
+    /// FLAC orders (mono is FC; 2 FL FR; 3 FL FR FC; 4 FL FR BL BR; 5
+    /// FL FR FC BL BR; 6 5.1; 7 FL FR FC LFE BC SL SR; 8 7.1). None
+    /// outside 1 to 8.
+    pub const fn default_layout(channels: u8) -> Option<u32> {
+        Some(match channels {
+            1 => SPEAKER_FC,
+            2 => SPEAKER_FL | SPEAKER_FR,
+            3 => SPEAKER_FL | SPEAKER_FR | SPEAKER_FC,
+            4 => SPEAKER_FL | SPEAKER_FR | SPEAKER_BL | SPEAKER_BR,
+            5 => SPEAKER_FL | SPEAKER_FR | SPEAKER_FC | SPEAKER_BL | SPEAKER_BR,
+            6 => LAYOUT_51,
+            7 => SPEAKER_FL | SPEAKER_FR | SPEAKER_FC | SPEAKER_LFE | SPEAKER_BC | SPEAKER_SL | SPEAKER_SR,
+            8 => LAYOUT_71,
+            _ => return None,
+        })
+    }
+
+    /// Whether `mask` is a layout for `channels` START takes: 0 (the
+    /// default), or known positions, one bit a channel, 1 to 8.
+    pub const fn layout_ok(channels: u8, mask: u32) -> bool {
+        channels >= 1 && channels <= 8 && (mask == 0 || (mask & !SPEAKERS_KNOWN == 0 && mask.count_ones() == channels as u32))
+    }
 
     /// What init sends on the audio service's cards channel (K240,
     /// k240-switch-1), one message a card: `[kind, NAME...]` and one
@@ -6318,6 +6411,45 @@ pub mod audio {
         pub ahead_count: u32,
     }
 
+    /// POSITION's answer (audio-k239-k242-1).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Position {
+        /// The session's frames played at the card since its START, in
+        /// its own rate's frames (the service's 48 kHz ones scaled: its
+        /// resampler keeps the two in step, frame 0 to frame 0).
+        pub played: u64,
+        /// The times its queue ran dry while it played: the program
+        /// fell behind, and the card played silence for it.
+        pub gaps: u32,
+        /// The card's underruns since the session's START: the driver
+        /// fell behind the card (each a gap of a few milliseconds for
+        /// every session). Drivers from before it do not say: 0.
+        pub card_underruns: u32,
+    }
+
+    impl Position {
+        pub const BYTES: usize = 16;
+
+        pub fn encode(&self) -> [u8; Position::BYTES] {
+            let mut out = [0u8; Position::BYTES];
+            out[..8].copy_from_slice(&self.played.to_le_bytes());
+            out[8..12].copy_from_slice(&self.gaps.to_le_bytes());
+            out[12..].copy_from_slice(&self.card_underruns.to_le_bytes());
+            out
+        }
+
+        /// Exactly `BYTES`, else None.
+        pub fn decode(bytes: &[u8]) -> Option<Position> {
+            if bytes.len() != Position::BYTES {
+                return None;
+            }
+            let word = |at: usize| u32::from_le_bytes([bytes[at], bytes[at + 1], bytes[at + 2], bytes[at + 3]]);
+            let mut played = [0u8; 8];
+            played.copy_from_slice(&bytes[..8]);
+            Some(Position { played: u64::from_le_bytes(played), gaps: word(8), card_underruns: word(12) })
+        }
+    }
+
     impl Latency {
         pub const BYTES: usize = 29;
 
@@ -6400,6 +6532,58 @@ pub mod audio {
             }
             let none = Latency { ahead_count: 0, ahead_least: 0, ahead_average: 0, ahead_most: 0, ..some() };
             assert_eq!(Latency::decode(&none.encode()), Some(none), "nothing measured");
+        }
+    }
+
+    #[cfg(test)]
+    mod position_tests {
+        use super::*;
+
+        /// audio-k239-k242-1: POSITION's answer round-trips, little
+        /// endian, 16 bytes exactly.
+        #[test]
+        fn a_position_is_sixteen_bytes() {
+            let p = Position { played: 0x0102_0304_0506_0708, gaps: 3, card_underruns: 0xA0B0_C0D0 };
+            let bytes = p.encode();
+            assert_eq!(&bytes[..8], &0x0102_0304_0506_0708u64.to_le_bytes());
+            assert_eq!(&bytes[8..12], &3u32.to_le_bytes());
+            assert_eq!(&bytes[12..], &0xA0B0_C0D0u32.to_le_bytes());
+            assert_eq!(Position::decode(&bytes), Some(p));
+            assert_eq!(Position::decode(&bytes[..15]), None);
+            let mut long = [0u8; 17];
+            long[..16].copy_from_slice(&bytes);
+            assert_eq!(Position::decode(&long), None);
+            assert_ne!(POSITION, DELAY);
+            assert_ne!(POSITION, PACE);
+        }
+    }
+
+    #[cfg(test)]
+    mod layout_tests {
+        use super::*;
+
+        /// audio-k239-k242-1: the default layouts are the WAVE/FLAC
+        /// orders, one bit a channel; a layout is taken only with known
+        /// bits, one a channel.
+        #[test]
+        fn layouts_are_wave_channel_masks() {
+            for channels in 1..=8u8 {
+                let mask = default_layout(channels).unwrap();
+                assert_eq!(mask.count_ones(), u32::from(channels));
+                assert!(layout_ok(channels, mask) && layout_ok(channels, 0));
+            }
+            assert_eq!(default_layout(6), Some(0x3F));
+            assert_eq!(default_layout(8), Some(0x63F));
+            assert_eq!(default_layout(7), Some(0x70F));
+            assert_eq!((default_layout(0), default_layout(9)), (None, None));
+            assert!(!layout_ok(2, SPEAKER_FL), "one bit for two channels");
+            assert!(!layout_ok(2, SPEAKER_FL | SPEAKER_FR | SPEAKER_FC));
+            assert!(!layout_ok(1, 0x800), "a top speaker: not known");
+            assert!(!layout_ok(0, 0) && !layout_ok(9, 0));
+            assert!(layout_ok(2, SPEAKER_SL | SPEAKER_SR));
+            assert_ne!(PACE, DELAY);
+            assert!(![INFO, START, SAMPLES, DRAIN, STOP, RECORD, TAKE, RECORD_STOP, OPEN, VOLUME, VOLUME_GET, LATENCY, PRESENT, CARDS, CHOOSE].contains(&PACE));
+            assert!(![INFO, START, SAMPLES, DRAIN, STOP, RECORD, TAKE, RECORD_STOP, OPEN, VOLUME, VOLUME_GET, LATENCY, PRESENT, CARDS, CHOOSE].contains(&DELAY));
         }
     }
 

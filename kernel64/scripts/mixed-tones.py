@@ -17,6 +17,18 @@ UNDERRUNS: how many the driver said for this sound (0 unless given). Each
 is a silence inside it, of up to 100 ms here (wav-tones.py's `breaks`), which
 does not end the tone, and may leave up to three windows without A - and
 B's beep short of as many.
+
+A shorter silence inside the tone - over 3 ms, not over 10, what
+wav-tones.py counts as "ms silent" but not as a break - is let be too:
+one window without A for each (audio-k239-k242-1, bug 10). The driver
+sees none: QEMU's WAV output keeps the host's time, and a QEMU whose
+threads did not run for a few milliseconds writes silence there with
+every byte of the card's ring still played after it (usb-mic-1's
+audio64-test, ~15 boots on the host: the mixed tone 3010 ms with "10 ms
+silent", 0 underruns, 440 Hz in 59 of 60 windows - the 10 ms of
+silence moved the 440 Hz wave 4.4 periods on, and in its 50 ms window
+the two parts' Goertzel sums all but cancelled). A silence over 10 ms
+is a break, as before: let be only for an underrun said.
 """
 import math
 import struct
@@ -56,6 +68,19 @@ def power(piece, frequency):
     return s1 * s1 + s2 * s2 - k * s1 * s2
 
 
+# The short silences inside it (see above): runs of quiet samples longer
+# than 3 ms and not longer than 10 - a square wave's own steps through
+# zero are a sample or two.
+short, quiet_from = 0, None
+for n in range(first, end + 1):
+    if abs(samples[n]) <= loud:
+        if quiet_from is None:
+            quiet_from = n
+    elif quiet_from is not None:
+        if rate * 3 // 1000 < n - quiet_from <= rate // 100:
+            short += 1
+        quiet_from = None
+
 window = rate // 20
 with_a = with_b = count = 0
 for at in range(first, end - window, window):
@@ -66,5 +91,6 @@ for at in range(first, end - window, window):
     with_b += power(piece, b) / energy >= 0.15
 ms_b = with_b * 50
 print(f"mixed: longest tone at {1000 * first // rate} ms, {1000 * (end - first) // rate} ms long; "
-      f"{a} Hz in {with_a} of {count} windows; {b} Hz in {with_b} windows ({ms_b} ms)")
-sys.exit(0 if with_a >= count - 3 * underruns and with_a * 2 > count and 200 - 50 * min(underruns, 2) <= ms_b <= 400 else 1)
+      f"{a} Hz in {with_a} of {count} windows; {b} Hz in {with_b} windows ({ms_b} ms)"
+      + (f"; {short} short silence(s) inside it" if short else ""))
+sys.exit(0 if with_a >= count - 3 * underruns - short and with_a * 2 > count and 200 - 50 * min(underruns, 2) <= ms_b <= 400 else 1)
