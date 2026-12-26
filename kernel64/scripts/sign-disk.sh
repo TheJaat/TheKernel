@@ -19,16 +19,19 @@
 #                  (build/signing)
 #   TAAJ_PKGTOOL   pkgtool
 #   TFSTOOL        tfstool (tfstool-rs), as the scripts take it
-# Run by hand without them, the disk is left as it was: unsigned, and
-# so not checked. With them but either missing, it fails: a test that
-# meant to be signed would otherwise pass unchecked.
+# Run by hand without either, the disk is left as it was: unsigned, and
+# so not checked. With only one of the two set, or with both but either
+# file missing, it fails (k133-k106-2): a test that meant to be signed
+# would otherwise pass unchecked.
 set -eu
 DISK=$1
 KEY=${TAAJ_SIGN_KEY:-}
 PKGTOOL=${TAAJ_PKGTOOL:-}
 TFSTOOL=${TFSTOOL:-$(cd "$(dirname "$0")/../../.." && pwd)/tools/tfstool-rs/target/release/tfstool}
-[ -n "$KEY" ] && [ -n "$PKGTOOL" ] || exit 0
 fail() { echo "FAIL: sign-disk.sh $DISK: $1" >&2; exit 1; }
+[ -z "$KEY" ] && [ -z "$PKGTOOL" ] && exit 0
+[ -n "$KEY" ] || fail "TAAJ_PKGTOOL is set but TAAJ_SIGN_KEY is not: both, or neither"
+[ -n "$PKGTOOL" ] || fail "TAAJ_SIGN_KEY is set but TAAJ_PKGTOOL is not: both, or neither"
 [ -f "$KEY.seed" ] && [ -f "$KEY.pub" ] || fail "no key $KEY.seed and $KEY.pub (make makes them on its first build)"
 [ -x "$PKGTOOL" ] || fail "no pkgtool at $PKGTOOL (make pkgtool)"
 

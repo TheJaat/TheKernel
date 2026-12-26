@@ -158,7 +158,9 @@ grep -q "^  command line   " "$OUT/boot-16.log.text" && fail "Ctrl+U emptied the
 # shows the layout: the prompt wrapped at a word, the help in three rows,
 # no row past 39 cells, the field 23 cells - a line of 30 bytes shown
 # through its window, its end - and the kernel given the whole line.
-printf '# the BIOS boot menu test, 40 columns (bios-menu-test.sh)\ntimeout 1\ncolumns 40\nentry TheTaaJ | \\kernel\\kernel.elf |\nentry Recovery | \\kernel\\kernel.elf | recovery\nentry Missing | \\kernel\\nothere.elf |\n' > "$OUT/iso/kernel/menu.cfg"
+# (k133-k106-2: written `columns  40`, two spaces, and an Escape in the
+# third entry's name, listed as "?" and never sent on.)
+printf '# the BIOS boot menu test, 40 columns (bios-menu-test.sh)\ntimeout 1\ncolumns  40\nentry TheTaaJ | \\kernel\\kernel.elf |\nentry Recovery | \\kernel\\kernel.elf | recovery\nentry Missing\033[2J | \\kernel\\nothere.elf |\n' > "$OUT/iso/kernel/menu.cfg"
 "$MKISO" -b stage1.bin -e efiboot.img -o "$OUT/menu.iso" "$OUT/iso"
 boot 17 "e 2 spc a s l r equal o f f spc m o r e spc o p t i o n s ret" "^  memory map"
 grep -q "^Choose 1-3, Enter for 1, e to edit one;$" "$OUT/boot-17.log.text" && grep -q "^1 boots in 1 s$" "$OUT/boot-17.log.text" \
@@ -175,6 +177,8 @@ awk '{ col = 0; n = split($0, c, ""); for (i = 1; i <= n; i++) { if (c[i] == "\r
 grep -aq "  command line:  aslr=off more options $(printf '\b')" "$OUT/boot-17.log.text" \
     || fail "columns 40: the field not 23 cells showing the line's end"
 grep -q "^  booting Recovery$" "$OUT/boot-17.log.text" || fail "columns 40: the recovery entry did not boot after its edit"
+grep -q "^  3\. Missing?\[2J$" "$OUT/boot-17.log.text" || fail "columns 40: the Escape in an entry's name not listed as ?"
+grep -aq "$(printf '\033')" "$OUT/boot-17.menu" && fail "columns 40: menu.cfg's Escape sent on"
 grep -q "^  command line   recovery aslr=off more options$" "$OUT/boot-17.log.text" \
     || fail "columns 40: the kernel's line is \"$(sed -n 's/^  command line   //p' "$OUT/boot-17.log.text" | head -1)\", not the line edited"
 
@@ -186,4 +190,4 @@ grep -q "^  memory map" "$OUT/boot-5.log.text" || fail "with no menu.cfg the ker
 grep -qE "^Choose 1-|^  booting " "$OUT/boot-5.log.text" && fail "with no menu.cfg a menu was said"
 grep -q "command line" "$OUT/boot-5.log.text" && fail "with no menu.cfg the kernel got a command line"
 
-echo "the BIOS boot menu: listed, the first entry after its timeout, a number chose another with its command line, a missing kernel said so, a command line edited before booting (an empty one typed into, Backspace past its start); a key that is no choice stopped the countdown, Enter chose the first entry; the editor's keys - Ctrl+W, Escape, Ctrl+A/E, Left with Ctrl+K and Ctrl+U, Home, End and Delete - each gave the kernel the line expected; on 40 columns the menu wrapped and the line edited through a 23-cell field; no menu.cfg, no menu"
+echo "the BIOS boot menu: listed, the first entry after its timeout, a number chose another with its command line, a missing kernel said so, a command line edited before booting (an empty one typed into, Backspace past its start); a key that is no choice stopped the countdown, Enter chose the first entry; the editor's keys - Ctrl+W, Escape, Ctrl+A/E, Left with Ctrl+K and Ctrl+U, Home, End and Delete - each gave the kernel the line expected; on 40 columns (written with two spaces) the menu wrapped and the line edited through a 23-cell field, an Escape in a name listed as ?; no menu.cfg, no menu"
