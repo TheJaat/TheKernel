@@ -44,6 +44,10 @@ rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 4096 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
 "$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
 "$TFSTOOL" put "$DISK" bin/clipcheck "$CLIPCHECK" > /dev/null || fail "cannot put clipcheck on the disk"
+# Its /bin signed, as a real disk's is (K106, big-disks-hib-1): the
+# shell checks each program it starts there against /bin/signed,
+# rather than nothing on a disk with no key.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 STEPS="see:[shell],ready $(keys 'clipcheck') spc shift-7 ret see:[clipcheck],waiting,for,n \
 ctrl-shift-v see:clipboard,is,empty $(keys 'n') see:[clipcheck],waiting,for,a,cut \

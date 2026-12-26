@@ -37,14 +37,19 @@ keys() {
 }
 
 put() {
-    "$TFSTOOL" put "$DISK" "$1" "$2" > /dev/null || fail "cannot put $1 on the disk"
+    "$TFSTOOL" put "$DISK" "bin/$1" "$2" > /dev/null || fail "cannot put $1 on the disk"
 }
 
 rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 4M "$DISK" || fail "cannot make the disk"
+"$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
 put jobcheck "$JOBCHECK"
 put forever "$FOREVER"
 put chldstop "$CHLDSTOP"
+# In /bin and signed, as a real disk's programs are (K106,
+# big-disks-hib-1): the shell checks each program it starts there
+# against /bin/signed, rather than nothing on a disk with no key.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 # ~~ waits up to 90 s for the line just entered: jobcheck's first check
 # keeps a process stopped 5 s, and each of chldstop's waits up to 3 s.

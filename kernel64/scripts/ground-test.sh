@@ -40,7 +40,12 @@ mkdir -p "$WORK"
 
 rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
-"$TFSTOOL" put "$DISK" ground "$GROUND" > /dev/null || fail "cannot put ground on the disk"
+"$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
+"$TFSTOOL" put "$DISK" bin/ground "$GROUND" > /dev/null || fail "cannot put ground on the disk"
+# In /bin and signed, as a real disk's programs are (K106,
+# big-disks-hib-1): the shell checks each program it starts there
+# against /bin/signed, rather than nothing on a disk with no key.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 boot() { # boot LOG STEPS CPU
     if [ "$ARCH" = aarch64 ]; then

@@ -37,7 +37,12 @@ for cpus in ${SCHEDBENCH_CPUS:-1 2 4}; do
     rm -f "$DISK"
     # 16 MiB: room for images' 6 MiB program (k212-images-2).
     "$TFSTOOL" mkfs "$DISK" 4096 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
-    "$TFSTOOL" put "$DISK" schedbench "$SCHEDBENCH" > /dev/null || fail "cannot put schedbench on the disk"
+    "$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
+    "$TFSTOOL" put "$DISK" bin/schedbench "$SCHEDBENCH" > /dev/null || fail "cannot put schedbench on the disk"
+    # In /bin and signed, as a real disk's programs are (K106,
+    # big-disks-hib-1): the shell checks each program it starts there
+    # against /bin/signed, rather than nothing on a disk with no key.
+    "$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
     # ~~ waits up to 90 s for the line just entered: the benchmark takes a
     # few seconds under KVM, and several times that emulated.
