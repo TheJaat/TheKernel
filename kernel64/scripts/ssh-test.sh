@@ -36,6 +36,14 @@
 #                       several while BULK (a script here) sends 300000
 #                       zero bytes; -v's last line says all of them came,
 #                       and through how many new exchanges
+#   ssh -y -i id_ecdsa  ECDSA P-256 (TheTaaJ ssh-ecdsa-1): the public line
+#                       of ssh-keygen's key file, as id_ecdsa.pub has it
+#   ssh -v -i id_ecdsa -p PORT4 -o UserKnownHostsFile=known_hosts
+#       -o StrictHostKeyChecking=accept-new USER@10.0.2.2 echo ecdsa ran
+#                       a fourth sshd, whose only host key type is
+#                       ecdsa-sha2-nistp256: its key's signature checked
+#                       (-v names it), taken with accept-new; and the
+#                       ECDSA user key let in (sshd's log says ECDSA)
 
 set -u
 ARCH=$1
@@ -77,8 +85,12 @@ mkdir -p "$WORK"
 for key in host changed-host user stranger; do
     ssh-keygen -q -t ed25519 -N '' -C "ssh-test $key" -f "$WORK/$key" || fail "ssh-keygen"
 done
-cp "$WORK/user.pub" "$WORK/authorized_keys"
+for key in host_ecdsa user_ecdsa; do
+    ssh-keygen -q -t ecdsa -b 256 -N '' -C "ssh-test $key" -f "$WORK/$key" || fail "ssh-keygen"
+done
+cat "$WORK/user.pub" "$WORK/user_ecdsa.pub" > "$WORK/authorized_keys"
 "$TFSTOOL" put "$DISK" id_ed25519 "$WORK/user" > /dev/null || fail "cannot put the key on the disk"
+"$TFSTOOL" put "$DISK" id_ecdsa "$WORK/user_ecdsa" > /dev/null || fail "cannot put the ECDSA key on the disk"
 "$TFSTOOL" put "$DISK" stranger "$WORK/stranger" > /dev/null || fail "cannot put the stranger's key on the disk"
 
 free_port() {
@@ -135,6 +147,9 @@ echo "[10.0.2.2]:$changed_port $(cut -d' ' -f1-2 "$WORK/host.pub")" > "$WORK/kno
 # 32 KiB either way; DEBUG says each KEXINIT it sends (ssh-rekey-1).
 rekey_port=$(free_port)
 sshd rekey "$rekey_port" host "RekeyLimit 32K" "LogLevel DEBUG"
+# A fourth, with an ECDSA P-256 host key alone (ssh-ecdsa-1).
+ecdsa_port=$(free_port)
+sshd ecdsa "$ecdsa_port" host_ecdsa "HostKeyAlgorithms ecdsa-sha2-nistp256"
 # What it sends, as a script: typed at the machine, a command's quotes,
 # pipe and > did not reach its shell in this test. Zeros: the console
 # shows nothing for them, where 300 KB of text took it a while.
@@ -150,16 +165,18 @@ $(keys "ssh -i id_ed25519 $known uname -n") ret ~~ \
 $(keys "ssh -i stranger $known uname -n") ret ~~ \
 $(keys "ssh -i id_ed25519 -p $changed_port -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new $user@10.0.2.2 uname -n") ret ~~ \
 $(keys "ssh -v -i id_ed25519 -p $rekey_port -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new $user@10.0.2.2 sh $WORK/bulk") ret ~~ \
+$(keys "ssh -y -i id_ecdsa") ret ~ \
+$(keys "ssh -v -i id_ecdsa -p $ecdsa_port -o UserKnownHostsFile=known_hosts -o StrictHostKeyChecking=accept-new $user@10.0.2.2 echo ecdsa ran") ret ~~ \
 $(keys 'echo ssh checked') ret ~"
 NETDEV="user,id=n0"
 
 echo "Booting $ARCH on QEMU's own network, for SSH to sshd on port $port (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
     KEYS="$KEYS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev $NETDEV -device virtio-net-device,netdev=n0" \
-        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 60
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" 90
 else
     DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev $NETDEV -device virtio-net-pci,netdev=n0" \
-        "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 60
+        "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" 90
 fi
 
 host="\[10\.0\.2\.2\]:$port"
@@ -182,5 +199,13 @@ said 'ssh: 300000 bytes of output, ([2-9]|[1-9][0-9]+) new key exchanges the ser
     "the 300000 bytes did not all come through two or more new key exchanges"
 exchanges=$(grep -c 'SSH2_MSG_KEXINIT sent' "$LOG.rekey")
 [ "$exchanges" -ge 3 ] || { tail -40 "$LOG.rekey"; fail "sshd sent $exchanges KEXINITs: no new key exchanges to test"; }
+# ECDSA P-256 (ssh-ecdsa-1): the key file's public line; the fourth
+# sshd's ECDSA host key checked and taken; the ECDSA user key let in.
+said "^$(cut -d' ' -f1-2 "$WORK/user_ecdsa.pub" | sed 's/[+.]/\\&/g')" "ssh -y did not print the ECDSA key's public line"
+ecdsa_host_print=$(ssh-keygen -l -f "$WORK/host_ecdsa.pub" | cut -d' ' -f2)
+said "^ssh: added \[10\.0\.2\.2\]:$ecdsa_port's key \($(echo "$ecdsa_host_print" | sed 's/[+.]/\\&/g')\) to known_hosts" "ssh did not take the ECDSA host key with accept-new"
+said "host key $(echo "$ecdsa_host_print" | sed 's/[+.]/\\&/g') checked" "ssh -v did not check the ECDSA host key's signature"
+said '^ecdsa ran' "the command over the ECDSA host key and user key did not run"
+grep -q 'Accepted publickey for .* ECDSA SHA256:' "$LOG.ecdsa" || { cat "$LOG.ecdsa"; fail "sshd did not accept the ECDSA user key"; }
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG" && fail "the machine faulted"
-echo "ssh: the machine's ssh ran commands on sshd, its key checked both ways; $((exchanges - 1)) new key exchanges sshd asked for, every byte through them"
+echo "ssh: the machine's ssh ran commands on sshd, its key checked both ways; $((exchanges - 1)) new key exchanges sshd asked for, every byte through them; an ECDSA P-256 host key and user key"
