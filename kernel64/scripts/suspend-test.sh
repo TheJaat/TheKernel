@@ -83,7 +83,10 @@ has "$LOG.1" '^\[power\] suspend: ACPI mode, the button, [0-9]+ GPEs and the EC 
 # The disk's driver, by its program's name (disk.service: `program
 # $disk` - blk for QEMU's virtio disk), never the word "disk" itself.
 has "$LOG.1" '^\[init\] woke from S3: restarted after the resume:.* (blk|ahci|nvme|disk)( |$)' "init did not restart the disk's driver"
-has "$LOG.1" 'suspend: slept [0-9]+ s, and back$' "the shell's suspend got no answer"
+# No end of line after "back": init's line about the screen can land
+# right after it, the two programs' lines in one (keyd-lock-1's sixth
+# review).
+has "$LOG.1" 'suspend: slept [0-9]+ s, and back' "the shell's suspend got no answer"
 # suspend-screen-1: the services restarted after the wake are init's
 # again, not given up - so the poweroff at the end stops them: the file
 # service (told to finish first) and the disk's driver, after the wake.
@@ -142,8 +145,14 @@ text "$LOG.1" | grep -aoE '^up [0-9]+\.[0-9]+ s' | awk '{ print $2 }' > "$LOG.1.
 awk 'NR == 1 { a = $1 } NR == 2 { b = $1 } END { exit !(b >= a + 3) }' "$LOG.1.uptimes" \
     || fail "the clock did not go on across the sleep ($(tr '\n' ' ' < "$LOG.1.uptimes"))"
 
+# After the wake init starts the display and the terminal again for the
+# screen (it asks the screen of the driver again): keys typed before the
+# terminal's new window is up are lost - "ptime" for "uptime"
+# (keyd-lock-1's sixth review). Boots 2-4 wait for both, then a second.
+SCREEN_BACK="next~~:the,display,and,the,terminal,start,again,on,it next~~:[term],console pause"
+
 echo "Booting with a lid that closes, its setting suspend (log: $LOG.2)..."
-STEPS="see~~:LID0:,open asleep !system_wakeup see~~:suspend:,slept $(keys 'uptime') ret ~ $(keys 'poweroff') ret ~~"
+STEPS="see~~:LID0:,open asleep !system_wakeup see~~:suspend:,slept $SCREEN_BACK $(keys 'uptime') ret ~ $(keys 'poweroff') ret ~~"
 DISK=$DISK SMP=1 KEYS="$STEPS" QEMU_ARGS="$S3 -acpitable file=$LOG.lid.aml" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG.2" 240 > /dev/null 2> "$LOG.2.err"
 has "$LOG.2" '^\[power\] lid \\_SB_\.LID0: open; on close: suspend - the machine is suspended to RAM \(ACPI S3\)$' "the lid's default was not suspend on a machine that has S3"
@@ -155,7 +164,7 @@ echo "Booting with 4 CPUs, suspending from the shell (log: $LOG.3)..."
 # suspend-wait-1: the holders' wait set to 1 s first (`power.suspend-wait`),
 # so the check below proves power read the setting - not the built-in 2 s.
 # It stays set on this disk for boot 4, which has no stuck holder.
-STEPS="see~~:this,machine,is $(keys 'uptime') ret ~ $(keys 'setting set power.suspend-wait 1000') ret ~ $(keys 'powerwatch 2 hold 5000 &') ret ~ $(keys 'suspend') ret asleep !system_wakeup see~~:suspend:,slept"
+STEPS="see~~:this,machine,is $(keys 'uptime') ret ~ $(keys 'setting set power.suspend-wait 1000') ret ~ $(keys 'powerwatch 2 hold 5000 &') ret ~ $(keys 'suspend') ret asleep !system_wakeup see~~:suspend:,slept $SCREEN_BACK"
 STEPS="$STEPS $(keys 'uptime') ret ~ $(keys 'threadcheck') ret ~~ $(keys 'echo after-the-wake > after4.txt') ret ~ $(keys 'cat after4.txt') ret ~"
 STEPS="$STEPS $(keys 'ping 10.0.2.2 2') ret ~~ $(keys 'poweroff') ret ~~"
 DISK=$DISK SMP=4 KEYS="$STEPS" QEMU_ARGS="$S3 -netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
@@ -169,7 +178,7 @@ has "$LOG.3" '^\[power\] suspend: power\.suspend-wait - holders waited for 1000 
 # Any count of holders (fs-suspend-1 adds the file service, "1 of 2"),
 # but powerwatch among those not answering.
 has "$LOG.3" '^\[power\] suspend: [0-9]+ of [1-9][0-9]* holders ready; not answered in 1000 ms, suspending anyway: (.*, )?powerwatch(, .*)?$' "4 CPUs: a stuck holder was not given up on after the 1 s set"
-has "$LOG.3" 'suspend: slept [0-9]+ s, and back$' "4 CPUs: the shell's suspend got no answer"
+has "$LOG.3" 'suspend: slept [0-9]+ s, and back' "4 CPUs: the shell's suspend got no answer"
 has "$LOG.3" '^up [0-9]+\.[0-9]+ s \([0-9]+ ticks\), on 4 CPUs' "4 CPUs: uptime did not answer after the wake, on 4 CPUs"
 has "$LOG.3" '^threadcheck: .*all passed' "4 CPUs: threads on every CPU did not work after the wake"
 has "$LOG.3" '^after-the-wake$' "4 CPUs: a file could not be written and read after the wake"
@@ -180,7 +189,7 @@ awk 'NR == 1 { a = $1 } NR == 2 { b = $1 } END { exit !(b >= a + 3) }' "$LOG.3.u
 
 echo "Booting q35 with the firmware's watchdog, read before, in and after a sleep (log: $LOG.4)..."
 python3 -I "$WDAT_TOOL" "$LOG.wdat" || fail "the WDAT could not be made"
-STEPS="see~~:this,machine,is ask:i,/h,0x668 $(keys 'suspend') ret asleep ask:i,/h,0x668 !system_wakeup see~~:suspend:,slept ask:i,/h,0x668"
+STEPS="see~~:this,machine,is ask:i,/h,0x668 $(keys 'suspend') ret asleep ask:i,/h,0x668 !system_wakeup see~~:suspend:,slept ask:i,/h,0x668 $SCREEN_BACK"
 STEPS="$STEPS $(keys 'uptime') ret ~ $(keys 'poweroff') ret ~~"
 DISK=$DISK SMP=2 KEYS="$STEPS" QEMU_ARGS="-machine q35 -global ICH9-LPC.noreboot=off $S3 -acpitable file=$LOG.wdat" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG.4" 300 > /dev/null 2> "$LOG.4.err"

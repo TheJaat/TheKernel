@@ -3031,8 +3031,9 @@ mod hibernate {
     /// What `copy` returns when more became used than the slack allowed.
     const NO_ROOM: u64 = u64::MAX;
     /// Tries at the generator's lock at a resume when a parked CPU did
-    /// not come back (keyd-lock-1's fifth review): a few milliseconds of
-    /// `pause`, then the samples go to the pool instead.
+    /// not come back (keyd-lock-1's fifth review): `pause` and a try
+    /// each - tens of milliseconds on hardware, longer under emulation -
+    /// then the samples go to the pool instead.
     const LATE_STIR_TRIES: u32 = 1_000_000;
 
     /// Runs `f` on the boot CPU (k245-smp-1), as S3's SUSPEND does: the
@@ -3205,7 +3206,7 @@ mod hibernate {
             match said {
                 crate::random::Resumed::Stirred(from_cpu) if !late => kprintln!("[hibernate] resumed: random numbers stirred again ({from_cpu} from the CPU)"),
                 crate::random::Resumed::Stirred(from_cpu) => kprintln!("[hibernate] resumed: random numbers stirred again ({from_cpu} from the CPU), after the other CPUs went on: the generator was busy at the snapshot"),
-                crate::random::Resumed::Pool(from_cpu) => kprintln!("[hibernate] resumed: WARNING: the generator stayed busy (a CPU did not come back): random numbers stirred into the pool only ({from_cpu} from the CPU)"),
+                crate::random::Resumed::Pool(from_cpu) => kprintln!("[hibernate] resumed: WARNING: the generator's lock stayed taken and a CPU did not come back: the new samples went to the pool, stirred in at the next request ({from_cpu} from the CPU)"),
                 crate::random::Resumed::Busy => {}
             }
             if cpus > 1 {
