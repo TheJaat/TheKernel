@@ -1,12 +1,12 @@
 /* pipes.c - pipes, file actions, system and popen - and, through them, sh -
  * checked on TheTaaJ by pipe-test.sh. Run with the right to start
- * programs, in a directory with in.txt (5000 bytes) in it, and /sh on
- * the disk:
+ * programs, in a directory with in.txt (5000 bytes) in it, and sh on
+ * the disk (in /bin):
  *
  *   with programs pipes           the checks; "pipes: N checks, all passed"
  *
  * It is also the program at the other end of each pipe, started by
- * itself from /pipes:
+ * itself from /bin/pipes:
  *
  *   pipes emit WORD...    prints the words, a line
  *   pipes lines N         prints N numbered lines
