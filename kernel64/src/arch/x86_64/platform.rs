@@ -758,9 +758,9 @@ pub fn address_limit() -> u64 {
     // it); SEV_STATUS is there wherever the leaf says SEV.
     let leaf = (extended >= 0x8000_001F).then(|| __cpuid(0x8000_001F)).map(|leaf| (leaf.eax, leaf.ebx));
     let guest = __cpuid(1).ecx & (1 << 31) != 0;
-    // SAFETY: SYSCFG is there on an AMD CPU whose leaf says SME, and
-    // SEV_STATUS where it says SEV.
+    // SAFETY: SYSCFG is there on an AMD CPU whose leaf says SME.
     let syscfg = leaf.filter(|&(eax, _)| eax & 1 != 0 && !guest).map(|_| unsafe { super::mmu::read_msr(0xC001_0010) });
+    // SAFETY: SEV_STATUS is there where the leaf says SEV.
     let sev_status = leaf.filter(|&(eax, _)| eax & 2 != 0).map(|_| unsafe { super::mmu::read_msr(0xC001_0131) });
     let encryption = kernel64::platform_check::amd_encryption(leaf, syscfg, sev_status);
     let basic = __cpuid(0).eax;

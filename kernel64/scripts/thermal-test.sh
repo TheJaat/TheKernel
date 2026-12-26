@@ -285,10 +285,12 @@ text "$LOG.9" | grep -aq '\[i2chid\] .*a DesignWare controller' && fail "i2chid 
 # each touchpad's interrupt pin with its trigger; the GPIO controller
 # switched off (GPO2) not said. Nothing is at those addresses; since
 # platform-dev-1 power asks the kernel for each (abi::device::PLATFORM),
-# and what the kernel answers depends on the machine (Intel's pages
-# overlap QEMU's display BAR; a line may be a PCI link's): either is
-# said, and platform64-test checks the answers.
-has "$LOG.9" '\[power\] ACPI-only: \\_SB_\.GPO0 \(INT344B\): Intel.s GPIO controller \(Sunrise Point-LP\) at 0xfdaf0000 \(0x10000 bytes\), 0xfdae0000 \(0x10000 bytes\), 0xfdac0000 \(0x10000 bytes\); GSI 14 \(level, active low\) - (granted by the kernel|the kernel refused it)' "power did not say Intel's GPIO controller"
+# and what the kernel answers depends on the machine (a line may be a
+# PCI link's): either is said, and platform64-test checks the answers.
+# Intel's is not asked for at all: its three communities leave
+# 0xfdad0000 between them, which one grant of their hull would give
+# (platform-dev-1's third review).
+has "$LOG.9" '\[power\] ACPI-only: \\_SB_\.GPO0 \(INT344B\): Intel.s GPIO controller \(Sunrise Point-LP\) at 0xfdaf0000 \(0x10000 bytes\), 0xfdae0000 \(0x10000 bytes\), 0xfdac0000 \(0x10000 bytes\); GSI 14 \(level, active low\) - its memory ranges leave pages between them, which one grant would give too - not asked' "power did not say Intel's GPIO controller, not asked for (its communities leave 0xfdad0000 between them)"
 has "$LOG.9" '\[power\] ACPI-only: \\_SB_\.GPO1 \(AMDI0030\): AMD.s GPIO controller at 0xfed81500 \(0x400 bytes\); GSI 7 \(level, active low\)' "power did not say AMD's GPIO controller"
 has "$LOG.9" '\[power\] ACPI-only: \\_SB_\.I2CA \(AMDI0010\): AMD.s I2C controller, 150 MHz at 0xfedc2000 \(0x1000 bytes\); GSI 10 \(level, active high\)' "power did not say AMD's I2C controller"
 text "$LOG.9" | grep -aq 'ACPI-only: .*GPO2' && fail "power said the GPIO controller that is switched off"
