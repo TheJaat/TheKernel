@@ -19,6 +19,15 @@
 //! answers go back to whoever sent them, from the host's address only.
 //! `tools/netdebug.py` on the host prints the log and gives gdb a TCP
 //! port (`target remote :PORT`) that it carries over UDP.
+//!
+//! gdb's session (k225-rest-2's second review): `netdebug=...,token=HEX`
+//! (8 to 32 bytes, as 16 to 64 hex digits) names a secret; then only a
+//! datagram whose payload starts `taaj-gdb-token:HEX\n` with it starts a
+//! session, and only datagrams from that one's MAC are gdb's after it
+//! (from the host's address, as every gdb datagram must be). Without a
+//! token the first gdb datagram's MAC is the session's for good. The
+//! kernel wants a token for gdb unless it runs in a virtual machine
+//! (`netcons.rs`).
 
 use alloc::boxed::Box;
 
@@ -41,6 +50,14 @@ pub const BACKLOG: usize = 32 * 1024;
 /// second), while it has not answered.
 pub const ASK_EVERY: u64 = 50;
 
+/// Whether gdb may be waited for over the network (k225-rest-2's second
+/// review): with a token (`token=HEX`), or in a virtual machine - a test
+/// one, whose network is the host's alone. A real machine's network may
+/// be anyone's, and without a token the first datagram's sender is gdb.
+pub fn gdb_over_network_allowed(token: bool, virtual_machine: bool) -> bool {
+    token || virtual_machine
+}
+
 /// Whether a card may be given rings in ordinary cached memory
 /// (k225-rest-2): its bus or place sees the CPUs' caches. `coherent` and
 /// `noncoherent`: the device tree's "dma-coherent" and "dma-noncoherent"
@@ -57,12 +74,59 @@ const ETHERNET_ARP: u16 = 0x0806;
 const PROTOCOL_UDP: u8 = 17;
 const BROADCAST: [u8; 6] = [0xff; 6];
 
-/// `netdebug=`'s addresses.
+/// `netdebug=`'s addresses, and gdb's token if one is given.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Options {
     pub ours: [u8; 4],
     pub host: [u8; 4],
     pub port: u16,
+    pub token: Option<Token>,
+}
+
+/// gdb's secret, `token=HEX`: its bytes, how many are used.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub struct Token {
+    bytes: [u8; TOKEN_MAX],
+    length: usize,
+}
+
+/// Never printed: a boot log is not a place for it.
+impl core::fmt::Debug for Token {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        write!(f, "Token({} bytes)", self.length)
+    }
+}
+
+/// A token's fewest and most bytes.
+pub const TOKEN_MIN: usize = 8;
+pub const TOKEN_MAX: usize = 32;
+/// What a session's first datagram starts with, before the token's hex
+/// digits and a newline.
+pub const TOKEN_PREFIX: &[u8] = b"taaj-gdb-token:";
+
+impl Token {
+    /// From hex digits: None unless an even 16 to 64 of them.
+    pub fn from_hex(text: &[u8]) -> Option<Token> {
+        if text.len() % 2 != 0 || !(2 * TOKEN_MIN..=2 * TOKEN_MAX).contains(&text.len()) {
+            return None;
+        }
+        let mut bytes = [0u8; TOKEN_MAX];
+        for (n, pair) in text.chunks_exact(2).enumerate() {
+            let digit = |d: u8| (d as char).to_digit(16).map(|v| v as u8);
+            bytes[n] = digit(pair[0])? << 4 | digit(pair[1])?;
+        }
+        Some(Token { bytes, length: text.len() / 2 })
+    }
+
+    /// Whether `other` is this token, in time that does not depend on
+    /// where they first differ.
+    fn same(&self, other: &Token) -> bool {
+        let mut differ = (self.length ^ other.length) as u8;
+        for n in 0..TOKEN_MAX {
+            differ |= self.bytes[n] ^ other.bytes[n];
+        }
+        differ == 0
+    }
 }
 
 /// The command line's `netdebug=` word: None without one; Err with one
@@ -73,7 +137,11 @@ pub fn options(line: &str) -> Option<Result<Options, &'static str>> {
 }
 
 fn parse(value: &str) -> Result<Options, &'static str> {
-    let (ours, rest) = value.split_once(',').ok_or("netdebug=OURS,HOST[:PORT]: no comma")?;
+    let (value, token) = match value.split_once(",token=") {
+        Some((value, hex)) => (value, Some(Token::from_hex(hex.as_bytes()).ok_or("netdebug: token= is not 16 to 64 hex digits, an even number")?)),
+        None => (value, None),
+    };
+    let (ours, rest) = value.split_once(',').ok_or("netdebug=OURS,HOST[:PORT][,token=HEX]: no comma")?;
     let (host, port) = match rest.split_once(':') {
         Some((host, port)) => (host, port.parse::<u16>().ok().filter(|&port| port != 0).ok_or("netdebug: the port is not 1-65535")?),
         None => (rest, LOG_PORT),
@@ -83,7 +151,7 @@ fn parse(value: &str) -> Result<Options, &'static str> {
     if ours == host || ours == [0; 4] || host == [0; 4] || host == [255; 4] {
         return Err("netdebug: the two addresses must differ, and neither be 0.0.0.0 nor the host 255.255.255.255");
     }
-    Ok(Options { ours, host, port })
+    Ok(Options { ours, host, port, token })
 }
 
 fn ipv4(text: &str) -> Option<[u8; 4]> {
@@ -137,7 +205,8 @@ pub struct Link {
     /// The boot's first lines (`early`), said before the card was up:
     /// sent first once the host is known, before the backlog.
     late: Option<Box<early::Boot>>,
-    /// Where gdb's last datagram came from: (MAC, port).
+    /// Where gdb's last datagram came from: (MAC, port). Its MAC is the
+    /// session's: no other's datagrams are gdb's.
     gdb_peer: Option<([u8; 6], u16)>,
     /// Log bytes lost: the backlog full, or the card's ring.
     pub dropped: u64,
@@ -352,11 +421,33 @@ impl Link {
                 return None;
             }
         }
+        let payload = &datagram[8..length];
+        // The session (module docs): a token's datagram starts one, from
+        // its sender's MAC; after that only that MAC's are gdb's.
+        let payload = match (self.options.token, payload.strip_prefix(TOKEN_PREFIX)) {
+            (Some(token), Some(rest)) => {
+                let end = rest.iter().position(|&b| b == b'\n')?;
+                if !Token::from_hex(&rest[..end]).is_some_and(|given| token.same(&given)) {
+                    return None;
+                }
+                &rest[end + 1..]
+            }
+            (Some(_), None) => {
+                self.gdb_peer.filter(|&(mac, _)| mac == from)?;
+                payload
+            }
+            (None, _) => {
+                if self.gdb_peer.is_some_and(|(mac, _)| mac != from) {
+                    return None;
+                }
+                payload
+            }
+        };
         // Answered to the frame's own sender: no ARP needed first. (The
         // host's MAC is not learnt from it: only ARP says it, and the log
         // keeps waiting for that.)
         self.gdb_peer = Some((from, source));
-        Some(&datagram[8..length])
+        Some(payload)
     }
 
     /// gdb's answer, to whoever sent its last datagram; false if gdb has

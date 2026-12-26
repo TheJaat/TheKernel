@@ -6,7 +6,7 @@
 #
 #   usage: netdebug-test.sh ISO_DIR BUILD_DIR [cards]
 #
-# Four boots under UEFI (the command line is the loader's menu.cfg), each
+# Five boots under UEFI (the command line is the loader's menu.cfg), each
 # with QEMU's user network on an e1000: 10.0.2.2 is the host, whose UDP
 # port PORT is tools/netdebug.py here.
 #   1. the usual kernel, and a virtio card besides: the e1000 is kept by
@@ -25,6 +25,10 @@
 #      firmware, whose keys are enrolled and Secure Boot on, and the
 #      loader signed with its key (sbsign) - the kernel asks the firmware,
 #      says it will not wait for gdb, and boots to the end
+#   5. the same kernel on a CPU whose CPUID says no hypervisor, and no
+#      token=HEX on netdebug= (k225-rest-2's second review): it says it
+#      will not wait for gdb on a real machine's network, and boots on.
+#      (Boot 3's kernel is given a token, and netdebug.py --token.)
 # With "cards" (netdebug-cards64-test, k225-netdebug-1), instead: one
 # short boot for each other card the kernel can keep - the 82574L
 # (QEMU's e1000e), an RTL8139, a modern virtio card and a legacy one -
@@ -185,9 +189,19 @@ if [ "$MODE" = cards ]; then
     grep -aE '\[pci\] [0-9a-f:.]+: kept by the kernel' "$OUT/failed.log.text" && fail "failed: the card was still kept from init"
     serial failed '^\[e1000\] Intel 82540EM at ' "init's driver did not get the card given back"
     serial failed '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the card given back"
+    # The same on the 82574L, a PCI Express function (k225-rest-2's
+    # second review): drained (Transactions Pending), reset if it offers
+    # a Function Level Reset, its BARs put back - and init still drives it.
+    ISO=failed DEBUG_CARD=e1000e run failed-e1000e '^\[net\] this machine is|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED'
+    grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/failed-e1000e.log.text" && fail "failed-e1000e: the kernel stopped"
+    serial failed-e1000e '\[netdebug\] [0-9a-f:.]+ 82574L: the start failed on purpose .* - not used, given back to init' "the kernel did not give the 82574L back ($(grep -a '\[netdebug\]' "$OUT/failed-e1000e.log.text" | head -1))"
+    grep -aq 'still had transactions pending' "$OUT/failed-e1000e.log.text" && fail "failed-e1000e: the 82574L did not drain"
+    serial failed-e1000e '^\[e1000\] Intel 82574L at ' "init's driver did not get the 82574L given back"
+    serial failed-e1000e '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the 82574L given back"
+    if grep -aq 'reset (FLR) as it was given back' "$OUT/failed-e1000e.log.text"; then FLR="reset by FLR"; else FLR="drained (no FLR offered)"; fi
     rm -rf "$KERNEL_DIR/target/netdebug-fail-start"
     rm -f "$OUT"/*.iso "$OUT/vars.fd"
-    echo "the log over the network on each other card: the 82574L, the RTL8139, a modern and a legacy virtio card each kept by the kernel, and the 82574L on the I219's rings; the boot's first lines and the card's own received by the host; a card whose start failed given back to init, which drove it"
+    echo "the log over the network on each other card: the 82574L, the RTL8139, a modern and a legacy virtio card each kept by the kernel, and the 82574L on the I219's rings; the boot's first lines and the card's own received by the host; a card whose start failed given back to init, which drove it - the e1000, and the 82574L $FLR"
     exit 0
 fi
 
@@ -247,12 +261,17 @@ host ud '\*\*\* CPU EXCEPTION 6: ' "the CPU exception's last words did not reach
 
 # 3. gdb over the network.
 command -v gdb > /dev/null || fail "gdb is not installed (sudo apt install gdb)"
+# With a token (k225-rest-2's second review): the session starts with it.
+TOKEN=$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')
+PLAIN_LINE=$LINE
+LINE="$PLAIN_LINE,token=$TOKEN"
 iso gdb gdb-stub
+LINE=$PLAIN_LINE
 OFFER=$(nm -C "$KERNEL_ELF" | sed -n 's/^\([0-9a-f]*\) . kernel64::devices::offer$/0x\1/p' | head -1)
 [ -n "$OFFER" ] || fail "no kernel64::devices::offer in the gdb kernel's symbols"
 UDP=$(python3 -I -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 TCP=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP" \
+DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP --token $TOKEN" \
 GDB_COMMANDS="-ex 'target remote 127.0.0.1:$TCP' -ex 'info registers rip rsp' -ex 'bt 4' -ex 'x/2xg \$rsp' -ex 'set language c' -ex \"break *'kernel64::devices::offer'\" -ex 'continue' -ex 'info registers rip' -ex 'bt 3' -ex 'detach'" \
     run gdb '\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED'
 gdbout() { grep -aEq "$1" "$OUT/gdb.gdb" || fail "gdb: $2 (gdb said: $(tail -3 "$OUT/gdb.gdb" | tr '\n' ' '))"; }
@@ -287,10 +306,21 @@ done
 command -v sbsign > /dev/null || fail "sbsign is not installed (sudo apt install sbsigntool)"
 SIGN_LOADER=yes iso secure gdb-stub
 FIRMWARE=secure run secure '\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[gdb\] waiting for gdb'
-serial secure '^\[gdb\] Secure Boot is on, or the firmware would not say \(Value\(1, 1\)\): a kernel built with the gdb stub does not wait for gdb here' "the kernel did not refuse to wait for gdb under Secure Boot"
+serial secure '^\[gdb\] Secure Boot is on, or the firmware would not say \(Value\(1, 1\), a UEFI boot\): a kernel built with the gdb stub does not wait for gdb here' "the kernel did not refuse to wait for gdb under Secure Boot"
 grep -aq '^\[gdb\] waiting for gdb' "$OUT/secure.log.text" && fail "secure: the kernel waited for gdb under Secure Boot"
 serial secure '^\[kernel\] idle' "the boot did not finish under Secure Boot"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/secure.log.text" && fail "secure: the kernel stopped"
 
+# 5. The gdb-stub kernel on a CPU that says no hypervisor, with no
+# token (k225-rest-2's second review): a real machine's network may be
+# anyone's - it does not wait for gdb there.
+iso realpc gdb-stub
+if [ "${TAAJ_ACCEL:-tcg}" = kvm ]; then cpu=host,-hypervisor; else cpu=max,-hypervisor; fi
+run realpc '\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[gdb\] waiting for gdb' -cpu "$cpu"
+serial realpc '^\[gdb\] not a virtual machine, and netdebug= has no token=HEX: gdb is not waited for' "the kernel waited for gdb on a real machine's network without a token"
+grep -aq '^\[gdb\] waiting for gdb' "$OUT/realpc.log.text" && fail "realpc: the kernel waited for gdb without a token"
+serial realpc '^\[kernel\] idle' "the boot did not finish (no hypervisor, no token)"
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$OUT/realpc.log.text" && fail "realpc: the kernel stopped"
+
 rm -f "$OUT"/*.iso "$OUT/vars.fd"
-echo "the log over the network: the card kept by the kernel, the boot's first lines ($early), $total kernel lines of the boot and a CPU exception's last words received by the host as the serial port has them; gdb over the same card: registers, the stack, memory, a breakpoint, detached, the boot finished; under Secure Boot the gdb-stub kernel did not wait"
+echo "the log over the network: the card kept by the kernel, the boot's first lines ($early), $total kernel lines of the boot and a CPU exception's last words received by the host as the serial port has them; gdb over the same card: registers, the stack, memory, a breakpoint, detached, the boot finished (its session begun with a token); under Secure Boot the gdb-stub kernel did not wait; nor on a CPU with no hypervisor and no token"

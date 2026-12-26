@@ -32,7 +32,7 @@
 #   6. the gdb-stub kernel (GDB_IMAGE, GDB_ELF; k225-rest-1), its e1000
 #      kept: it waits for gdb on the card's UDP port 6667 (forwarded by
 #      QEMU); a scripted gdb (gdb-client.py, through tools/netdebug.py
-#      --gdb) reads the registers and memory, stops at a breakpoint in
+#      --gdb, its session begun with netdebug=...,token=; k225-rest-2) reads the registers and memory, stops at a breakpoint in
 #      smp::start, writes a register, steps and detaches - and the boot
 #      goes on to the end. The host's gdb is only for x86 unless it is
 #      gdb-multiarch, so the client speaks the protocol itself; with
@@ -171,6 +171,11 @@ if [ -n "$GDB_IMAGE" ]; then
     [ -n "$BREAK" ] || fail "no kernel64::arch::aarch64::smp::start in the gdb kernel's symbols"
     UDP=$(python3 -I -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
     TCP=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
+    # With a token (k225-rest-2's second review): the session starts
+    # with it, through netdebug.py --token.
+    TOKEN=$(python3 -I -c 'import secrets; print(secrets.token_hex(16))')
+    PLAIN_LINE=$LINE
+    LINE="$PLAIN_LINE,token=$TOKEN"
     echo "Booting the gdb-stub kernel, gdb over the e1000 (UDP $UDP, gdb's TCP $TCP; log: $LOG.gdb)..."
     rm -f "$LOG.gdb" "$LOG.gdb.client"
     # The client waits for the kernel's word, then connects.
@@ -180,7 +185,7 @@ if [ -n "$GDB_IMAGE" ]; then
         timeout 150 python3 -I "$HERE/gdb-client.py" "$TCP" "$BREAK" 120 > "$LOG.gdb.client" 2>&1
     ) &
     client=$!
-    BOOT_IMAGE=$GDB_IMAGE DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP" boot gdb
+    BOOT_IMAGE=$GDB_IMAGE DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP --token $TOKEN" boot gdb
     wait $client 2> /dev/null || true
     stopped gdb
     # k225-rest-2: the stub asks the firmware first; booted without UEFI
@@ -204,7 +209,7 @@ if [ -n "$GDB_IMAGE" ]; then
                 "$GDB_ELF" > "$LOG.gdbm.gdb" 2>&1
         ) &
         client=$!
-        BOOT_IMAGE=$GDB_IMAGE DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP" boot gdbm
+        BOOT_IMAGE=$GDB_IMAGE DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb $TCP --kernel 127.0.0.1:$UDP --token $TOKEN" boot gdbm
         wait $client 2> /dev/null || true
         grep -aEq "^Breakpoint 1, 0x0*$BREAK in kernel64::arch::aarch64::smp::start" "$LOG.gdbm.gdb" || fail "gdb-multiarch: no stop at the breakpoint ($(tail -3 "$LOG.gdbm.gdb" | tr '\n' ' '))"
         grep -aEq 'Detaching from program|detached' "$LOG.gdbm.gdb" || fail "gdb-multiarch: did not detach"
@@ -213,7 +218,8 @@ if [ -n "$GDB_IMAGE" ]; then
     else
         GDB_SAID="; no gdb-multiarch on this host: gdb's protocol by gdb-client.py only"
     fi
-    GDB_DONE=", and gdb over the e1000: the stub's registers, memory, a breakpoint, a register written, a step, detached, the boot finished${GDB_SAID}"
+    LINE=$PLAIN_LINE
+    GDB_DONE=", and gdb over the e1000, its session begun with a token: the stub's registers, memory, a breakpoint, a register written, a step, detached, the boot finished${GDB_SAID}"
 else
     GDB_DONE=", gdb not tried (no GDB_IMAGE)"
 fi

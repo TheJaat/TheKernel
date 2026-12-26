@@ -136,6 +136,15 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         lastboot::keep(unsafe { core::slice::from_raw_parts(address as *const u8, size.min(kernel64::crashvar::MAX + 1)) });
     }
     efi::take(info);
+    // For the gdb stub's Secure Boot question: anything but a BIOS boot
+    // is taken for UEFI's (k225-rest-2's second review).
+    efi::set_uefi_boot(info.boot_method != kernel64::bootinfo::BOOT_BIOS);
+    // CPUID leaf 1's "hypervisor present": gdb over the network then
+    // needs no token (k225-rest-2's second review, `netcons::gdb_allowed`).
+    #[allow(unused_unsafe)]
+    // SAFETY: CPUID has no effect; every 64-bit CPU has leaf 1.
+    let leaf1 = unsafe { core::arch::x86_64::__cpuid(1) };
+    netcons::set_virtual_machine(leaf1.ecx & kernel64::hypervisor::HYPERVISOR_PRESENT != 0);
     // The firmware's random bytes (boot-rng-1): copied, then zeroed in
     // the loader's buffer - before its memory may be reused, and so that
     // once in the generator's key they are nowhere else.
@@ -533,6 +542,15 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     if let Some(bytes) = tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.find("/chosen")).and_then(|chosen| chosen.property("taaj,crash-record")) {
         lastboot::keep(bytes);
     }
+    // Booted by UEFI (k225-rest-2's second review, for the gdb stub's
+    // Secure Boot question): TheTaaJBoot's UEFI loader puts at least one
+    // of its properties in /chosen, Linux's EFI stub its own. QEMU's
+    // `-kernel` and U-Boot's booti put none.
+    let chosen = tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.find("/chosen"));
+    // QEMU's `virt` (k225-rest-2's second review): gdb over the network
+    // then needs no token (`netcons::gdb_allowed`).
+    netcons::set_virtual_machine(tree.as_ref().and_then(|tree| tree.as_ref().ok()).and_then(|tree| tree.root()).is_some_and(|root| root.is_compatible("linux,dummy-virt")));
+    efi::set_uefi_boot(chosen.is_some_and(|chosen| kernel64::efiruntime::UEFI_CHOSEN.iter().any(|name| chosen.property(name).is_some())));
     // The firmware's runtime services, for the next crash record (K224):
     // the loader said where in /chosen; their tables made now, after
     // `mm::init`, as on a PC.

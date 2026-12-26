@@ -111,8 +111,12 @@ impl Machine for Registers {
 
     /// The segments are not written back (a kernel stop's are the
     /// kernel's own); rsp and the rest are.
+    ///
+    /// Of eflags only the arithmetic flags, TF and RF (k225-rest-2's
+    /// second review): IF, IOPL, DF, AC and the rest are the kernel's
+    /// state where it stopped, not gdb's to change under it.
     fn accepts(&self, new: &Registers) -> bool {
-        new.segments == self.segments
+        new.segments == self.segments && (new.eflags ^ self.eflags) & !X86_EFLAGS_GDB == 0
     }
 }
 
@@ -203,6 +207,22 @@ impl Machine for Aarch64Registers {
     fn accepts(&self, new: &Aarch64Registers) -> bool {
         new.sp == self.sp && (new.cpsr ^ self.cpsr) & !AARCH64_CPSR_FLAGS == 0
     }
+}
+
+/// What of eflags gdb may change: CF, PF, AF, ZF, SF, OF, the trap
+/// flag and the resume flag.
+pub const X86_EFLAGS_GDB: u32 = 1 | 1 << 2 | 1 << 4 | 1 << 6 | 1 << 7 | 1 << 11 | TRAP_FLAG | 1 << 16;
+
+/// Whether an x86 page-table leaf maps write-back memory (k225-rest-2's
+/// second review): its PAT index - PWT (bit 3), PCD (bit 4) and PAT
+/// (bit 7 in a 4 KiB entry, bit 12 in a 2 MiB or 1 GiB one) - chooses a
+/// byte of IA32_PAT, `pat`, and only type 6 (WB) is memory the stub may
+/// read through. Not PCD and PWT alone: the firmware or the kernel may
+/// have set any type in any of the eight.
+pub fn x86_write_back(entry: u64, huge: bool, pat: u64) -> bool {
+    let high = if huge { entry >> 12 & 1 } else { entry >> 7 & 1 };
+    let index = (entry >> 3 & 1) | (entry >> 4 & 1) << 1 | high << 2;
+    (pat >> (8 * index)) & 0x7 == 6
 }
 
 /// cpsr's condition flags, N Z C V: all of it gdb may change.
@@ -641,7 +661,9 @@ pub fn aarch64_par(par: u64) -> Option<u64> {
 /// built with the gdb stub (k225-rest-2).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum SecureBoot {
-    /// No firmware to ask (a BIOS boot, a machine without UEFI).
+    /// The kernel could not ask: no runtime services it can call (a
+    /// BIOS boot - or a UEFI one whose loader did not hand them over,
+    /// or whose tables could not be made).
     NoFirmware,
     /// The firmware has no such variable: it has no Secure Boot.
     NotFound,
@@ -673,9 +695,16 @@ pub const EFI_GLOBAL_VARIABLE: [u8; 16] = [0x61, 0xdf, 0xe4, 0x8b, 0xca, 0x93, 0
 /// it trusts; a stub that lets anyone on the network write the kernel's
 /// memory makes any kernel untrustworthy, signed or not. Not knowing is
 /// a no as well, except where there is no Secure Boot to know of.
-pub fn stub_allowed(secure_boot: SecureBoot) -> bool {
+///
+/// `uefi`: the boot was UEFI's (or the kernel cannot tell it was not).
+/// Then not being able to ask is a no (k225-rest-2's second review):
+/// an older signed loader that hands over no runtime services must not
+/// open the stub on a Secure Boot machine. Only a BIOS boot, a firmware
+/// without the variable, or a read of 0 is a yes.
+pub fn stub_allowed(secure_boot: SecureBoot, uefi: bool) -> bool {
     match secure_boot {
-        SecureBoot::NoFirmware | SecureBoot::NotFound => true,
+        SecureBoot::NoFirmware => !uefi,
+        SecureBoot::NotFound => true,
         SecureBoot::Value(value, size) => size == 1 && value == 0,
         SecureBoot::Failed => false,
     }

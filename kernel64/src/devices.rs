@@ -128,6 +128,14 @@ pub fn release(device: &pci::Device) {
     // Read back: the write has reached the function before the caller
     // frees its memory.
     let _ = pci::command(&mut config, device.address);
+    // Its transactions waited for, and reset if it can be alone
+    // (k225-rest-2's second review): nothing it started reaches memory
+    // the caller frees next.
+    match pci::quiesce(&mut config, device.address, |ms| crate::arch::delay_us(u64::from(ms) * 1000)) {
+        pci::Quiesced::Busy => kprintln!("[pci] {}: still had transactions pending after {} ms", device.address, pci::QUIESCE_POLLS),
+        pci::Quiesced::Reset => kprintln!("[pci] {}: reset (FLR) as it was given back", device.address),
+        _ => {}
+    }
     BARS.lock().retain(|(at, _)| *at != device.address);
     GATE.lock().release(device.address);
 }

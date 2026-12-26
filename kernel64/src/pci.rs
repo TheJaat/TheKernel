@@ -603,6 +603,60 @@ fn place_all(config: &mut impl ConfigSpace, items: &[Item], mut memory: Option<&
     }
 }
 
+/// What `quiesce` did with a function given back.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Quiesced {
+    /// Conventional PCI: no transactions to wait for, no reset to ask.
+    NotExpress,
+    /// Its transactions done, then reset (Function Level Reset) and its
+    /// BARs, interrupt line and command (bus mastering off) put back.
+    Reset,
+    /// Its transactions done; it cannot reset itself alone.
+    Drained,
+    /// Still had transactions pending after QUIESCE_POLLS waits.
+    Busy,
+}
+
+/// How many 1 ms waits `quiesce` gives Transactions Pending to clear.
+pub const QUIESCE_POLLS: u32 = 100;
+
+/// A function whose bus mastering was just turned off, made to stop
+/// reaching memory before the caller frees what it was given
+/// (k225-rest-2's second review): PCI Express's Device Status
+/// Transactions Pending (bit 5) waited for, up to QUIESCE_POLLS times
+/// `wait_ms(1)`; then, if Device Capabilities says it can (bit 28), a
+/// Function Level Reset (Device Control bit 15) and the 100 ms the
+/// specification gives it, after which the header the reset cleared is
+/// written back - its BARs, its interrupt line, and its command with bus
+/// mastering still off - so its next driver finds it where it was.
+pub fn quiesce(config: &mut impl ConfigSpace, address: Address, mut wait_ms: impl FnMut(u32)) -> Quiesced {
+    let Some((_, express)) = capabilities(config, address).into_iter().find(|&(id, _)| id == CAPABILITY_EXPRESS) else {
+        return Quiesced::NotExpress;
+    };
+    let (capabilities_at, control_at, status_at) = (express + 4, express + 8, express + 10);
+    let mut polls = 0;
+    while config.read16(address, status_at) & (1 << 5) != 0 {
+        if polls == QUIESCE_POLLS {
+            return Quiesced::Busy;
+        }
+        wait_ms(1);
+        polls += 1;
+    }
+    if config.read32(address, capabilities_at) & (1 << 28) == 0 {
+        return Quiesced::Drained;
+    }
+    let saved: [u32; 7] = core::array::from_fn(|n| config.read32(address, if n < 6 { 0x10 + 4 * n as u8 } else { 0x3C }));
+    let command = command(config, address) & !COMMAND_BUS_MASTER;
+    let control = config.read16(address, control_at);
+    config.write16(address, control_at, control | 1 << 15);
+    wait_ms(100);
+    for (n, &word) in saved.iter().enumerate() {
+        config.write32(address, if n < 6 { 0x10 + 4 * n as u8 } else { 0x3C }, word);
+    }
+    set_command(config, address, command);
+    Quiesced::Reset
+}
+
 /// The capability list: (id, offset) of each. At most 48 entries - the
 /// most 192 bytes of capabilities can hold - so a corrupt list that
 /// loops cannot hang the kernel.
@@ -1720,6 +1774,82 @@ mod tests {
     fn walk(bus: &mut Bus, target: Address) -> Result<Source, &'static str> {
         let devices = scan(bus);
         interrupt_source(bus, &devices, target, 0)
+    }
+
+    /// A PCI Express function for `quiesce`: Transactions Pending for
+    /// its first `pending` status reads; a Function Level Reset clears
+    /// its command, BARs and interrupt line, as real hardware's does.
+    struct Express {
+        bus: Bus,
+        pending: u32,
+        resets: u32,
+    }
+
+    impl ConfigSpace for Express {
+        fn read32(&mut self, address: Address, offset: u8) -> u32 {
+            let word = self.bus.read32(address, offset);
+            if offset == 0x48 && self.pending > 0 {
+                self.pending -= 1;
+                return word | 1 << (16 + 5);
+            }
+            word
+        }
+        fn write32(&mut self, address: Address, offset: u8, value: u32) {
+            self.bus.write32(address, offset, value);
+        }
+        fn write8(&mut self, address: Address, offset: u8, value: u8) {
+            self.bus.write8(address, offset, value);
+        }
+        fn write16(&mut self, address: Address, offset: u8, value: u16) {
+            if offset == 0x48 && value & 1 << 15 != 0 {
+                self.resets += 1;
+                let f = self.bus.0.get_mut(&address).unwrap();
+                f.words[1] &= 0xFFFF_0000;
+                f.words[4..10].fill(0);
+                f.words[15] = 0;
+                return;
+            }
+            self.bus.write16(address, offset, value);
+        }
+    }
+
+    fn express(flr: bool, pending: u32) -> (Express, Address) {
+        let mut f = function(0x8086, 0x10D3, 0x02_00_00, false);
+        f.words[1] = u32::from(STATUS_CAPABILITIES) << 16 | 0x0002;
+        f.words[4] = 0xFEB8_0000;
+        f.sizes[0] = 0x2_0000;
+        f.words[15] = 0x0000_010B;
+        f.words[0x34 / 4] = 0x40;
+        f.words[0x40 / 4] = u32::from(CAPABILITY_EXPRESS);
+        f.words[0x44 / 4] = if flr { 1 << 28 } else { 0 };
+        let mut bus = Bus::default();
+        bus.0.insert(at(0, 2, 0), f);
+        (Express { bus, pending, resets: 0 }, at(0, 2, 0))
+    }
+
+    #[test]
+    fn a_function_given_back_is_drained_then_reset_and_put_back_where_it_was() {
+        let (mut config, address) = express(true, 3);
+        let mut waited = std::vec::Vec::new();
+        assert_eq!(quiesce(&mut config, address, |ms| waited.push(ms)), Quiesced::Reset);
+        assert_eq!(waited, [1, 1, 1, 100], "three polls, then the reset's 100 ms");
+        assert_eq!(config.resets, 1);
+        assert_eq!(config.read32(address, 0x10), 0xFEB8_0000, "its BAR back");
+        assert_eq!(config.read32(address, 0x3C), 0x0000_010B, "its interrupt line back");
+        assert_eq!(command(&mut config, address), 0x0002, "memory on, bus mastering off");
+        // Without FLR: drained only.
+        let (mut config, address) = express(false, 0);
+        assert_eq!(quiesce(&mut config, address, |_| {}), Quiesced::Drained);
+        assert_eq!(config.resets, 0);
+        // Never drained: not reset, said.
+        let (mut config, address) = express(true, u32::MAX);
+        let mut waits = 0;
+        assert_eq!(quiesce(&mut config, address, |_| waits += 1), Quiesced::Busy);
+        assert_eq!((waits, config.resets), (QUIESCE_POLLS, 0));
+        // Conventional PCI.
+        let mut bus = Bus::default();
+        bus.0.insert(at(0, 3, 0), function(0x8086, 0x100E, 0x02_00_00, false));
+        assert_eq!(quiesce(&mut bus, at(0, 3, 0), |_| panic!("no waits")), Quiesced::NotExpress);
     }
 
     #[test]

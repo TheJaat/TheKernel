@@ -171,6 +171,19 @@ const BUFFER_TOO_SMALL: u64 = 1 << 63 | 5;
 #[cfg(feature = "gdb-stub")]
 const NOT_FOUND: u64 = 1 << 63 | 14;
 
+/// Whether the boot was UEFI's (k225-rest-2's second review), for the
+/// gdb stub's Secure Boot question: true until the boot says otherwise,
+/// so a kernel that cannot tell is treated as booted by UEFI.
+static UEFI_BOOT: AtomicBool = AtomicBool::new(true);
+
+/// What the boot said of its firmware: a PC's loader, BIOS or UEFI
+/// (the boot info's method); on AArch64, whether TheTaaJBoot's or
+/// Linux's UEFI properties are in /chosen.
+#[cfg_attr(not(feature = "gdb-stub"), allow(dead_code))]
+pub fn set_uefi_boot(uefi: bool) {
+    UEFI_BOOT.store(uefi, Ordering::Relaxed);
+}
+
 /// Whether a kernel built with the gdb stub may wait for gdb here
 /// (k225-rest-2): not on a machine that enforces Secure Boot, which
 /// runs only kernels it trusts (`kernel64::gdbstub::stub_allowed` says
@@ -185,10 +198,12 @@ pub fn gdb_stub_allowed() -> bool {
         Err(Error::Status(NOT_FOUND)) => SecureBoot::NotFound,
         Err(_) => SecureBoot::Failed,
     };
-    let allowed = stub_allowed(said);
+    let uefi = UEFI_BOOT.load(Ordering::Relaxed);
+    let allowed = stub_allowed(said, uefi);
     match said {
         _ if !allowed => kprintln!(
-            "[gdb] Secure Boot is on, or the firmware would not say ({said:?}): a kernel built with the gdb stub does not wait for gdb here - it is for test machines, never a shared network"
+            "[gdb] Secure Boot is on, or the firmware would not say ({said:?}{}): a kernel built with the gdb stub does not wait for gdb here - it is for test machines, never a shared network",
+            if uefi { ", a UEFI boot" } else { "" }
         ),
         SecureBoot::NoFirmware => kprintln!("[gdb] Secure Boot: no UEFI firmware to ask"),
         SecureBoot::NotFound => kprintln!("[gdb] Secure Boot: the firmware has none"),

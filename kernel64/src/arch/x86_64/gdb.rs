@@ -29,7 +29,7 @@ use super::idt::InterruptFrame;
 use super::port::{inb, outb};
 use crate::irqlock::IrqLock;
 use core::sync::atomic::{AtomicBool, Ordering};
-use kernel64::gdbstub::{frame, Action, Incoming, Receiver, Registers, Stop, Stub, Target, TRAP_FLAG};
+use kernel64::gdbstub::{frame, x86_write_back, Action, Incoming, Receiver, Registers, Stop, Stub, Target, TRAP_FLAG};
 use kernel64::memory::addr::{phys_to_virt, PhysAddr, PAGE_SIZE};
 
 const COM2: u16 = 0x2F8;
@@ -163,14 +163,21 @@ impl Kernel {
         (Kernel::translate(direct) == Some(physical)).then_some(physical)
     }
 
-    /// The physical address of `virt`, if it is mapped and cached (no
-    /// PCD or PWT on the entry that maps it: those are device registers
-    /// and the screen).
+    /// The physical address of `virt`, if it is mapped write-back: the
+    /// leaf's PAT index chooses a write-back type in IA32_PAT
+    /// (`x86_write_back`; k225-rest-2's second review). Device registers
+    /// and the screen are mapped otherwise.
     fn translate(virt: u64) -> Option<u64> {
-        const UNCACHED: u64 = (1 << 4) | (1 << 3);
+        let pat: u64;
         let cr3: u64;
-        // SAFETY: reading CR3 has no effect.
-        unsafe { core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack)) };
+        // SAFETY: reading IA32_PAT (0x277, every 64-bit CPU has it) and
+        // CR3 has no effect.
+        unsafe {
+            let (low, high): (u32, u32);
+            core::arch::asm!("rdmsr", in("ecx") 0x277u32, out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
+            pat = u64::from(high) << 32 | u64::from(low);
+            core::arch::asm!("mov {}, cr3", out(reg) cr3, options(nomem, nostack));
+        }
         let mut table = cr3 & 0x000f_ffff_ffff_f000;
         for level in (0..4).rev() {
             let index = (virt >> (12 + 9 * level)) & 0x1ff;
@@ -182,13 +189,13 @@ impl Kernel {
             let address = entry & 0x000f_ffff_ffff_f000;
             // A huge page (1 GiB, 2 MiB): the rest of the address is in it.
             if level > 0 && level < 3 && entry & 0x80 != 0 {
-                if entry & UNCACHED != 0 {
+                if !x86_write_back(entry, true, pat) {
                     return None;
                 }
                 let size = 1u64 << (12 + 9 * level);
                 return Some((address & !(size - 1)) + (virt & (size - 1)));
             }
-            if level == 0 && entry & UNCACHED != 0 {
+            if level == 0 && !x86_write_back(entry, false, pat) {
                 return None;
             }
             table = address;
@@ -239,6 +246,9 @@ pub fn wait_at_boot() {
     }
     *STUB.lock() = Some(Stub::default());
     if crate::netcons::on() {
+        if !crate::netcons::gdb_allowed() {
+            return;
+        }
         OVER_NET.store(true, Ordering::Release);
         kprintln!("[gdb] waiting for gdb over the network, on the kernel's card's UDP port 6667 (tools/netdebug.py --gdb PORT, then target remote :PORT)");
     } else {

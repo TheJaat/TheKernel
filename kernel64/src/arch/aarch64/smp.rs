@@ -151,7 +151,7 @@ pub(super) fn own_mpidr() -> u64 {
 
 /// Waits `us` microseconds, by the CPU's counter - which runs whether
 /// or not interrupts do.
-fn delay_us(us: u64) {
+pub fn delay_us(us: u64) {
     let start = timer::counter();
     let steps = u128::from(us) * u128::from(timer::frequency()) / 1_000_000;
     while u128::from(timer::counter().wrapping_sub(start)) < steps {

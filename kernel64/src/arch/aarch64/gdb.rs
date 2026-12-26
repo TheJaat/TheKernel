@@ -254,7 +254,7 @@ pub fn wait_at_boot() {
         kprintln!("[gdb] no network card kept for debugging (netdebug=): AArch64's stub has no other wire - not waiting for gdb");
         return;
     }
-    if !crate::efi::gdb_stub_allowed() {
+    if !crate::efi::gdb_stub_allowed() || !crate::netcons::gdb_allowed() {
         return;
     }
     *STUB.lock() = Some(Stub::default());

@@ -341,12 +341,14 @@ fn par_el1_gives_normal_memory_only_with_all_its_address_bits() {
 
 #[test]
 fn a_gdb_stub_kernel_does_not_wait_under_secure_boot() {
-    assert!(stub_allowed(SecureBoot::NoFirmware));
-    assert!(stub_allowed(SecureBoot::NotFound));
-    assert!(stub_allowed(SecureBoot::Value(0, 1)), "off");
-    assert!(!stub_allowed(SecureBoot::Value(1, 1)), "on");
-    assert!(!stub_allowed(SecureBoot::Value(0, 2)), "not the variable UEFI describes");
-    assert!(!stub_allowed(SecureBoot::Failed), "the firmware would not say");
+    for uefi in [false, true] {
+        assert!(stub_allowed(SecureBoot::NotFound, uefi));
+        assert!(stub_allowed(SecureBoot::Value(0, 1), uefi), "off");
+        assert!(!stub_allowed(SecureBoot::Value(1, 1), uefi), "on");
+        assert!(!stub_allowed(SecureBoot::Value(0, 2), uefi), "not the variable UEFI describes");
+        assert!(!stub_allowed(SecureBoot::Failed, uefi), "the firmware would not say");
+    }
+    assert!(stub_allowed(SecureBoot::NoFirmware, false), "a BIOS boot: no Secure Boot to know of");
     // The variable asked for.
     assert_eq!(&SECURE_BOOT_NAME[..10], "SecureBoot".encode_utf16().collect::<std::vec::Vec<_>>().as_slice());
     assert_eq!(SECURE_BOOT_NAME[10], 0);
@@ -354,4 +356,40 @@ fn a_gdb_stub_kernel_does_not_wait_under_secure_boot() {
     assert_eq!(u16::from_le_bytes(EFI_GLOBAL_VARIABLE[4..6].try_into().unwrap()), 0x93ca);
     assert_eq!(u16::from_le_bytes(EFI_GLOBAL_VARIABLE[6..8].try_into().unwrap()), 0x11d2);
     assert_eq!(EFI_GLOBAL_VARIABLE[8..], [0xaa, 0x0d, 0x00, 0xe0, 0x98, 0x03, 0x2b, 0x8c]);
+}
+
+#[test]
+fn a_uefi_boot_that_cannot_ask_the_firmware_does_not_open_the_stub() {
+    // k225-rest-2's second review: an older signed loader hands over no
+    // runtime services; the kernel then cannot read SecureBoot at all.
+    assert!(!stub_allowed(SecureBoot::NoFirmware, true));
+}
+
+#[test]
+fn gdb_changes_only_the_arithmetic_flags_trap_and_resume_in_eflags() {
+    let before = Registers { eflags: 0x202, ..Registers::default() };
+    for flag in [0, 2, 4, 6, 7, 11, 8, 16] {
+        let new = Registers { eflags: before.eflags ^ (1 << flag), ..before };
+        assert!(before.accepts(&new), "bit {flag}");
+    }
+    for flag in [9, 10, 12, 13, 14, 17, 18, 19, 20, 21] {
+        let new = Registers { eflags: before.eflags ^ (1 << flag), ..before };
+        assert!(!before.accepts(&new), "bit {flag}: IF, DF, IOPL, NT, VM, AC, VIF, VIP, ID");
+    }
+}
+
+#[test]
+fn the_x86_stub_reads_only_write_back_pages_by_the_pat() {
+    // The power-on PAT: WB, WT, UC-, UC, then the same again.
+    let power_on = 0x0007_0406_0007_0406u64;
+    assert!(x86_write_back(0x1003, false, power_on), "index 0: WB");
+    assert!(!x86_write_back(0x1003 | 1 << 3, false, power_on), "index 1: WT");
+    assert!(!x86_write_back(0x1003 | 1 << 4, false, power_on), "index 2: UC-");
+    assert!(x86_write_back(0x1003 | 1 << 7, false, power_on), "index 4: WB again");
+    // A kernel's PAT with write-combining at index 4 (as Linux's): the
+    // PAT bit alone, PCD and PWT clear, is not memory.
+    let with_wc = 0x0007_0401_0007_0406u64;
+    assert!(!x86_write_back(0x1003 | 1 << 7, false, with_wc), "a 4 KiB WC page");
+    assert!(!x86_write_back(0x20_0083 | 1 << 12, true, with_wc), "a 2 MiB WC page: PAT is bit 12");
+    assert!(x86_write_back(0x20_0083, true, with_wc), "bit 7 of a huge entry is its size, not PAT");
 }

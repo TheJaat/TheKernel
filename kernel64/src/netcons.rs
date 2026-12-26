@@ -219,8 +219,9 @@ fn spin(nanoseconds: u64) {
 /// its pages lost, and init's driver could not have it.
 struct Claim<'a> {
     device: &'a Device,
-    /// (physical address, pages, mapped in the IOMMU) of each `dma`.
-    pages: Vec<(u64, usize, bool)>,
+    /// (physical address, pages) of each `dma`: each given to the IOMMU
+    /// (if there is one), whether or not its mapping succeeded.
+    pages: Vec<(u64, usize)>,
     kept: bool,
 }
 
@@ -237,15 +238,15 @@ impl<'a> Claim<'a> {
     /// addresses). Where it is mapped here, and its physical address.
     fn dma(&mut self, bytes: usize) -> Result<(*mut u8, u64), &'static str> {
         let (base, physical, pages) = pages_for(bytes)?;
-        self.pages.push((physical, pages, false));
         // Through the IOMMU, if there is one: the card reaches these
-        // pages and nothing else (no unit: true, untranslated).
+        // pages and nothing else (no unit: true, untranslated). Counted
+        // as given before `map_own` is asked (k225-rest-2's second
+        // review): a mapping that failed part way is still taken out of
+        // the card's tables by `drop`, whole, before the pages are freed.
+        self.pages.push((physical, pages));
         let address = self.device.address;
         if !crate::iommu::attach(address) || !crate::iommu::map_own(address, physical, pages as u64) {
             return Err("the IOMMU gave the card no room");
-        }
-        if let Some(last) = self.pages.last_mut() {
-            last.2 = true;
         }
         Ok((base, physical))
     }
@@ -263,11 +264,10 @@ impl Drop for Claim<'_> {
         }
         // The card first: it reaches nothing from here on.
         crate::devices::release(self.device);
-        for &(physical, pages, mapped) in &self.pages {
-            if mapped {
-                // Its translations dropped and its writes drained.
-                crate::iommu::unmap(self.device.address, physical, pages as u64);
-            }
+        for &(physical, pages) in &self.pages {
+            // Its translations dropped, all of the range given to
+            // `map_own` (none: nothing), and its writes drained.
+            crate::iommu::unmap(self.device.address, physical, pages as u64);
             free_pages(physical, pages);
         }
     }
@@ -718,6 +718,28 @@ struct Kept {
 /// Whether the card is in use.
 pub fn on() -> bool {
     ON.load(Ordering::Acquire)
+}
+
+/// Whether the kernel runs in a virtual machine (k225-rest-2's second
+/// review): a PC's CPUID says so, an AArch64 tree is QEMU's `virt`'s.
+static VIRTUAL_MACHINE: AtomicBool = AtomicBool::new(false);
+
+#[cfg_attr(not(feature = "gdb-stub"), allow(dead_code))]
+pub fn set_virtual_machine(virtual_machine: bool) {
+    VIRTUAL_MACHINE.store(virtual_machine, Ordering::Relaxed);
+}
+
+/// Whether the stub may wait for gdb on the card: with `token=` on the
+/// command line, or in a virtual machine (`gdb_over_network_allowed`).
+/// Said when not.
+#[cfg(feature = "gdb-stub")]
+pub fn gdb_allowed() -> bool {
+    let token = NET.lock().as_ref().is_some_and(|net| net.link.options().token.is_some());
+    let allowed = kernel64::netdebug::gdb_over_network_allowed(token, VIRTUAL_MACHINE.load(Ordering::Relaxed));
+    if !allowed {
+        kprintln!("[gdb] not a virtual machine, and netdebug= has no token=HEX: gdb is not waited for over this network - anyone on it could be gdb");
+    }
+    allowed
 }
 
 /// A piece of the log (console.rs, with every other copy of it). Never

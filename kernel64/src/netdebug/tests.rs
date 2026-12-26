@@ -11,7 +11,7 @@ const OURS: [u8; 4] = [10, 0, 2, 15];
 const HOST: [u8; 4] = [10, 0, 2, 2];
 
 fn wanted() -> Options {
-    Options { ours: OURS, host: HOST, port: 7000 }
+    Options { ours: OURS, host: HOST, port: 7000, token: None }
 }
 
 fn new_link() -> Box<Link> {
@@ -107,6 +107,10 @@ fn options_read_from_the_command_line() {
         "netdebug=10.0.2.15,10.0.2.15",
         "netdebug=0.0.0.0,10.0.2.2",
         "netdebug=10.0.2.15,255.255.255.255",
+        "netdebug=10.0.2.15,10.0.2.2,token=0011223344556",
+        "netdebug=10.0.2.15,10.0.2.2,token=00112233445566",
+        "netdebug=10.0.2.15,10.0.2.2,token=0011223344556677x8",
+        "netdebug=10.0.2.15,10.0.2.2,token=",
     ] {
         assert!(matches!(options(bad), Some(Err(_))), "{bad} was taken");
     }
@@ -339,4 +343,75 @@ fn rings_go_in_cached_memory_only_where_the_card_sees_the_caches() {
     assert!(sees_caches(true, false, false), "RISC-V, nothing said");
     assert!(!sees_caches(true, false, true), "RISC-V, dma-noncoherent");
     assert!(sees_caches(true, true, false), "RISC-V, dma-coherent");
+}
+
+const SECRET: &[u8] = b"00112233445566778899aabbccddeeff";
+
+fn link_with_token() -> Box<Link> {
+    Box::new(Link::new(Options { token: Token::from_hex(SECRET), ..wanted() }, MAC))
+}
+
+fn from_mac(mut frame: Vec<u8>, mac: [u8; 6]) -> Vec<u8> {
+    frame[6..12].copy_from_slice(&mac);
+    frame
+}
+
+#[test]
+fn a_token_on_the_command_line_is_read_and_never_shown() {
+    let read = options("netdebug=10.0.2.15,10.0.2.2:7000,token=00112233445566778899AABBCCDDEEFF").unwrap().unwrap();
+    assert_eq!((read.ours, read.host, read.port), (OURS, HOST, 7000));
+    assert_eq!(read.token, Token::from_hex(SECRET));
+    assert!(!format!("{read:?}").contains("0011"), "{read:?}");
+    assert_eq!(options("netdebug=10.0.2.15,10.0.2.2,token=0011223344556677").unwrap().unwrap().port, LOG_PORT);
+}
+
+#[test]
+fn with_a_token_only_its_datagram_starts_gdbs_session() {
+    let mut link = link_with_token();
+    let mut wire = Wire::default();
+    let packet = b"$qSupported#37";
+    // Nothing before the token, the wrong token, or a token cut short.
+    assert_eq!(link.received(&host_udp(40000, GDB_PORT, packet, true), &mut wire.send()), None);
+    let wrong = [TOKEN_PREFIX, b"00112233445566778899aabbccddeefe\n", packet].concat();
+    assert_eq!(link.received(&host_udp(40000, GDB_PORT, &wrong, true), &mut wire.send()), None);
+    let short = [TOKEN_PREFIX, b"0011223344556677\n", packet].concat();
+    assert_eq!(link.received(&host_udp(40000, GDB_PORT, &short, true), &mut wire.send()), None);
+    // The same bytes and two of zeros more: not the token.
+    let longer = [TOKEN_PREFIX, SECRET, b"0000\n", packet].concat();
+    assert_eq!(link.received(&host_udp(40000, GDB_PORT, &longer, true), &mut wire.send()), None);
+    let unended = [TOKEN_PREFIX, SECRET].concat();
+    assert_eq!(link.received(&host_udp(40000, GDB_PORT, &unended, true), &mut wire.send()), None);
+    assert!(!link.gdb_send(b"+", &mut wire.send()), "nobody to answer yet");
+    // The token: the session starts, its rest is gdb's.
+    let first = [TOKEN_PREFIX, SECRET, b"\n", packet].concat();
+    assert_eq!(link.received(&host_udp(40000, GDB_PORT, &first, true), &mut wire.send()), Some(&packet[..]));
+    // Then plain datagrams from its MAC, another port too (a new gdb).
+    assert_eq!(link.received(&host_udp(40001, GDB_PORT, packet, true), &mut wire.send()), Some(&packet[..]));
+    // Not another MAC's, even from the host's address.
+    let other = [0x52, 0x54, 0, 0, 0, 1];
+    assert_eq!(link.received(&from_mac(host_udp(40000, GDB_PORT, packet, true), other), &mut wire.send()), None);
+    assert!(link.gdb_send(b"$OK#9a", &mut wire.send()));
+    assert_eq!(&wire.frames.last().unwrap()[0..6], &HOST_MAC, "answered to the session's MAC");
+    // A MAC with the token starts its own session.
+    assert_eq!(link.received(&from_mac(host_udp(40000, GDB_PORT, &first, true), other), &mut wire.send()), Some(&packet[..]));
+    assert_eq!(link.received(&host_udp(40000, GDB_PORT, packet, true), &mut wire.send()), None, "the old MAC's session is over");
+}
+
+#[test]
+fn without_a_token_the_first_gdb_datagrams_mac_is_the_sessions() {
+    let mut link = new_link();
+    let mut wire = Wire::default();
+    let packet = b"$g#67";
+    assert_eq!(link.received(&host_udp(40000, GDB_PORT, packet, true), &mut wire.send()), Some(&packet[..]));
+    let other = [0x52, 0x54, 0, 0, 0, 1];
+    assert_eq!(link.received(&from_mac(host_udp(40000, GDB_PORT, packet, true), other), &mut wire.send()), None);
+    assert_eq!(link.received(&host_udp(40002, GDB_PORT, packet, true), &mut wire.send()), Some(&packet[..]));
+}
+
+#[test]
+fn gdb_over_a_real_machines_network_needs_a_token() {
+    assert!(gdb_over_network_allowed(true, false));
+    assert!(gdb_over_network_allowed(true, true));
+    assert!(gdb_over_network_allowed(false, true), "a test VM: the host's network");
+    assert!(!gdb_over_network_allowed(false, false));
 }

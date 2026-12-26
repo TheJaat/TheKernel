@@ -321,7 +321,9 @@ impl State {
     fn map_one_to_one(&mut self, address: Address, physical: u64, pages: u64) -> bool {
         let Some(domain) = self.domains.iter().find(|d| d.address == address) else { return false };
         let (unit, id, tables) = (domain.unit, domain.id, domain.tables);
-        let mapped = tables.map(&mut Frames { coherent: self.units[unit].coherent() }, physical, physical, pages, true);
+        // All or none (k225-rest-2's second review): the caller frees
+        // the pages if this fails.
+        let mapped = tables.map_all(&mut Frames { coherent: self.units[unit].coherent() }, physical, physical, pages, true);
         if self.on {
             self.units[unit].flush(address, id);
         }

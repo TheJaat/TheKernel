@@ -12,6 +12,12 @@
 
 use crate::bootinfo::{MemoryRegion, RUNTIME_CODE, RUNTIME_MMIO};
 
+/// /chosen's properties only a UEFI boot has (k225-rest-2's second
+/// review): TheTaaJBoot's UEFI loader's (`aarch64.c`), and Linux's EFI
+/// stub's system table. Any one of them: the boot was UEFI's.
+pub const UEFI_CHOSEN: [&str; 6] =
+    ["taaj,efi-runtime", "taaj,crash-record", "taaj,boot-disk", "taaj,boot-volume", "taaj,rng-seed", "linux,uefi-system-table"];
+
 /// The table's address and the regions, as the property has them; None
 /// if it is not one: shorter than the address, not whole regions, a
 /// null table, a region that wraps past the top of memory, or an

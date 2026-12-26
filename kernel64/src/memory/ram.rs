@@ -67,6 +67,22 @@ impl Ram {
     }
 }
 
+/// Where a PC's first MiB stops being memory: the VGA window, then the
+/// option ROMs and the BIOS (0xA0000 to 1 MiB).
+pub const PC_LEGACY_HOLE: u64 = 0xA_0000;
+const MIB: u64 = 0x10_0000;
+
+/// What of `start..end` a PC may call its memory (k225-rest-2's second
+/// review): above 1 MiB all of it; below, only what the firmware's map
+/// calls usable (`usable`), and never 0xA0000 to 1 MiB. The kernel
+/// keeps the whole first MiB out of its allocator, but most of it is
+/// the screen's window, ROMs and the BIOS. At most two pieces.
+pub fn pc_pieces(start: u64, end: u64, usable: bool) -> [(u64, u64); 2] {
+    let low = if usable { (start.min(PC_LEGACY_HOLE), end.min(PC_LEGACY_HOLE)) } else { (0, 0) };
+    let high = (start.max(MIB), end.max(MIB));
+    [low, high]
+}
+
 impl Default for Ram {
     fn default() -> Ram {
         Ram::new()
@@ -101,6 +117,31 @@ mod tests {
         assert!(ram.contains(0x8000, 0x38_0000 - 0x8000));
         assert!(ram.add(5, 5), "an empty range adds nothing");
         assert_eq!(ram.count, 2);
+    }
+
+    #[test]
+    fn a_pcs_first_mib_is_memory_only_where_usable_and_below_the_screen() {
+        let mut ram = Ram::new();
+        let add = |ram: &mut Ram, start, end, usable| {
+            for (s, e) in pc_pieces(start, end, usable) {
+                ram.add(s, e);
+            }
+        };
+        // What the loader handed over: all of the first MiB, not memory
+        // by the firmware's map.
+        add(&mut ram, 0, MIB, false);
+        assert!(!ram.contains(0, 1), "the real-mode table, kept but not usable");
+        assert!(!ram.contains(0xb_8000, 2), "the text screen");
+        assert!(!ram.contains(0xf_0000, 1), "the BIOS");
+        // The firmware's usable memory, even one that claims the hole.
+        add(&mut ram, 0x1000, MIB, true);
+        assert!(ram.contains(0x1000, PC_LEGACY_HOLE - 0x1000));
+        assert!(!ram.contains(PC_LEGACY_HOLE - 1, 2), "never past 0xA0000");
+        assert!(!ram.contains(0xc_0000, 1), "an option ROM");
+        // Above 1 MiB: the kernel, whatever the map says.
+        add(&mut ram, 0x80_000, 0x40_0000, false);
+        assert!(ram.contains(MIB, 0x30_0000));
+        assert!(!ram.contains(0xa_8000, 1));
     }
 
     #[test]
