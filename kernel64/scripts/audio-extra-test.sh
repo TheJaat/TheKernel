@@ -41,6 +41,14 @@
 #    start, a step once) (10 ms more for each gap or card underrun, where the count
 #    rightly stands still), at 44100 Hz within 0.5%, never going back,
 #    and after the drain all 132300 written.
+# 5. `soundlag busy 2000 4` (small-audio-1, K239): `soundlag 2000`'s
+#    quiet tone with four threads spinning at the default priority all
+#    the while - twice the machine's two CPUs. The audio service and the
+#    card's driver run at a real-time priority (init's AUDIO_PRIORITY),
+#    which no fair thread delays: the sound must have 3 underruns at
+#    most (the host's own stalls; at the default priority the mixer
+#    would get a fifth of a CPU in 20 ms slices, an underrun at nearly
+#    every one), and the spinning must have happened.
 #
 #   usage: audio-extra-test.sh IMAGE DISK LOG
 
@@ -94,7 +102,7 @@ PY
 "$TFSTOOL" put "$DISK" a4.mid "$work/a4.mid" > /dev/null || fail "a4.mid could not be put on the disk"
 "$TFSTOOL" put "$DISK" test.sf2 "$ROOT/midi/testdata/test.sf2" > /dev/null || fail "test.sf2 could not be put on the disk"
 
-typed="see~~:[audio],idle $(keys 'soundlag 500') ret see~~:soundlag:,the,last ~ $(keys 'soundlag click 20 5') ret see~~:soundlag:,20,click ~ $(keys 'soundlag click 5 0') ret see~~:soundlag:,5,click ~ $(keys 'play surround.wav') ret see~~:play:,surround.wav: ~ $(keys 'play -b test.sf2 a4.mid') ret see~~:play:,a4.mid: ~ $(keys 'soundlag position 3000') ret see~~:soundlag:,position: ~ $(keys 'echo == end ==') ret ~"
+typed="see~~:[audio],idle $(keys 'soundlag 500') ret see~~:soundlag:,the,last ~ $(keys 'soundlag click 20 5') ret see~~:soundlag:,20,click ~ $(keys 'soundlag click 5 0') ret see~~:soundlag:,5,click ~ $(keys 'play surround.wav') ret see~~:play:,surround.wav: ~ $(keys 'play -b test.sf2 a4.mid') ret see~~:play:,a4.mid: ~ $(keys 'soundlag position 3000') ret see~~:soundlag:,position: ~ $(keys 'soundlag busy 2000 4') ret see~~:soundlag:,busy: ~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 with an Intel HD Audio card, its sound written to $LOG.wav (log: $LOG)..."
 # QEMU's audio timer at 2.5 ms, not its default 10: QEMU's codec reads
@@ -240,3 +248,15 @@ ok = spread <= bound and abs(int(hz) - 44100) <= 44100 * 0.005 and back == "0" a
 sys.exit(0 if ok else 1)
 PY
 echo "audio-extra: POSITION keeps to the clock"
+
+# 5. A loaded machine (small-audio-1): the real-time priority keeps the
+# sound whole while four threads spin.
+line=$(grep -aE '^soundlag: busy: [0-9]+ thread' "$LOG.text" | tail -n 1)
+[ -n "$line" ] || fail "soundlag busy did not end"
+echo "$line"
+threads=$(echo "$line" | sed -E 's/^soundlag: busy: ([0-9]+) thread.*/\1/')
+rounds=$(echo "$line" | sed -E 's/.* spun ([0-9]+) round.*/\1/')
+underruns=$(echo "$line" | sed -E 's/.*, ([0-9]+) underrun\(s\)$/\1/')
+[ "$threads" = 4 ] && [ "$rounds" -gt 0 ] || fail "soundlag busy did not spin four threads ($line)"
+[ "$underruns" -le 3 ] || fail "the sound ran dry $underruns times with the machine loaded: the audio service's real-time priority did not hold ($line)"
+echo "audio-extra: the sound kept to its lead with four threads spinning ($underruns underrun(s))"
