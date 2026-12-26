@@ -361,13 +361,15 @@ pub enum LoadError {
 }
 
 /// A program's pages that are its file's (J29 part 2), and the clean
-/// paged object they are pages of - held, so their frames stay while
-/// they are mapped.
+/// paged objects they are pages of - held, so their frames stay while
+/// they are mapped. One object for a program started from a clean file;
+/// for a linked program's mixed image (j29-paged-2), each clean object
+/// it has pieces of: its file's, its big libraries'.
 struct FilePages {
     /// Let go when the program ends (`last_thread_gone`), with its
     /// mappings: the file service learns then that nobody runs from that
-    /// version of the file any more.
-    object: IrqLock<Option<Arc<MemoryObject>>>,
+    /// version of the file any more. Indexed by `FileRange::object`.
+    objects: IrqLock<Vec<Arc<MemoryObject>>>,
     ranges: FileRanges,
 }
 
@@ -376,12 +378,12 @@ impl FilePages {
     /// the program's file pages.
     fn find(&self, address: u64) -> Option<(Arc<MemoryObject>, FilePage)> {
         let page = self.ranges.find(address)?;
-        Some((self.object.lock().as_ref().map(Arc::clone)?, page))
+        Some((self.objects.lock().get(page.object).map(Arc::clone)?, page))
     }
 
-    /// Whether `object` is the program's file's.
-    fn is(&self, object: &Arc<MemoryObject>) -> bool {
-        self.object.lock().as_ref().is_some_and(|file| Arc::ptr_eq(file, object))
+    /// Which of the program's file objects `object` is, if any.
+    fn which(&self, object: &Arc<MemoryObject>) -> Option<usize> {
+        self.objects.lock().iter().position(|file| Arc::ptr_eq(file, object))
     }
 }
 
@@ -940,6 +942,10 @@ pub fn shared_word(address: u64) -> Result<Option<(Arc<MemoryObject>, u64)>, Err
 /// `private` (K201): read-only, each page copied when first written.
 pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> Result<u64, Error> {
     let process = current().ok_or(Error::InvalidArgument)?;
+    // A mixed object (j29-paged-2) is a program's image only.
+    if object.is_mixed() {
+        return Err(Error::InvalidArgument);
+    }
     // A copy of a device's page, or of DMA memory, would not be the
     // device's: plain memory only. Checked before the writer is counted
     // (k249-lifetime-1): a refusal after it returned with the count
@@ -1853,7 +1859,7 @@ fn take_out_paged(process: &Arc<Process>, object: &Arc<MemoryObject>, start: u64
             // Not in the mapping area: one of the program's file pages
             // (J29 part 2), if it was started from `object` and noted at
             // `start` - its tables map the page as a mapping's do.
-            None => process.file_pages.ranges.holds(start, page) && process.file_pages.is(object),
+            None => process.file_pages.which(object).is_some_and(|which| process.file_pages.ranges.holds(which, start, page)),
         };
         if !ours {
             return;
@@ -2790,10 +2796,10 @@ pub fn load_sealed_as(name: &str, object: &Arc<MemoryObject>, limit: Option<u64>
 }
 
 /// `load_from` a sealed object: a clean paged one (J29 part 2), or an
-/// alias of one, read through its pager (`PagedFile`); any other where
-/// its pages are.
+/// alias of one, or a mixed one (j29-paged-2), read through its pager or
+/// its pieces' (`PagedFile`); any other where its pages are.
 fn load_image(name: &str, object: &Arc<MemoryObject>, limit: Option<u64>, load_as: LoadAs) -> Result<Loaded, LoadError> {
-    if object.pager().is_some() {
+    if object.pager().is_some() || object.is_mixed() {
         let file = PagedFile { object, failed: IrqLock::new(None) };
         return load_from(name, &file, limit, Some(object), load_as);
     }
@@ -2826,6 +2832,18 @@ enum Planned {
     Later,
     /// A frame of the program's own, filled and charged already.
     Ready(PhysAddr),
+    /// A frame of a plain sealed piece of a mixed image (j29-paged-2):
+    /// shared, as a sealed program file's whole pages are (J29).
+    Shared(PhysAddr),
+}
+
+/// Where a planned program's file pages come from (J29 part 2,
+/// j29-paged-2): one clean paged object of `size` bytes, or a mixed
+/// image's pieces.
+#[derive(Clone, Copy)]
+enum PlanFrom<'a> {
+    Clean(u64),
+    Mixed(&'a MemoryObject),
 }
 
 /// The frame of `object` that holds file offset `offset`, if a page of
@@ -2881,6 +2899,14 @@ fn load_from(
     // and never read unless touched.
     let mut own = 0u64;
     let clean = shared.and_then(MemoryObject::clean_of);
+    // A linked program's mixed image (j29-paged-2): planned the same way,
+    // its pieces' pages each from where they are.
+    let from = match (&clean, shared) {
+        (Some(object), _) => Some(PlanFrom::Clean(object.size())),
+        (None, Some(object)) if object.is_mixed() => Some(PlanFrom::Mixed(object)),
+        _ => None,
+    };
+    let mut file_objects: Vec<Arc<MemoryObject>> = clean.iter().cloned().collect();
     let mut file_ranges = FileRanges::new();
     let mut plan: Vec<Planned> = Vec::new();
     let give_back_plan = |plan: &[Planned]| {
@@ -2892,8 +2918,8 @@ fn load_from(
             }
         })
     };
-    if let Some(object) = &clean {
-        let planned = plan_paged(&image, file, &account, object.size(), &mut plan, &mut own, &mut file_ranges);
+    if let Some(from) = from {
+        let planned = plan_paged(&image, file, &account, from, &mut plan, &mut own, &mut file_ranges, &mut file_objects);
         let planned = match (planned, file.failed()) {
             (_, Some(error)) => Err(LoadError::Unread(error)),
             (planned, None) => planned,
@@ -3044,11 +3070,15 @@ fn load_from(
                     // A clean paged file's page (J29 part 2), as planned:
                     // left for its first touch, or its frame made already
                     // - mapped as `map_page` maps one it made, OWNED.
-                    _ if clean.is_some() => {
+                    _ if from.is_some() => {
                         let planned = plan.get(next_planned).ok_or(LoadError::OutOfMemory)?;
                         next_planned += 1;
-                        if let Planned::Ready(frame) = *planned {
-                            map_page(page, flags, 0, 0, 0, None, &[], Some(frame))?;
+                        match *planned {
+                            Planned::Ready(frame) => map_page(page, flags, 0, 0, 0, None, &[], Some(frame))?,
+                            // A mixed image's plain piece (j29-paged-2):
+                            // its frame, shared, not OWNED.
+                            Planned::Shared(frame) => map_page(page, flags, 0, 0, 0, Some(frame), &[], None)?,
+                            Planned::Later => {}
                         }
                     }
                     // A page that is all the file's, nothing written over
@@ -3146,19 +3176,19 @@ fn load_from(
         images: IrqLock::new(alloc::vec![Placed { bias, object: shared.cloned() }]),
         cow,
         zero_fill,
-        file_pages: FilePages { object: IrqLock::new(clean.filter(|_| !file_ranges.is_empty())), ranges: file_ranges },
+        file_pages: FilePages { objects: IrqLock::new(if file_ranges.is_empty() { Vec::new() } else { file_objects }), ranges: file_ranges },
         private_mappings: AtomicUsize::new(0),
     });
     // Noted as mapping its file's object (J29 part 2), once for each base
     // its file pages are at, before any is mapped: an eviction takes a
     // page out of its tables as out of any mapping's (`take_out_paged`).
-    let file = process.file_pages.object.lock().clone();
-    if let Some(paged) = file.as_ref().and_then(|object| object.pager()) {
-        for base in process.file_pages.ranges.bases() {
+    let files = process.file_pages.objects.lock().clone();
+    for (which, base) in process.file_pages.ranges.bases() {
+        if let Some(paged) = files.get(which).and_then(|object| object.pager()) {
             paged.mapped_at(&process, base);
         }
     }
-    drop(file);
+    drop(files);
     ALL.lock().push(Arc::downgrade(&process));
     // MIPS64: its code pages were `synci`'d on this CPU only, and the
     // frames may have held other code before - every other CPU drops its
@@ -3167,6 +3197,32 @@ fn load_from(
     #[cfg(target_arch = "mips64")]
     mmu::code_written_on_others();
     Ok(Loaded { process, entry: image.entry })
+}
+
+/// A read-only whole page of a planned program file at `page_offset`,
+/// for the page at `page` (J29 part 2, j29-paged-2): Later, noted in
+/// `ranges`, if it is a clean object's page - the one file's, or a mixed
+/// image's clean piece's (that object in `objects`, added if new);
+/// Shared if it is a mixed image's plain piece's frame. None if it must
+/// be a copy after all (no room to note it).
+fn plan_file_page(from: PlanFrom, page: u64, page_offset: u64, executable: bool, ranges: &mut FileRanges, objects: &mut Vec<Arc<MemoryObject>>) -> Option<Planned> {
+    match from {
+        PlanFrom::Clean(_) => ranges.add_of(0, page, page_offset, executable).then_some(Planned::Later),
+        PlanFrom::Mixed(image) => match image.piece_page(page_offset / PAGE_SIZE)? {
+            crate::memory_object::PiecePage::Frame(frame) => Some(Planned::Shared(frame)),
+            crate::memory_object::PiecePage::Clean(object, n) => {
+                let which = match objects.iter().position(|have| Arc::ptr_eq(have, object)) {
+                    Some(which) => which,
+                    None => {
+                        objects.try_reserve(1).ok()?;
+                        objects.push(Arc::clone(object));
+                        objects.len() - 1
+                    }
+                };
+                ranges.add_of(which, page, n * PAGE_SIZE, executable).then_some(Planned::Later)
+            }
+        },
+    }
 }
 
 /// A clean paged file's pages planned (J29 part 2, `load_from`), in the
@@ -3178,15 +3234,26 @@ fn load_from(
 /// and the instruction caches told if it is code. As `map_page` makes
 /// a page, but before any lock is taken. On an error what was made
 /// is in `plan` and `own`, for the caller to give back.
+///
+/// From a mixed image (j29-paged-2) a read-only whole page is its
+/// piece's: a clean piece's page is noted for its first touch as a page
+/// of that object (added to `objects` when first met), a plain piece's
+/// frame is shared.
+#[allow(clippy::too_many_arguments)]
 fn plan_paged(
     image: &elf::Image,
     file: &(impl elf::Source + ?Sized),
     account: &Account,
-    size: u64,
+    source: PlanFrom,
     plan: &mut Vec<Planned>,
     own: &mut u64,
     ranges: &mut FileRanges,
+    objects: &mut Vec<Arc<MemoryObject>>,
 ) -> Result<(), LoadError> {
+    let size = match source {
+        PlanFrom::Clean(size) => size,
+        PlanFrom::Mixed(object) => object.size(),
+    };
     for segment in &image.segments {
         let first = segment.virtual_range.start & !(PAGE_SIZE - 1);
         for page in (first..segment.virtual_range.end).step_by(PAGE_SIZE as usize) {
@@ -3198,10 +3265,16 @@ fn plan_paged(
                 // program is its own from the start, rather than shared
                 // until written - K87's copy-on-write is for a file in
                 // memory, which this one is not.)
-                elf::Page::File { page_offset, .. } if !writable && whole_page_in(size, page_offset) && ranges.add(page, page_offset, segment.executable) => {
+                elf::Page::File { page_offset, .. } if !writable && whole_page_in(size, page_offset) => {
                     plan.try_reserve(1).map_err(|_| LoadError::OutOfMemory)?;
-                    plan.push(Planned::Later);
-                    continue;
+                    if let Some(planned) = plan_file_page(source, page, page_offset, segment.executable, ranges, objects) {
+                        plan.push(planned);
+                        continue;
+                    }
+                    match image.page(segment, page) {
+                        elf::Page::File { at, from, bytes, .. } | elf::Page::Copy { at, from, bytes } => (at, from, bytes),
+                        elf::Page::Zero => continue,
+                    }
                 }
                 elf::Page::File { at, from, bytes, .. } | elf::Page::Copy { at, from, bytes } => (at, from, bytes),
             };
@@ -3971,8 +4044,8 @@ pub fn thread_reaped(process: Arc<Process>) {
     drop(images);
     // Its file's paged object (J29 part 2) too: the tables that mapped
     // its pages are gone.
-    let file = process.file_pages.object.lock().take();
-    drop(file);
+    let files = core::mem::take(&mut *process.file_pages.objects.lock());
+    drop(files);
     drop(process.ports.lock().take());
 }
 
