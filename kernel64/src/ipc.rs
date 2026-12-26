@@ -3160,6 +3160,10 @@ mod hibernate {
             // from here: its clock from where it stopped (the counter
             // under it is the new boot's), interrupts as they were.
             crate::clock::resume_at(clock_ns);
+            // The random numbers stirred again (keyd-lock-1's third
+            // review): the image's generator is the one that went on
+            // after the snapshot in the boot that made it.
+            let reseeded = crate::random::resumed();
             // Each CPU's NMI watchdog counter set again at its next tick:
             // the restoring boot stopped its own before the copy, or had
             // none, while this image's NMI_ARMED says what the saving boot
@@ -3182,6 +3186,10 @@ mod hibernate {
             let back = unsafe { arch::suspend::unpark_after_snapshot(&parked) };
             arch::restore_interrupts(were_enabled);
             kprintln!("[hibernate] resumed: the snapshot made at {} ms of uptime goes on", clock_ns / 1_000_000);
+            match reseeded {
+                Some(from_cpu) => kprintln!("[hibernate] resumed: random numbers stirred again ({from_cpu} from the CPU)"),
+                None => kprintln!("[hibernate] resumed: random numbers stirred again through the pool (the generator was busy at the snapshot)"),
+            }
             if cpus > 1 {
                 kprintln!("[hibernate] resumed: {back} of {} other CPUs started again", cpus - 1);
             }

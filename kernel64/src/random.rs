@@ -83,6 +83,49 @@ pub fn init(date: u64, seed: &mut kernel64::bootseed::Seed) -> (&'static str, us
     (arch::hardware_random_name(), from_cpu, JITTER_SAMPLES)
 }
 
+/// Stirred again when a hibernation image is resumed (keyd-lock-1's
+/// third review): the generator came back from the disk exactly as it
+/// was at the snapshot, and would otherwise hand out what it handed out
+/// after the snapshot in the boot that made the image. The CPU's random
+/// numbers, the new boot's counter, and loop timings go in. Returns how
+/// many came from the CPU, for the log; None if the generator's lock was
+/// taken at the snapshot (a parked CPU held it) - then the samples go to
+/// the pool, which the next request stirs in.
+pub fn resumed() -> Option<usize> {
+    let mut samples = [0u64; 8 + 2 + 64];
+    let mut from_cpu = 0;
+    for slot in samples.iter_mut().take(8) {
+        if let Some(value) = arch::hardware_random() {
+            *slot = value;
+            from_cpu += 1;
+        }
+    }
+    samples[8] = arch::clock();
+    samples[9] = arch::clock().rotate_left(17);
+    for slot in samples.iter_mut().skip(10) {
+        let before = arch::clock();
+        let mut x = before;
+        for step in 0..64u64 {
+            x = x.wrapping_mul(6364136223846793005).wrapping_add(step);
+        }
+        *slot = arch::clock().wrapping_sub(before) ^ before.rotate_left(32) ^ x;
+    }
+    match GENERATOR.try_lock() {
+        Some(mut generator) => {
+            for &sample in &samples {
+                generator.stir(sample);
+            }
+            Some(from_cpu)
+        }
+        None => {
+            for &sample in &samples {
+                add(sample);
+            }
+            None
+        }
+    }
+}
+
 /// A random number for the kernel's own use: where a program's stack
 /// and memory go (K25). From the same generator as RANDOM.
 pub fn number() -> u64 {
