@@ -5,9 +5,11 @@
 //! A process is stopped thread by thread: each of its threads stops on
 //! its next way back to the program - from a system call, an interrupt,
 //! a fault - and waits there until it is let go. A thread waiting in a
-//! system call (asleep, receiving) stops when the call returns. While a
-//! thread is stopped, its registers are what it will go back to: read
-//! and changed as a `signal::Context`.
+//! system call (asleep, receiving) is stopped where it waits, its call
+//! not cut short (`reason::IN_CALL`, K262: on x86_64 and AArch64;
+//! elsewhere it stops when the call returns). While a thread is
+//! stopped, its registers are what it will go back to: read and changed
+//! as a `signal::Context`.
 //!
 //! A breakpoint is an instruction the debugger writes into the
 //! program's code (`BREAKPOINT_X86_64`, `BREAKPOINT_AARCH64`, `BREAKPOINT_RISCV64`) with
@@ -40,7 +42,9 @@ pub mod op {
     /// `signal::Context`, at `b` (`signal::CONTEXT_SIZE` bytes).
     pub const GET_REGISTERS: u64 = 6;
     /// Sets stopped thread `a`'s registers from the `signal::Context`
-    /// at `b`: they are what it goes back to.
+    /// at `b`: they are what it goes back to. InvalidArgument for a
+    /// thread stopped in a system call (`reason::IN_CALL`): the call's
+    /// answer is still to be written into them.
     pub const SET_REGISTERS: u64 = 7;
     /// The process's threads (debug-server-1's request): up to `c` of
     /// their ids written at `b`, as u64s; returns how many it has (which
@@ -51,7 +55,8 @@ pub mod op {
     /// own single-stepping (x86's trap flag, AArch64's MDSCR_EL1.SS);
     /// it stops again after it (`reason::STEP`), and the process's
     /// other threads stay stopped meanwhile. A system call counts as
-    /// one instruction: the stop comes after it returns. A signal
+    /// one instruction: the stop comes after it returns - for a thread
+    /// stopped in one (`reason::IN_CALL`), when it returns. A signal
     /// delivered meanwhile: the stop comes at its handler's first
     /// instruction. `UnknownCall` where the CPU has no single-step the
     /// kernel uses (RISC-V, so far).
@@ -160,6 +165,16 @@ pub mod reason {
     /// watchpoint stops the thread after the access on x86-64, before
     /// it on AArch64 (the instruction runs when the thread goes on).
     pub const HARDWARE: u64 = 5;
+    /// Added to ASKED (K262): the thread waits inside a system call -
+    /// asleep, receiving - and was stopped there, its call going on. Its
+    /// registers are those it made the call with: the pc just after the
+    /// `syscall` or `svc`, the call's number and arguments where it put
+    /// them; read-only (SET_REGISTERS refuses), as the call's answer is
+    /// still to come. CONTINUE leaves it waiting; STEP lets the call
+    /// finish and stops it just after. If the call ends while the
+    /// process is still stopped, the thread stops there, its stop
+    /// (reason ASKED) told again only if this one was not.
+    pub const IN_CALL: u64 = 1 << 16;
 }
 
 /// `int3`.

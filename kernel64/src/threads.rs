@@ -89,6 +89,10 @@ struct Thread {
     /// A thread of a program: the stack its signals marked "on stack"
     /// are delivered on (SIGNAL_STACK) - base and size; size 0, none.
     signal_stack: (u64, u64),
+    /// In a system call (K262, `set_call_frame`): where its program's
+    /// registers are, as the call's way in saved them, and how to read
+    /// them - for a debugger's stop that finds it waiting there.
+    call: Option<CallFrame>,
     /// Its floating-point registers while it is not running, on a CPU
     /// that keeps them here rather than in the switch frame (RISC-V:
     /// arch/riscv64/context.rs; x86_64 since k254-fpu-1, a block only
@@ -144,7 +148,7 @@ impl Thread {
         let stack_top = stack.as_ref().map(KernelStack::top);
         // A program's thread uses the vector registers: its block (x86_64).
         let fp = context::FpArea::new(process.is_some());
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp, refuses_signals: false, in_signal_entry: false, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp, refuses_signals: false, in_signal_entry: false, call: None, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false })
     }
 
     /// Whether the switch saves and loads its vector registers: a
@@ -1257,6 +1261,29 @@ pub fn set_signal_entry(on: bool) {
     arch::restore_interrupts(were_enabled);
 }
 
+/// A thread's system call frame (K262): its address, and the function
+/// that reads a `signal::Context` from it (the CPU's frame type's
+/// `UserFrame::context`).
+pub type CallFrame = (usize, unsafe fn(usize) -> abi::signal::Context);
+
+/// The running thread is in a system call whose frame is `frame`, or
+/// (None) no longer (debug::call_begins, call_ends).
+pub fn set_call_frame(frame: Option<CallFrame>) {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    unsafe { (*here()).call = frame };
+    arch::restore_interrupts(were_enabled);
+}
+
+/// The running thread's system call frame, if it is in a call.
+pub fn call_frame() -> Option<CallFrame> {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let frame = unsafe { (*here()).call };
+    arch::restore_interrupts(were_enabled);
+    frame
+}
+
 /// Whether the running thread is in a signal's entry (`set_signal_entry`).
 pub fn in_signal_entry() -> bool {
     let were_enabled = arch::disable_interrupts();
@@ -1709,16 +1736,29 @@ pub fn sleep_until_ns(until: u64) -> bool {
         let _ = interrupted();
         return true;
     }
-    let were_enabled = arch::disable_interrupts();
-    announce(State::Sleeping(until));
-    if interrupted() {
-        stay();
-    } else {
-        schedule();
-        count_wakeup();
+    // Round again after a wake-up that ends nothing (K262): a debugger's
+    // STOP wakes every thread of its process, so that one asleep in a
+    // system call records its stop there (`debug::park_in_call`) and
+    // sleeps on - the program never sees its sleep cut short by it.
+    use kernel64::incall::{after_sleep, AfterSleep};
+    loop {
+        let were_enabled = arch::disable_interrupts();
+        announce(State::Sleeping(until));
+        let cut = interrupted();
+        let park = !cut && crate::debug::park_due();
+        if cut || park {
+            stay();
+        } else {
+            schedule();
+            count_wakeup();
+        }
+        arch::restore_interrupts(were_enabled);
+        match after_sleep(cut, park, now_ns() >= until) {
+            AfterSleep::Return(whole) => return whole,
+            AfterSleep::Park => crate::debug::park_in_call(),
+            AfterSleep::Again => {}
+        }
     }
-    arch::restore_interrupts(were_enabled);
-    now_ns() >= until
 }
 
 /// Ends the current thread.
@@ -2587,8 +2627,15 @@ pub fn wake_and_wait(
     } else {
         None
     };
+    // A debugger's stop (K262): not here - the held thread released, and
+    // the wait below, which records the stop, then waits.
+    let park = ended.is_none() && crate::debug::park_due();
     match ended {
         Some(_) => {
+            stay();
+            with(|policy, cpu| release_held(policy, cpu, &held, release));
+        }
+        None if park => {
             stay();
             with(|policy, cpu| release_held(policy, cpu, &held, release));
         }
@@ -2703,9 +2750,17 @@ pub fn wait_any_until_ns(queues: &[&WaitQueue], deadline: Option<u64>, mut condi
         } else {
             None
         };
+        // A debugger's stop of its process while this thread waits in a
+        // system call (K262): not a reason to end the wait - the program
+        // must not see its call cut short - but to record the stop here,
+        // its registers those the call came in with, and wait on
+        // (`debug::park_in_call`). Looked at after "I am waiting", as the
+        // rest: STOP sets its flag, then wakes the process's threads.
+        let park = ended.is_none() && crate::debug::park_due();
 
         match ended {
             Some(_) => stay(),
+            None if park => stay(),
             // If a wake-up came since the look, this returns at once:
             // the thread is no longer marked, and keeps its CPU.
             None => {
@@ -2719,6 +2774,12 @@ pub fn wait_any_until_ns(queues: &[&WaitQueue], deadline: Option<u64>, mut condi
         arch::restore_interrupts(were_enabled);
         if let Some(how) = ended {
             return how;
+        }
+        if park {
+            // Interrupts as they came: it takes the debug lock and may
+            // allocate. Then round again, to wait.
+            crate::debug::park_in_call();
+            continue;
         }
         // Woken (or the switch found a wake-up already come). Going round
         // again would join the queues, mark this thread waiting, look,

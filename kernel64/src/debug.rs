@@ -7,8 +7,11 @@
 //! called first thing by `signals::on_return`): its registers are then
 //! what it will go back to, kept here as a `signal::Context` while it
 //! waits - read, and perhaps changed, by the debugger - and put back
-//! when it is let go. A thread waiting in a system call stops when the
-//! call returns.
+//! when it is let go. A thread waiting in a system call is woken by
+//! STOP and records its stop where it waits (`park_in_call`, K262): its
+//! registers those the call came in with, its call not cut short
+//! (kernel64::incall has the rules). It stops for real when the call
+//! returns, if its process is still stopped then.
 //!
 //! A stopped thread is named by its own id (the kernel's thread id),
 //! the same at each of its stops and never another thread's, so that a
@@ -65,6 +68,18 @@ use kernel64::cap::Rights;
 use kernel64::hwdebug::{self, Kind, Slots};
 use kernel64::smp::MAX_CPUS;
 use kernel64::exec::LettingGo;
+
+/// Processes a debugger is attached to now (`State::attached`): with
+/// none, a wait does not look further for a stop to record (`park_due`).
+static ATTACHED: AtomicUsize = AtomicUsize::new(0);
+
+/// `state` attached, counted once.
+fn attach(state: &mut State) {
+    if !state.attached {
+        state.attached = true;
+        ATTACHED.fetch_add(1, Ordering::AcqRel);
+    }
+}
 
 /// A process's debugging, in its `Process`.
 #[derive(Default)]
@@ -130,6 +145,9 @@ struct Stopped {
     reported: bool,
     /// Let go on its own (STEP), the others staying stopped.
     release: bool,
+    /// Recorded where it waits in a system call (K262, `park_in_call`),
+    /// not held: its registers read-only, forgotten at CONTINUE.
+    parked: bool,
 }
 
 /// Every stopping and every letting go: what stopped threads and a
@@ -454,10 +472,22 @@ fn stop_here(process: &Process, context: Context) -> (Option<Context>, u64) {
         }
         let pending = state.pending.iter().position(|p| p.0 == number).or_else(|| state.pending.iter().position(|p| p.0 == 0));
         let (_, reason, address) = pending.map_or((0, reason::ASKED, context.pc), |at| state.pending.remove(at));
-        state.stopped.push(Stopped { number, context, changed: false, reason, address, reported: false, release: false });
-        reason
+        // Its record from inside the call it now returns from (K262):
+        // replaced by this stop, the debugger told of it once.
+        let parked = state.stopped.iter().position(|s| s.number == number && s.parked).map(|at| state.stopped.remove(at).reported);
+        let reported = kernel64::incall::reported_after_park(parked);
+        let first = state.stopped.is_empty();
+        state.stopped.push(Stopped { number, context, changed: false, reason, address, reported, release: false, parked: false });
+        (reason, first)
     };
+    let (why, first) = why;
     CHANGED.wake_all();
+    // The process's first stopped thread (a breakpoint, a step's end, a
+    // watchpoint): the others asleep in system calls record theirs too
+    // (K262), as STOP has them - all-stop, as a debugger expects.
+    if first {
+        wake_threads(process);
+    }
     // Until let go - all, or this one alone (STEP) - or killed, or an
     // exec stops its threads (j57-4's rule): then the return path ends it,
     // and the exec, which waits for it, goes on. (Cut short by a signal,
@@ -473,11 +503,93 @@ fn stop_here(process: &Process, context: Context) -> (Option<Context>, u64) {
     (stopped.changed.then_some(stopped.context), why)
 }
 
+/// Every thread of `target` woken (K262): one waiting in a system call
+/// looks, finds its process stopping, and records its stop there
+/// (`park_in_call`); a running or held one is not affected (a wake of a
+/// thread not asleep does nothing; a held one looks again and waits on).
+fn wake_threads(target: &Process) {
+    for id in target.thread_ids() {
+        crate::threads::wake(id);
+    }
+}
+
+/// A system call begins, its program's registers in `frame` (K262): kept
+/// for `park_in_call` until `call_ends`. Only x86_64 and AArch64 call it;
+/// elsewhere a thread waiting in a call stops when the call returns.
+pub fn call_begins<F: UserFrame>(frame: &F) {
+    crate::threads::set_call_frame(Some((frame as *const F as usize, context_at::<F>)));
+}
+
+/// The system call that `call_begins` began has returned.
+pub fn call_ends() {
+    crate::threads::set_call_frame(None);
+}
+
+/// The registers in the frame at `at`, which is an `F`.
+///
+/// # Safety
+/// `at` must be the frame `call_begins` was given, by the thread still
+/// in that call: on its own kernel stack, below everything the call
+/// does, and not written during it (the way in copied the arguments
+/// out; the answer is written after `call_ends`).
+unsafe fn context_at<F: UserFrame>(at: usize) -> Context {
+    // SAFETY: as the function's.
+    unsafe { (*(at as *const F)).context() }
+}
+
+/// For a wait, with interrupts off, after its "I am waiting" (threads.rs,
+/// rule 2): whether the current thread, in a system call, is to record a
+/// debugger's stop of its process before waiting on (`park_in_call`).
+/// Nothing is looked up unless some process has a debugger.
+pub fn park_due() -> bool {
+    if ATTACHED.load(Ordering::Acquire) == 0 || crate::threads::call_frame().is_none() {
+        return false;
+    }
+    let Some(process) = process::current() else { return false };
+    let me = crate::threads::current();
+    let state = process.debug.lock();
+    let stepping = state.steps.iter().any(|s| s.thread == me);
+    let recorded = state.stopped.iter().any(|s| s.number == me);
+    kernel64::incall::parks(state.stop, process.must_stop(), stepping, recorded)
+}
+
+/// The current thread, waiting in a system call, records its stop there
+/// (K262): its registers as the call came in (the frame `call_begins`
+/// kept), reason ASKED with IN_CALL, told by WAIT as any stop. It is not
+/// held: the caller goes back to its wait. Interrupts on, no lock held.
+pub fn park_in_call() {
+    let Some(process) = process::current() else { return };
+    let Some((at, read)) = crate::threads::call_frame() else { return };
+    // SAFETY: the frame this thread's own call began with; it is in that
+    // call now (`call_ends` clears it before the call's answer is written).
+    let context = unsafe { read(at) };
+    let me = crate::threads::current();
+    {
+        let mut state = process.debug.lock();
+        let stepping = state.steps.iter().any(|s| s.thread == me);
+        let recorded = state.stopped.iter().any(|s| s.number == me);
+        if !kernel64::incall::parks(state.stop, process.must_stop(), stepping, recorded) {
+            return;
+        }
+        state.stopped.push(Stopped {
+            number: me,
+            context,
+            changed: false,
+            reason: reason::ASKED | reason::IN_CALL,
+            address: context.pc,
+            reported: false,
+            release: false,
+            parked: true,
+        });
+    }
+    CHANGED.wake_all();
+}
+
 /// `process` is to be started stopped (abi::SPAWN_STOPPED), for whoever
 /// holds its handle with DEBUG: its first thread stops at `entry` (above), reason ENTRY.
 pub fn stop_at_entry(process: &Process, entry: u64) {
     let mut state = process.debug.lock();
-    state.attached = true;
+    attach(&mut state);
     // Not yet claimed: the starter may pass the handle on (init does,
     // to whoever asked it) - the debugger is whoever uses it first.
     // Until then, whoever lets go of a handle with DEBUG to it frees it.
@@ -515,6 +627,7 @@ fn clear(target: &Process) -> Option<usize> {
             return None;
         }
         state.attached = false;
+        ATTACHED.fetch_sub(1, Ordering::AcqRel);
         state.stop = false;
         state.pending.clear();
         state.debugger = 0;
@@ -525,6 +638,9 @@ fn clear(target: &Process) -> Option<usize> {
         }
         state.slots = [None; hwdebug::SLOTS];
         state.generation += 1;
+        // Those recorded in a call (K262) were never held: forgotten, and
+        // not counted among those let go.
+        state.stopped.retain(|s| !s.parked);
         state.stopped.len()
     };
     CHANGED.wake_all();
@@ -626,17 +742,23 @@ pub fn call(handle: Handle, operation: u64, a: u64, b: u64, c: u64) -> Result<u6
         if !target.debuggable() {
             return Err(Error::Interrupted);
         }
-        state.attached = true;
+        attach(&mut state);
         state.debugger = process::current().map_or(0, |me| me.pid);
     }
     match operation {
         op::STOP => {
             target.debug.lock().stop = true;
+            // Its threads waiting in system calls record their stops
+            // where they wait (K262): woken to look, after the flag.
+            wake_threads(&target);
             Ok(0)
         }
         op::CONTINUE => {
             let mut state = target.debug.lock();
             state.stop = false;
+            // Those recorded in a call (K262) were never held: they wait
+            // on in their calls, forgotten here.
+            state.stopped.retain(|s| !s.parked);
             // AArch64: a thread at a hardware breakpoint or watchpoint
             // steps past it with its slots off, first (no resume flag).
             if cfg!(target_arch = "aarch64") {
@@ -662,6 +784,18 @@ pub fn call(handle: Handle, operation: u64, a: u64, b: u64, c: u64) -> Result<u6
                 return Err(Error::InvalidArgument);
             }
             let stopped = state.stopped.iter_mut().find(|s| s.number == a && !s.release).ok_or(Error::InvalidArgument)?;
+            // Recorded in a call (K262): the step is the call's end - a
+            // system call is one instruction. Its record goes; it stops
+            // just after the call returns (`after_syscall`, its step
+            // `trapped` already), or at a signal handler's first
+            // instruction if one is delivered then.
+            if stopped.parked {
+                let from = stopped.context.pc;
+                state.stopped.retain(|s| s.number != a);
+                state.steps.push(Step { thread: a, from, report: true, disarm: false, trapped: true });
+                STEPPING.fetch_add(1, Ordering::AcqRel);
+                return Ok(0);
+            }
             stopped.release = true;
             let step = Step {
                 thread: a,
@@ -788,6 +922,11 @@ pub fn call(handle: Handle, operation: u64, a: u64, b: u64, c: u64) -> Result<u6
             let context = Context::from_bytes(&bytes).ok_or(Error::InvalidArgument)?;
             let mut state = target.debug.lock();
             let stopped = state.stopped.iter_mut().find(|s| s.number == a).ok_or(Error::InvalidArgument)?;
+            // Recorded in a call (K262): its call has not answered, and
+            // what it answers goes into these registers - not changed.
+            if stopped.parked {
+                return Err(Error::InvalidArgument);
+            }
             stopped.context = context;
             stopped.changed = true;
             Ok(0)
