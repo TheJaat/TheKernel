@@ -205,7 +205,7 @@ logged '\[chooser\] choice 11: cancelled' "Escape did not cancel cchoose's third
 logged '\[cchoose\] cancelled: no file' "cchoose was not told its choice was cancelled"
 logged '\[chooser\] choice 12: /fromc\.txt not saved: /fromc\.txt\.saving removed' "cchoose's save given up was not removed"
 logged '\[cchoose\] [0-9]+ checks, all passed' "cchoose did not finish its checks"
-logged '\[notes\] libtaajui 1\.2' "notes did not start on libtaajui 1.2"
+logged '\[notes\] libtaajui 1\.3' "notes did not start on libtaajui 1.3"
 logged '\[notes\] asked where to save note 1, as Welcome\.txt' "notes' Ctrl+E did not ask the chooser"
 logged '\[chooser\] choice 13 for window [0-9]+: save "Save the note"' "notes' save did not reach the chooser"
 logged '\[chooser\] choice 13: /Welcome\.txt saved' "notes' save was not put in place"
