@@ -349,6 +349,18 @@ pub fn index_addresses(cache: CacheGeometry, base: u64, loongson: bool) -> impl 
     (0..ways).flat_map(move |way| (0..way_span / cache.line).map(move |n| base + n * cache.line + way * way_step))
 }
 
+/// How many spurious kernel faults in a row (traps.rs): `last` the one
+/// before as (address, EPC, tick) and `run` its count, `this` the new
+/// one. The same address and EPC within a tick of the last adds one;
+/// anything else starts a run of one.
+pub const fn spurious_run(last: (u64, u64, u64), run: u64, this: (u64, u64, u64)) -> u64 {
+    if last.0 == this.0 && last.1 == this.1 && this.2.wrapping_sub(last.2) <= 1 {
+        run.saturating_add(1)
+    } else {
+        1
+    }
+}
+
 /// EntryHi's region bits (R, 63-62) for an address: 0 xuseg, 3 xkseg -
 /// which root the refill walks.
 pub const fn is_kernel_mapped(address: u64) -> bool {
@@ -870,6 +882,24 @@ mod tests {
         assert_eq!(geometry(0xFFFF_FFFF & !(7 << 19)), None);
         assert_eq!(geometry(2 << 22 | 5 << 19 | 1 << 16 | 0x8000_0000), Some((64, 64 * 256 * 2)), "the bits around are not read");
         assert_eq!(instruction_cache(3 << 22 | 4 << 19 | 3 << 16), Some(CacheGeometry { line: 32, sets: 512, ways: 4 }));
+    }
+
+    /// ports-64-jit-1 (from review): a run of spurious faults grows only
+    /// at the same address and EPC, a tick apart at most.
+    #[test]
+    fn spurious_faults_counted_in_a_row() {
+        let mut run = 0;
+        let mut last = (0, 0, 0);
+        for tick in [5, 5, 6, 6, 7, 8, 8, 9] {
+            run = spurious_run(last, run, (0xC000_0000_1000, 0x8000_2000, tick));
+            last = (0xC000_0000_1000, 0x8000_2000, tick);
+        }
+        assert_eq!(run, 8);
+        assert_eq!(spurious_run(last, run, (0xC000_0000_2000, 0x8000_2000, 9)), 1, "another address");
+        assert_eq!(spurious_run(last, run, (0xC000_0000_1000, 0x8000_2004, 9)), 1, "another instruction");
+        assert_eq!(spurious_run(last, run, (0xC000_0000_1000, 0x8000_2000, 11)), 1, "two ticks later");
+        assert_eq!(spurious_run((0, 0, 0), 0, (0, 0, 0)), 1, "the first is a run of one");
+        assert_eq!(spurious_run(last, u64::MAX, last), u64::MAX);
     }
 
     /// ports-64-jit-1 (from review): every set of every way once - the

@@ -344,26 +344,31 @@ pub fn kernel_stack() -> u64 {
 /// (k173-8), forgotten and run again.
 pub static SPURIOUS: AtomicU64 = AtomicU64::new(0);
 
-/// Each CPU's last spurious kernel fault: its address, EPC and tick
-/// (ports-64-jit-1, from review). The same again within a tick is a
-/// pair `flush` cannot forget - the access would fault for ever, many
-/// times a tick - and is fatal instead. A real repeat needs another CPU
-/// to take the page away and map it again between the two, and this one
-/// to refill it invalid meanwhile: not within a tick.
-static LAST_SPURIOUS: [[AtomicU64; 3]; MAX_CPUS] = [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; MAX_CPUS];
+/// Each CPU's last spurious kernel fault - its address and EPC - and how
+/// many times in a row it has come, each within a tick of the one
+/// before (ports-64-jit-1, from review). A pair `flush` cannot forget
+/// faults for ever, many times a tick: SPURIOUS_BOUND in a row is fatal.
+/// One repeat is not - a program churning threads may get a stack
+/// address again, and a CPU that refilled it invalid meanwhile faults
+/// on it at the same instruction; a run of SPURIOUS_BOUND such, each
+/// needing another CPU to take the page away and map it again between
+/// two, within a tick each, it cannot make.
+static LAST_SPURIOUS: [[AtomicU64; 4]; MAX_CPUS] =
+    [const { [AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0), AtomicU64::new(0)] }; MAX_CPUS];
+const SPURIOUS_BOUND: u64 = 8;
 
-/// Whether this spurious fault repeats this CPU's last one within a
-/// tick; notes it.
+/// Whether this spurious fault makes SPURIOUS_BOUND in a row on this
+/// CPU (`kernel64::mips64::spurious_run`); notes it.
 fn spurious_again(badvaddr: u64, epc: u64) -> bool {
-    let [address, at, tick] = &LAST_SPURIOUS[super::cpu()];
+    let [address, at, tick, run] = &LAST_SPURIOUS[super::cpu()];
     let now = crate::interrupts::ticks();
-    let again = address.load(Ordering::Relaxed) == badvaddr
-        && at.load(Ordering::Relaxed) == epc
-        && now.wrapping_sub(tick.load(Ordering::Relaxed)) <= 1;
+    let last = (address.load(Ordering::Relaxed), at.load(Ordering::Relaxed), tick.load(Ordering::Relaxed));
+    let count = kernel64::mips64::spurious_run(last, run.load(Ordering::Relaxed), (badvaddr, epc, now));
     address.store(badvaddr, Ordering::Relaxed);
     at.store(epc, Ordering::Relaxed);
     tick.store(now, Ordering::Relaxed);
-    again
+    run.store(count, Ordering::Relaxed);
+    count >= SPURIOUS_BOUND
 }
 
 /// Breakpoints taken (`break`), for the round-trip check.
