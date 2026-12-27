@@ -126,7 +126,7 @@ LINK=
 # D3hot (the 82574L; QEMU's 82540EM has no power management and stays
 # in D0), the new one takes it back to D0 before it sets it up.
 SLEEP=
-[ "$ARCH" = x86_64 ] && [ "$DRIVER" = e1000 ] && SLEEP=" s e r v i c e spc r e s t a r t spc e 1 0 0 0 ret see:link,up"
+[ "$ARCH" = x86_64 ] && [ "$DRIVER" = e1000 ] && SLEEP=" s e r v i c e spc r e s t a r t spc e 1 0 0 0 ret see:link,up e n e r g y ret see:left,D0"
 boot "$LOG.alone" "$ours" "$theirs" "$LINK$SLEEP"
 grep -aq '\[niccheck\] nobody answers on this network' "$LOG.alone" || { LOG="$LOG.alone"; fail "with nobody on the wire, niccheck did not say so"; }
 grep -aq 'niccheck.* exited with code 77' "$LOG.alone" || { LOG="$LOG.alone"; fail "with nobody on the wire, niccheck did not end with code 77"; }
@@ -142,6 +142,9 @@ if [ -n "$SLEEP" ]; then
         grep -aq '\[pci\] .*: D0 -> D3, for its driver$' "$LOG" || fail "the kernel did not say the card went to D3hot"
         grep -aq '\[e1000\] the card was in D3hot - back in D0 (K83)$' "$LOG" || fail "the new driver did not take the card back to D0"
         grep -aq '\[pci\] .*: D3 -> D0, for its driver$' "$LOG" || fail "the kernel did not say the card came back to D0"
+        # K247 (small-power-1): `energy` after the restart says the
+        # card's time in D3hot, counted by the kernel.
+        grep -aqE '^  [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] now D0: left D0 1 time\(s\); D3hot [0-9]+\.[0-9]{2} s$' "$LOG" || fail "energy did not say the card's time in D3hot (K247)"
     else
         grep -aq '\[e1000\] stopping (SIGTERM): the card quiet; it has no power state to go to (NotFound) - left in D0$' "$LOG" || fail "the stopped driver did not say the 82540EM stays in D0 (K83)"
     fi
