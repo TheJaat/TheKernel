@@ -2661,7 +2661,7 @@ pub fn memory_attach(handle: Handle, channel: Handle, key: u64) -> Result<u64, E
 
 pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {
     let (writable, private) = match mode {
-        abi::memory_map::READ_ONLY => (false, false),
+        abi::memory_map::READ_ONLY | abi::memory_map::RESIDENT => (false, false),
         abi::memory_map::WRITABLE => (true, false),
         abi::memory_map::PRIVATE => (false, true),
         _ => return Err(Error::InvalidArgument),
@@ -2675,6 +2675,11 @@ pub fn memory_map(handle: Handle, mode: u64) -> Result<u64, Error> {
     // its pages, and its record of where it is mapped, are that one's -
     // what an eviction takes them out of.
     let object = MemoryObject::clean_of(&object).unwrap_or(object);
+    // RESIDENT (k261-rest-1): nothing a pager gives, so no touch of the
+    // mapping waits on another program.
+    if mode == abi::memory_map::RESIDENT && abi::memory_map::resident_refused(object.pager().is_some(), object.is_mixed()) {
+        return Err(Error::WrongType);
+    }
     // A mixed object (j29-paged-2) is only ever a program's image: its
     // pages are its pieces', which no one mapping covers.
     if object.is_mixed() {
@@ -2809,16 +2814,10 @@ pub fn process_map_image(image: Handle) -> Result<u64, Error> {
         Object::Memory(object) => Arc::clone(object),
         _ => return Err(Error::WrongType),
     };
-    if !may_map_late(object.sealed(), object.linked()) {
+    if !abi::may_map_late(object.sealed(), object.linked(), object.is_mixed()) {
         return Err(Error::AccessDenied);
     }
     process::map_image(&process, &object)
-}
-
-/// Whether PROCESS_MAP_IMAGE maps an object (shlib-8): sealed, and
-/// marked by imaged. One place, so the rule is read where it is used.
-fn may_map_late(sealed: bool, linked: bool) -> bool {
-    sealed && linked
 }
 
 /// How big a memory object is. No right needed: whoever holds the
@@ -2909,6 +2908,48 @@ fn copy_object(handle: Handle, needed: u32, offset: u64, length: u64) -> Result<
     Ok(object)
 }
 
+/// The mixed object (j29-paged-2) behind `handle` for MEMORY_READ, with
+/// READ, `offset..offset+length` in it; None for any other object
+/// (`copy_object` decides those). A mixed object - a linked program's
+/// image composed of a big library's file pages - cannot be mapped, so
+/// reading is the only way to look at it (k261-rest-1: imaged links a
+/// library loaded later against the program's images). Only one imaged
+/// marked (`abi::may_read_mixed`): another program's could have a pager
+/// that never answers. AccessDenied at once otherwise.
+fn mixed_object(handle: Handle, offset: u64, length: u64) -> Result<Option<Arc<MemoryObject>>, Error> {
+    let object = match me()?.handles.lock().get(handle, Rights(rights::READ))? {
+        Object::Memory(object) if object.is_mixed() => Arc::clone(object),
+        _ => return Ok(None),
+    };
+    if !abi::may_read_mixed(object.linked()) {
+        return Err(Error::AccessDenied);
+    }
+    let end = offset.checked_add(length).ok_or(Error::InvalidArgument)?;
+    if length == 0 || length > abi::MEMORY_COPY_MAX || end > object.size() {
+        return Err(Error::InvalidArgument);
+    }
+    Ok(Some(object))
+}
+
+/// MEMORY_READ of a mixed object: page by page through `read_paged` (a
+/// file page asked of its pager and waited for, with no lock held; a
+/// plain page from its frame) into a page of the kernel's, then to the
+/// caller - the whole buffer checked first, as for plain memory.
+fn read_mixed_to_user(object: &MemoryObject, offset: u64, pointer: u64, length: u64) -> Result<u64, Error> {
+    process::check_writable_waiting(pointer, length)?;
+    let mut page = alloc::vec![0u8; kernel64::memory::addr::PAGE_SIZE as usize];
+    let mut done = 0u64;
+    while done < length {
+        let at = offset + done;
+        let within = at % kernel64::memory::addr::PAGE_SIZE;
+        let n = (kernel64::memory::addr::PAGE_SIZE - within).min(length - done) as usize;
+        object.read_paged(at, &mut page[..n])?;
+        process::copy_to_user(pointer + done, &page[..n])?;
+        done += n as u64;
+    }
+    Ok(0)
+}
+
 /// call::MEMORY_READ (memrw-1): `length` bytes of the object from
 /// `offset`, into the caller's memory at `pointer` - read through the
 /// direct map, no mapping made in the caller's tables (so none to take
@@ -2918,6 +2959,9 @@ fn copy_object(handle: Handle, needed: u32, offset: u64, length: u64) -> Result<
 /// first, so a bad buffer fails the call before any byte moves; only a
 /// thread of the caller unmapping it meanwhile can leave it half done.
 pub fn memory_read(handle: Handle, offset: u64, pointer: u64, length: u64) -> Result<u64, Error> {
+    if let Some(object) = mixed_object(handle, offset, length)? {
+        return read_mixed_to_user(&object, offset, pointer, length);
+    }
     let object = copy_object(handle, rights::READ, offset, length)?;
     process::check_writable_waiting(pointer, length)?;
     let mut into = pointer;

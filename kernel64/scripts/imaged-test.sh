@@ -101,7 +101,11 @@
 #   with programs codeload deny, codecheck deny
 #                  an unsigned library refused (EPERM) without build-code:
 #                  started by codeload with nothing, and by name - and
-#                  imagedask's LoadFile on "imaged" refused
+#                  imagedask's LoadFile on "imaged" refused; a Load
+#                  with an image imagedask made itself - a mixed one, a
+#                  paged one, its own pager never answering - refused
+#                  within the second (k261-rest-1: imaged neither waits
+#                  on that pager nor reads the image)
 #                  by imaged; codecheck typed by name: the shell starts a
 #                  dynamic program from imaged's image (no names)
 #   cargo (from /target), echo >> /bin/rustc, cargo unsigned
@@ -347,6 +351,8 @@ GOT=$(part asked | sed -n 's/^imagedask: chello-interp: an image of \([0-9]*\) b
 has asked '^imagedask: dynmissing: refused: its library libmissing.so is not in /system/lib' "imaged did not refuse dynmissing, and say why"
 has asked '^imagedask: imaged speaks version 4$' "imaged did not say its version (4 since k261-macros-2)"
 has asked '^imagedask: LoadFile on imaged: refused: only a program given build-code' "imaged did not refuse LoadFile asked on \"imaged\" (k261-macros-2)"
+has asked '^imagedask: Load with a mixed image of its own: refused: an image imaged did not make, or one another program pages \([0-9]+ us\)$' "imaged did not refuse, at once, a Load with a mixed image the asker made (k261-rest-1)"
+has asked '^imagedask: Load with a paged image of its own: refused: an image imaged did not make, or one another program pages \([0-9]+ us\)$' "imaged did not refuse, at once, a Load with a paged image the asker pages (k261-rest-1)"
 has asked '"imagedask" exited with code 0' "imagedask did not exit with code 0"
 # Through posix_spawn: chello as always, without imaged.
 [ "$(part spawned | grep -ac '^Hello from C')" -eq 3 ] || fail "chello, chello-interp and dchello did not all say hello"

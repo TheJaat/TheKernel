@@ -58,7 +58,11 @@
 #
 #   usage: procmacro-test.sh IMAGE DISK LOG RUSTC STD_DIR LLD LIB_DIR
 #
-# RUSTC is the dynamic rustc, STD_DIR its std for x86_64-unknown-taaj
+# ARCH, in the environment: x86_64 (the default) or aarch64 (k261-rest-1:
+# aarch64-procmacro-test and aarch64-cargo-procmacro-test - the same steps
+# and checks, IMAGE the AArch64 kernel, the boot under TCG with the disk
+# on virtio-mmio, its waits longer). RUSTC is the dynamic rustc, STD_DIR its
+# std for ARCH-unknown-taaj
 # (rlibs, rmeta and libstd-HASH.so: rustc's sysroot, /lib/rustlib/...),
 # LLD lld for TheTaaJ (rust-lld), LIB_DIR what programs link with
 # (libc.a, cxx.ld - a static program - and libc.so, libunwind.so,
@@ -77,8 +81,14 @@ LIB_DIR=$7
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
-TARGET=x86_64-unknown-taaj
-WAIT="~~ ~~"
+ARCH=${ARCH:-x86_64}
+case $ARCH in
+x86_64) WAIT="~~ ~~" ;;
+# Under TCG each step takes some ten times as long.
+aarch64) WAIT="~~ ~~ ~~ ~~ ~~ ~~" ;;
+*) echo "FAIL: ARCH is x86_64 or aarch64, not $ARCH"; exit 1 ;;
+esac
+TARGET=$ARCH-unknown-taaj
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -397,8 +407,9 @@ steps="$steps $(step program "rustc $PROGRAM" 'target/hello')"
 steps="$steps $(step denied "with files rustc $PROGRAM")"
 if [ -n "$CARGO" ]; then
     APP=target/debug
-    # A build waited for up to nine minutes (syn, compiled on TheTaaJ).
-    WAIT="~~ ~~ ~~ ~~ ~~ ~~"
+    # A build waited for up to nine minutes (syn, compiled on TheTaaJ);
+    # under TCG, longer.
+    [ "$ARCH" = aarch64 ] && WAIT="~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~ ~~" || WAIT="~~ ~~ ~~ ~~ ~~ ~~"
     steps="$steps $(keys 'cd /app') ret ~ $(step cargo 'cargo -V' 'cargo build --offline' "$APP/app")"
     steps="$steps $(keys 'cd /serde_app') ret ~ $(step serde 'cargo build --offline' "$APP/serde_app")"
     steps="$steps $(keys 'cd /app') ret ~ $(step nocarry 'with programs cargo build --offline --target-dir t2')"
@@ -409,8 +420,15 @@ steps="$steps $(keys 'echo == end ==') ret ~"
 # cargo's builds - serde's syn among them - take minutes more.
 SECONDS_MAX=900
 [ -z "$CARGO" ] || SECONDS_MAX=2400
-echo "Booting x86_64: rustc builds and uses a proc-macro there (log: $LOG)..."
-DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" "$SECONDS_MAX" > /dev/null 2> "$LOG.err"
+echo "Booting $ARCH: rustc builds and uses a proc-macro there (log: $LOG)..."
+if [ "$ARCH" = aarch64 ]; then
+    # The disk on virtio-mmio (virtio-blk-device), as aarch64-cargo-mirror-test's.
+    [ -z "$CARGO" ] && SECONDS_MAX=3600 || SECONDS_MAX=10800
+    KEYS="$steps" SLOTS=3 MEMORY=2G QEMU_ARGS="-smp 2 -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG" "$SECONDS_MAX" > /dev/null 2> "$LOG.err"
+else
+    DISK=$DISK KEYS="$steps" SMP=2 MEMORY=2G "$HERE/qemu-boot.sh" "$IMAGE" "$LOG" "$SECONDS_MAX" > /dev/null 2> "$LOG.err"
+fi
 tr -d '\r' < "$LOG" > "$WORK/log"
 part() { # part NAME: the lines after "== NAME ==", up to the next mark
     awk -v start="== $1 ==" '$0 == start || index($0, "> " start) && substr($0, length($0) - length(start) + 1) == start { on = 1; next } /(^|> )== [a-z-]+ ==$/ { on = 0 } on' "$WORK/log"
@@ -485,5 +503,5 @@ fi
 grep -aE '"(rustc|rust-lld|hello|cargo|app|serde_app|long_app|build-script-build)" killed' "$WORK/log" && fail "rustc, lld, cargo or a program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 part program | grep -a 'imaged\] linked' | sed 's/^/procmacro-test: /'
-echo "x86_64: rustc on TheTaaJ built a proc-macro, loaded it into itself through build-code (unsigned), and the program using it ran; without build-code, refused"
-[ -z "$CARGO" ] || echo "x86_64: cargo carried build-code to its rustc alone: a derive crate and serde_derive (syn, quote, from a mirror) built and ran; its build script's rustc was refused the macro; cargo given nothing to carry, refused; a command line too long for a request went through cargo's argument file, taken unread by init"
+echo "$ARCH: rustc on TheTaaJ built a proc-macro, loaded it into itself through build-code (unsigned), and the program using it ran; without build-code, refused"
+[ -z "$CARGO" ] || echo "$ARCH: cargo carried build-code to its rustc alone: a derive crate and serde_derive (syn, quote, from a mirror) built and ran; its build script's rustc was refused the macro; cargo given nothing to carry, refused; a command line too long for a request went through cargo's argument file, taken unread by init"

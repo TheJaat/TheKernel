@@ -31,6 +31,11 @@
 #                   waits for: it reads its marker and pages nothing read
 #                   before the upgrade - each asked of packages after it -
 #                   and has the first version's, marker 1
+#   == late ==      `dynbig late liblatedep.so` (k261-rest-1): a program
+#                   linked with a big library loads another later - imaged
+#                   links it against an image composed of libbig.so's file
+#                   pages, which cannot be mapped: it reads it (MEMORY_READ
+#                   of a mixed object); before, every such load was refused
 #
 # packages says, when each paged object of libbig.so is let go, how many
 # of its pages were asked for and read ahead: fewer than it has.
@@ -57,7 +62,7 @@ keys() {
 }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
-for file in dynamic/dynbig dynamic/libbig.so; do
+for file in dynamic/dynbig dynamic/libbig.so dynamic/liblatedep.so; do
     [ -f "$C_DIR/$file" ] || fail "no $C_DIR/$file (make libc-shared64 or libc-shared-aarch64)"
 done
 [ -f "$SIGNING.seed" ] || fail "no $SIGNING.seed"
@@ -84,7 +89,7 @@ for version in 1 2; do
     library=$C_DIR/dynamic/libbig.so
     [ "$version" = 2 ] && library=$WORK/libbig-2.so
     "$PKGTOOL" pack "$WORK/bigso-$version.0.0.pkg" --key "$SIGNING.seed" --name bigso --version "$version.0.0" \
-        --summary "dynpaged-test's big library" --needs libc --dir lib --file "lib/libbig.so=$library" > "$WORK/pack.log" 2>&1 \
+        --summary "dynpaged-test's big library" --needs libc --dir lib --file "lib/libbig.so=$library" --file "lib/liblatedep.so=$C_DIR/dynamic/liblatedep.so" > "$WORK/pack.log" 2>&1 \
         || fail "cannot pack bigso $version.0.0 (see $WORK/pack.log)"
 done
 
@@ -113,7 +118,9 @@ steps="$steps see~~:in,use,at,/system:,bigso,2.0.0 $(keys go) ret ~~"
 # process is: that is held by the `sh -c` that waited for it, and that
 # one by the native shell until its next line - so after `echo == end ==`,
 # and waited for there, or on a fast CPU the boot ended before the line.
-steps="$steps $(keys 'echo == end ==') ret see~~:its,paged,object,let,go ~ $(keys 'echo done') ret ~"
+steps="$steps $(keys 'echo == end ==') ret see~~:its,paged,object,let,go ~"
+steps="$steps $(keys 'echo == late ==') ret ~ $(keys "with programs sh -c 'dynbig late liblatedep.so; echo late \$?'") ret ~~"
+steps="$steps $(keys 'echo done') ret ~"
 
 echo "Booting $ARCH: a linked program paged in from its big library, the library upgraded while it runs (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -162,10 +169,20 @@ echo "$lines" | sed -E 's/.*let go: ([0-9]+) of its ([0-9]+) pages asked for, ([
     [ $((asked + ahead)) -lt "$pages" ] || { echo "FAIL: libbig.so: $asked pages asked for and $ahead read ahead, of $pages: all read (log: $LOG)"; exit 1; }
 done || exit 1
 
+# A library loaded later into a program whose image holds libbig.so's
+# file pages (k261-rest-1).
+grep -aq '^== late ==$' "$WORK/log" || fail "the late step did not run"
+has late '\[imaged\] linked liblatedep\.so for a running process, against its [0-9]+ images' "imaged did not link liblatedep.so against dynbig's image (composed of libbig.so's pages)"
+has late '^dynbig: liblatedep\.so loaded later: dep_add\(41\) = 42$' "dynbig could not load liblatedep.so later, or call it"
+has late '^dynbig: marker 2, [0-9]+ of its [0-9]+ table pages read, 0 words wrong, in [0-9]+ us$' "dynbig late did not read libbig.so right"
+has late '^late 0$' "dynbig late did not exit 0"
+part late | grep -a 'refused loading' && fail "imaged refused a late load into dynbig"
+
 grep -aE '"(dynbig|sh|pkg)" killed' "$WORK/log" && fail "a program was killed"
 grep -a 'has not answered for' "$WORK/log" && fail "a service stopped answering during the test"
 
 echo "$lines"
 part timed | grep -a 'spawn times\|took\|\[imaged\]\|dynbig' | sed 's/^/dynpaged-test: /'
 part upgrade | grep -a '\[imaged\]\|^dynbig' | sed 's/^/dynpaged-test: /'
-echo "$ARCH: a linked program paged in from its big library; the library upgraded under a running one, which kept the old bytes while the next start had the new"
+part late | grep -a '\[imaged\]\|^dynbig' | sed 's/^/dynpaged-test: /'
+echo "$ARCH: a linked program paged in from its big library; the library upgraded under a running one, which kept the old bytes while the next start had the new; a library loaded later into it"

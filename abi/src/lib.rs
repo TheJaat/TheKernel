@@ -715,7 +715,11 @@ pub mod call {
     /// write - copies what it needs, not the whole object mapped and
     /// unmapped with every page flushed. Needs READ. Plain memory only:
     /// a paged object (K88) or a device's answers WrongType, and the
-    /// caller maps it instead. At most `MEMORY_COPY_MAX` bytes a call;
+    /// caller maps it instead - except a mixed object imaged composed
+    /// and marked (a linked image of a big library's file pages,
+    /// j29-paged-2), which cannot be mapped: read page by page, each
+    /// file page asked of its pager (k261-rest-1); a mixed object not
+    /// marked is AccessDenied (`may_read_mixed`). At most `MEMORY_COPY_MAX` bytes a call;
     /// past the object's end, or a bad buffer, InvalidArgument / BadAddress.
     pub const MEMORY_READ: u64 = 95;
     /// memory_write(object, offset, buffer, length) - the other way: the
@@ -1102,8 +1106,11 @@ pub mod call {
     /// `image` as one imaged linked (shlib-8), so that PROCESS_MAP_IMAGE
     /// may map it. `linker` is the kernel's linker handle, which only
     /// imaged is given (init passes on what the kernel offers it, as
-    /// "linker"). The object must be sealed and plain memory: what was
-    /// marked can never change. Marking twice is not an error.
+    /// "linker"). The object must be sealed and plain memory, or mixed
+    /// (k261-rest-1: an image imaged composed of a library's file pages,
+    /// sealed from birth - marked, MEMORY_READ reads it; it is never
+    /// mapped late, `may_map_late`): what was marked can never change.
+    /// Marking twice is not an error.
     pub const MEMORY_MARK_LINKED: u64 = 84;
 
     /// The highest call number there is - raised with each new call
@@ -1793,6 +1800,33 @@ pub mod memory_map {
     /// a page written becomes this process's own, a copy, and the
     /// object never changes. Plain memory only; sealed objects too.
     pub const PRIVATE: u64 = 2;
+    /// READ_ONLY, but only for pages already in memory (k261-rest-1):
+    /// WrongType for an object any page of which a pager gives - a paged
+    /// object, an alias of one, a mixed object - so that a touch of the
+    /// mapping never waits on another program. For imaged, mapping the
+    /// images an asker hands it (`resident_refused`).
+    pub const RESIDENT: u64 = 3;
+
+    /// Whether RESIDENT refuses an object: one with a pager (or an alias
+    /// of a clean paged object), or a mixed one.
+    pub fn resident_refused(paged: bool, mixed: bool) -> bool {
+        paged || mixed
+    }
+}
+
+/// Whether PROCESS_MAP_IMAGE maps an object (shlib-8): sealed, marked by
+/// imaged, and plain memory - a mixed image imaged marked (k261-rest-1)
+/// is for MEMORY_READ, never mapped late.
+pub fn may_map_late(sealed: bool, linked: bool, mixed: bool) -> bool {
+    sealed && linked && !mixed
+}
+
+/// Whether MEMORY_READ reads a mixed object (k261-rest-1): only one
+/// imaged composed and marked (MEMORY_MARK_LINKED) - its file pages are
+/// a signed library's, from packages - never one another program made,
+/// whose pager could keep the reader waiting.
+pub fn may_read_mixed(linked: bool) -> bool {
+    linked
 }
 
 pub mod port {
@@ -9418,6 +9452,24 @@ pub mod net {
 
 #[cfg(test)]
 mod tests {
+    use super::*;
+
+    #[test]
+    fn late_maps_and_mixed_reads_k261_rest_1() {
+        // Late: sealed, marked, never mixed.
+        assert!(may_map_late(true, true, false));
+        assert!(!may_map_late(true, true, true));
+        assert!(!may_map_late(false, true, false));
+        assert!(!may_map_late(true, false, false));
+        // A mixed object read only if imaged marked it.
+        assert!(may_read_mixed(true));
+        assert!(!may_read_mixed(false));
+        // RESIDENT: nothing a pager gives.
+        assert!(!memory_map::resident_refused(false, false));
+        assert!(memory_map::resident_refused(true, false));
+        assert!(memory_map::resident_refused(false, true));
+    }
+
     /// NAMES_AT (k286-2): a startup handle's number in, the same out;
     /// none for 0 and for one past the field; clear of every flag.
     #[test]

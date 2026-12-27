@@ -10,6 +10,7 @@
 #   DISK     the disk to make and boot with
 #   GIT      tools/build-git.sh's git for x86_64
 #   HELPERS  the directory with git-remote-http and git-remote-https
+#            (and rm)
 #   SH       TheTaaJ's sh, as /bin/sh: git runs a credential helper
 #            through it
 #
@@ -38,6 +39,18 @@
 #   login", and the server saw it refused
 #   /g/nologin: no login and no helper: "asks to log in", git
 #   credential not let prompt (GIT_TERMINAL_PROMPT=0, the helper's own)
+#   The certificate (k261-rest-1), each a script of its own:
+#   /g/badname: https://wrong.taaj.test:PORT/ - the same server, its
+#   certificate not for that name: refused, no request made under it
+#   /g/badca: -c http.sslCAInfo=/g/other.pem - another CA alone trusted
+#   (the file in place of /etc/tls): refused, "signed by no one trusted"
+#   /g/noverify: -c http.sslVerify=false - refused before connecting
+#   /g/userca: http.https://me@taaj.test:PORT/.sslCAInfo=/g/other.pem
+#   and a clone of https://me@taaj.test:PORT/ - git's settings asked for
+#   with the address's user (never a password), so the setting for that
+#   user matches: refused, "signed by no one trusted"
+#   /g/pemca: -c http.sslCAInfo=/g/root.pem, with /etc/tls/root.der
+#   taken away first - cloned: the roots from the file
 #
 # Then the host's git checks origin.git: whole (fsck --strict), main is
 # the machine's commit on top of the host's, "side" is gone.
@@ -146,9 +159,15 @@ echo git http script: all done
 EOF
 printf 'git clone -q https://me:wrong@taaj.test:%s/private/origin.git /wrong\n' "$tls_port" > "$WORK/g/wrong"
 printf 'git clone -q https://taaj.test:%s/private/origin.git /nologin\n' "$tls_port" > "$WORK/g/nologin"
+printf 'git clone -q https://wrong.taaj.test:%s/origin.git /badname\n' "$tls_port" > "$WORK/g/badname"
+printf 'git -c http.sslCAInfo=/g/other.pem clone -q https://taaj.test:%s/origin.git /badca\n' "$tls_port" > "$WORK/g/badca"
+printf 'git -c http.https://me@taaj.test:%s/.sslCAInfo=/g/other.pem clone -q https://me@taaj.test:%s/origin.git /userca\n' "$tls_port" "$tls_port" > "$WORK/g/userca"
+printf 'git -c http.sslVerify=false clone -q https://taaj.test:%s/origin.git /noverify\n' "$tls_port" > "$WORK/g/noverify"
+# The clone's commit said with a mark only a clone that worked prints.
+printf 'rm /etc/tls/root.der\ngit -c http.sslCAInfo=/g/root.pem clone -q https://taaj.test:%s/origin.git /pemca\ncd /pemca\ngit --no-pager log --format=pemca:%%s -1\ncd /\n' "$tls_port" > "$WORK/g/pemca"
 # git-credential-store's file: the login, the URL way (its @ encoded).
 printf 'https://me:se%%40cret@taaj.test:%s\n' "$tls_port" > "$WORK/g/creds"
-printf '# githttp64-test: this host, as the machine sees it\n10.0.2.2 taaj.test\n' > "$WORK/hosts"
+printf '# githttp64-test: this host, as the machine sees it\n10.0.2.2 taaj.test wrong.taaj.test\n' > "$WORK/hosts"
 
 put() {
     "$TFSTOOL" put "$DISK" "$1" "$2" > /dev/null || fail "cannot put $1 on the disk"
@@ -163,12 +182,17 @@ directory bin
 put bin/git "$GIT"
 put bin/git-remote-http "$HELPERS/git-remote-http"
 put bin/git-remote-https "$HELPERS/git-remote-https"
+# rm, for /g/pemca to take /etc/tls's root away (k261-rest-1).
+put bin/rm "$HELPERS/rm"
 put bin/sh "$SH"
 directory g
 put g/run "$WORK/g/run"
 put g/wrong "$WORK/g/wrong"
 put g/nologin "$WORK/g/nologin"
 put g/creds "$WORK/g/creds"
+for script in badname badca userca noverify pemca; do put g/$script "$WORK/g/$script"; done
+put g/other.pem "$CERTS/other-root.pem"
+put g/root.pem "$CERTS/root.pem"
 directory etc
 directory etc/tls
 put etc/hosts "$WORK/hosts"
@@ -176,6 +200,7 @@ put etc/tls/root.der "$CERTS/root.der"
 
 steps="$(keys 'time source /g/run') ret see~~:step:,cloned see~~:step:,pushed see~~:side,made see~~:step:,fetched see~~:all,done ~"
 steps="$steps $(keys 'source /g/wrong') ret ~~ $(keys 'source /g/nologin') ret ~~"
+steps="$steps $(keys 'source /g/badname') ret ~~ $(keys 'source /g/badca') ret ~~ $(keys 'source /g/userca') ret ~~ $(keys 'source /g/noverify') ret ~~ $(keys 'source /g/pemca') ret ~~"
 steps="$steps $(keys 'echo done') ret ~"
 
 echo "Booting x86_64 on QEMU's own network, git cloning from and pushing to this host (log: $LOG)..."
@@ -213,6 +238,14 @@ grep -q "^GET /private/origin.git/info/refs?service=git-upload-pack 401 wrong lo
 said 'the server did not take the login for me \(HTTP 401\)' "the wrong password was not said to be refused"
 said 'the server asks to log in \(HTTP 401\), and git credential fill gave none: .*terminal prompts disabled' "a clone with no login and no helper did not say it must log in (and why git gave none)"
 grep -a 'se@cret' "$LOG" && fail "the password was shown"
+# The certificate (k261-rest-1).
+said 'fatal: https://wrong.taaj.test:[0-9]+/origin.git: .*TLS refused: a certificate that is not good, or not for this name' "a certificate for another name was not refused, and said"
+grep -q " host=wrong.taaj.test" "$LOG.host-tls" && fail "a request was made under wrong.taaj.test, whose certificate was refused"
+said 'TLS refused: a certificate signed by no one trusted' "with another CA alone in http.sslCAInfo, the server's certificate was not refused, and said"
+sed -n '/line: "source \/g\/userca"/,/ran "source \/g\/userca"/p' "$LOG" | grep -aq 'TLS refused: a certificate signed by no one trusted' \
+    || fail "with another CA in http.<address with its user>.sslCAInfo, the server's certificate was not refused (git's settings not asked for with the user)"
+said "http.sslVerify is false: git on TheTaaJ always checks the server's certificate" "http.sslVerify false was not refused, and said"
+said '^pemca:[A-Za-z]' "the clone trusting the root from http.sslCAInfo's PEM file alone did not work"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 
 # ---- on the host: what the machine pushed ----
@@ -225,4 +258,5 @@ $CHECK show main:README.txt | cmp -s - "$WORK/README.want" || fail "README.txt a
 $CHECK rev-parse -q --verify refs/heads/side > /dev/null && fail "the branch side was not deleted"
 echo "git on TheTaaJ cloned over HTTP (protocol v2) and HTTPS, pushed a commit, made and deleted a branch, and fetched the host's commit: the host's git finds origin.git whole"
 echo "git logged in to a private repository with the address's login and with a credential helper; a wrong password and none were refused, and said"
+echo "git refused a certificate for another name, one from a CA it was not told to trust (http.sslCAInfo, also for the address with its user), and http.sslVerify false; it trusted the root from http.sslCAInfo's file alone"
 exit 0
