@@ -10,7 +10,13 @@
 # waiter once waited for each other for ever (longnames64-test's hang,
 # night-b19).
 #
-#   usage: wake-test.sh ARCH IMAGE DISK LOG WAKESTRESS [CHILDREN]
+# And (cmake-hang-1) BUSY children, the parent at work in malloc and free
+# as each runs and ends (`wakestress busy`): its SIGCHLD's handler then
+# runs inside the allocator, and its write() must not wait for the
+# heap's lock its own thread holds - cmake64-test's hang in stack-night-1
+# and stack-night-2, every CPU idle, cmake in FUTEX_WAIT.
+#
+#   usage: wake-test.sh ARCH IMAGE DISK LOG WAKESTRESS [CHILDREN [BUSY]]
 #
 # CHILDREN (default 3000): how many. Passes if the program says it
 # reaped them all.
@@ -22,6 +28,7 @@ DISK=$3
 LOG=$4
 PROGRAM=$5
 CHILDREN=${6:-3000}
+BUSY=${7:-1000}
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
@@ -41,14 +48,20 @@ rm -f "$DISK"
 
 # A step a quarter of a thousand children: each "see~~" waits up to
 # ninety seconds for the next progress line.
-steps="$(keys "with programs wakestress $CHILDREN") ret"
+steps="$(keys "with programs wakestress busy $BUSY") ret"
+n=250
+while [ "$n" -le "$BUSY" ]; do
+    steps="$steps see~~:wakestress:,$n,busy,children"
+    n=$((n + 250))
+done
+steps="$steps see~~:all,reaped $(keys "with programs wakestress $CHILDREN") ret"
 n=250
 while [ "$n" -le "$CHILDREN" ]; do
     steps="$steps see~~:wakestress:,$n,children"
     n=$((n + 250))
 done
 WATCHED=1000
-steps="$steps see~~:all,reaped $(keys "with programs wakestress watched $WATCHED") ret"
+steps="$steps next~~:all,reaped $(keys "with programs wakestress watched $WATCHED") ret"
 n=250
 while [ "$n" -le "$WATCHED" ]; do
     steps="$steps see~~:wakestress:,$n,waited"
@@ -67,9 +80,11 @@ fi
 tr -d '\r' < "$LOG" > "$LOG.text"
 grep -a 'wakestress: failed' "$LOG.text" | head -3
 grep -ac "the gap of mailbox 38" "$LOG.text" | sed "s/^/wake-test: SIGCHLDs that came before their child could be reaped: /"
+grep -aq "^wakestress: $BUSY busy children, all reaped$" "$LOG.text" ||
+    fail "wakestress busy did not reap all $BUSY children - last said: $(grep -a '^wakestress:' "$LOG.text" | tail -1)"
 grep -aq "^wakestress: $CHILDREN children, all reaped$" "$LOG.text" ||
     fail "wakestress did not reap all $CHILDREN children - last said: $(grep -a '^wakestress:' "$LOG.text" | tail -1)"
 grep -aq '"wakestress" exited with code 0' "$LOG.text" || fail "wakestress did not exit with code 0"
 grep -aq "^wakestress: $WATCHED waited for, watched$" "$LOG.text" ||
     fail "wakestress watched did not end - last said: $(grep -a '^wakestress:' "$LOG.text" | tail -1)"
-echo "wake-test: $CHILDREN children, each noticed; $WATCHED waited for by a process asked after all the while"
+echo "wake-test: $BUSY children ended while the parent worked in malloc, and $CHILDREN more, each noticed; $WATCHED waited for by a process asked after all the while"
