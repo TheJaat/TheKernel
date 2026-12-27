@@ -137,6 +137,11 @@ struct Thread {
     /// Every other kernel thread is skipped (K254, `arch::SKIP_SAVE`).
     /// Set before the thread is queued, never changed.
     own_fp: bool,
+    /// What it waits on, while a program's system call waits (cmake-hang-1,
+    /// kernel64::waitnote): the dump says which call, on which channel,
+    /// process or futex - not only "blocked (waiting)". Written only by
+    /// the thread itself (`note_wait`), read by the dump with no lock.
+    note: kernel64::waitnote::Slot,
 }
 
 impl Thread {
@@ -144,7 +149,7 @@ impl Thread {
         let stack_top = stack.as_ref().map(KernelStack::top);
         // A program's thread uses the vector registers: its block (x86_64).
         let fp = context::FpArea::new(process.is_some());
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp, refuses_signals: false, in_signal_entry: false, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp, refuses_signals: false, in_signal_entry: false, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false, note: kernel64::waitnote::Slot::new() })
     }
 
     /// Whether the switch saves and loads its vector registers: a
@@ -2377,6 +2382,39 @@ impl core::fmt::Display for RunningOn {
     }
 }
 
+/// The running thread's note of what it waits on (cmake-hang-1), set
+/// until the guard is dropped. Made by a system call before it waits,
+/// with every object the note names held (by an `Arc`) for longer than
+/// the guard: declare the guard after them, so that it is dropped first
+/// and `Slot::clear` keeps them alive while a dump still reads them.
+/// A wait inside a wait keeps the outer note (`Slot::set`).
+pub fn note_wait(note: kernel64::waitnote::Note) -> Noted {
+    let were_enabled = arch::disable_interrupts();
+    let handle = HOT[arch::cpu()].current.load(Ordering::Relaxed);
+    arch::restore_interrupts(were_enabled);
+    if handle == 0 {
+        return Noted(None);
+    }
+    // SAFETY: read with interrupts off, so the handle was this thread's
+    // own (it cannot have moved CPU in between); a thread's record lives
+    // until it is reaped, after it has ended - after this guard.
+    let thread: &'static Thread = unsafe { &*at(handle) };
+    // SAFETY: the running thread's own slot; the caller holds what the
+    // note names for longer than the guard (above).
+    if unsafe { thread.note.set(note) } { Noted(Some(thread)) } else { Noted(None) }
+}
+
+/// `note_wait`'s guard: the note taken back when dropped.
+pub struct Noted(Option<&'static Thread>);
+
+impl Drop for Noted {
+    fn drop(&mut self) {
+        if let Some(thread) = self.0 {
+            thread.note.clear();
+        }
+    }
+}
+
 /// Every thread and its state, to the log, for the state dump (K222).
 /// The table's lock is waited for only so long: a machine that looks
 /// frozen may be frozen holding it, and the dump must not freeze too.
@@ -2394,13 +2432,18 @@ pub fn report_all() {
     // Copied out first, the lock let go, then printed: printing with it
     // held would keep every other CPU from starting or ending a thread
     // for as long as the serial line takes.
-    let listed: alloc::vec::Vec<(ThreadId, &'static str, Option<(u64, alloc::string::String)>)> = {
+    // With each, what it waits on (cmake-hang-1): read under the table's
+    // lock, so the record is not freed under the read, and under its
+    // note's hazard, so what the note names is not either
+    // (kernel64::waitnote). `crate::ipc::look_wait` only tries locks.
+    type Listed = (ThreadId, &'static str, Option<(u64, alloc::string::String)>, Option<kernel64::waitnote::Described>);
+    let listed: alloc::vec::Vec<Listed> = {
         let guard = THREADS.lock();
         let Some(threads) = guard.as_ref() else { return };
-        threads.table.iter().map(|(&id, t)| (id, t.name, t.process.as_ref().map(|p| (p.pid, p.name.clone())))).collect()
+        threads.table.iter().map(|(&id, t)| (id, t.name, t.process.as_ref().map(|p| (p.pid, p.name.clone())), t.note.read(crate::ipc::look_wait))).collect()
     };
     kprintln!("[dump] {} threads:", listed.len());
-    for (id, name, process) in listed {
+    for (id, name, process, note) in listed {
         let state = match policy.state(id) {
             Some(State::Running) => alloc::format!("running on CPU {}", policy.cpu_of(id).unwrap_or(usize::MAX)),
             Some(State::Ready) => alloc::string::String::from("ready"),
@@ -2418,6 +2461,13 @@ pub fn report_all() {
         match process {
             Some((pid, program)) => kprintln!("[dump]   thread {id} \"{name}\" of {program} (process {pid}): {state}"),
             None => kprintln!("[dump]   thread {id} \"{name}\" (the kernel's): {state}"),
+        }
+        // A waiting thread's wait, on a line of its own (cmake-hang-1).
+        // Holders of a channel's other end are looked for here, after the
+        // table's lock is let go: by the object's address alone, never
+        // reading the object (`crate::ipc::find_holders`).
+        if let Some(note) = note {
+            kprintln!("[dump]     waits {}", crate::ipc::find_holders(note));
         }
     }
 }

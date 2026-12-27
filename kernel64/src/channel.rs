@@ -243,6 +243,11 @@ impl<H> Channel<H> {
         self.inbox[end].iter().map(|m| data_bytes(m.data.len())).sum()
     }
 
+    /// Messages waiting to be received at `end` (for the state dump).
+    pub fn waiting_at(&self, end: usize) -> usize {
+        self.inbox[end].len()
+    }
+
     pub fn is_open(&self, end: usize) -> bool {
         self.open[end]
     }

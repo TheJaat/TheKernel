@@ -327,10 +327,13 @@ impl Paged {
         let end = self.pager_end();
         let closed = crate::ipc::kernel_closed_queue(&end);
         let waited = |page: Page| page.waited() && !(page == Page::Asked && crate::ipc::kernel_peer_closed(&end));
+        // For the dump (cmake-hang-1): a thread stopped on a page names it.
+        let noted = crate::threads::note_wait(kernel64::waitnote::Note::new(kernel64::waitnote::Call::PageIn).at(self as *const Self as u64, n));
         let done = match closed {
             Some(closed) => crate::threads::wait_any(&[&self.changed, closed], || waited(self.page(n))),
             None => self.changed.wait_while(|| waited(self.page(n))),
         };
+        drop(noted);
         if done && self.page(n) == Page::Asked {
             self.found_gone();
         }
