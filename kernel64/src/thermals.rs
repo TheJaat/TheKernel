@@ -40,6 +40,15 @@ static AMD: IrqLock<Option<(thermal::AmdSensor, u8)>> = IrqLock::new(None);
 /// reading comes, with the limit it is warned near.
 static BOARD: AtomicBool = AtomicBool::new(false);
 
+/// The board's sensor no longer read (k243-sensors-1: SCMI's platform
+/// stopped answering): its last reading taken back, so THERMAL_INFO
+/// says "not read yet" (0) rather than an old temperature as now. The
+/// sensor stays the package's, and its next reading is kept again.
+#[cfg(target_arch = "aarch64")]
+pub fn board_lost() {
+    PACKAGE_READING.store(0, Ordering::Relaxed);
+}
+
 /// A reading of a board's sensor (k243-sensors-1), in millidegrees, and
 /// the zone's limit in °C (0: none - nothing to warn near): kept as the
 /// package's, for THERMAL_INFO, and watched as the CPU's are. Called by

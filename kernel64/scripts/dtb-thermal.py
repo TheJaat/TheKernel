@@ -22,18 +22,19 @@ has one, and a zone read through it:
   scmi-shmem@5ff00000  compatible "arm,scmi-shmem", reg 0x5ff00000, 4 KiB,
                     phandle 0x7010 (the test reserves the top MiB, so it
                     is no memory the kernel hands out)
-  scmi              compatible "arm,scmi-smc", arm,smc-id 0x84000000,
+  scmi              compatible "arm,scmi-smc", arm,smc-id 0x82000010,
                     shmem <0x7010>; protocol@15 (the sensors), phandle
                     0x7011, #thermal-sensor-cells 1
   thermal-zones/soc-thermal
                     polling-delay 2000, thermal-sensors <0x7011 0>;
                     trips: soc-crit 95000 (critical, phandle 0x7012).
 
-QEMU has no SCMI platform. The function id is PSCI_VERSION's, which
-QEMU's PSCI answers without touching the shared memory: the kernel's
-call goes out by the conduit and comes back, and the channel never
-comes free - the platform not answering, which the kernel must say and
-leave. (Any other id would be an HVC QEMU does not implement.)
+QEMU has no SCMI platform. The function id is a SiP's fast call, as a
+board's firmware gives its SCMI channel (the kernel refuses a PSCI or
+architecture id, which would do something else). QEMU answers every
+call on its PSCI conduit, and one it does not know with SMCCC's
+NOT_SUPPORTED (-1): the kernel must take that as no SCMI at once, say
+so and leave.
 
 QEMU's own phandles start at 0x8000, so these do not meet them. The
 strings block is assumed to follow the structure block, as QEMU's
@@ -106,7 +107,7 @@ def main():
         end()
         begin("scmi")
         text("compatible", "arm,scmi-smc")
-        cells("arm,smc-id", 0x84000000)
+        cells("arm,smc-id", 0x82000010)
         cells("shmem", 0x7010)
         cells("#address-cells", 1)
         cells("#size-cells", 0)

@@ -107,6 +107,10 @@ pub enum Error {
     Short,
     /// The message does not fit the area.
     TooLong,
+    /// The firmware call itself was refused: SMCCC's NOT_SUPPORTED in
+    /// x0 - no SCMI server behind the channel's function id. Never
+    /// asked again.
+    Unsupported,
 }
 
 /// SCMI's status codes (DEN0056 4.1.4).
@@ -137,6 +141,7 @@ impl Error {
             Error::WrongAnswer => String::from("the answer was not this call's"),
             Error::Short => String::from("the answer was too short"),
             Error::TooLong => String::from("the message does not fit the shared memory"),
+            Error::Unsupported => String::from("the firmware does not know the channel's function id (SMCCC NOT_SUPPORTED)"),
         }
     }
 }
@@ -154,8 +159,9 @@ pub trait Mailbox {
     /// The 32-bit word at byte `offset` (a multiple of 4, inside it).
     fn read(&mut self, offset: usize) -> u32;
     fn write(&mut self, offset: usize, value: u32);
-    /// Tells the platform a message is there (the SMC or HVC).
-    fn ring(&mut self);
+    /// Tells the platform a message is there (the SMC or HVC): false if
+    /// the firmware answered the call itself with SMCCC's NOT_SUPPORTED.
+    fn ring(&mut self) -> bool;
     /// One pause between two looks at the channel's status.
     fn pause(&mut self);
 }
@@ -204,7 +210,9 @@ impl<M: Mailbox> Channel<M> {
         }
         // Busy, the error bit cleared: the platform's from here.
         self.mailbox.write(SMT_STATUS, 0);
-        self.mailbox.ring();
+        if !self.mailbox.ring() {
+            return Err(Error::Unsupported);
+        }
         if !self.wait_free() {
             return Err(Error::NoAnswer);
         }
@@ -263,11 +271,16 @@ impl<M: Mailbox> Channel<M> {
             let got = self.ask(BASE, BASE_DISCOVER_LIST_PROTOCOLS, &[found.len() as u32], &mut page, 1)?;
             let given = page[0] as usize;
             // Nothing given while some are still to come: a platform
-            // that would be asked forever.
+            // that would be asked forever. Words it counts and did not
+            // send: an answer cut short.
             if given == 0 || got < 1 + given.div_ceil(4) {
                 return Err(Error::Short);
             }
-            for n in 0..given.min(count - found.len()) {
+            // Only what `page` holds is taken (the platform may give
+            // more than its 15 words of ids); the rest is asked for
+            // again from there.
+            let held = 4 * (got.min(page.len()) - 1);
+            for n in 0..given.min(held).min(count - found.len()) {
                 found.push((page[1 + n / 4] >> (8 * (n % 4))) as u8);
             }
         }
@@ -477,8 +490,29 @@ pub fn find(tree: &Tree) -> Option<Result<Described, String>> {
     }))
 }
 
+/// The SMCCC owners an SCMI channel's function id may belong to
+/// (DEN0028, table 6-4): the SiP's, the OEM's and a hypervisor's vendor
+/// service. A standard service's (PSCI's, owner 4) or the Arm
+/// architecture's would do something else entirely - a tree that names
+/// PSCI's SYSTEM_OFF as its doorbell would switch the machine off.
+const SMC_OWNERS: [(u32, &str); 3] = [(2, "SiP"), (3, "OEM"), (6, "vendor hypervisor")];
+
+/// Whether `function` may ring an SCMI channel: a fast call (bit 31)
+/// whose owner (bits 29:24) is one of SMC_OWNERS.
+pub fn smc_function_ok(function: u32) -> Result<(), String> {
+    let owner = (function >> 24) & 0x3F;
+    if function & (1 << 31) == 0 {
+        return Err(format!("its arm,smc-id {function:#x} is not an SMCCC fast call (bit 31 clear) - refused"));
+    }
+    if !SMC_OWNERS.iter().any(|(o, _)| *o == owner) {
+        return Err(format!("its arm,smc-id {function:#x} belongs to SMCCC owner {owner}, not the SiP, an OEM or a vendor hypervisor - refused"));
+    }
+    Ok(())
+}
+
 fn smc_transport(tree: &Tree, node: &Node) -> Result<Transport, String> {
     let function = node.number("arm,smc-id").ok_or_else(|| String::from("no arm,smc-id"))?;
+    smc_function_ok(function)?;
     let phandle = node.number("shmem").ok_or_else(|| String::from("no shmem"))?;
     let area = tree.by_phandle(phandle).ok_or_else(|| format!("its shmem (phandle {phandle:#x}) is not in the tree"))?;
     if !area.is_compatible("arm,scmi-shmem") {
@@ -515,6 +549,10 @@ pub(crate) mod tests {
         pub domains: Vec<(&'static str, u32)>,
         pub limits: Vec<(u32, u32, u32)>,
         pub protocols: Vec<u8>,
+        /// Protocol ids given per BASE_DISCOVER_LIST_PROTOCOLS at most.
+        pub protocols_page: usize,
+        /// The firmware refuses the call (SMCCC NOT_SUPPORTED).
+        pub unsupported: bool,
         /// Misbehaviour: never answer; mark the transfer failed; answer
         /// with another token; give a page of no descriptors; answer
         /// with this length.
@@ -541,6 +579,8 @@ pub(crate) mod tests {
                 domains: vec![("big", 0x8000_0000), ("little", 0)],
                 limits: Vec::new(),
                 protocols: vec![SENSOR, PERFORMANCE, 0x14],
+                protocols_page: 2,
+                unsupported: false,
                 silent: false,
                 failing: false,
                 wrong_token: false,
@@ -581,10 +621,13 @@ pub(crate) mod tests {
             self.memory[offset / 4] = value;
         }
         fn pause(&mut self) {}
-        fn ring(&mut self) {
+        fn ring(&mut self) -> bool {
             self.rings += 1;
+            if self.unsupported {
+                return false;
+            }
             if self.silent {
-                return;
+                return true;
             }
             let h = self.memory[SMT_HEADER / 4];
             let (message, protocol) = ((h & 0xFF) as u8, ((h >> 10) & 0xFF) as u8);
@@ -595,10 +638,13 @@ pub(crate) mod tests {
                 (BASE, PROTOCOL_VERSION) => out.push(0x0002_0000),
                 (BASE, PROTOCOL_ATTRIBUTES) => out.push(self.protocols.len() as u32 | 1 << 8),
                 (BASE, BASE_DISCOVER_LIST_PROTOCOLS) => {
-                    // Two at a time, packed four to a word.
-                    let given: Vec<u8> = if self.empty_page { Vec::new() } else { self.protocols.iter().skip(a0 as usize).take(2).copied().collect() };
+                    // `protocols_page` at a time, packed four to a word.
+                    let given: Vec<u8> = if self.empty_page { Vec::new() } else { self.protocols.iter().skip(a0 as usize).take(self.protocols_page).copied().collect() };
                     out.push(given.len() as u32);
-                    out.push(given.iter().enumerate().fold(0u32, |w, (n, p)| w | u32::from(*p) << (8 * n)));
+                    out.extend(given.chunks(4).map(|c| c.iter().enumerate().fold(0u32, |w, (n, p)| w | u32::from(*p) << (8 * n))));
+                    if given.is_empty() {
+                        out.push(0);
+                    }
                 }
                 (SENSOR, PROTOCOL_VERSION) => out.push(self.sensor_version),
                 (SENSOR, PROTOCOL_ATTRIBUTES) => out.push(self.sensors.len() as u32),
@@ -643,6 +689,7 @@ pub(crate) mod tests {
                 self.memory[SMT_HEADER / 4] ^= 1 << 18;
             }
             self.memory[SMT_STATUS / 4] = STATUS_FREE | if self.failing { STATUS_ERROR } else { 0 };
+            true
         }
     }
 
@@ -658,6 +705,24 @@ pub(crate) mod tests {
         assert_eq!(p.memory[SMT_STATUS / 4] & STATUS_FREE, STATUS_FREE);
         assert_eq!(channel.protocols(), Ok(vec![SENSOR, PERFORMANCE, 0x14]), "three protocols over two pages");
         assert_eq!(channel.mailbox.rings, 4);
+    }
+
+    #[test]
+    fn a_long_protocol_list_is_taken_as_far_as_a_page_holds() {
+        // 100 protocols, 92 given at a time: 23 words of ids, past the
+        // 15 a page keeps. Taken 60 at a time, never read past the page.
+        let mut many = FakePlatform::new();
+        many.protocols = (0..100u8).map(|n| 0x20 + n).collect();
+        many.protocols_page = 92;
+        let mut channel = Channel::new(many);
+        assert_eq!(channel.protocols(), Ok((0..100u8).map(|n| 0x20 + n).collect::<Vec<_>>()));
+        assert_eq!(channel.mailbox.rings, 1 + 2, "the attributes, then two pages (60, then 40)");
+        // A page that counts more than it sends is refused.
+        let mut cut = FakePlatform::new();
+        cut.protocols = (0..100u8).collect();
+        cut.protocols_page = 92;
+        cut.length = Some(4 + 4 * 10);
+        assert_eq!(Channel::new(cut).protocols(), Err(Error::Short));
     }
 
     #[test]
@@ -749,6 +814,13 @@ pub(crate) mod tests {
         let mut empty = FakePlatform::new();
         empty.empty_page = true;
         assert_eq!(Channel::new(empty).protocols(), Err(Error::Short), "nor a list of no protocols while some are counted");
+        // The firmware refuses the call: said at once, not waited on.
+        let mut refused = FakePlatform::new();
+        refused.unsupported = true;
+        let mut channel = Channel::new(refused);
+        assert_eq!(channel.version(BASE), Err(Error::Unsupported));
+        assert_eq!(channel.mailbox.rings, 1);
+        assert_eq!(Error::Unsupported.describe(), "the firmware does not know the channel's function id (SMCCC NOT_SUPPORTED)");
         // A message that does not fit the area is not sent.
         let mut channel = Channel::new(FakePlatform::new());
         assert_eq!(channel.call(SENSOR, 0, &[0; 60], &mut []), Err(Error::TooLong));
@@ -796,10 +868,21 @@ pub(crate) mod tests {
             find(&tree),
             Some(Ok(Described { node: "scmi".into(), transport: Transport::Smc { function: 0x8200_0010, shmem: (0x5FF0_0000, 0x1000) }, sensor_phandle: Some(0x7011), sensors: true, performance: true }))
         );
-        let blob = scmi_tree("arm,scmi-smc", 0x40, Some(1));
+        let blob = scmi_tree("arm,scmi-smc", 0x40, Some(0x8200_0010));
         assert_eq!(find(&Tree::new(&blob).unwrap()), Some(Err("scmi: its shmem scmi-shmem@5ff00000 is 64 bytes, under the 128 a message needs".into())));
         let blob = scmi_tree("arm,scmi-smc", 0x1000, None);
         assert_eq!(find(&Tree::new(&blob).unwrap()), Some(Err("scmi: no arm,smc-id".into())));
+        // Only a SiP's, an OEM's or a vendor hypervisor's fast call.
+        let blob = scmi_tree("arm,scmi-smc", 0x1000, Some(0x8400_0008));
+        assert_eq!(find(&Tree::new(&blob).unwrap()), Some(Err("scmi: its arm,smc-id 0x84000008 belongs to SMCCC owner 4, not the SiP, an OEM or a vendor hypervisor - refused".into())), "PSCI's SYSTEM_OFF");
+        let blob = scmi_tree("arm,scmi-smc", 0x1000, Some(0x0200_0010));
+        assert_eq!(find(&Tree::new(&blob).unwrap()), Some(Err("scmi: its arm,smc-id 0x2000010 is not an SMCCC fast call (bit 31 clear) - refused".into())));
+        for ok in [0x8200_0010u32, 0xC300_0001, 0x8600_FF00] {
+            assert_eq!(smc_function_ok(ok), Ok(()), "{ok:#x}");
+        }
+        for bad in [0x8000_0000u32, 0x8400_0000, 0xC500_0001, 0xB000_0000, 0xBF00_0000] {
+            assert!(smc_function_ok(bad).is_err(), "{bad:#x}");
+        }
         let blob = scmi_tree("arm,scmi", 0x1000, None);
         let found = find(&Tree::new(&blob).unwrap()).unwrap().unwrap();
         assert_eq!(found.transport, Transport::Other("a mailbox controller's doorbell (mboxes) - no driver for it"));

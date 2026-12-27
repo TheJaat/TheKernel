@@ -13,8 +13,8 @@
 //! TSADC, Broadcom's on a Raspberry Pi 4) needs a driver each, still
 //! to come. QEMU's `virt` has no SCMI platform: the protocol is tested
 //! on the host against a simulated one (kernel64::scmi's tests), and
-//! aarch64-test boots a tree with an SCMI node whose platform never
-//! answers, which must be said and left.
+//! aarch64-test boots a tree with an SCMI node whose call the firmware
+//! refuses (NOT_SUPPORTED), which must be said and left.
 
 use alloc::format;
 use alloc::string::String;
@@ -79,21 +79,59 @@ impl Mailbox for SmcMailbox {
         unsafe { core::ptr::write_volatile((self.base + offset as u64) as *mut u32, value) }
     }
 
-    fn ring(&mut self) {
+    fn ring(&mut self) -> bool {
         // The writes to the area seen before the platform is told.
         // SAFETY: a barrier only.
         unsafe { core::arch::asm!("dsb sy", options(nostack, preserves_flags)) };
-        // SAFETY: an SMCCC call with the function id the tree names for
-        // this channel and no arguments - what Linux's smc transport
-        // does; the firmware answers in the shared memory, and may
-        // change x0-x17 only (`firmware`'s clobbers).
-        unsafe { super::smp::firmware(self.call, u64::from(self.function), 0, 0, 0) };
+        // SAFETY: `function` passed `scmi::smc_function_ok` (scmi::find
+        // refuses any other): a fast call owned by the SiP, an OEM or a
+        // vendor hypervisor, never a PSCI or architecture function -
+        // what Linux's smc transport makes, with no arguments.
+        let answer = unsafe { smccc_fast_call(self.call, self.function) };
+        // NOT_SUPPORTED is -1, as 32 bits or 64 (SMCCC 1.0's SMC32
+        // calls return it in w0).
+        answer as u32 != u32::MAX
     }
 
     fn pause(&mut self) {
         super::smp::delay_us(10);
     }
 }
+
+/// An SMCCC fast call with no arguments, by the conduit PSCI uses,
+/// returning x0 (k243-sensors-1): SCMI's doorbell. Not smp::firmware,
+/// whose contract is PSCI's functions.
+///
+/// # Safety
+/// `function` must be an SMCCC fast call the firmware may be asked with
+/// no arguments, one owned by the SiP, an OEM or a vendor hypervisor
+/// (`scmi::smc_function_ok`): the firmware does what it is asked.
+unsafe fn smccc_fast_call(call: FirmwareCall, function: u32) -> u64 {
+    let answer: u64;
+    // SAFETY: the caller's promise. SMCCC lets the firmware change x0
+    // to x17 and no more, which is no more than a C function may
+    // ("clobber_abi"); x1-x3 are zero, as a call with no arguments has.
+    unsafe {
+        match call {
+            FirmwareCall::Hvc => core::arch::asm!(
+                "hvc #0",
+                inout("x0") u64::from(function) => answer, inout("x1") 0u64 => _, inout("x2") 0u64 => _, inout("x3") 0u64 => _,
+                clobber_abi("C"), options(nostack),
+            ),
+            FirmwareCall::Smc => core::arch::asm!(
+                "smc #0",
+                inout("x0") u64::from(function) => answer, inout("x1") 0u64 => _, inout("x2") 0u64 => _, inout("x3") 0u64 => _,
+                clobber_abi("C"), options(nostack),
+            ),
+        }
+    }
+    answer
+}
+
+/// How many readings in a row may be missed before the board's reading
+/// is taken back (`thermals::board_lost`): `temp` and `sysinfo` then say
+/// it is not read rather than show the last one as now.
+const MISSES_KEPT: u32 = 3;
 
 /// A zone read through SCMI: its name, its sensor and the sensor's
 /// name and scale, and its limit in °C (0: none).
@@ -215,16 +253,22 @@ pub fn probe(tree: &Tree, call: Option<FirmwareCall>, zones: &[Zone]) -> (Vec<St
 /// package's (THERMAL_INFO). Each zone's first reading said; a failed
 /// reading said once, and again when it reads again. A platform that
 /// stops answering costs a call's whole wait (`scmi::POLLS`), so it is
-/// asked every 10 s instead, until it answers again.
+/// asked every 10 s instead, until it answers again; after MISSES_KEPT
+/// missed readings of the first zone its old reading is taken back. A
+/// firmware that refuses the call (NOT_SUPPORTED) is not asked again.
 pub fn start() {
     let Some(mut reader) = READER.lock().take() else { return };
     crate::threads::spawn("scmi sensors", move || {
         let mut said: Vec<Option<bool>> = reader.zones.iter().map(|_| None).collect();
+        let mut missed = 0u32;
         loop {
             let mut silent = false;
+            let mut refused = false;
+            let mut first_read = false;
             for (n, zone) in reader.zones.iter().enumerate() {
                 match scmi::read_sensor(&mut reader.channel, zone.sensor).map(|v| scmi::millicelsius(v, zone.scale)) {
                     Ok(Some(milli)) => {
+                        first_read |= n == 0;
                         if said[n] != Some(true) {
                             kprintln!("[thermal] zone {}: {} °C (SCMI sensor {})", zone.zone, kernel64::dtthermal::degrees(milli), zone.name);
                             said[n] = Some(true);
@@ -240,7 +284,8 @@ pub fn start() {
                         }
                     }
                     Err(error) => {
-                        silent |= matches!(error, scmi::Error::NoAnswer | scmi::Error::Busy);
+                        silent |= matches!(error, scmi::Error::NoAnswer | scmi::Error::Busy | scmi::Error::Unsupported);
+                        refused |= error == scmi::Error::Unsupported;
                         if said[n] != Some(false) {
                             kprintln!("[thermal] zone {}: SCMI sensor {} not read: {}", zone.zone, zone.name, error.describe());
                             said[n] = Some(false);
@@ -250,6 +295,19 @@ pub fn start() {
                 if silent {
                     break;
                 }
+            }
+            if first_read {
+                missed = 0;
+            } else {
+                missed = missed.saturating_add(1);
+                if missed == MISSES_KEPT || refused {
+                    crate::thermals::board_lost();
+                    kprintln!("[thermal] zone {}: {missed} SCMI readings missed in a row - its temperature is not read now", reader.zones[0].zone);
+                }
+            }
+            if refused {
+                kprintln!("[thermal] SCMI: the firmware refuses the channel's call - the sensors are not read again");
+                return;
             }
             crate::threads::sleep(crate::interrupts::HZ * if silent { 10 } else { 1 });
         }
