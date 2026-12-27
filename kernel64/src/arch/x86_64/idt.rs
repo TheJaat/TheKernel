@@ -130,8 +130,13 @@ global_asm!(
     // Then GS is the program's: exchange it for this CPU's block. From
     // the kernel, GS is the kernel's already and must be left alone.
     "    test byte ptr [rsp + 24], 3",
-    "    jz 2f",
+    "    jz 9f",
     "    swapgs",
+    // Not past here on a guess (K252, as Linux's FENCE_SWAPGS_*): a CPU
+    // that guessed the test wrong would run on with the other GS base -
+    // since FSGSBASE, one a program chose, the kernel's half too - and
+    // load through it before the guess is undone. So each way waits.
+    "    lfence",
     // Separate tables (K94): the CPU pushed onto this CPU's entry stack,
     // with the program's tables loaded. The kernel's tables first; then
     // the seven words - the stub's two and the CPU's five - to the top
@@ -162,6 +167,9 @@ global_asm!(
     "    pop qword ptr [rdi + 48]",
     "    mov rsp, rdi",
     "    mov rdi, gs:[{scratch}]",
+    "    jmp 2f",
+    "9:",
+    "    lfence",
     "2:",
     // Save every general register. Pushing RAX first puts it highest,
     // which is why InterruptFrame lists them in reverse.
@@ -253,36 +261,34 @@ global_asm!(
     "    shl rdx, 32",
     "    or rax, rdx",
     "    mov rsi, rax",
-    // The CPU's block: whichever of the two is in the kernel's half.
-    "    mov r9, rdi",
-    "    test r9, r9",
-    "    js 1f",
-    "    mov r9, rsi",
-    "1:",
-    "    xor r10d, r10d",
-    "    xor r11d, r11d",
-    "    test r9, r9",
-    "    jns 2f",
-    "    mov r10, [r9 + {split}]",
-    "    mov r11, [r9 + {user_cr3}]",
+    // The CPU's block, from its GDT (K252): not "whichever GS base is
+    // in the kernel's half" - with FSGSBASE a program sets its GS base
+    // to any address, the kernel's half too. 0 before it is installed.
+    "    sub rsp, 16",
+    "    sgdt [rsp]",
+    "    mov rax, [rsp + 2]",
+    "    add rsp, 16",
+    "    mov rdx, [rax + {gdt_block}]",
+    "    xor r9d, r9d",
+    "    xor r8d, r8d",
+    "    test rdx, rdx",
+    "    jz 2f",
+    "    cmp qword ptr [rdx + {split}], 0",
+    "    setne r9b",
+    "    mov r8, [rdx + {user_cr3}]",
     "2:",
-    "    mov rdx, cr3",
-    "    mov rcx, r10",
-    "    mov r8, r11",
+    "    mov rcx, cr3",
     // Whether it came in the entry code: the interrupted RIP, above the
     // 9 pushed here and the stub's 2 (nmi-tables-1, hwdebug::debug_entry).
-    "    mov r9, [rsp + 88]",
-    "    lea rax, [rip + __user_entry_start]",
-    "    cmp r9, rax",
+    "    mov rax, [rsp + 88]",
+    "    lea r10, [rip + __user_entry_start]",
+    "    cmp rax, r10",
     "    jb 7f",
-    "    lea rax, [rip + __user_entry_end]",
-    "    cmp r9, rax",
+    "    lea r10, [rip + __user_entry_end]",
+    "    cmp rax, r10",
     "    jae 7f",
-    "    mov r9d, 1",
-    "    jmp 8f",
+    "    or r9d, {in_entry}",
     "7:",
-    "    xor r9d, r9d",
-    "8:",
     // 5 words from the CPU, 2 from the stub, 9 here: RSP is 16-byte
     // aligned for the call (an IST stack starts aligned).
     "    call {decide}",
@@ -395,38 +401,36 @@ global_asm!(
     "    shl rdx, 32",
     "    or rax, rdx",
     "    mov rsi, rax",
-    // The CPU's block: whichever of the two is in the kernel's half.
-    "    mov r9, rdi",
-    "    test r9, r9",
-    "    js 1f",
-    "    mov r9, rsi",
-    "1:",
-    "    xor r10d, r10d",
-    "    xor r11d, r11d",
-    "    test r9, r9",
-    "    jns 2f",
-    "    mov r10, [r9 + {split}]",
-    "    mov r11, [r9 + {user_cr3}]",
+    // The CPU's block, from its GDT (K252): not "whichever GS base is
+    // in the kernel's half" - with FSGSBASE a program sets its GS base
+    // to any address, the kernel's half too. 0 before it is installed.
+    "    sub rsp, 16",
+    "    sgdt [rsp]",
+    "    mov rax, [rsp + 2]",
+    "    add rsp, 16",
+    "    mov rdx, [rax + {gdt_block}]",
+    "    xor r9d, r9d",
+    "    xor r8d, r8d",
+    "    test rdx, rdx",
+    "    jz 2f",
+    "    cmp qword ptr [rdx + {split}], 0",
+    "    setne r9b",
+    "    mov r8, [rdx + {user_cr3}]",
     "2:",
-    "    mov rdx, cr3",
-    "    mov rcx, r10",
-    "    mov r8, r11",
+    "    mov rcx, cr3",
     // Whether it came in the entry code: the interrupted RIP, above the
     // 15 pushed here and the stub's 2. Elsewhere a CR3 that is not
     // `kernel_cr3` is the kernel's own, and `kernel_cr3` may be 0 or an
     // ended process's: loading it reset the machine (nmi-tables-1).
-    "    mov r9, [rsp + 136]",
-    "    lea rax, [rip + __user_entry_start]",
-    "    cmp r9, rax",
+    "    mov rax, [rsp + 136]",
+    "    lea r10, [rip + __user_entry_start]",
+    "    cmp rax, r10",
     "    jb 7f",
-    "    lea rax, [rip + __user_entry_end]",
-    "    cmp r9, rax",
+    "    lea r10, [rip + __user_entry_end]",
+    "    cmp rax, r10",
     "    jae 7f",
-    "    mov r9d, 1",
-    "    jmp 8f",
+    "    or r9d, {in_entry}",
     "7:",
-    "    xor r9d, r9d",
-    "8:",
     // 5 words from the CPU, 2 from the stub, 15 here: RSP is 16-byte
     // aligned for the calls, as in isr_common.
     "    call {decide}",
@@ -489,6 +493,8 @@ global_asm!(
     swap_gs = const kernel64::hwdebug::entry::SWAP_GS,
     load_tables = const kernel64::hwdebug::entry::LOAD_TABLES,
     split = const super::percpu::SPLIT,
+    gdt_block = const super::gdt::BLOCK,
+    in_entry = const kernel64::hwdebug::entry::IN_ENTRY,
     scratch = const super::percpu::SCRATCH,
     kernel_cr3 = const super::percpu::KERNEL_CR3,
     user_cr3 = const super::percpu::USER_CR3,

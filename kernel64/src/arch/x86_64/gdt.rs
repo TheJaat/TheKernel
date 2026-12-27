@@ -135,6 +135,12 @@ pub struct CpuTables {
     /// Seven slots: null, four segments, and the TSS, which takes two
     /// because it holds a full 64-bit base address.
     gdt: [u64; 7],
+    /// This CPU's block (percpu.rs), or 0 before it is installed: where
+    /// the NMI's and #DB's ways in find it (idt.rs, `debug_entry`), from
+    /// the GDT's base (`sgdt`) rather than from GS, whose base a program
+    /// may set itself with FSGSBASE on (K252). Right after the GDT, at
+    /// BLOCK, outside its limit.
+    block: u64,
     tss: TssBlock,
     /// How far the bitmap in the TSS has bytes that are not 0xFF.
     loaded: usize,
@@ -152,6 +158,7 @@ impl CpuTables {
                 0,           // 0x28 TSS, low half  - filled in by load()
                 0,           // 0x30 TSS, high half
             ],
+            block: 0,
             tss: TssBlock {
                 tss: TaskStateSegment {
                     reserved0: 0,
@@ -169,6 +176,19 @@ impl CpuTables {
             loaded: 0,
         }
     }
+}
+
+/// Where `block` is from the GDT's base, for the assembly.
+pub const BLOCK: usize = 56;
+const _: () = assert!(core::mem::offset_of!(CpuTables, block) == BLOCK);
+
+/// Names `block` as the block of the CPU whose tables these are
+/// (percpu::install).
+///
+/// # Safety
+/// `tables` valid; `block` that CPU's block, already in its GS_BASE.
+pub unsafe fn set_block(tables: *mut CpuTables, block: u64) {
+    (&raw mut (*tables).block).write_volatile(block);
 }
 
 /// The boot CPU's: a static, because it is needed before there is a

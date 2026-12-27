@@ -11,6 +11,9 @@
  *   vector: mixed (AVX): 8 threads x 400 rounds (yield, sleep,
  *           preempted, 20 yields), N signals in them, YMM MXCSR FCW kept
  *   vector: mixed (SSE): ... XMM MXCSR FCW kept    on a CPU without AVX
+ *   vector: bases: 8 threads x 300 rounds, each its own GS base (the
+ *           kernel's half too) and FS base kept    with FSGSBASE (K252)
+ *   vector: FSGSBASE off (AT_HWCAP2 0x0)          without it
  *
  * Each thread fills all sixteen YMM registers - both halves - with
  * values of its own, then yields and checks them, again and again: with
@@ -42,6 +45,7 @@
 #include <stdint.h>
 #include <stdio.h>
 #include <string.h>
+#include <sys/auxv.h>
 #include <sys/time.h>
 #include <unistd.h>
 
@@ -345,8 +349,123 @@ static int mixed(void)
     return 0;
 }
 
+/* FSGSBASE (K252, k252-rest-1): where the kernel turned it on (AT_HWCAP2
+ * bit 1), each thread sets its own GS base - in its own half, then in
+ * the kernel's - and for a stretch of spinning its own FS base too, and
+ * checks them after yields, short sleeps (another CPU may take it) and
+ * spins long enough for the tick to cut. The switch must keep both per
+ * thread; and a GS base in the kernel's half must never be taken for
+ * the kernel's by any way into the kernel (every one of these yields,
+ * sleeps and ticks is one). FS is changed only while nothing of libc's
+ * runs (its thread block is found through FS), and put back. */
+#define BASE_ROUNDS 300
+
+__attribute__((no_stack_protector)) static unsigned long rd_fs(void)
+{
+    unsigned long v;
+    __asm__ volatile("rdfsbase %0" : "=r"(v));
+    return v;
+}
+
+static unsigned long rd_gs(void)
+{
+    unsigned long v;
+    __asm__ volatile("rdgsbase %0" : "=r"(v));
+    return v;
+}
+
+__attribute__((no_stack_protector)) static void wr_fs(unsigned long v)
+{
+    __asm__ volatile("wrfsbase %0" : : "r"(v) : "memory");
+}
+
+static void wr_gs(unsigned long v)
+{
+    __asm__ volatile("wrgsbase %0" : : "r"(v) : "memory");
+}
+
+static volatile int base_failures;
+
+/* Spins about as long as MIXED_SPINS; false if FS's base was not `fs`
+   at any look. No call, no TLS, no stack guard (it is read through FS):
+   FS may be anything here. */
+__attribute__((no_stack_protector)) static int spin_keeping_fs(unsigned long fs)
+{
+    int kept = 1;
+    for (volatile long i = 0; i < MIXED_SPINS; i++)
+        if ((i & 1023) == 0 && rd_fs() != fs)
+            kept = 0;
+    return kept;
+}
+
+static void *base_thread(void *arg)
+{
+    unsigned long n = (unsigned long)(uintptr_t)arg;
+    unsigned long fs = rd_fs();
+    unsigned long user_gs = 0x100000000ul * n + 0x5000 * n;
+    unsigned long kernel_gs = 0xffff800000000000ul + 0x1000 * n;
+    for (int r = 0; r < BASE_ROUNDS; r++) {
+        unsigned long gs = r < BASE_ROUNDS / 2 ? user_gs : kernel_gs;
+        wr_gs(gs);
+        switch (r % 4) {
+        case 0:
+            sched_yield();
+            break;
+        case 1:
+            usleep(1000);
+            break;
+        case 2: {
+            unsigned long other = fs + 0x10000 * n;
+            wr_fs(other);
+            int kept = spin_keeping_fs(other);
+            wr_fs(fs);
+            if (!kept) {
+                printf("vector: bases: thread %lu round %d: its own FS base not kept\n", n, r);
+                base_failures++;
+            }
+            break;
+        }
+        default:
+            for (int y = 0; y < YIELDS_IN_A_ROW; y++)
+                sched_yield();
+        }
+        unsigned long now_gs = rd_gs(), now_fs = rd_fs();
+        if (now_gs != gs || now_fs != fs) {
+            wr_gs(0);
+            printf("vector: bases: thread %lu round %d: GS 0x%lx, not 0x%lx; FS 0x%lx, not 0x%lx\n", n, r, now_gs, gs, now_fs, fs);
+            base_failures++;
+            return NULL;
+        }
+    }
+    wr_gs(0);
+    return NULL;
+}
+
+static int bases(void)
+{
+    unsigned long hwcap2 = getauxval(AT_HWCAP2);
+    if (!(hwcap2 & 2)) {
+        printf("vector: FSGSBASE off (AT_HWCAP2 0x%lx)\n", hwcap2);
+        return 0;
+    }
+    pthread_t threads[THREADS];
+    for (int i = 0; i < THREADS; i++)
+        if (pthread_create(&threads[i], NULL, base_thread, (void *)(uintptr_t)(i + 1)) != 0) {
+            printf("vector: bases: pthread_create failed\n");
+            return 1;
+        }
+    for (int i = 0; i < THREADS; i++)
+        pthread_join(threads[i], NULL);
+    if (base_failures || rd_gs() != 0)
+        return 1;
+    printf("vector: bases: %d threads x %d rounds, each its own GS base (the kernel's half too) and FS base kept\n", THREADS, BASE_ROUNDS);
+    return 0;
+}
+
 int main(void)
 {
+    if (bases() != 0)
+        return 1;
     unsigned a, b, c, d;
     cpuid(1, &a, &b, &c, &d);
     int osxsave = (c >> 27) & 1, avx = (c >> 28) & 1;

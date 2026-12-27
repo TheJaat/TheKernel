@@ -41,6 +41,7 @@ use super::mmu::write_msr;
 
 const GS_BASE: u32 = 0xC000_0101;
 const KERNEL_GS_BASE: u32 = 0xC000_0102;
+const FS_BASE: u32 = 0xC000_0100;
 
 /// One CPU's block. `repr(C)`: the assembly in syscall.rs reads the
 /// first fields by their offsets, so the order is the layout. A page of
@@ -73,12 +74,18 @@ pub struct PerCpu {
     /// 1 if what the TLB holds under the program's user-mode tag may be
     /// stale: the way out loads CR3 so that it is forgotten.
     pub(super) user_flush: u64,
+    /// What the program's GS base (in KERNEL_GS_BASE while in ring 0)
+    /// holds, as the switch last read or wrote it - kept only with
+    /// FSGSBASE on (context.rs, `load_user_gs`, K252): a switch to a
+    /// thread whose base is already there writes nothing.
+    pub(super) user_gs: u64,
+    _pad: u64,
     /// The rest of the page: the stack an interrupt from user mode
     /// arrives on, with separate tables (K94).
     entry_stack: [u8; ENTRY_STACK],
 }
 
-const ENTRY_STACK: usize = 4096 - 80;
+const ENTRY_STACK: usize = 4096 - 96;
 const _: () = assert!(size_of::<PerCpu>() == 4096);
 
 /// Offsets for the assembly, checked against the struct.
@@ -113,6 +120,8 @@ impl PerCpu {
             scratch: 0,
             split: 0,
             user_flush: 0,
+            user_gs: 0,
+            _pad: 0,
             entry_stack: [0; ENTRY_STACK],
         }
     }
@@ -135,8 +144,25 @@ pub unsafe fn install(block: *mut PerCpu, tables: *mut CpuTables) {
     (*block).this = block;
     (*block).tables = tables;
     write_msr(GS_BASE, block as u64);
-    // What a program finds in GS the first time: nothing.
+    // What a program finds in GS and FS the first time: nothing - and
+    // what the switch's record of its GS says (`user_gs`), also
+    // for a CPU started again after it was switched off (K256), whose
+    // MSRs the restart reset.
     write_msr(KERNEL_GS_BASE, 0);
+    write_msr(FS_BASE, 0);
+    (*block).user_gs = 0;
+    // Last: the block as the paranoid entries find it, from the GDT and
+    // not from GS (idt.rs, `debug_entry`; K252) - once GS_BASE is it.
+    super::gdt::set_block(tables, block as u64);
+}
+
+/// The switch's record of the program's GS base on the CPU this runs on
+/// (`user_gs`).
+///
+/// # Safety
+/// Interrupts off: this CPU's block.
+pub unsafe fn user_gs() -> *mut u64 {
+    &raw mut (*current()).user_gs
 }
 
 /// The block of the CPU this runs on.

@@ -168,14 +168,18 @@ pub const DR6_STEP: u64 = 1 << 14;
 ///   clears DR6 and the trap flag, puts both back and returns - the
 ///   entry it interrupted then runs as if nothing had come.
 ///
-/// `gs_base` and `kernel_gs_base` are the two GS MSRs; the CPU's block
-/// is in the kernel's half, a program's GS never is (FSGSBASE is off,
-/// and nothing lets a program set it). Neither in the kernel's half: no
-/// CPU block yet, early in a CPU's start, where no program has run.
-/// `cr3` as read; `split` and `user_cr3` (the program's tables, as the
-/// way out loads them) from the CPU's block. `in_entry`: 1 if the
-/// interrupted instruction is in the entry code (`.text.user_entry`,
-/// `__user_entry_start` to its end), as the stub found it.
+/// `gs_base` and `kernel_gs_base` are the two GS MSRs; `block` is this
+/// CPU's block as its GDT names it (gdt.rs, K252), 0 early in a CPU's
+/// start, where no program has run. Until k252-rest-1 the block was
+/// "whichever GS base is in the kernel's half": a program's never was,
+/// with FSGSBASE off. With it on a program may set its GS base to any
+/// address, a kernel one too, and then an NMI just after its `syscall`
+/// would have run the kernel on the program's GS - so the block is
+/// compared, never guessed. `cr3` as read; `user_cr3` (the program's
+/// tables, as the way out loads them) and `flags`' SPLIT from the CPU's
+/// block; IN_ENTRY if the interrupted instruction is in the entry code
+/// (`.text.user_entry`, `__user_entry_start` to its end), as the stub
+/// found it.
 ///
 /// **The program's tables are loaded only if CR3 is exactly them, in
 /// the entry code** (nmi-tables-1). In ring 0 a program's tables are
@@ -204,18 +208,27 @@ pub const DR6_STEP: u64 = 1 << 14;
 /// touches nothing but its arguments.
 #[cfg_attr(all(target_arch = "x86_64", target_os = "none"), link_section = ".text.user_entry")]
 #[inline(never)]
-pub extern "C" fn debug_entry(gs_base: u64, kernel_gs_base: u64, cr3: u64, split: u64, user_cr3: u64, in_entry: u64) -> u64 {
-    const KERNEL_HALF: u64 = 1 << 63;
+pub extern "C" fn debug_entry(gs_base: u64, kernel_gs_base: u64, block: u64, cr3: u64, user_cr3: u64, flags: u64) -> u64 {
     // CR3 as read never has bit 63 (keep the TLB); the stored value may.
     const ROOT_AND_TAG: u64 = !(1 << 63);
-    let swap = if gs_base & KERNEL_HALF != 0 {
+    // No CPU block yet: no program has run on this CPU.
+    if block == 0 {
+        return 0;
+    }
+    // GS_BASE is the block: the kernel's, whatever KERNEL_GS_BASE holds
+    // - also when a program set its own GS base to the block's address
+    // (FSGSBASE), when both are, and either is right. Else the block
+    // waits in KERNEL_GS_BASE: a swap.
+    let swap = if gs_base == block {
         false
-    } else if kernel_gs_base & KERNEL_HALF != 0 {
+    } else if kernel_gs_base == block {
         true
     } else {
         return 0;
     };
-    let tables = split != 0 && in_entry != 0 && user_cr3 != 0 && cr3 & ROOT_AND_TAG == user_cr3 & ROOT_AND_TAG;
+    let split = flags & entry::SPLIT != 0;
+    let in_entry = flags & entry::IN_ENTRY != 0;
+    let tables = split && in_entry && user_cr3 != 0 && cr3 & ROOT_AND_TAG == user_cr3 & ROOT_AND_TAG;
     if !swap && !tables {
         return 0;
     }
@@ -227,6 +240,11 @@ pub mod entry {
     pub const HELD_BACK: u64 = 1;
     pub const SWAP_GS: u64 = 2;
     pub const LOAD_TABLES: u64 = 4;
+    /// The entries' flags for `debug_entry`: this CPU runs programs on
+    /// separate tables (its block's `split`), and the interrupted
+    /// instruction is in the entry code.
+    pub const SPLIT: u64 = 1;
+    pub const IN_ENTRY: u64 = 2;
 }
 
 
@@ -313,28 +331,40 @@ mod tests {
         assert_eq!(bcr(), 0x1e5);
     }
 
+    /// The entries' call, with the test's CPU block (`BLOCK`) as the
+    /// GDT names it: (GS_BASE, KERNEL_GS_BASE, CR3, split, user_cr3,
+    /// in the entry code).
+    const BLOCK: u64 = 0xffff_8000_0123_4000;
+    fn at(gs: u64, kernel_gs: u64, cr3: u64, split: u64, user_cr3: u64, in_entry: u64) -> u64 {
+        let flags = if split != 0 { entry::SPLIT } else { 0 } | if in_entry != 0 { entry::IN_ENTRY } else { 0 };
+        debug_entry(gs, kernel_gs, if gs == 0 && kernel_gs == 0 { 0 } else { BLOCK }, cr3, user_cr3, flags)
+    }
+
     #[test]
     fn a_debug_exception_before_the_kernels_entry_is_seen_by_the_cpus_state() {
         use super::entry::*;
-        let block = 0xffff_8000_0123_4000; // a CPU's block: the kernel's half
-        let user_gs = 0; // a program's GS (it cannot set one)
+        let block = BLOCK; // a CPU's block
+        let user_gs = 0; // a program's GS, never set
         let user_cr3 = 0x2000 | 5 | 1 << 11 | 1 << 63; // root, tag, the user bit, keep the TLB
         let loaded = 0x2000 | 5 | 1 << 11; // the same, as CR3 reads (never bit 63)
         // Kernel GS, kernel tables: the usual path - with or without
         // separate tables.
-        assert_eq!(debug_entry(block, user_gs, 0x1000 | 5, 1, user_cr3, 1), 0);
-        assert_eq!(debug_entry(block, user_gs, 0x1234_5000, 0, 0, 1), 0);
+        assert_eq!(at(block, user_gs, 0x1000 | 5, 1, user_cr3, 1), 0);
+        assert_eq!(at(block, user_gs, 0x1234_5000, 0, 0, 1), 0);
         // `syscall` after `mov ss`: the program's GS, its tables.
-        assert_eq!(debug_entry(user_gs, block, loaded, 1, user_cr3, 1), HELD_BACK | SWAP_GS | LOAD_TABLES);
+        assert_eq!(at(user_gs, block, loaded, 1, user_cr3, 1), HELD_BACK | SWAP_GS | LOAD_TABLES);
         // Without separate tables: only GS is the program's.
-        assert_eq!(debug_entry(user_gs, block, 0x3000, 0, 0, 1), HELD_BACK | SWAP_GS);
+        assert_eq!(at(user_gs, block, 0x3000, 0, 0, 1), HELD_BACK | SWAP_GS);
         // A program GS that looks like a pointer into its own half.
-        assert_eq!(debug_entry(0x7fff_ffff_f000, block, 0x3000, 0, 0, 1), HELD_BACK | SWAP_GS);
+        assert_eq!(at(0x7fff_ffff_f000, block, 0x3000, 0, 0, 1), HELD_BACK | SWAP_GS);
         // The kernel's GS, the program's tables (between the entry's
         // `swapgs` and its CR3 load, or the way out's).
-        assert_eq!(debug_entry(block, user_gs, loaded, 1, user_cr3, 1), HELD_BACK | LOAD_TABLES);
+        assert_eq!(at(block, user_gs, loaded, 1, user_cr3, 1), HELD_BACK | LOAD_TABLES);
         // No CPU block yet: nothing of a program's can be there.
-        assert_eq!(debug_entry(0, 0, 0x1000, 0, 0, 1), 0);
+        assert_eq!(at(0, 0, 0x1000, 0, 0, 1), 0);
+        assert_eq!(debug_entry(0x1234, BLOCK, 0, 0x1000, 0, entry::IN_ENTRY), 0);
+        // ... even where a GS base of 0 would match the missing block.
+        assert_eq!(debug_entry(0, 0x1234, 0, loaded, user_cr3, entry::SPLIT | entry::IN_ENTRY), 0);
     }
 
     /// nmi-tables-1: the kernel's own tables are never taken for a
@@ -342,25 +372,54 @@ mod tests {
     #[test]
     fn an_nmi_on_the_kernels_own_tables_loads_nothing() {
         use super::entry::*;
-        let block = 0xffff_8000_0123_4000;
+        let block = BLOCK;
         let user_gs = 0;
         let user_cr3 = 0x2000 | 5 | 1 << 11 | 1 << 63;
         let boot_tables = 0x0f62_000;
         // The idle thread, before this CPU ran any process: no user_cr3.
-        assert_eq!(debug_entry(block, user_gs, boot_tables, 1, 0, 0), 0);
-        assert_eq!(debug_entry(block, user_gs, boot_tables, 1, 0, 1), 0);
+        assert_eq!(at(block, user_gs, boot_tables, 1, 0, 0), 0);
+        assert_eq!(at(block, user_gs, boot_tables, 1, 0, 1), 0);
         // The idle thread or a kernel thread after a process (user_cr3 an
         // ended process's): away from the entry code, and in an
         // interrupt's stub there (the timer waking an idle CPU).
-        assert_eq!(debug_entry(block, user_gs, boot_tables, 1, user_cr3, 0), 0);
-        assert_eq!(debug_entry(block, user_gs, boot_tables, 1, user_cr3, 1), 0);
+        assert_eq!(at(block, user_gs, boot_tables, 1, user_cr3, 0), 0);
+        assert_eq!(at(block, user_gs, boot_tables, 1, user_cr3, 1), 0);
         // A process's own kernel tables, in a stub: not its user tables.
-        assert_eq!(debug_entry(block, user_gs, 0x2000 | 5, 1, user_cr3, 1), 0);
+        assert_eq!(at(block, user_gs, 0x2000 | 5, 1, user_cr3, 1), 0);
         // The program's tables but away from the entry code cannot
         // happen; were it to, nothing is loaded rather than a guess.
-        assert_eq!(debug_entry(block, user_gs, 0x2000 | 5 | 1 << 11, 1, user_cr3, 0), 0);
+        assert_eq!(at(block, user_gs, 0x2000 | 5 | 1 << 11, 1, user_cr3, 0), 0);
         // GS is read from the CPU's MSRs wherever it came: unchanged.
-        assert_eq!(debug_entry(user_gs, block, boot_tables, 1, user_cr3, 0), HELD_BACK | SWAP_GS);
+        assert_eq!(at(user_gs, block, boot_tables, 1, user_cr3, 0), HELD_BACK | SWAP_GS);
+    }
+
+    /// K252 (k252-rest-1): with FSGSBASE a program sets its GS base to
+    /// anything canonical - an address in the kernel's half too, even its
+    /// CPU's block. The block the GDT names decides, never the half.
+    #[test]
+    fn a_program_gs_in_the_kernels_half_is_still_the_programs() {
+        use super::entry::*;
+        let other = 0xffff_8000_0123_5000; // another CPU's block, or any kernel address
+        let user_cr3 = 0x2000 | 5 | 1 << 11 | 1 << 63;
+        let loaded = 0x2000 | 5 | 1 << 11;
+        let both = SPLIT | IN_ENTRY;
+        // Just after `syscall`: GS_BASE the program's kernel-looking
+        // value, the block waiting. The old rule (the kernel's half) took
+        // the program's for the kernel's and swapped nothing.
+        assert_eq!(debug_entry(other, BLOCK, BLOCK, loaded, user_cr3, both), HELD_BACK | SWAP_GS | LOAD_TABLES);
+        assert_eq!(debug_entry(u64::MAX, BLOCK, BLOCK, 0x3000, 0, IN_ENTRY), HELD_BACK | SWAP_GS);
+        // In the kernel, the program's kernel-looking GS waiting: no swap.
+        assert_eq!(debug_entry(BLOCK, other, BLOCK, 0x1000 | 5, user_cr3, both), 0);
+        // The program set its GS base to the block itself: both are it,
+        // and the kernel's is in GS_BASE either way - no swap is right.
+        assert_eq!(debug_entry(BLOCK, BLOCK, BLOCK, 0x3000, 0, IN_ENTRY), 0);
+        assert_eq!(debug_entry(BLOCK, BLOCK, BLOCK, loaded, user_cr3, both), HELD_BACK | LOAD_TABLES);
+        // Neither is the block (cannot happen in ring 0 once installed):
+        // nothing done rather than a guess.
+        assert_eq!(debug_entry(other, other, BLOCK, 0x3000, 0, IN_ENTRY), 0);
+        // The flags: tables only with both SPLIT and IN_ENTRY.
+        assert_eq!(debug_entry(other, BLOCK, BLOCK, loaded, user_cr3, SPLIT), HELD_BACK | SWAP_GS);
+        assert_eq!(debug_entry(other, BLOCK, BLOCK, loaded, user_cr3, IN_ENTRY), HELD_BACK | SWAP_GS);
     }
 
     #[test]

@@ -56,7 +56,17 @@ pub struct Context {
     msr_count: u64,
     /// 64: (number, value) pairs.
     msrs: [[u64; 2]; 8],
+    /// 192: CR4 (K252): its FSGSBASE and PCIDE bits are put back at the
+    /// resume (`CR4_KEPT`) - the kernel's flags for both (`fsgsbase_on`,
+    /// `mmu::tags_on`) are in the image, and the boot that restores it
+    /// may have been told otherwise (`fsgsbase=off`). Its other bits that
+    /// boot sets the same way.
+    cr4: u64,
 }
+
+/// The CR4 bits a resume takes from the image: FSGSBASE (16), PCIDE (17).
+const CR4_KEPT: u64 = 1 << 16 | 1 << 17;
+const _: () = assert!(core::mem::offset_of!(Context, cr4) == 192);
 
 #[no_mangle]
 static mut HIBERNATE_CONTEXT: Context = Context::new();
@@ -119,6 +129,8 @@ global_asm!(
     "2:  mov [r8], rsp",
     "    mov rax, cr3",
     "    mov [r8 + 8], rax",
+    "    mov rax, cr4",
+    "    mov [r8 + 192], rax",
     "    sgdt [r8 + 16]",
     "    sidt [r8 + 32]",
     "    xor eax, eax",
@@ -148,7 +160,18 @@ global_asm!(
     // The same, for any context (suspend-2: each CPU's own, = rsi).
     ".global context_resume",
     "context_resume:",
-    "    mov cr3, rdi",
+    // The image's FSGSBASE and PCIDE (K252), before its CR3: setting
+    // PCIDE wants CR3's PCID 0, as the trampoline's and the wake's
+    // tables have it; the image's CR3 may carry its own.
+    "    mov rax, [rsi + 192]",
+    "    test rax, rax",
+    "    jz 13f",
+    "    and rax, {cr4_kept}",
+    "    mov rcx, cr4",
+    "    and rcx, {cr4_rest}",
+    "    or rcx, rax",
+    "    mov cr4, rcx",
+    "13: mov cr3, rdi",
     // Every TLB entry dropped, global ones too (the boot that restored
     // had its own kernel at these addresses): CR4.PGE off and on.
     "    mov rax, cr4",
@@ -278,6 +301,8 @@ global_asm!(
     kernel_code = const super::gdt::KERNEL_CODE as u64,
     kernel_data = const super::gdt::KERNEL_DATA as u64,
     resumed = const RESUMED,
+    cr4_kept = const CR4_KEPT,
+    cr4_rest = const !(CR4_KEPT as i64),
 );
 
 // The way into the trampoline. This kernel's direct map is not
@@ -331,7 +356,7 @@ pub unsafe fn save(copy: extern "C" fn(*mut u8) -> u64, argument: *mut u8) -> u6
 
 impl Context {
     pub const fn new() -> Context {
-        Context { rsp: 0, cr3: 0, gdtr: [0; 16], idtr: [0; 16], tr: 0, msr_count: 0, msrs: [[0; 2]; 8] }
+        Context { rsp: 0, cr3: 0, gdtr: [0; 16], idtr: [0; 16], tr: 0, msr_count: 0, msrs: [[0; 2]; 8], cr4: 0 }
     }
 }
 

@@ -86,6 +86,11 @@ struct Thread {
     /// variables. Kept here while the thread is not running, loaded into
     /// the CPU when it is switched to (see `schedule`).
     pointer: u64,
+    /// x86_64 with FSGSBASE (K252): the program's GS base, which it may
+    /// set itself (`wrgsbase`); kept and loaded as `pointer` is. 0 for a
+    /// new thread, and always 0 without FSGSBASE.
+    #[cfg(target_arch = "x86_64")]
+    user_gs: u64,
     /// A thread of a program: the stack its signals marked "on stack"
     /// are delivered on (SIGNAL_STACK) - base and size; size 0, none.
     signal_stack: (u64, u64),
@@ -148,7 +153,7 @@ impl Thread {
         let stack_top = stack.as_ref().map(KernelStack::top);
         // A program's thread uses the vector registers: its block (x86_64).
         let fp = context::FpArea::new(process.is_some());
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp, refuses_signals: false, in_signal_entry: false, call: None, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, #[cfg(target_arch = "x86_64")] user_gs: 0, signal_stack: (0, 0), fp, refuses_signals: false, in_signal_entry: false, call: None, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false })
     }
 
     /// Whether the switch saves and loads its vector registers: a
@@ -1910,11 +1915,25 @@ fn schedule_as(yielding: bool, held: Option<(&Waker, u8)>) -> bool {
             }
             // A program may change its own thread pointer on AArch64
             // (TPIDR_EL0 is writable at EL0): what it holds now is the
-            // leaving thread's. On x86_64 only `set_pointer` changes it,
-            // and the record already has it.
+            // leaving thread's. On x86_64 too with FSGSBASE (K252:
+            // `wrfsbase`); without it only `set_pointer` changes it, and
+            // the record already has it (None).
             if let Some(value) = context::save_thread_pointer() {
                 // SAFETY: as above: not yet saved, so still this CPU's.
                 unsafe { (*leaving).pointer = value };
+            }
+            // And its GS base, with FSGSBASE (K252): a program's thread
+            // may have set it. A kernel thread has none to keep - and
+            // skipping it keeps `load_user_gs`'s record right, as only a
+            // program changes the base.
+            #[cfg(target_arch = "x86_64")]
+            // SAFETY: as above; interrupts are off, the kernel's GS in.
+            unsafe {
+                if (*leaving).process.is_some() {
+                    if let Some(value) = context::save_user_gs() {
+                        (*leaving).user_gs = value;
+                    }
+                }
             }
             // Its FP registers, where the CPU keeps them in the record
             // (RISC-V; x86_64 since k254-fpu-1, by XSAVEOPT where it can:
@@ -1954,6 +1973,11 @@ fn schedule_as(yielding: bool, held: Option<(&Waker, u8)>) -> bool {
                 // SAFETY: as in `set_pointer`. Kernel threads leave it
                 // as it is: it is only read in user mode.
                 unsafe { context::load_thread_pointer(next.pointer) };
+                // SAFETY: as above; interrupts off, the kernel's GS in.
+                #[cfg(target_arch = "x86_64")]
+                unsafe {
+                    context::load_user_gs(next.user_gs)
+                };
             }
             let load = next.rsp;
             // And its stack (k252-wake-2): the frame the switch pops - on
