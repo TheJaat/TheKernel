@@ -63,6 +63,19 @@ steps="$steps @lift,0,3/1,4 see:wheel"
 # One finger dragged on the terminal: a left press, moves, a release.
 steps="$steps @touch,0,5,600,500 @move,0,5,640,520 @move,0,5,680,540 @lift,0,5"
 steps="$steps $(keys 'echo touched') ret ~"
+# A pinch (K232, small-display-1): two fingers 40 pixels apart moved
+# apart 20 pixels a side at a time, to 200 apart - two steps of zoom in
+# (one each 80 pixels the distance grows), the desktop zoomed 3 times;
+# then together again to 20 apart, the zoom back to 1.
+steps="$steps @touch,0,6,400,400/1,7,440,400"
+for d in 20 40 60 80; do
+    steps="$steps @move,0,6,$((400 - d)),400/1,7,$((440 + d)),400"
+done
+steps="$steps see:[display],zoom,3"
+for d in 60 40 20 0; do
+    steps="$steps @move,0,6,$((400 - d + 10)),400/1,7,$((440 + d - 10)),400"
+done
+steps="$steps @lift,0,6/1,7 see:[display],zoom,1"
 
 echo "Booting aarch64 with a touchscreen (log: $LOG)..."
 SCREEN=1 KEYS="$steps" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 \
@@ -79,6 +92,9 @@ grep -aq '\[counter\] clicks: 2' "$LOG" && fail "the long press clicked +1 too"
 said '\[counter\] wheel -?[1-9][0-9]* at ' "two fingers moved over counter did not turn its wheel"
 said '\[display\] left button at \(600, 500\)' "the drag did not press where the finger went down"
 said '\[shell\] ran "echo touched"' "the line typed after the touches did not run"
+said '\[display\] zoom 2' "two fingers moved apart did not zoom in (K232, small-display-1)"
+said '\[display\] zoom 3' "a second step of the pinch did not zoom in again (K232, small-display-1)"
+said '\[display\] zoom 1' "two fingers moved together did not zoom out again (K232, small-display-1)"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|\[init\] (hid|display) ended' "$LOG" && fail "something failed"
-echo "touch: a tap, a long press, two-finger scroll and a drag, through hid and the display's gestures"
+echo "touch: a tap, a long press, two-finger scroll, a drag and a pinch, through hid and the display's gestures"
 exit 0

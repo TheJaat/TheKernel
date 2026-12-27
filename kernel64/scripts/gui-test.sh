@@ -319,6 +319,17 @@ steps="$steps shift next:sticky,keys:,Shift,latched shift next:sticky,keys:,Shif
 steps="$steps $(keys 'display sticky off') ret next:sticky,keys,off"
 steps="$steps $(keys 'display mousekeys speed 4') ret next:mouse,keys,speed,fastest"
 steps="$steps $(keys 'display mousekeys speed 2') ret next:mouse,keys,speed,normal"
+# A key held across the keyboard driver's restart (K285, small-display-1):
+# Shift's down alone (QMP), then F12, which crashes kbd on purpose; the
+# ups of both are lost with it. The new kbd's start lets go of the keys
+# kbd said are down - Shift and F12 - so the next line is typed in small
+# letters, not "ECHO HELD" (before k285-1 the display held Shift down for
+# good). Shift's up is sent at the end, for QEMU's own record. The PC's
+# only: kbd is the PS/2 driver.
+if [ "$ARCH" != aarch64 ]; then
+    steps="$steps hold:shift f12 / next:a,keyboard's,driver,started:,2,keys,held,let,go"
+    steps="$steps $(keys 'echo held') ret see:[shell],line:,\"echo,held\" letgo:shift"
+fi
 # xterm's mouse reports (K273): with 1000 set, a click in the terminal
 # is the program's - here the shell's own raw read (`stty raw 2`), which
 # ends when it has the press's and the release's reports. (What it says
@@ -696,6 +707,10 @@ said '\[term\] window 1: subpixel text grey' "display text grey did not reach th
 said '\[display\] sticky keys: Shift latched' "a Shift let go alone with sticky keys on was not said latched (K127, m8-small-1)"
 said '\[display\] sticky keys: Shift locked' "a Shift let go alone twice was not said locked (K127, m8-small-1)"
 said '\[display\] sticky keys: Shift off' "a locked Shift pressed again was not said let go (K127, m8-small-1)"
+if [ "$ARCH" != aarch64 ]; then
+    said "\\[display\\] a keyboard's driver started: 2 keys held let go" "kbd's restart did not let go of the Shift held across it and F12 (K285, small-display-1)"
+    said '\[shell\] line: "echo held"' "a Shift held across kbd's restart was still down after it (K285, small-display-1)"
+fi
 said '\[display\] mouse keys speed fastest' "display mousekeys speed 4 did not reach the display (K127, m8-small-1)"
 said '\[settings\] desktop.access=mousespeed-4' "mouse keys' speed was not kept (K127, m8-small-1)"
 light_cells() {
