@@ -611,8 +611,50 @@ pub fn config_write(address: Address, offset: u16, width: u8, value: u32) -> Res
 
 /// Whether a configuration window over `[start, end)` may be given
 /// (abi::device::CONFIG_WINDOW): kernel64::pci::window_allowed.
+/// And, for an EHCI controller, exactly its USB legacy support
+/// capability, found through HCCPARAMS' EECP (big-usb-fault-1:
+/// kernel64::pci::ehci_legacy_window), for its driver to take the
+/// controller from the firmware.
 pub fn config_window_allowed(address: Address, start: u16, end: u16) -> bool {
     kernel64::pci::window_allowed(&mut Config, address, start, end)
+        || ehci_eecp(address).is_some_and(|eecp| kernel64::pci::ehci_legacy_window(&mut Config, address, eecp, start, end))
+}
+
+/// EHCI controllers' capability registers the kernel has mapped, one
+/// per function and recorded BAR 0 (`pci::EhciMappings`).
+static EHCI_MAPPINGS: kernel64::sync::SpinLock<pci::EhciMappings> = kernel64::sync::SpinLock::new(pci::EhciMappings::new());
+
+/// An EHCI controller's EECP (HCCPARAMS bits 15:8), or None.
+///
+/// Read only through BAR 0 as the boot scan recorded it, while the live
+/// register agrees and the function is awake and decodes memory
+/// (`pci::ehci_registers`): a BAR moved since, by a driver or a device
+/// that lies, is never followed - it could name any page, RAM included.
+/// Mapped through `try_map_mmio`, which fails rather than panics, once
+/// per function and recorded BAR, whatever its ids say later; the lock
+/// is held from the lookup to the insert, so two callers never map it
+/// twice. All ones (no answer) is not kept.
+fn ehci_eecp(address: Address) -> Option<u8> {
+    let mut config = Config;
+    if config.read32(address, 0x08) >> 8 != pci::EHCI_CLASS {
+        return None;
+    }
+    if ASLEEP.lock().iter().any(|(at, _)| *at == address) {
+        return None;
+    }
+    let recorded = BARS.lock().iter().find(|(at, _)| *at == address).and_then(|(_, bars)| bars[0]);
+    let base = pci::ehci_registers(&mut config, address, recorded)?;
+    let ids = pci::ids(&mut config, address);
+    EHCI_MAPPINGS.lock().eecp(
+        address,
+        base,
+        ids,
+        |base| mm::try_map_mmio(base, 0x10),
+        // SAFETY: HCCPARAMS, a read-only capability register at +8 of
+        // the controller's recorded BAR 0 (at least 0x10 bytes), mapped
+        // uncached by `try_map_mmio`; volatile, as any device register.
+        |mapped| u32::from_le(unsafe { ((mapped + 8) as *const u32).read_volatile() }),
+    )
 }
 
 /// abi::device::PIN_AT_ROOT (K14): the function's pin `pin` (1-4)

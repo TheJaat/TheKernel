@@ -1503,6 +1503,42 @@ pub fn try_map_mmio(physical: u64, size: u64) -> Option<u64> {
     Some(virt + (physical - start))
 }
 
+/// `map_mmio` that fails instead of panicking: None if the MMIO window
+/// has no room left or a page cannot be mapped (the window's addresses
+/// it took are then left unused, never handed out again half-mapped).
+/// For mappings a caller can do without (big-usb-fault-1: an EHCI
+/// controller's HCCPARAMS, read for a configuration window).
+pub fn try_map_mmio(physical: u64, size: u64) -> Option<u64> {
+    let start = align_down(physical, PAGE_SIZE);
+    let end = align_up(physical.checked_add(size)?, PAGE_SIZE);
+    let flags = Flags::WRITABLE | Flags::NO_CACHE | Flags::WRITE_THROUGH | Flags::GLOBAL | no_execute();
+
+    let mut next = MMIO_NEXT.lock();
+    let virt = *next;
+    if virt + (end - start) > MMIO_START + MMIO_SIZE {
+        return None;
+    }
+    *next += end - start;
+    let mapped = with_memory(|tables, frames| {
+        let mut done = 0;
+        while done < end - start {
+            if tables.map(VirtAddr::new(virt + done), PhysAddr::new(start + done), PageSize::Size4K, flags, frames).is_err() {
+                // The pages mapped so far taken back - device pages, never
+                // freed as memory - and the addresses left unused.
+                for offset in (0..done).step_by(PAGE_SIZE as usize) {
+                    let _ = tables.unmap(VirtAddr::new(virt + offset));
+                    mmu::flush(virt + offset);
+                }
+                return false;
+            }
+            done += PAGE_SIZE;
+        }
+        true
+    });
+    mmu::commit_mappings();
+    mapped.then_some(virt + (physical - start))
+}
+
 /// Physical memory as the ACPI parser reads it: through the direct map,
 /// refusing any range the direct map does not cover - firmware tables
 /// can point anywhere, and a bad pointer must be an error, not a fault.

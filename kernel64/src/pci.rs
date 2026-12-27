@@ -1073,6 +1073,15 @@ const KEPT_CAPABILITIES: [(u8, u16); 4] = [(0x01, 8), (0x05, 24), (0x10, 0x3C), 
 /// be one over a control the kernel never sees (TheJat-WSL's review,
 /// mail 291: a window touches no capability at all).
 const VENDOR_SPECIFIC: u8 = 0x09;
+/// The EHCI debug port capability (EHCI 1.0, appendix C.2.2): a 4-byte
+/// header - its id, next pointer and where its registers are in a BAR.
+/// Its registers are in that BAR, not here, so it spans 4 bytes: taken
+/// to run to the end of the space, as an unknown last capability is, it
+/// covered Intel ICH's EHCI legacy support at 0x68 (debug port at 0x58,
+/// last), and no driver could take the controller from the firmware
+/// (big-usb-fault-1's review).
+const DEBUG_PORT: u8 = 0x0A;
+const DEBUG_PORT_SIZE: u16 = 4;
 
 /// Whether a window over `[start, end)` of the function's configuration
 /// space may be given: inside its first 256 bytes, past the header, and
@@ -1090,10 +1099,147 @@ pub fn window_allowed(config: &mut impl ConfigSpace, address: Address, start: u1
         let span = match KEPT_CAPABILITIES.iter().find(|(kept, _)| *kept == id) {
             Some(&(_, size)) => size,
             None if id == VENDOR_SPECIFIC => u16::from(config.read8(address, (at as u8).wrapping_add(2))).max(3),
+            None if id == DEBUG_PORT => DEBUG_PORT_SIZE,
             None => list.iter().map(|&(_, other)| u16::from(other)).filter(|&other| other > at).min().unwrap_or(0x100) - at,
         };
         end <= at || start >= at.saturating_add(span)
     })
+}
+
+/// An EHCI controller's class: serial bus, USB, interface 0x20.
+pub const EHCI_CLASS: u32 = 0x0C_03_20;
+/// The USB legacy support extended capability's id (EHCI 1.0, 2.1.7) and
+/// its size: USBLEGSUP and USBLEGCTLSTS.
+pub const EHCI_LEGACY_SUPPORT: u8 = 0x01;
+pub const EHCI_LEGACY_SIZE: u16 = 8;
+
+/// Whether `[start, end)` is exactly an EHCI controller's USB legacy
+/// support capability, for its driver to take the controller from the
+/// firmware (EHCI 1.0, 5.1). EHCI's extended capabilities are a chain of
+/// their own from `eecp` (HCCPARAMS bits 15:8, a register in the
+/// controller's BAR - the caller reads it), not on the PCI list, so
+/// `window_allowed` cannot know them. Only for an EHCI function, only
+/// one USBLEGSUP entry's 8 bytes, inside 0x40-0xFF, and touching no
+/// capability the kernel keeps (by its size).
+pub fn ehci_legacy_window(config: &mut impl ConfigSpace, address: Address, eecp: u8, start: u16, end: u16) -> bool {
+    if config.read32(address, 0x08) >> 8 != EHCI_CLASS || start < WINDOW_FIRST || end > 0x100 || end != start + EHCI_LEGACY_SIZE {
+        return false;
+    }
+    let mut at = eecp & 0xFC;
+    let mut found = false;
+    for _ in 0..48 {
+        if at < 0x40 {
+            break;
+        }
+        let word = config.read32(address, at);
+        if word as u8 == EHCI_LEGACY_SUPPORT && u16::from(at) == start {
+            found = true;
+            break;
+        }
+        at = (word >> 8) as u8 & 0xFC;
+    }
+    found
+        && capabilities(config, address).iter().all(|&(id, cap)| {
+            let cap = u16::from(cap);
+            // Kept ones by their size, a vendor's by its length byte, any
+            // other by its header: the window is the chain's own entry.
+            let span = match KEPT_CAPABILITIES.iter().find(|(kept, _)| *kept == id) {
+                Some(&(_, size)) => size,
+                None if id == VENDOR_SPECIFIC => u16::from(config.read8(address, (cap as u8).wrapping_add(2))).max(3),
+                None => 4,
+            };
+            end <= cap || start >= cap + span
+        })
+}
+
+/// Where an EHCI controller's capability registers are, for the kernel
+/// to read HCCPARAMS (`ehci_legacy_window`'s EECP): BAR 0 as the boot
+/// scan sized and recorded it - a memory BAR of at least 0x10 bytes - and
+/// only while the live register still says the same. A BAR moved since
+/// (a driver, or a device that lies) could point anywhere, RAM included:
+/// never followed. Not while the function is asleep or does not decode
+/// memory. None: refused.
+pub fn ehci_registers(config: &mut impl ConfigSpace, address: Address, recorded: Option<Bar>) -> Option<u64> {
+    let Some(Bar::Memory { base, size, .. }) = recorded else { return None };
+    if base == 0 || size < 0x10 || config.read32(address, 0x08) >> 8 != EHCI_CLASS {
+        return None;
+    }
+    if command(config, address) & COMMAND_MEMORY == 0 {
+        return None;
+    }
+    if let Some(pm) = power_management(config, address) {
+        if power_state(config, address, &pm) != D0 {
+            return None;
+        }
+    }
+    let low = config.read32(address, BAR0);
+    if low & 1 != 0 {
+        return None;
+    }
+    let high = if (low >> 1) & 0x3 == 0x2 { u64::from(config.read32(address, BAR0 + 4)) } else { 0 };
+    (u64::from(low & !0xF) | high << 32 == base).then_some(base)
+}
+
+/// EECP from HCCPARAMS as read: None for all ones (a device that did not
+/// answer - asleep, or gone), which is never kept.
+pub fn eecp_of(hccparams: u32) -> Option<u8> {
+    (hccparams != u32::MAX).then_some((hccparams >> 8) as u8)
+}
+
+/// The kernel's mappings of EHCI controllers' capability registers, and
+/// the EECP read through each. One mapping per function and recorded
+/// BAR 0 - both fixed by the boot scan, so there are never more than the
+/// EHCI functions it recorded, whatever a device says later: an id that
+/// changes (a device that flips its device id, or one swapped) only
+/// clears the EECP kept, which is read again through the same mapping.
+/// The MMIO window gives nothing back, so a mapping made per id would
+/// let a device and a loop of window requests use it all up.
+#[derive(Default)]
+pub struct EhciMappings {
+    entries: Vec<EhciMapping>,
+}
+
+struct EhciMapping {
+    address: Address,
+    base: u64,
+    mapped: u64,
+    ids: (u16, u16),
+    eecp: Option<u8>,
+}
+
+impl EhciMappings {
+    pub const fn new() -> EhciMappings {
+        EhciMappings { entries: Vec::new() }
+    }
+
+    /// The EECP of the function at `address`, its recorded BAR 0 at
+    /// `base` (checked by `ehci_registers`) and its ids now. `map` maps
+    /// the registers (None: could not), only the first time; `read`
+    /// reads HCCPARAMS through the mapping. All ones is not kept.
+    pub fn eecp(&mut self, address: Address, base: u64, ids: (u16, u16), map: impl FnOnce(u64) -> Option<u64>, read: impl FnOnce(u64) -> u32) -> Option<u8> {
+        let n = match self.entries.iter().position(|e| e.address == address && e.base == base) {
+            Some(n) => n,
+            None => {
+                let mapped = map(base)?;
+                self.entries.push(EhciMapping { address, base, mapped, ids, eecp: None });
+                self.entries.len() - 1
+            }
+        };
+        let entry = &mut self.entries[n];
+        if entry.ids != ids {
+            entry.ids = ids;
+            entry.eecp = None;
+        }
+        if entry.eecp.is_none() {
+            entry.eecp = eecp_of(read(entry.mapped));
+        }
+        entry.eecp
+    }
+
+    /// How many mappings: bounded by the EHCI functions recorded at boot.
+    pub fn mappings(&self) -> usize {
+        self.entries.len()
+    }
 }
 
 // ---- Device power states (K83, devpower-1) ------------------------------
@@ -2285,6 +2431,147 @@ mod tests {
         assert_eq!((bus.read32(a, 0x84), bus.read32(a, 0x88), bus.read32(a, 0x8C)), (0xFEE0_2000, 0, 0x40));
         assert_eq!(bus.read32(a, 0x90), 0, "message 0 unmasked");
         assert_eq!(bus.read32(a, 0x80) >> 16, 0x018B, "one message, on; what it is capable of kept");
+    }
+
+    /// big-usb-fault-1: Intel ICH's EHCI - power management at 0x50, the
+    /// debug port at 0x58 (last on the list), the legacy support
+    /// capability at EECP 0x68. Its 8 bytes may be a window; nothing
+    /// over power management is.
+    #[test]
+    fn an_ich_ehci_controllers_legacy_support_may_be_a_window() {
+        let mut bus = Bus::default();
+        let mut f = function(0x8086, 0x293A, 0x0C_03_20, false);
+        f.words[1] = 0x0010_0000;
+        f.words[CAPABILITIES as usize / 4] = 0x50;
+        f.words[0x50 / 4] = 0xC9C2_5801; // PM, next 0x58
+        f.words[0x58 / 4] = 0x20A0_000A; // debug port, last
+        f.words[0x68 / 4] = 0x0001_0001; // USBLEGSUP, the BIOS's
+        let a = at(0, 0x1D, 7);
+        bus.0.insert(a, f);
+        // The debug port is its 4-byte header: 0x5C on is free.
+        assert!(window_allowed(&mut bus, a, 0x68, 0x70), "past the debug port's header");
+        assert!(!window_allowed(&mut bus, a, 0x58, 0x5C), "the debug port's header");
+        assert!(!window_allowed(&mut bus, a, 0x54, 0x58), "power management's control");
+        // Through EECP: exactly the capability's 8 bytes.
+        assert!(ehci_legacy_window(&mut bus, a, 0x68, 0x68, 0x70));
+        assert!(!ehci_legacy_window(&mut bus, a, 0x68, 0x68, 0x6C), "not the whole capability");
+        assert!(!ehci_legacy_window(&mut bus, a, 0x68, 0x6C, 0x74), "not where the capability is");
+        assert!(!ehci_legacy_window(&mut bus, a, 0x50, 0x50, 0x58), "power management, named as EECP");
+        assert!(!ehci_legacy_window(&mut bus, a, 0x00, 0x68, 0x70), "no EECP");
+        // A chain: a capability of another id first, then USBLEGSUP.
+        bus.0.get_mut(&a).unwrap().words[0x60 / 4] = 0x0000_680A;
+        assert!(ehci_legacy_window(&mut bus, a, 0x60, 0x68, 0x70));
+        assert!(!ehci_legacy_window(&mut bus, a, 0x60, 0x60, 0x68), "an extended capability that is not legacy support");
+        // Not an EHCI controller: never.
+        let mut x = function(0x8086, 0x293A, 0x0C_03_30, false);
+        x.words[0x68 / 4] = 0x0001_0001;
+        let b = at(0, 0x14, 0);
+        bus.0.insert(b, x);
+        assert!(!ehci_legacy_window(&mut bus, b, 0x68, 0x68, 0x70), "an xHCI controller");
+        // A USBLEGSUP over power management: refused.
+        let mut y = function(0x8086, 0x293A, 0x0C_03_20, false);
+        y.words[1] = 0x0010_0000;
+        y.words[CAPABILITIES as usize / 4] = 0x68;
+        y.words[0x68 / 4] = 0x0000_0001;
+        let c = at(0, 0x1A, 7);
+        bus.0.insert(c, y);
+        assert!(!ehci_legacy_window(&mut bus, c, 0x68, 0x68, 0x70), "power management's registers");
+    }
+
+    /// big-usb-fault-1's second review: HCCPARAMS is read only through
+    /// BAR 0 as recorded at boot, and only while the live BAR agrees.
+    #[test]
+    fn an_ehci_controllers_registers_are_its_recorded_bar_0_only() {
+        let mut bus = Bus::default();
+        let mut f = function(0x8086, 0x293A, 0x0C_03_20, false);
+        f.words[1] = u32::from(COMMAND_MEMORY);
+        f.words[BAR0 as usize / 4] = 0xFEBF_1000;
+        let a = at(0, 0x1D, 7);
+        bus.0.insert(a, f);
+        let recorded = Some(Bar::Memory { base: 0xFEBF_1000, size: 0x400, prefetchable: false });
+        assert_eq!(ehci_registers(&mut bus, a, recorded), Some(0xFEBF_1000));
+        // Moved since boot: to RAM, say.
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4] = 0x0010_0000;
+        assert_eq!(ehci_registers(&mut bus, a, recorded), None, "a BAR that is not the recorded one");
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4] = 0xFEBF_1000;
+        // An I/O BAR, recorded or live; too small; no record.
+        assert_eq!(ehci_registers(&mut bus, a, Some(Bar::Io { base: 0xC000, size: 0x20 })), None, "an I/O BAR");
+        assert_eq!(ehci_registers(&mut bus, a, Some(Bar::Memory { base: 0xFEBF_1000, size: 8, prefetchable: false })), None, "too small");
+        assert_eq!(ehci_registers(&mut bus, a, None), None);
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4] = 0xC001;
+        assert_eq!(ehci_registers(&mut bus, a, recorded), None, "an I/O BAR live");
+        // Each check alone: an I/O BAR live at the recorded memory base,
+        // and a recorded I/O BAR whose base the live register names.
+        let low = Some(Bar::Memory { base: 0xC000, size: 0x400, prefetchable: false });
+        assert_eq!(ehci_registers(&mut bus, a, low), None, "an I/O BAR live, at the recorded base");
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4] = 0xC000;
+        assert_eq!(ehci_registers(&mut bus, a, Some(Bar::Io { base: 0xC000, size: 0x20 })), None, "a recorded I/O BAR");
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4] = 0xFEBF_1000;
+        // Memory not decoded.
+        bus.0.get_mut(&a).unwrap().words[1] = 0;
+        assert_eq!(ehci_registers(&mut bus, a, recorded), None, "memory not decoded");
+        bus.0.get_mut(&a).unwrap().words[1] = u32::from(COMMAND_MEMORY) | 0x0010_0000;
+        // Asleep: power management at 0x50 in D3hot.
+        bus.0.get_mut(&a).unwrap().words[CAPABILITIES as usize / 4] = 0x50;
+        bus.0.get_mut(&a).unwrap().words[0x50 / 4] = 0xC9C2_0001;
+        bus.0.get_mut(&a).unwrap().words[0x54 / 4] = 3;
+        assert_eq!(ehci_registers(&mut bus, a, recorded), None, "in D3hot");
+        bus.0.get_mut(&a).unwrap().words[0x54 / 4] = 0;
+        assert_eq!(ehci_registers(&mut bus, a, recorded), Some(0xFEBF_1000), "in D0");
+        // A 64-bit BAR: both halves must agree.
+        let wide = Some(Bar::Memory { base: 0x1_FEBF_1000, size: 0x400, prefetchable: false });
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4] = 0xFEBF_1004;
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4 + 1] = 1;
+        assert_eq!(ehci_registers(&mut bus, a, wide), Some(0x1_FEBF_1000));
+        bus.0.get_mut(&a).unwrap().words[BAR0 as usize / 4 + 1] = 0;
+        assert_eq!(ehci_registers(&mut bus, a, wide), None, "the high half moved");
+        // Not EHCI.
+        let mut x = function(0x8086, 0x1E31, 0x0C_03_30, false);
+        x.words[1] = u32::from(COMMAND_MEMORY);
+        x.words[BAR0 as usize / 4] = 0xFEBF_1000;
+        let b = at(0, 0x14, 0);
+        bus.0.insert(b, x);
+        assert_eq!(ehci_registers(&mut bus, b, recorded), None, "xHCI");
+        // All ones: not an answer.
+        assert_eq!(eecp_of(u32::MAX), None, "all ones");
+        assert_eq!(eecp_of(0x0000_6871), Some(0x68));
+        assert_eq!(eecp_of(0x0000_0001), Some(0));
+    }
+
+    /// big-usb-fault-1's fourth review: a device that flips its ids does
+    /// not make the kernel map again - one mapping per function and
+    /// recorded BAR, the EECP read again through it.
+    #[test]
+    fn ehci_mappings_are_one_per_function_whatever_its_ids_say() {
+        let mut m = EhciMappings::new();
+        let a = at(0, 0x1D, 7);
+        let mut maps = 0;
+        let mut reads = 0;
+        for n in 0..1000u16 {
+            let ids = (0x8086, 0x293A ^ (n & 1));
+            let got = m.eecp(a, 0xFEBF_1000, ids, |base| { maps += 1; Some(base | 0xFFFF_0000_0000_0000) }, |mapped| {
+                assert_eq!(mapped, 0xFFFF_0000_FEBF_1000, "read through the one mapping");
+                reads += 1;
+                0x0000_6871
+            });
+            assert_eq!(got, Some(0x68));
+        }
+        assert_eq!((maps, m.mappings()), (1, 1), "ids flipping 1000 times: one mapping");
+        assert_eq!(reads, 1000, "each id change reads again");
+        // The same ids: read once, then kept.
+        let before = reads;
+        for _ in 0..10 {
+            m.eecp(a, 0xFEBF_1000, (0x8086, 0x293B), |_| panic!("mapped again"), |_| { reads += 1; 0x0000_6871 });
+        }
+        assert_eq!(reads, before, "kept while the ids stay");
+        // All ones: not kept, read again next time; a failed map: None,
+        // nothing kept.
+        let b = at(0, 0x1A, 7);
+        assert_eq!(m.eecp(b, 0xFEBF_2000, (0x8086, 0x2938), |base| Some(base), |_| u32::MAX), None);
+        assert_eq!(m.eecp(b, 0xFEBF_2000, (0x8086, 0x2938), |_| panic!("mapped again"), |_| 0x0000_6871), Some(0x68));
+        let c = at(0, 0x1B, 7);
+        assert_eq!(m.eecp(c, 0xFEBF_3000, (0x8086, 0x2938), |_| None, |_| panic!("no mapping to read")), None);
+        assert_eq!(m.mappings(), 2);
     }
 
     /// prt-2: a window is given over a chipset's own registers, never
