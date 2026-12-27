@@ -25,7 +25,9 @@
 # (`wakestress altstack`): a write must not run past its end. And a
 # timer's signals while the program does nothing but malloc and free
 # (`wakestress deferred`): one deferred inside malloc must be delivered as
-# malloc's part ends.
+# malloc's part ends. And standard input read in part, then handed to
+# a child (`wakestress forward`): libc forwards the bytes it holds with
+# a thread of the taaj crate's, which allocates.
 #
 #   usage: wake-test.sh ARCH IMAGE DISK LOG WAKESTRESS [CHILDREN [BUSY [HANDLED]]]
 #
@@ -41,6 +43,7 @@ PROGRAM=$5
 CHILDREN=${6:-3000}
 BUSY=${7:-1000}
 HANDLED=${8:-500}
+FORWARDED=20
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
@@ -79,7 +82,8 @@ while [ "$n" -le "$HANDLED" ]; do
     n=$((n + 250))
 done
 steps="$steps see~~:bytes,written,by $(keys "with programs wakestress deferred $HANDLED") ret"
-steps="$steps see~~:all,delivered $(keys "with programs wakestress $CHILDREN") ret"
+steps="$steps see~~:all,delivered $(keys "with programs wakestress forward $FORWARDED") ret"
+steps="$steps see~~:all,read $(keys "with programs wakestress $CHILDREN") ret"
 n=250
 while [ "$n" -le "$CHILDREN" ]; do
     steps="$steps see~~:wakestress:,$n,children"
@@ -114,9 +118,11 @@ grep -aq "^wakestress: $HANDLED altstack children, all reaped" "$LOG.text" ||
 grep -a "^wakestress: altstack: deepest" "$LOG.text" | head -1 | sed 's/^/wake-test: /'
 grep -aq "^wakestress: $HANDLED deferred signals, all delivered$" "$LOG.text" ||
     fail "wakestress deferred did not see all $HANDLED signals - last said: $(grep -a '^wakestress:' "$LOG.text" | tail -1)"
+grep -aq "^wakestress: $FORWARDED forwarded, all read$" "$LOG.text" ||
+    fail "wakestress forward did not hand on all $FORWARDED streams - last said: $(grep -a '^wakestress:' "$LOG.text" | tail -1)"
 grep -aq "^wakestress: $CHILDREN children, all reaped$" "$LOG.text" ||
     fail "wakestress did not reap all $CHILDREN children - last said: $(grep -a '^wakestress:' "$LOG.text" | tail -1)"
 grep -aq '"wakestress" exited with code 0' "$LOG.text" || fail "wakestress did not exit with code 0"
 grep -aq "^wakestress: $WATCHED waited for, watched$" "$LOG.text" ||
     fail "wakestress watched did not end - last said: $(grep -a '^wakestress:' "$LOG.text" | tail -1)"
-echo "wake-test: $BUSY children ended while the parent worked in malloc, $HANDLED reaped by a handler that met every lock its thread holds, $HANDLED by one on a 4 KiB signal stack, $HANDLED signals deferred inside malloc delivered, and $CHILDREN more, each noticed; $WATCHED waited for by a process asked after all the while"
+echo "wake-test: $BUSY children ended while the parent worked in malloc, $HANDLED reaped by a handler that met every lock its thread holds, $HANDLED by one on a 4 KiB signal stack, $HANDLED signals deferred inside malloc delivered, $FORWARDED held streams forwarded, and $CHILDREN more, each noticed; $WATCHED waited for by a process asked after all the while"

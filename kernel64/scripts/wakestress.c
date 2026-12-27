@@ -67,6 +67,15 @@
  *                   handler mallocs too, and fills its blocks: one
  *                   handed out twice changes the program's.
  *                   "wakestress: N deferred signals, all delivered"
+ *   wakestress forward N    N times: a program whose standard input is
+ *                   a pipe reads 1 byte of a longer message (the rest
+ *                   held in it), then starts a child on the same
+ *                   standard input - which libc feeds with a thread of
+ *                   its own (spawn.rs's `forwarded`, a thread of the
+ *                   taaj crate's, not a pthread) that allocates as it
+ *                   starts. The child must read every byte after the
+ *                   first, in order.
+ *                   "wakestress: N forwarded, all read"
  *
  * A lost wake-up leaves the parent in poll for ever: no more lines.
  */
@@ -613,6 +622,110 @@ static int deferred(int count)
     return 0;
 }
 
+/* `forward`: the stream's byte at `at`, and its length. */
+#define FORWARD_FIRST 4000
+#define FORWARD_TOTAL (FORWARD_FIRST + 30000)
+
+static unsigned char forward_byte(long at)
+{
+    return (unsigned char)(at * 7 + 3);
+}
+
+static int forward_child(void)
+{
+    static unsigned char buffer[4096];
+    long at = 1;
+    for (;;) {
+        ssize_t n = read(0, buffer, sizeof buffer);
+        if (n < 0 && errno == EINTR)
+            continue;
+        if (n <= 0)
+            break;
+        for (ssize_t i = 0; i < n; i++, at++) {
+            if (buffer[i] != forward_byte(at)) {
+                printf("wakestress: failed: forwarded byte %ld wrong\n", at);
+                return 1;
+            }
+        }
+    }
+    if (at != FORWARD_TOTAL) {
+        printf("wakestress: failed: the child read %ld bytes of %d\n", at - 1, FORWARD_TOTAL - 1);
+        return 1;
+    }
+    return 0;
+}
+
+/* The middle program: its standard input is the pipe; one byte read
+ * (taaj::Input takes the whole message and holds the rest), then a
+ * child started on the same standard input - libc hands it the bytes
+ * held and the rest through a thread of its own. Its exit is the
+ * child's. */
+static int forward_middle(void)
+{
+    unsigned char first;
+    if (read(0, &first, 1) != 1 || first != forward_byte(0)) {
+        printf("wakestress: failed: the middle's first byte\n");
+        return 1;
+    }
+    char *argv[] = {"wakestress", "forward-child", NULL};
+    pid_t child;
+    int code = posix_spawnp(&child, "wakestress", NULL, NULL, argv, NULL);
+    if (code != 0) {
+        printf("wakestress: failed: the middle's posix_spawnp %d\n", code);
+        return 1;
+    }
+    int status;
+    if (waitpid(child, &status, 0) != child || !WIFEXITED(status))
+        return 1;
+    return WEXITSTATUS(status);
+}
+
+static int forward(int count)
+{
+    static unsigned char stream[FORWARD_TOTAL];
+    for (long at = 0; at < FORWARD_TOTAL; at++)
+        stream[at] = forward_byte(at);
+    for (int n = 1; n <= count; n++) {
+        int out[2];
+        if (pipe(out) != 0) {
+            printf("wakestress: failed: pipe errno %d\n", errno);
+            return 1;
+        }
+        posix_spawn_file_actions_t actions;
+        posix_spawn_file_actions_init(&actions);
+        posix_spawn_file_actions_adddup2(&actions, out[0], 0);
+        posix_spawn_file_actions_addclose(&actions, out[1]);
+        char *argv[] = {"wakestress", "forward-middle", NULL};
+        pid_t middle;
+        int code = posix_spawnp(&middle, "wakestress", &actions, NULL, argv, NULL);
+        posix_spawn_file_actions_destroy(&actions);
+        close(out[0]);
+        if (code != 0) {
+            printf("wakestress: failed: posix_spawnp %d, round %d\n", code, n);
+            return 1;
+        }
+        /* One message of FORWARD_FIRST bytes the middle reads 1 of, then
+         * the rest in pieces. */
+        for (long at = 0; at < FORWARD_TOTAL;) {
+            long piece = at == 0 ? FORWARD_FIRST : (FORWARD_TOTAL - at < 3000 ? FORWARD_TOTAL - at : 3000);
+            ssize_t went = write(out[1], stream + at, (size_t)piece);
+            if (went <= 0) {
+                printf("wakestress: failed: write errno %d, round %d\n", errno, n);
+                return 1;
+            }
+            at += went;
+        }
+        close(out[1]);
+        int status;
+        if (waitpid(middle, &status, 0) != middle || !WIFEXITED(status) || WEXITSTATUS(status) != 0) {
+            printf("wakestress: failed: the forwarded child, round %d (status %#x)\n", n, status);
+            return 1;
+        }
+    }
+    printf("wakestress: %d forwarded, all read\n", count);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "quiet") == 0)
@@ -623,6 +736,12 @@ int main(int argc, char **argv)
         printf("child here\n");
         return 0;
     }
+    if (argc > 1 && strcmp(argv[1], "forward-child") == 0)
+        return forward_child();
+    if (argc > 1 && strcmp(argv[1], "forward-middle") == 0)
+        return forward_middle();
+    if (argc > 2 && strcmp(argv[1], "forward") == 0)
+        return forward(atoi(argv[2]));
     int count = argc > 1 ? atoi(argv[1]) : 1000;
     if (pipe(signal_pipe) != 0) {
         printf("wakestress: failed: the signal pipe\n");
