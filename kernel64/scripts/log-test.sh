@@ -38,6 +38,18 @@ count() { text "$1" | grep -acE "$2"; }
 keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
+# A system log left ending inside a line (logd-stop-2), as a logd ended
+# inside a write leaves it: this boot's first line must begin a line of
+# its own, not be glued to that half - the second boot's count of the
+# start lines finds a glued one missing.
+ROOT=$(cd "$HERE/../../.." && pwd)
+TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+CUT='a line cut by a stop, with no newline'
+for dir in var var/log; do
+    "$TFSTOOL" mkdir "$DISK" "$dir" > /dev/null 2>&1
+done
+printf '2026-01-01 00:00:00.000 logd       info  %s' "$CUT" > "$LOG.cut"
+"$TFSTOOL" put "$DISK" var/log/system.log "$LOG.cut" > /dev/null || fail "cannot put a cut system log on $DISK"
 echo "Booting $ARCH twice on one disk for the system log (logs: $LOG.first, $LOG.second)..."
 # A line in the file: its date, the writer, the level, the text.
 # ("early boot" before the kernel's clock runs.)
@@ -108,7 +120,13 @@ has "$LOG.first" '^the last lines it printed \([0-9]+\):$' "the latest report di
 has "$LOG.first" '^\[init\] stopped logd' "init did not stop logd when switching off"
 # The burst whole on the serial log (logd-stop-1), and logd stopped
 # before the virtio console it writes the log on.
-[ "$(count "$LOG.first" "^$BURST_LINE")" -eq "$BURST_LINES" ] || fail "$LOG.first: the serial log has $(count "$LOG.first" "^$BURST_LINE") of the $BURST_LINES lines written just before poweroff"
+# Each counted once: under TCG a virtio console that falls behind the
+# burst can have the kernel take the console back mid-burst (a second
+# with no CARRIED) and replay from the place last said, while logd's
+# batch already sent is written too - lines twice, none lost. Losses
+# are what this counts.
+burst_seen=$(text "$LOG.first" | grep -aE "^$BURST_LINE" | sort -u | wc -l)
+[ "$burst_seen" -eq "$BURST_LINES" ] || fail "$LOG.first: the serial log has $burst_seen of the $BURST_LINES lines written just before poweroff"
 # Every service init started said stopped on the serial log, but power,
 # which stays (before logd-stop-1 the lines after vconsole's stop were
 # lost: under KVM, every "stopped" line before logd's).
@@ -125,6 +143,8 @@ text "$LOG.first" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED
 
 boot "$LOG.second" 40 "$KEPT $(keys 'log -a -s logd') ret ~ $(keys 'log -b -s logd') ret ~ $(keys 'log -a -s hello') ret ~ \
 $(keys "echo kept: \$(log -a | grep -c '$BURST_LINE') of $BURST_LINES") ret ~"
+# The cut line kept as it was, a line of its own (logd-stop-2).
+has "$LOG.second" "${LINE}logd +info +$CUT\$" "the cut line left by an earlier stop was not kept whole, or this boot's first line was glued to it"
 [ "$(count "$LOG.second" "${LINE}logd +info +--- the system started ---$")" -eq 3 ] \
     || fail "$LOG.second: log -a -s logd did not show both boots' start, and log -b this one's only (the first boot's log not kept?)"
 [ "$(count "$LOG.second" "$HELLO")" -eq 4 ] || fail "$LOG.second: log -a -s hello did not show both boots' two hellos"
