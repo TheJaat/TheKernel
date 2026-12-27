@@ -1480,10 +1480,13 @@ fn receive_serving(
         // waits to send to this end (K64). A part of a stream's message
         // taken (pipe-capacity-1) leaves the rest queued, and rarely
         // makes a message's room: a writer woken by each read of a byte
-        // sent again, was refused and waited again - on another CPU, one
-        // round for each byte read. clib's 1 MB record read a byte at a
-        // time took over 120 s so on AArch64 with 2 and 4 CPUs, and its
-        // alarm ended it (stack-night-3's S: aarch64-keys, -imaged, -tcc).
+        // was scheduled on another CPU, found no room (its wait looks at
+        // `Waitable::ready` again, in the kernel) and slept again - one
+        // wake-up and trip through the scheduler for each byte read, its
+        // look taking the channel's lock from the reader. clib's 1 MB
+        // record read a byte at a time took 115 s of its alarm's 120 so
+        // on AArch64 with 2 CPUs (stack-night-3's S: aarch64-keys,
+        // -imaged, -tcc); 86 s without the wake-ups.
         let room = !matches!(state.can_send(peer(end.end)), Err(Error::QueueFull));
         drop(state);
         let (sender, client) = (message.priority, message.client);
