@@ -209,6 +209,7 @@ fn dispatch_inner(number: u64, args: &mut [u64; 6], returning_args: bool) -> u64
             call::HIBERNATE_SNAPSHOT => ipc::hibernate_snapshot(args[0]),
             call::IDLE_STATES => ipc::idle_states(args[0], args[1], args[2], args[3]),
             call::PERF_STATES => ipc::perf_states(args[0], args[1], args[2], args[3], args[4]),
+            call::CPU_POWER => ipc::cpu_power(args[0], args[1], args[2], args[3], args[4]),
             call::THROTTLE_STATES => ipc::throttle_states(args[0], args[1], args[2], args[3]),
             call::HIBERNATE_RESTORE => ipc::hibernate_restore(args[0], args[1]),
             call::SUSPEND => crate::power::suspend(args[0], args[1], args[2]),

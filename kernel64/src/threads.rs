@@ -448,8 +448,16 @@ impl kernel64::sched::IdleCpu for IdleHere {
         let cpu = arch::cpu();
         let start = now_ns();
         IDLE_TIMERS_AT[cpu].store(timer_interrupts_on(cpu), Ordering::Relaxed);
-        self.sleep();
-        IDLE_LAST_NS[cpu].store(now_ns().saturating_sub(start), Ordering::Relaxed);
+        let halted = self.sleep();
+        let slept = now_ns().saturating_sub(start);
+        IDLE_LAST_NS[cpu].store(slept, Ordering::Relaxed);
+        // Every halt counted (K157, k157-cpu-power-1), with no table too:
+        // how often, and for how long - the halt and the interrupt that
+        // ends it, timed by this idle's own two clock reads.
+        if halted && cpu < MAX_CPUS {
+            HALTS[cpu].halts.fetch_add(1, Ordering::Relaxed);
+            HALTS[cpu].ns.fetch_add(slept, Ordering::Relaxed);
+        }
         #[cfg(target_arch = "x86_64")]
         self.learn();
     }
@@ -500,12 +508,14 @@ impl IdleHere {
     }
 
     /// The sleep itself: the deepest state that pays (idle-loop-1), or a
-    /// halt.
-    fn sleep(&mut self) {
+    /// halt - true for a halt (k157-cpu-power-1's counters).
+    fn sleep(&mut self) -> bool {
         #[cfg(target_arch = "x86_64")]
         if let Some((entries, count)) = &self.table {
             let entries = &entries[..*count];
-            let chosen = kernel64::idle::choose(entries, arch::time_to_timer_us(), kernel64::idle::IDLE_LATENCY_MAX_US);
+            // Under the policy's limit (K157, k157-cpu-power-1: the
+            // cpupower service's; 200 us, idle-loop-1's, by default).
+            let chosen = kernel64::idle::choose(entries, arch::time_to_timer_us(), kernel64::cpupower::LIMITS.idle_limit_us());
             if let Some(n) = chosen {
                 let cpu = arch::cpu();
                 IDLE_ENTERED[cpu][n].fetch_add(1, Ordering::Relaxed);
@@ -531,12 +541,31 @@ impl IdleHere {
                     }
                     policy().set_polling(cpu, false);
                     policy().set_idle_exit(cpu, 0);
-                    return;
+                    return false;
                 }
             }
         }
         arch::halt_masked();
+        true
     }
+}
+
+/// One CPU's halts and the nanoseconds in them (K157,
+/// k157-cpu-power-1), on a cache line of its own - as the governor's rows
+/// (k252-wake-2): each CPU adds to its own at every idle, and neighbours
+/// sharing a line would make each other's idles miss.
+#[repr(align(64))]
+struct HaltCount {
+    halts: AtomicU64,
+    ns: AtomicU64,
+}
+
+/// Every CPU's - for the cpupower service, through CPU_POWER.
+static HALTS: [HaltCount; MAX_CPUS] = [const { HaltCount { halts: AtomicU64::new(0), ns: AtomicU64::new(0) } }; MAX_CPUS];
+
+/// How many times `cpu` halted, and the nanoseconds it spent halted.
+pub fn halts_on(cpu: usize) -> (u64, u64) {
+    if cpu < MAX_CPUS { (HALTS[cpu].halts.load(Ordering::Relaxed), HALTS[cpu].ns.load(Ordering::Relaxed)) } else { (0, 0) }
 }
 
 /// Per CPU, per entry of the idle-state table: how often it was chosen,
@@ -845,8 +874,16 @@ fn choose_speed(cpu: usize, now: u64) {
     // The limit (_PPC) lowered under the speed cap (energy-cap-1:
     // passive cooling, the firmware's throttling limit) - read afresh
     // each window, so a new cap holds within one.
-    let cap = crate::energies::cap();
-    let table = perf::TABLE.try_read().map(|(entries, count, limit)| (entries, count, perf::capped(&entries[..count.min(entries.len())], limit, cap), version));
+    // And the policy's limits for this CPU (K157, k157-cpu-power-1): its
+    // ceiling with the cap; its floor cuts the table's slow end, never
+    // above the capped limit (cpupower::floor_count).
+    let speed = kernel64::cpupower::LIMITS.speed(cpu);
+    let cap = crate::energies::cap().min(u32::from(speed.max));
+    let table = perf::TABLE.try_read().map(|(entries, count, limit)| {
+        let all = &entries[..count.min(entries.len())];
+        let limit = perf::capped(all, limit, cap);
+        (entries, kernel64::cpupower::floor_count(all, limit, u32::from(speed.min)), limit, version)
+    });
     let policy = perf::Policy::from_profile(crate::energies::profile());
     match perf::GOVERNOR.decide(cpu, now, table, policy) {
         Some(perf::Change::To { index, control }) => {

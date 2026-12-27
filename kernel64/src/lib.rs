@@ -99,6 +99,7 @@ pub mod idle;
 pub mod incall;
 pub mod perf;
 pub mod dtime;
+pub mod cpupower;
 pub mod throttle;
 pub mod hibernate;
 pub mod thermal;

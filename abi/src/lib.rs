@@ -1126,7 +1126,19 @@ pub mod call {
     /// (MEMORY_SAME_ACCOUNT, 115, swap-limits-1: the highest; 109 is
     /// JOB_TERMINAL, 108 SCHED_GROUP_WEIGHT, 112 and 113 K251's register
     /// calls; 110, 111 and 114 free in this stack.)
-    pub const LAST: u64 = MEMORY_SAME_ACCOUNT;
+    /// (CPU_POWER, 116, k157-cpu-power-1: the highest now.)
+    pub const LAST: u64 = CPU_POWER;
+    /// cpu_power(handle, op, cpu, value, out) (K157, k157-cpu-power-1):
+    /// the CPUs' power policy's levers - the longest idle-state exit
+    /// latency an idle CPU may take, and each CPU's speed floor, ceiling
+    /// and energy-performance preference. Only on the kernel's
+    /// cpu-power handle (offered to init as "cpu-power", which only the
+    /// cpupower service is granted): WrongType for any other handle,
+    /// the system handle with POWER included. abi::cpu_power says the
+    /// ops. The thermal cap (the power service's) stays a ceiling over
+    /// all of it. 116: 110, 111 and 114 are held on branches not yet
+    /// merged.
+    pub const CPU_POWER: u64 = 116;
     /// job_terminal(handle, op, value) (K45, k45-k253-1, k45-2): a job's
     /// place at its terminal, which its shell keeps on the job's group of
     /// processes - `job_terminal`'s module says each op. SET and SIGNAL
@@ -1367,6 +1379,64 @@ pub mod perf {
     /// PERF_STATES' answer where the CPU chooses its own speed: this
     /// bit, and the ratio made HWP's maximum in the low byte.
     pub const HWP: u64 = 1 << 32;
+}
+
+/// CPU_POWER's ops and words (K157, k157-cpu-power-1): the policy's
+/// levers, on the cpu-power handle only.
+pub mod cpu_power {
+    /// `cpu` for every CPU.
+    pub const ALL_CPUS: u64 = u64::MAX;
+    /// GET(cpu, out): WORDS words about `cpu` (below) written to `out`.
+    pub const GET: u64 = 0;
+    /// IDLE_LIMIT(ALL_CPUS, us): the longest exit latency an idle CPU
+    /// may take, 0..=abi::idle::LATENCY_MAX_US microseconds - 0 halts
+    /// only. Every CPU, at its next idle. InvalidArgument past it, or
+    /// for one CPU (one limit for all, as the table is).
+    pub const IDLE_LIMIT: u64 = 1;
+    /// SPEED(cpu or ALL_CPUS, value): bits 7:0 the lowest speed and
+    /// 15:8 the highest, in percent of the CPU's fastest (0..=100 and
+    /// 1..=100, lowest at most highest); bit 24 set: bits 23:16 are the
+    /// EPP (HWP's energy-performance preference, 0 fastest .. 255
+    /// most frugal), clear: the profile's. Any other bit set, or a
+    /// value out of range: InvalidArgument. Taken by the CPU at its
+    /// next tick (HWP) or its governor's next window (P-states).
+    pub const SPEED: u64 = 2;
+    pub const EPP_GIVEN: u64 = 1 << 24;
+    /// The value SPEED takes for `min`..=`max` percent and `epp` (None:
+    /// the profile's).
+    pub const fn speed(min: u8, max: u8, epp: Option<u8>) -> u64 {
+        let epp = match epp {
+            Some(e) => EPP_GIVEN | (e as u64) << 16,
+            None => 0,
+        };
+        min as u64 | (max as u64) << 8 | epp
+    }
+    /// The idle limit's default, before any SPEED or IDLE_LIMIT: 200 us
+    /// (idle-loop-1's constant).
+    pub const IDLE_LIMIT_DEFAULT_US: u64 = 200;
+    /// GET's words: the profile in force (abi::energy::PROFILE_*), the
+    /// idle limit (us), the states in the idle table, whether the CPU
+    /// chooses its own speed (HWP: 1), the P-state table's entries and
+    /// its fastest and slowest MHz (0s without one), the thermal cap
+    /// (percent, 100 none), this CPU's lowest and highest speed in
+    /// percent and its EPP word (EPP_GIVEN | epp, or 0: the profile's),
+    /// how many times this CPU halted and the nanoseconds it spent
+    /// halted (the halt and the interrupt that ended it), and the CPUs.
+    pub const WORDS: usize = 14;
+    pub const W_PROFILE: usize = 0;
+    pub const W_IDLE_LIMIT: usize = 1;
+    pub const W_IDLE_STATES: usize = 2;
+    pub const W_HWP: usize = 3;
+    pub const W_PERF_STATES: usize = 4;
+    pub const W_FASTEST_MHZ: usize = 5;
+    pub const W_SLOWEST_MHZ: usize = 6;
+    pub const W_CAP: usize = 7;
+    pub const W_MIN: usize = 8;
+    pub const W_MAX: usize = 9;
+    pub const W_EPP: usize = 10;
+    pub const W_HALTS: usize = 11;
+    pub const W_HALT_NS: usize = 12;
+    pub const W_CPUS: usize = 13;
 }
 
 /// THROTTLE_STATES' table (K157, tstates-apply-1): an entry per state,

@@ -135,11 +135,26 @@ pub fn on_tick(now: u64) {
         APPLIED[cpu].store(set, Ordering::Relaxed);
         if HWP.load(Ordering::Relaxed) != 0 {
             if let Some(profile) = Profile::from_number(PROFILE.load(Ordering::Relaxed)) {
+                // The policy's limits for this CPU (K157,
+                // k157-cpu-power-1: the cpupower service's), none by
+                // default.
+                let limits = &kernel64::cpupower::LIMITS;
+                let speed = limits.speed(cpu);
                 // HWP's maximum: `_PPC`'s, under the cap (energy-cap-1)
-                // - worked out against this CPU's own highest ratio.
+                // and the policy's ceiling - worked out against this
+                // CPU's own highest ratio. A ceiling, like a cap, once
+                // set must give the speed back when lifted.
                 let ppc = u32::from(HWP_MAX.load(Ordering::Relaxed));
-                let max = kernel64::perf::hwp_ceiling(arch::energy::hwp_highest(), ppc, cap(), CAPPED.load(Ordering::Relaxed));
-                arch::energy::set_hwp(profile.epp(), max);
+                let highest = arch::energy::hwp_highest();
+                let ceiling = cap().min(u32::from(speed.max));
+                let lowered = CAPPED.load(Ordering::Relaxed) || limits.changes() != 0;
+                let max = kernel64::perf::hwp_ceiling(highest, ppc, ceiling, lowered);
+                // And its minimum, the policy's floor: written only once a
+                // floor was ever set (left as the firmware set it before),
+                // never over the maximum (perf::with_hwp_min).
+                let min = kernel64::cpupower::hwp_min_ratio(highest, u32::from(speed.min));
+                let word = kernel64::cpupower::hwp_word(max, min, limits.floored());
+                arch::energy::set_hwp(speed.epp.unwrap_or(profile.epp()), word);
             }
         }
     }
@@ -167,6 +182,13 @@ pub fn on_tick(now: u64) {
 /// then not used.
 pub fn hwp() -> bool {
     HWP.load(Ordering::Relaxed) != 0
+}
+
+/// Every CPU's HWP request written again at its next tick (K157,
+/// k157-cpu-power-1): the policy's limits changed.
+pub fn apply_all() {
+    let _s = STATE.lock();
+    SET.fetch_add(1, Ordering::Release);
 }
 
 /// HWP's maximum set to `ratio` (0: the CPU's own), with the profile's

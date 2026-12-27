@@ -20,15 +20,20 @@ pub fn cpuid() -> Cpuid {
 }
 
 /// What the idle states may use (K157, idle-states-1): MONITOR/MWAIT
-/// (leaf 1), the mwait sub-states per C-state (leaf 5), ARAT (leaf 6)
+/// (leaf 1), the mwait sub-states per C-state and the masked-interrupt
+/// break (leaf 5), ARAT (leaf 6)
 /// and an invariant TSC (0x8000_0007). Checked by kernel64::idle.
 pub fn idle_features() -> kernel64::idle::Features {
     let most = __cpuid(0).eax;
     let leaf1 = __cpuid(1);
-    let substates = if most >= 5 { __cpuid(5).edx } else { 0 };
+    let leaf5 = if most >= 5 { Some(__cpuid(5)) } else { None };
+    let substates = leaf5.map_or(0, |l| l.edx);
+    // ECX bits 0 and 1: MWAIT's extensions listed, and an interrupt ends
+    // it while masked - what `mwait_masked` (ECX = 1) relies on.
+    let break_on_interrupt = leaf5.is_some_and(|l| l.ecx & 3 == 3);
     let arat = most >= 6 && __cpuid(6).eax & (1 << 2) != 0;
     let invariant_tsc = __cpuid(0x8000_0000).eax >= 0x8000_0007 && __cpuid(0x8000_0007).edx & (1 << 8) != 0;
-    kernel64::idle::Features { monitor: leaf1.ecx & (1 << 3) != 0, substates, arat, invariant_tsc }
+    kernel64::idle::Features { monitor: leaf1.ecx & (1 << 3) != 0, substates, arat, invariant_tsc, break_on_interrupt }
 }
 
 /// The unit MSR, and the package's and the cores' counters, of
@@ -83,8 +88,10 @@ pub fn hwp_highest() -> u32 {
 }
 
 /// This CPU's HWP request: the preference `epp`, and the maximum
-/// performance `max` (a ratio; 0: left as it is). HWP turned on first
-/// if it is off. Only where `energy::hwp` said so.
+/// performance in `max`'s bits 7:0 (a ratio; 0: left as it is) - with
+/// kernel64::cpupower::HWP_SET_MIN, the minimum in its bits 15:8 too
+/// (k157-cpu-power-1). HWP turned on first if it is off. Only where
+/// `energy::hwp` said so.
 pub fn set_hwp(epp: u8, max: u32) {
     // SAFETY: CPUID leaf 6 said HWP and EPP are there.
     unsafe {
@@ -92,8 +99,17 @@ pub fn set_hwp(epp: u8, max: u32) {
             super::mmu::write_msr(energy::IA32_PM_ENABLE, 1);
         }
         let mut request = energy::with_epp(super::mmu::read_msr(energy::IA32_HWP_REQUEST), epp);
-        if max != 0 {
-            request = kernel64::perf::with_hwp_max(request, super::mmu::read_msr(kernel64::perf::IA32_HWP_CAPABILITIES), max);
+        // `max`'s word (kernel64::cpupower::hwp_word, k157-cpu-power-1):
+        // the maximum in bits 7:0 (0 leaves it); with HWP_SET_MIN, the
+        // policy's floor in bits 15:8 - written first, never over the
+        // maximum this write sets, so a cap wins over a floor.
+        let (ratio, min) = (max & 0xFF, (max >> 8) & 0xFF);
+        let capabilities = super::mmu::read_msr(kernel64::perf::IA32_HWP_CAPABILITIES);
+        if max & kernel64::cpupower::HWP_SET_MIN != 0 {
+            request = kernel64::perf::with_hwp_min(request, capabilities, min, ratio);
+        }
+        if ratio != 0 {
+            request = kernel64::perf::with_hwp_max(request, capabilities, ratio);
         }
         super::mmu::write_msr(energy::IA32_HWP_REQUEST, request);
     }

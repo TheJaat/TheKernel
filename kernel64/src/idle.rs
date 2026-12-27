@@ -41,6 +41,12 @@ pub struct Features {
     pub substates: u32,
     /// Leaf 6, EAX bit 2: the local APIC timer runs in every C-state.
     pub arat: bool,
+    /// Leaf 5, ECX bits 0 and 1 both (k157-cpu-power-1, the review):
+    /// MWAIT's extensions are listed, and an interrupt ends MWAIT even
+    /// while interrupts are masked. The idle loop's `mwait_masked`
+    /// passes ECX = 1: without bit 0 that raises #GP, without bit 1 a
+    /// masked CPU would sleep through its wake-up.
+    pub break_on_interrupt: bool,
     /// 0x8000_0007, EDX bit 8: the TSC runs at one rate in every state.
     pub invariant_tsc: bool,
 }
@@ -56,6 +62,9 @@ pub enum Refusal {
     HaltHint(usize),
     /// mwait on a CPU without MONITOR/MWAIT.
     NoMonitor(usize),
+    /// mwait where leaf 5 does not list breaking on a masked interrupt
+    /// (ECX bits 0 and 1): the idle loop sleeps with interrupts masked.
+    NoBreakOnInterrupt(usize),
     /// An mwait hint the CPU does not list (leaf 5), or past 8 bits.
     Hint(usize),
     /// Deeper than C1 where the local APIC timer stops in it (no ARAT):
@@ -78,6 +87,7 @@ impl core::fmt::Display for Refusal {
             Refusal::Kind(n) => write!(f, "entry {n}: no such kind (halt or mwait)"),
             Refusal::HaltHint(n) => write!(f, "entry {n}: a halt with an mwait hint"),
             Refusal::NoMonitor(n) => write!(f, "entry {n}: mwait, and this CPU has no MONITOR/MWAIT"),
+            Refusal::NoBreakOnInterrupt(n) => write!(f, "entry {n}: mwait, and this CPU's MWAIT does not end on a masked interrupt (leaf 5 ECX bits 0-1)"),
             Refusal::Hint(n) => write!(f, "entry {n}: an mwait hint this CPU does not list"),
             Refusal::NoArat(n) => write!(f, "entry {n}: deeper than C1, and this CPU's APIC timer stops there (no ARAT)"),
             Refusal::NoInvariantTsc(n) => write!(f, "entry {n}: deeper than C1, and this CPU's TSC is not invariant"),
@@ -114,6 +124,9 @@ pub fn check(entries: &[Entry], cpu: &Features) -> Result<(), Refusal> {
             KIND_MWAIT => {
                 if !cpu.monitor {
                     return Err(Refusal::NoMonitor(n));
+                }
+                if !cpu.break_on_interrupt {
+                    return Err(Refusal::NoBreakOnInterrupt(n));
                 }
                 // Leaf 5's nibble for this C-state (C0's is bits 3:0, so
                 // C1's is the second), and the sub-state below it.
@@ -233,10 +246,13 @@ impl Published {
     }
 }
 
-/// The longest exit latency the idle loop takes (idle-loop-1): a woken
-/// thread waits this long at most for its CPU to wake. A per-program
-/// request (as Linux's PM QoS) is a later step.
-pub const IDLE_LATENCY_MAX_US: u32 = 200;
+/// The longest exit latency the idle loop took (idle-loop-1): a woken
+/// thread waits this long at most for its CPU to wake. Since
+/// k157-cpu-power-1 the limit is the cpupower service's
+/// (kernel64::cpupower::LIMITS, call::CPU_POWER), and this its default
+/// (abi::cpu_power::IDLE_LIMIT_DEFAULT_US). A per-program request (as
+/// Linux's PM QoS) is a later step.
+pub const IDLE_LATENCY_MAX_US: u32 = abi::cpu_power::IDLE_LIMIT_DEFAULT_US as u32;
 
 /// Which entry of a checked table (`check`: in order of depth) an idle
 /// CPU enters, given `idle_us`, the time until its timer interrupts
@@ -377,7 +393,7 @@ mod tests {
 
     /// A recent Intel CPU: MONITOR, ARAT, an invariant TSC, and leaf 5
     /// listing 2 C1, 2 C2 (hint 0x1n) and 1 C3 (0x2n) sub-states.
-    const INTEL: Features = Features { monitor: true, substates: 0x0000_1220, arat: true, invariant_tsc: true };
+    const INTEL: Features = Features { monitor: true, substates: 0x0000_1220, arat: true, invariant_tsc: true, break_on_interrupt: true };
 
     fn halt(latency: u32) -> Entry {
         Entry { kind: KIND_HALT, hint: 0, exit_latency_us: latency, target_residency_us: latency * 3 }
@@ -532,6 +548,10 @@ mod tests {
         assert_eq!(check(&[mwait(0x30, 50)], &INTEL), Err(Refusal::Hint(0)), "no C4 listed");
         assert_eq!(check(&[mwait(0x110, 50)], &INTEL), Err(Refusal::Hint(0)), "past 8 bits");
         assert_eq!(check(&[mwait(0x01, 2)], &INTEL), Ok(()), "C1's second sub-state");
+        let no_break = Features { break_on_interrupt: false, ..INTEL };
+        assert_eq!(check(&[halt(1), mwait(0x00, 2)], &no_break), Err(Refusal::NoBreakOnInterrupt(1)), "MWAIT with ECX = 1 needs leaf 5 ECX bits 0-1");
+        assert_eq!(check(&[halt(1)], &no_break), Ok(()), "a halt needs none");
+        assert!(std::format!("{}", Refusal::NoBreakOnInterrupt(1)).contains("masked interrupt"));
         let no_arat = Features { arat: false, ..INTEL };
         assert_eq!(check(&[mwait(0x00, 2)], &no_arat), Ok(()), "C1 needs no ARAT");
         assert_eq!(check(&[mwait(0x00, 2), mwait(0x10, 50)], &no_arat), Err(Refusal::NoArat(1)));
