@@ -212,7 +212,7 @@ go 40 30; steps="$steps $MOVES $(click) see:menu,opened"
 # the wait is for a window after the press, and the release comes after
 # it (gui64-stall-1: `next:` after the release never saw the line).
 # The menu's rows are under its search line (ui-polish-1): 44 rows
-# from the panel's foot (40), 36 each - the second, counter, at 130.
+# from the panel's foot (40), 32 each - the second, counter, at 130.
 go 40 130; steps="$steps $MOVES $(press) see:the,panel,asked,for,counter next:[counter],window $(release)"
 steps="$steps alt-tab next:focus:,window,1 alt-tab alt-f4 next:closed,by,its,close,box"
 # The menu's search (K233, desktop-12): letters narrow the programs,
@@ -767,13 +767,19 @@ said '\[display\] menu search "zz": nothing - chosen none' "a search that matche
 # had read /system/apps by then: a read not answered in a fifth of a
 # second leaves the five until a later opening. Both come from the same
 # read, so both or neither.
-said '\[display\] menu search "": Terminal, Counter, Calculator, Files, Settings(, Notes, Package counter)? - chosen Counter' "Down did not choose the next program in the menu (K233), or the packages' entries were not after the system's (K275)"
+# The system's optional entries whose programs this disk has in /bin
+# (ui-polish-1: edit, view and mail, and the APP_PROGRAMS clock and
+# calendar), told by the first shell through desktop.installed - by
+# group, then name - then the packages' (both in no group).
+said '\[shell\] the menu.s optional programs: edit, view, clock, calendar, mail \(told\)' "the shell did not tell the display the optional programs in /bin (ui-polish-1)"
+said '\[display\] installed programs \(from the shell\): edit, view, clock, calendar, mail' "the display did not take the installed programs from desktop.installed (ui-polish-1)"
+said '\[display\] menu search "": Terminal, Counter, Calculator, Files, Settings, Calendar, Clock, Editor, Pictures, Mail(, Notes, Package counter)? - chosen Counter' "Down did not choose the next program in the menu (K233), or the optional and packages' entries were not after the system's (K275, ui-polish-1)"
 said '\[display\] menu: start calc, asked of the terminal' "Enter in the menu's search did not start the program it found (K233)"
 said '\[calc\] window [0-9]+ open' "calc's window did not open after Enter in the menu's search (K233)"
 # A package's program from the menu (j99-system-1): its entry read from
 # /system/apps, the program started from /system/bin, signed by its
 # package, and given the windows its package's manifest names.
-said '\[display\] menu: 7 entries, 2 from /system/apps' "the menu did not read the packages' entries (notes', pcounter's) from /system/apps (K275)"
+said '\[display\] menu: 12 entries, 2 from /system/apps, 5 of the system.s optional ones' "the menu did not read the packages' entries (notes', pcounter's) from /system/apps (K275), or lacks the optional ones (ui-polish-1)"
 said '\[display\] menu search "pack": Package counter - chosen Package counter' "the menu's search did not find the package's entry"
 said '\[display\] menu: start pcounter, asked of the terminal' "Enter on the package's entry did not ask for pcounter"
 said '\[shell\] pcounter: /system/bin/pcounter, signed by its package' "the shell did not start pcounter from /system/bin, signed by its package (J99)"

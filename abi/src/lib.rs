@@ -3361,6 +3361,20 @@ pub mod stream {
     pub const LAUNCH: &[u8] = b"\0launch\0";
     pub const LAUNCH_NAME_MAX: usize = 32;
 
+    /// A LAUNCH whose name starts with '+' (ui-polish-1): the program
+    /// is a console one, to be started in a new terminal of its own -
+    /// as `terminal --run NAME` typed. '+' is never in a name, so a
+    /// LAUNCH is one or the other.
+    pub const LAUNCH_IN_TERMINAL: u8 = b'+';
+
+    /// The program a LAUNCH message names for a new terminal (its name
+    /// after LAUNCH_IN_TERMINAL); None if it is not one.
+    pub fn launched_in_terminal(message: &[u8]) -> Option<&str> {
+        let name = message.strip_prefix(LAUNCH)?.strip_prefix(&[LAUNCH_IN_TERMINAL])?;
+        let ok = !name.is_empty() && name.len() <= LAUNCH_NAME_MAX && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-');
+        ok.then(|| core::str::from_utf8(name).ok()).flatten()
+    }
+
     /// The program a LAUNCH message names; None if it is not one.
     pub fn launched(message: &[u8]) -> Option<&str> {
         let name = message.strip_prefix(LAUNCH)?;
@@ -10533,6 +10547,18 @@ mod tests {
         assert_eq!(super::stream::launched(b"\0launch\0a/b"), None);
         let long = [super::stream::LAUNCH, &[b'a'; super::stream::LAUNCH_NAME_MAX + 1][..]].concat();
         assert_eq!(super::stream::launched(&long), None);
+    }
+
+    #[test]
+    fn a_launch_in_a_terminal_is_one_and_never_a_plain_launch() {
+        assert_eq!(super::stream::launched_in_terminal(b"\0launch\0+wordgrinder"), Some("wordgrinder"));
+        assert_eq!(super::stream::launched(b"\0launch\0+wordgrinder"), None, "not a plain launch");
+        assert_eq!(super::stream::launched_in_terminal(b"\0launch\0wordgrinder"), None, "a plain launch");
+        assert_eq!(super::stream::launched_in_terminal(b"\0launch\0+"), None, "no name");
+        assert_eq!(super::stream::launched_in_terminal(b"\0launch\0++sc"), None);
+        assert_eq!(super::stream::launched_in_terminal(b"\0launch\0+sc; rm"), None, "one word");
+        let long = [super::stream::LAUNCH, b"+", &[b'a'; super::stream::LAUNCH_NAME_MAX + 1][..]].concat();
+        assert_eq!(super::stream::launched_in_terminal(&long), None);
     }
 
     #[test]
