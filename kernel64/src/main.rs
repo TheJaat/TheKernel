@@ -1504,6 +1504,10 @@ fn options(line: &str) {
             // The switch's FS and GS bases by FSGSBASE (K252, k252-rest-1).
             "fsgsbase=off" => arch::context::ask_for_fsgsbase(false),
             "fsgsbase=on" => arch::context::ask_for_fsgsbase(true),
+            // PCIDs (K71), on where the CPU has them unless asked not
+            // (K252, k252-rest-1).
+            "pcid=off" => arch::mmu::ask_for_pcids(false),
+            "pcid=on" => arch::mmu::ask_for_pcids(true),
             _ => {}
         }
     }

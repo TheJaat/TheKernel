@@ -41,7 +41,31 @@ pub fn pages_for(used: u64, page: u64, slack: u64) -> u64 {
 /// resume words after the first six.
 pub fn header(frames: u64, count: u64, index: u64, page: u64, resume: &Resume) -> [u64; HEADER_WORDS] {
     let r = resume;
-    [MAGIC, VERSION, frames, count, index, page, r.entry, r.entry_physical, r.cr3, r.text_hash, r.text_bytes, r.clock_ns, r.cpus, r.apic_ids]
+    let text = r.text_bytes & TEXT_BYTES | r.cpu_needs << NEEDS_SHIFT;
+    [MAGIC, VERSION, frames, count, index, page, r.entry, r.entry_physical, r.cr3, r.text_hash, text, r.clock_ns, r.cpus, r.apic_ids]
+}
+
+/// Word 10 holds the text's length in its low 48 bits and `cpu_needs`
+/// in its high 16 (K252): the resume words' count is sealed into the
+/// image's file (devices' hibernate, `RESUME_WORDS`), and only the
+/// kernel reads this one.
+const NEEDS_SHIFT: u32 = 48;
+const TEXT_BYTES: u64 = (1 << NEEDS_SHIFT) - 1;
+
+/// What of the CPU the image's kernel turned on, which the CPU that
+/// restores it must have (`Resume::cpu_needs`, K252): its CR4 bits are
+/// put back at the resume.
+pub mod cpu {
+    /// FSGSBASE (CR4 bit 16; CPUID 7, EBX bit 0).
+    pub const FSGSBASE: u64 = 1;
+    /// PCIDs (CR4 bit 17; CPUID 1, ECX bit 17).
+    pub const PCID: u64 = 2;
+}
+
+/// Of what an image needs, what this CPU lacks (`cpu::*` bits): 0 if it
+/// may be restored here.
+pub fn lacking(needs: u64, offers: u64) -> u64 {
+    needs & !offers
 }
 
 /// What the kernel that made a snapshot needs of the one that restores
@@ -69,6 +93,10 @@ pub struct Resume {
     /// back, and a CPU numbered otherwise could be sent INIT by itself.
     pub cpus: u64,
     pub apic_ids: u64,
+    /// What of the CPU its kernel turned on (`cpu::*`, K252): a CPU
+    /// without one of them does not restore it - setting the CR4 bit
+    /// would fault, past the point where this boot could go on.
+    pub cpu_needs: u64,
 }
 
 /// A header read back.
@@ -89,7 +117,7 @@ pub fn read_header(words: &[u64], pages: u64) -> Option<Header> {
         return None;
     }
     let (frames, count, index, page) = (w[2], w[3], w[4], w[5]);
-    let resume = Resume { entry: w[6], entry_physical: w[7], cr3: w[8], text_hash: w[9], text_bytes: w[10], clock_ns: w[11], cpus: w[12], apic_ids: w[13] };
+    let resume = Resume { entry: w[6], entry_physical: w[7], cr3: w[8], text_hash: w[9], text_bytes: w[10] & TEXT_BYTES, clock_ns: w[11], cpus: w[12], apic_ids: w[13], cpu_needs: w[10] >> NEEDS_SHIFT };
     // The index may have room for more than were copied (it is laid
     // out before the copy, for the most there can be).
     (index >= index_pages(count, page) && index + count <= pages && count <= frames).then_some(Header { frames, count, index, page, resume })
@@ -207,13 +235,28 @@ mod tests {
     use super::*;
 
     #[test]
+    fn what_the_cpu_needs_rides_with_the_texts_length() {
+        let resume = Resume { text_bytes: 0x1234_5678, cpu_needs: cpu::FSGSBASE | cpu::PCID, ..Resume::default() };
+        let h = header(65_536, 10, index_pages(10, 4096), 4096, &resume);
+        assert_eq!(h[10], 0x1234_5678 | 3 << 48);
+        let back = read_header(&h, 100).unwrap().resume;
+        assert_eq!((back.text_bytes, back.cpu_needs), (0x1234_5678, 3));
+        // An image of a kernel that turned nothing on reads as before.
+        let none = header(65_536, 10, index_pages(10, 4096), 4096, &Resume { text_bytes: 99, ..Resume::default() });
+        assert_eq!((none[10], read_header(&none, 100).unwrap().resume.cpu_needs), (99, 0));
+        assert_eq!(lacking(cpu::FSGSBASE | cpu::PCID, cpu::PCID), cpu::FSGSBASE);
+        assert_eq!(lacking(cpu::FSGSBASE, cpu::FSGSBASE | cpu::PCID), 0);
+        assert_eq!(lacking(0, 0), 0);
+    }
+
+    #[test]
     fn the_index_and_its_header() {
         assert_eq!(index_pages(0, 4096), 1);
         // 498 numbers fill the first page with the fourteen words.
         assert_eq!(index_pages(498, 4096), 1);
         assert_eq!(index_pages(499, 4096), 2);
         assert_eq!(pages_for(10_000, 4096, 256), 10_256 + index_pages(10_256, 4096));
-        let resume = Resume { entry: 1, entry_physical: 2, cr3: 3, text_hash: 4, text_bytes: 5, clock_ns: 6, cpus: 2, apic_ids: 7 };
+        let resume = Resume { entry: 1, entry_physical: 2, cr3: 3, text_hash: 4, text_bytes: 5, clock_ns: 6, cpus: 2, apic_ids: 7, cpu_needs: 0 };
         let h = header(65_536, 10_000, index_pages(10_000, 4096), 4096, &resume);
         assert_eq!(read_header(&h, 10_100), Some(Header { frames: 65_536, count: 10_000, index: 20, page: 4096, resume }));
         assert_eq!(read_header(&h, 10_019), None, "more than the object holds");

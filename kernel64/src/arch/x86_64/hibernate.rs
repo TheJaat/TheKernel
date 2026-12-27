@@ -385,6 +385,23 @@ pub unsafe fn save_into(context: *mut Context, extra: &[u32], copy: extern "C" f
     }
 }
 
+/// What of the CPU this kernel turned on and a resume puts back in CR4
+/// (`kernel64::hibernate::cpu`, K252): the image says so in its header.
+pub fn cpu_uses() -> u64 {
+    use kernel64::hibernate::cpu;
+    (if super::context::fsgsbase_on() { cpu::FSGSBASE } else { 0 }) | if super::mmu::tags_on() { cpu::PCID } else { 0 }
+}
+
+/// What of it this CPU has (CPUID), whatever this boot turned on: an
+/// image that needs more is not restored here (ipc.rs, `restore`).
+pub fn cpu_offers() -> u64 {
+    use core::arch::x86_64::{__cpuid, __cpuid_count};
+    use kernel64::hibernate::cpu;
+    let pcid = __cpuid(1).ecx & (1 << 17) != 0;
+    let fsgsbase = __cpuid(0).eax >= 7 && __cpuid_count(7, 0).ebx & 1 != 0;
+    (if fsgsbase { cpu::FSGSBASE } else { 0 }) | if pcid { cpu::PCID } else { 0 }
+}
+
 /// The CR3 `save` kept: the copied kernel's tables.
 pub fn saved_cr3() -> u64 {
     // SAFETY: a plain read; written only by `save`, on this CPU.

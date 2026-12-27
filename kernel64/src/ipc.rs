@@ -3818,6 +3818,7 @@ mod hibernate {
             clock_ns,
             cpus,
             apic_ids,
+            cpu_needs: arch::hibernate::cpu_uses(),
         };
         // The header: the index as laid out (room for `count_most`
         // numbers), which may be more than `count` needs.
@@ -3948,6 +3949,16 @@ mod hibernate {
         if header.resume.cpus != cpus || header.resume.apic_ids != apic_ids {
             let plural = if header.resume.cpus == 1 { "" } else { "s" };
             kprintln!("[hibernate] not restored: the image was made with {} CPU{plural}, this boot runs {cpus} (or as many, numbered otherwise)", header.resume.cpus);
+            return Err(Error::InvalidArgument);
+        }
+        // Its kernel's CR4 bits are put back at the resume (K252):
+        // FSGSBASE and PCIDE, each only on a CPU that has it - setting
+        // one this CPU lacks would fault past the point of no return.
+        let lacking = layout::lacking(header.resume.cpu_needs, arch::hibernate::cpu_offers());
+        if lacking != 0 {
+            let fsgsbase = if lacking & layout::cpu::FSGSBASE != 0 { " FSGSBASE" } else { "" };
+            let pcid = if lacking & layout::cpu::PCID != 0 { " PCIDs" } else { "" };
+            kprintln!("[hibernate] not restored: the image's kernel used{fsgsbase}{pcid}, which this CPU does not have - this boot goes on");
             return Err(Error::InvalidArgument);
         }
         let count = header.count;

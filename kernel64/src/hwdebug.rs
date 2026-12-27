@@ -159,6 +159,8 @@ pub const DR6_STEP: u64 = 1 << 14;
 /// land in those first instructions too, or in the last ones of the way
 /// out, after the program's tables are loaded. It loads what this says,
 /// for its handler, and puts the program's back before its `iretq`.
+/// The double fault and the machine check take the NMI's way (K252):
+/// neither is held back either.
 ///
 /// The answer is a few bits:
 /// - 0: the kernel's own GS and tables - the usual path (isr_common);

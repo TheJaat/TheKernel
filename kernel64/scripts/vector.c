@@ -13,6 +13,9 @@
  *   vector: mixed (SSE): ... XMM MXCSR FCW kept    on a CPU without AVX
  *   vector: bases: 8 threads x 300 rounds, each its own GS base (the
  *           kernel's half too) and FS base kept    with FSGSBASE (K252)
+ *   vector: exec: the GS base 0 after an exec (0x... before)
+ *                                                 with it: set, then the
+ *                                                 program again, by exec
  *   vector: FSGSBASE off (AT_HWCAP2 0x0)          without it
  *
  * Each thread fills all sixteen YMM registers - both halves - with
@@ -39,6 +42,7 @@
  * missed, shows as another thread's or the handler's values. On a CPU
  * without AVX the same with the XMM registers (FXSAVE's path). */
 
+#include <errno.h>
 #include <pthread.h>
 #include <sched.h>
 #include <signal.h>
@@ -462,10 +466,47 @@ static int bases(void)
     return 0;
 }
 
-int main(void)
+/* The GS base a program set does not outlive its exec (K252): the new
+   image starts with 0, as on Linux. Set to a kernel-half value here,
+   then this program again, which checks it (`after_exec`). */
+#define BEFORE_EXEC 0xffff800000007000ul
+static int exec_with_gs(char *self)
 {
-    if (bases() != 0)
+    char *again[] = {self, "gs-after-exec", NULL};
+    fflush(stdout);
+    wr_gs(BEFORE_EXEC);
+    /* As the shell found it - in its directory, not on PATH - else PATH. */
+    execv(self, again);
+    int first = errno;
+    execvp(self, again);
+    int second = errno;
+    wr_gs(0);
+    printf("vector: exec: %s refused: execv errno %d, execvp errno %d\n", self, first, second);
+    return 1;
+}
+
+static int after_exec(void)
+{
+    unsigned long gs = rd_gs();
+    if (gs != 0) {
+        printf("vector: exec: the GS base came through the exec: 0x%lx\n", gs);
         return 1;
+    }
+    printf("vector: exec: the GS base 0 after an exec (0x%lx before)\n", BEFORE_EXEC);
+    return 0;
+}
+
+int main(int argc, char **argv)
+{
+    if (argc == 2 && strcmp(argv[1], "gs-after-exec") == 0) {
+        if (after_exec() != 0)
+            return 1;
+    } else {
+        if (bases() != 0)
+            return 1;
+        if ((getauxval(AT_HWCAP2) & 2) && argc >= 1)
+            return exec_with_gs(argv[0]);
+    }
     unsigned a, b, c, d;
     cpuid(1, &a, &b, &c, &d);
     int osxsave = (c >> 27) & 1, avx = (c >> 28) & 1;

@@ -19,7 +19,7 @@
 use core::arch::{asm, global_asm};
 use core::mem::size_of;
 
-use super::gdt::{TablePointer, DEBUG_IST, DOUBLE_FAULT_IST, KERNEL_CODE};
+use super::gdt::{TablePointer, DEBUG_IST, DOUBLE_FAULT_IST, KERNEL_CODE, MACHINE_CHECK_IST};
 
 /// Everything saved on an exception, in memory order (lowest address,
 /// last pushed, first). `#[repr(C)]` makes the field order the layout,
@@ -147,8 +147,13 @@ global_asm!(
     // Without them: only a #DB (vector 1, its own stack: DEBUG_IST)
     // moves - from user mode it may stop the thread for a debugger,
     // which a stack every #DB on this CPU shares cannot outlive.
+    // A #MC from user mode too (K252): on its own stack as well
+    // (MACHINE_CHECK_IST), and it may end the thread.
     "    cmp qword ptr [rsp], 1",
+    "    je 8f",
+    "    cmp qword ptr [rsp], 18",
     "    jne 2f",
+    "8:",
     "    mov gs:[{scratch}], rdi",
     "    jmp 4f",
     "3:",
@@ -313,7 +318,10 @@ global_asm!(
     "    test r8, {swap_gs}",
     "    jz 4f",
     "    swapgs",
-    "4:",
+    // Both ways wait here (K252, as isr_common): a CPU that guessed
+    // the test wrong would load through the other GS base - one a
+    // program may have chosen - before the guess is undone.
+    "4:  lfence",
     "    xor r9d, r9d",
     "    test r8, {load_tables}",
     "    jz 5f",
@@ -369,10 +377,28 @@ global_asm!(
     // mapped in a program's tables), so RSP does not matter either.
     // r12 and r13 hold what was changed across the call: the handler
     // keeps them (the ABI), and their own values are in the frame.
+    //
+    // The double fault and the machine check take the same way (K252):
+    // neither is held back either, so in ring 0 either may come in the
+    // entry code with the program's GS - which since FSGSBASE may be any
+    // address it chose - and isr_common's test of the saved CS would
+    // keep it. Each has its own IST stack (#DF the NMI's, #MC its own).
+    // Both end the CPU in the kernel; the GS and tables they came with
+    // are put back all the same, as for the NMI.
     ".global nmi_entry",
     "nmi_entry:",
     "    push 0",
     "    push 2",
+    "    jmp paranoid_entry",
+    ".global double_fault_entry",
+    "double_fault_entry:",
+    "    push 8", // after the CPU's error code (always 0)
+    "    jmp paranoid_entry",
+    ".global machine_check_entry",
+    "machine_check_entry:",
+    "    push 0",
+    "    push 18",
+    "paranoid_entry:",
     "    test byte ptr [rsp + 24], 3",
     "    jnz isr_common",
     // The frame as isr_common builds it: InterruptFrame.
@@ -439,7 +465,8 @@ global_asm!(
     "    test r12, {swap_gs}",
     "    jz 3f",
     "    swapgs",
-    "3:",
+    // Both ways wait here, as in `debug_entry` and isr_common.
+    "3:  lfence",
     "    test r12, {load_tables}",
     "    jz 4f",
     "    mov r13, cr3",
@@ -506,6 +533,8 @@ extern "C" {
     static irq_stubs: u8;
     static debug_entry: u8;
     static nmi_entry: u8;
+    static double_fault_entry: u8;
+    static machine_check_entry: u8;
 }
 
 /// Debug exceptions that came in ring 0 before the kernel's entry had
@@ -603,14 +632,20 @@ pub unsafe fn init() {
         // `syscall`, with RSP the program's (`debug_entry`, above). (The
         // gdb stub's conversation runs on it too: it never leaves the
         // CPU, and sets no watchpoints that could come again inside it.)
+        // #MC has one of its own and the NMI's way in (K252): held back
+        // by nothing, it may come just after a `syscall` too. So does
+        // the double fault, on the NMI's stack.
         let ist = match vector {
             8 | 2 => DOUBLE_FAULT_IST,
             1 => DEBUG_IST,
+            18 => MACHINE_CHECK_IST,
             _ => 0,
         };
         let stub = match vector {
             1 => &raw const debug_entry as u64,
             2 => &raw const nmi_entry as u64,
+            8 => &raw const double_fault_entry as u64,
+            18 => &raw const machine_check_entry as u64,
             _ => (*stubs)[vector],
         };
         (*idt).0[vector] = gate(stub, ist);

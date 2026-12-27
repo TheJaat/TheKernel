@@ -14,7 +14,9 @@
 # Run it on a CPU model with PCIDs (`TAAJ_CPU=host`, or max) - the tags
 # are what keeps a translation across switches; on QEMU's usual CPU the
 # kernel has none (and keeps its tables from programs: K94), and every
-# switch forgets, which it checks too.
+# switch forgets, which it checks too. The make target's
+# TLBSTRESS_OPTIONS=pcid=off boots it with them turned off on a CPU that
+# has them.
 
 set -u
 IMAGE=$1
@@ -57,6 +59,7 @@ grep -aEq '^tlbstress: 6 processes x 3 readers x 1500 rounds: 0 stale reads' "$T
 same=$(sed -n 's/^tlbstress: process [0-9]*: 1500 rounds, \([0-9]*\) at the address.*/\1/p' "$T" | awk '{s += $1} END {print s + 0}')
 [ "$same" -ge 4500 ] || fail "only $same of 9000 pages came back at the address just given up: the stale case was hardly tried"
 tags=$(grep -a '^\[memory\] PCIDs on' "$T" > /dev/null && echo "PCIDs on" || echo "no PCIDs")
+grep -aq '^\[memory\] PCIDs off (pcid=off)' "$T" && tags="PCIDs off by pcid=off"
 grep -a '^tlbstress: ' "$T" | grep -av 'process [0-9]*:'
 grep -a '^tlbstress: process' "$T"
 echo "the TLB stress ($tags, $CPUS CPUs): 6 processes x 3 readers x 1500 rounds, $same of 9000 pages back at the address just given up, no stale read"

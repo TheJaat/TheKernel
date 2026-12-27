@@ -54,6 +54,13 @@ pub const DOUBLE_FAULT_IST: u8 = 1;
 /// stack that is the kernel's whatever RSP was.
 pub const DEBUG_IST: u8 = 2;
 pub const DEBUG_STACK_BELOW: u64 = 16 * 1024;
+/// IST slot of the machine check (#MC, K252): the part of the same stack
+/// under #DB's (`MACHINE_CHECK_STACK_BELOW` under its top). Like the NMI
+/// it is held back by nothing, so it may come just after a `syscall`,
+/// with RSP still the program's; it has a stack of its own, not the
+/// NMI's, since it may come in an NMI's handler.
+pub const MACHINE_CHECK_IST: u8 = 3;
+pub const MACHINE_CHECK_STACK_BELOW: u64 = 2 * DEBUG_STACK_BELOW;
 
 // Descriptor bits. In 64-bit mode the only ones that matter for code and
 // data are: present, privilege level, code/data, and L (64-bit code).
@@ -102,14 +109,15 @@ struct TssBlock {
     terminator: u8,
 }
 
-/// 32 KiB: 16 for the double fault and the NMI, 16 below them for #DB
-/// (DEBUG_IST). Each other CPU's is a kernel stack (mm.rs, 60 KiB).
-const DOUBLE_FAULT_STACK_SIZE: usize = 32 * 1024;
+/// 48 KiB: 16 for the double fault and the NMI, 16 below them for #DB
+/// (DEBUG_IST), 16 below those for #MC (MACHINE_CHECK_IST). Each other
+/// CPU's is a kernel stack (mm.rs, 60 KiB).
+const DOUBLE_FAULT_STACK_SIZE: usize = 48 * 1024;
 // Room for both parts, here and on the other CPUs (smp.rs: a kernel
 // stack). split.rs maps the whole stack in a program's tables - #DB's
 // part with it, which `debug_entry` needs before the kernel's are loaded.
-const _: () = assert!(2 * DEBUG_STACK_BELOW as usize <= DOUBLE_FAULT_STACK_SIZE);
-const _: () = assert!(2 * DEBUG_STACK_BELOW <= crate::mm::STACK_BYTES);
+const _: () = assert!(MACHINE_CHECK_STACK_BELOW as usize + DEBUG_STACK_BELOW as usize <= DOUBLE_FAULT_STACK_SIZE);
+const _: () = assert!(MACHINE_CHECK_STACK_BELOW + DEBUG_STACK_BELOW <= crate::mm::STACK_BYTES);
 
 /// Pages of its own (K94): a program's tables map it, for a double fault
 /// or an NMI that arrives in user mode.
@@ -252,6 +260,7 @@ pub unsafe fn load(tables: *mut CpuTables, double_fault_stack: u64) {
     let tss = &raw mut (*tables).tss;
     (*tss).tss.interrupt_stacks[(DOUBLE_FAULT_IST - 1) as usize] = double_fault_stack;
     (*tss).tss.interrupt_stacks[(DEBUG_IST - 1) as usize] = double_fault_stack - DEBUG_STACK_BELOW;
+    (*tss).tss.interrupt_stacks[(MACHINE_CHECK_IST - 1) as usize] = double_fault_stack - MACHINE_CHECK_STACK_BELOW;
 
     let gdt = &raw mut (*tables).gdt;
     let (low, high) = tss_descriptor(tss as u64);

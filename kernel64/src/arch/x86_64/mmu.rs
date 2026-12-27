@@ -295,7 +295,9 @@ pub fn early_reach() -> core::ops::Range<u64> {
 pub unsafe fn install_kernel_tables(root: u64, no_execute: bool) {
     enable_protection(no_execute);
     activate(root);
-    if enable_tags() {
+    if !PCID_WANTED.load(core::sync::atomic::Ordering::Relaxed) {
+        kprintln!("[memory] PCIDs off (pcid=off): every switch between programs forgets what the TLB remembered");
+    } else if enable_tags() {
         kprintln!("[memory] PCIDs on: a switch between programs keeps what the TLB remembers of each");
     }
     match enable_user_protection() {
@@ -344,6 +346,16 @@ const CR3_KEEP: u64 = 1 << 63;
 
 /// PCIDs are on (K71).
 static PCID_ON: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+/// PCIDs wanted where the CPU has them: yes unless the command line says
+/// `pcid=off` (K252), the way to the path without them on a CPU that has
+/// them - to compare, or to rule them out.
+static PCID_WANTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// `pcid=off` or `pcid=on` (main.rs's options), read before the kernel's
+/// tables are installed.
+pub fn ask_for_pcids(on: bool) {
+    PCID_WANTED.store(on, core::sync::atomic::Ordering::Relaxed);
+}
 
 pub fn tags_on() -> bool {
     PCID_ON.load(core::sync::atomic::Ordering::Relaxed)

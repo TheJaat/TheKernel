@@ -62,7 +62,10 @@ healthy() { # healthy LOG
     return 0
 }
 
-steps="$(keys 'vector') ret ~~ $(keys 'echo == end ==') ret ~"
+# `with programs`: the files, and leave to start programs - the exec of
+# itself (K252: a GS base set before an exec is 0 after it) needs both;
+# a bare name is started with neither.
+steps="$(keys 'with programs vector') ret ~~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 on QEMU's usual CPU: no XSAVE, no AVX (log: $LOG)..."
 boot "$LOG" usual
@@ -96,6 +99,8 @@ grep -aEq '^vector: AVX on: XCR0 0x[0-9a-f]+' "$WORK/max" || fail "vector did no
 if grep -aq '^\[cpu\] FSGSBASE on' "$WORK/max"; then
     grep -aEq '^vector: bases: 8 threads x 300 rounds, each its own GS base \(the kernel.s half too\) and FS base kept' "$WORK/max" \
         || fail "on -cpu ${VECTOR_CPU:-max} the FS and GS bases were not kept: $(grep -a '^vector: bases' "$WORK/max" | head -1)"
+    grep -aEq '^vector: exec: the GS base 0 after an exec' "$WORK/max" \
+        || fail "on -cpu ${VECTOR_CPU:-max} a GS base came through an exec: $(grep -a '^vector: exec' "$WORK/max" | head -1)"
 else
     grep -aEq '^vector: FSGSBASE off' "$WORK/max" || fail "the kernel says FSGSBASE is off, the program found it on"
 fi
