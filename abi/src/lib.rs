@@ -1191,6 +1191,18 @@ pub mod job_terminal {
     /// it; `value` 0 sends nothing and only counts them (kill's signal
     /// 0) - libc keeps a process group while it has any.
     pub const SIGNAL: u64 = 3;
+    /// APART (round2-fixes-1): the group, held with KILL (its maker's
+    /// handle), is a process group of its own - POSIX's setpgid to a new
+    /// group: SIGNAL to a group around it does not reach its processes,
+    /// so a job's Ctrl+C, Ctrl+\ and Ctrl+Z are not theirs. `debug`
+    /// starts its debuggee so, as a Unix debugger starts its inferior in
+    /// a group of its own. SIGCONT and SIGKILL still reach them (the
+    /// shell's `fg`, `bg` and `kill`): a stop the kernel sent the whole
+    /// job - SIGTTOU, apart groups too, so no program escapes its job's
+    /// terminal word - must be undone by the job's continue, or ended by
+    /// its kill. Signal 0's count does not count them. `value` 0; once
+    /// apart, for good.
+    pub const APART: u64 = 4;
     /// The word's bits.
     pub const BACKGROUND: u64 = 1;
     pub const TOSTOP: u64 = 2;

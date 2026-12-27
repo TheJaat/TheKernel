@@ -48,6 +48,10 @@ uint64_t __taaj_memory_used(void);
 
 static int checks, failures;
 
+/* A failure says errno as the calls since the last check left it:
+ * errno is cleared after every check, so a check that made no failing
+ * call says 0, never an older check's error (stack-night-2's pages64
+ * printed the negative-offset check's EINVAL beside a read's byte). */
 static void check(int held, const char *what)
 {
     checks++;
@@ -55,6 +59,7 @@ static void check(int held, const char *what)
         failures++;
         printf("pages: failed: %s (errno %d)\n", what, errno);
     }
+    errno = 0;
 }
 
 /* ---- touching, and catching the fault ---------------------------- */
@@ -389,13 +394,19 @@ static void shared_checks(void)
     m[10] = 'X';
     m[2 * P + 5] = 'Y';
     m[3 * P + 200] = 'Z'; /* past the end of the file */
-    check(byte_at("p.file", 10) == 'f', "not in the file before msync");
+    /* read() sees a shared mapping's write at once, before any msync,
+     * as on Linux (j79-shared-1: the file service writes the mapping's
+     * pages back before it serves a request on the file). */
+    check(byte_at("p.file", 10) == 'X' && byte_at("p.file", 2 * P + 5) == 'Y', "read() sees the mapping's writes before msync");
     check(msync(m, 4 * P, MS_SYNC) == 0, "msync");
     check(byte_at("p.file", 10) == 'X' && byte_at("p.file", 2 * P + 5) == 'Y', "in the file after it");
     check(size_of("p.file") == 3 * P + 100, "and the file no longer for what was past its end");
     m[20] = 'U';
     close(fd); /* the mapping keeps a descriptor of its own */
     check(munmap(m, 4 * P) == 0, "unmapped, after its descriptor was closed");
+    /* msync's promise: what it wrote is the file's, with no mapping
+     * left and the file opened again (byte_at opens it each time). */
+    check(byte_at("p.file", 10) == 'X' && byte_at("p.file", 2 * P + 5) == 'Y', "msync's bytes are the file's after munmap, opened again");
     check(byte_at("p.file", 20) == 'U', "the change reached the file all the same");
 
     fd = open("p.file", O_RDWR);

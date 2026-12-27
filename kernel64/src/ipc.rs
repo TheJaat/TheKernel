@@ -2049,14 +2049,14 @@ pub fn sched_set(target: u64, id: u64, what: u64, value: u64) -> Result<u64, Err
 
 /// call::JOB_TERMINAL (K45's SIGTTOU, k45-k253-1, k45-2): a job's word
 /// at its terminal (abi::job_terminal), kept on its group of processes.
-/// SET and SIGNAL on a group handle with KILL - the shell's own copy of
+/// SET, SIGNAL and APART on a group handle with KILL - the shell's own copy of
 /// its job's group: the copies its programs are handed are made without
 /// KILL, so none of them can bring its job to the front or signal its
 /// job. GET on SELF or a process held with KILL (the words around it,
 /// together), or on a group (its own). CHECK on SELF: SIGTTOU sent as
 /// `kernel64::job::terminal_check` says, and its answer.
 pub fn job_terminal(handle: u64, op: u64, value: u64) -> Result<u64, Error> {
-    use abi::job_terminal::{CHECK, GET, SET, SIGNAL};
+    use abi::job_terminal::{APART, CHECK, GET, SET, SIGNAL};
     let me = me()?;
     let own = handle == abi::signal::SELF;
     let group = |handle: u64, wanted: u32| -> Result<Arc<kernel64::sched::Group>, Error> {
@@ -2071,7 +2071,13 @@ pub fn job_terminal(handle: u64, op: u64, value: u64) -> Result<u64, Error> {
             Ok(0)
         }
         // How many it reached (k45-tty-1's review); signal 0 counts only.
-        SIGNAL if !own && value <= abi::signal::MAX => Ok(process::signal_group(&*group(handle, rights::KILL)?, abi::signal::Info::user(value, me.pid))),
+        // Not into a group made apart inside it (APART), but SIGCONT, SIGKILL.
+        SIGNAL if !own && value <= abi::signal::MAX => Ok(process::signal_job(&*group(handle, rights::KILL)?, abi::signal::Info::user(value, me.pid))),
+        // A process group of its own (round2-fixes-1): its maker's, KILL.
+        APART if !own && value == 0 => {
+            group(handle, rights::KILL)?.set_apart();
+            Ok(0)
+        }
         GET if own => Ok(me.job_terminal()),
         GET => {
             let object = me.handles.lock().get(handle as Handle, Rights(0))?.clone();

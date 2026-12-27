@@ -4764,8 +4764,23 @@ pub fn job_terminal_set(setter: &Process, group: &Arc<kernel64::sched::Group>, w
 /// with signal 0 only counted (POSIX's kill with signal 0). An ended
 /// process still referenced is neither counted nor sent anything.
 pub fn signal_group(group: &kernel64::sched::Group, info: abi::signal::Info) -> u64 {
+    signal_group_reaching(group, info, true)
+}
+
+/// JOB_TERMINAL's SIGNAL (a program's: the shell's keys, `fg` and `bg`,
+/// libc's killpg): `signal_group`, but a group made apart inside `group`
+/// (abi::job_terminal::APART, round2-fixes-1: a debuggee) is a process
+/// group of its own and is not reached - except by SIGCONT and SIGKILL
+/// (`Group::job_signal_reaches_apart`): what the kernel's job-wide
+/// SIGTTOU stopped there must be continued by the job's `fg` and ended
+/// by its `kill`. Counted the same way.
+pub fn signal_job(group: &kernel64::sched::Group, info: abi::signal::Info) -> u64 {
+    signal_group_reaching(group, info, kernel64::sched::Group::job_signal_reaches_apart(u64::from(info.signal)))
+}
+
+fn signal_group_reaching(group: &kernel64::sched::Group, info: abi::signal::Info, apart_too: bool) -> u64 {
     let mut running = 0;
-    for process in all().iter().filter(|process| process.sched_group().is_in(group) && process.exit_code.load(Ordering::Acquire) == RUNNING) {
+    for process in all().iter().filter(|process| process.sched_group().reached_by(group, apart_too) && process.exit_code.load(Ordering::Acquire) == RUNNING) {
         running += 1;
         if info.signal != 0 {
             let _ = send_signal(process, info);

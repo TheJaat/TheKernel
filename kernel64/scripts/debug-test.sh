@@ -24,6 +24,12 @@
 # (spin for 500 ticks, then exit with 0), `stop`, and Ctrl+C ends debug
 # itself (`x 0 1` first: its refusal says the stop has been done). The
 # kernel must detach it, and it then runs to its end.
+# Between the two (round2-fixes-1's review): `stty tostop`, `debug yes &`
+# - debug's first write stops its whole job, the debuggee too, which is
+# in a process group of its own (APART) but not out of its job's
+# terminal word - then `kill %1`: the shell's SIGKILL to the job's group
+# must reach the apart debuggee, stopped there, or it stays stopped for
+# ever. (`yes`, not forever: forever's detaches are counted below.)
 
 set -u
 ISO=$1
@@ -46,6 +52,8 @@ $(keys 'stop') ret see:stopped,as $(keys 'regs') ret see:flags $(keys 'x pc 16')
 $(keys 'break pc') ret see:a,breakpoint,at $(keys 'cont') ret see:going $(keys 'wait') ret see:at,a,breakpoint \
 $(keys 'regs') ret see:pc $(keys 'cont') ret see:going,on $(keys 'stop') ret see:as,asked $(keys 'threads') ret see:threads: \
 $(keys 'detach') ret see:detached $(keys 'quit') ret see:ended,it \
+$(keys 'stty tostop') ret $(keys 'debug yes &') ret see:yes\":,stopped,by,SIGTTOU \
+$(keys 'kill %1') ret see:yes\",ended,by,signal,9 $(keys 'stty -tostop') ret \
 $(keys 'debug forever for 500') ret see:spin,for $(keys 'stop') ret $(keys 'x 0 1') ret see:cannot,read ctrl-c see~~:forever\",exited ~" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG" 60 > /dev/null 2> "$LOG.err"
 
@@ -67,9 +75,11 @@ has "^debug: 1 threads: $T$" "threads did not list the one thread, $T"
 has '^debug: detached, it goes on undebugged$' "detach did not let go"
 has '^\[debug\] [0-9]+ "forever" detached: 1 stopped threads let go; [0-9]+ touches of watched memory by the kernel not reported \(since the last detach, any process\)$' "the kernel did not detach forever, letting its stopped thread go"
 has '^\[process\] [0-9]+ "forever" stopped: killed by request$' "quit did not end forever"
+has '^\[process\] [0-9]+ "yes": stopped by SIGTTOU \(K45\)$' "debug yes & under tostop: the job's SIGTTOU did not stop the debuggee in its apart group"
+has '^\[process\] [0-9]+ "yes" ended by signal 9 \(SIGKILL\)$' "kill %1 did not end the job's apart debuggee, stopped by SIGTTOU (the job's SIGKILL must reach it)"
 has '^forever: spin for 500 ticks$' "debug did not start forever for 500"
 [ "$(text | grep -acE '^\[debug\] [0-9]* "forever" detached: 1 stopped threads let go; [0-9]+ touches of watched memory by the kernel not reported \(since the last detach, any process\)$')" -eq 2 ] \
     || fail "debug ended, and the kernel did not detach the second forever"
 has '^\[process\] [0-9]+ "forever" exited with code 0$' "the second forever, detached, did not run to its end (exit code 0)"
 text | grep -aEq '"forever" killed: |KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|^debug: [A-Za-z]+$' && fail "something failed"
-echo "the debugger: stop, registers, memory, a breakpoint caught and gone past; thread $T by the same id throughout; detached"
+echo "the debugger: stop, registers, memory, a breakpoint caught and gone past; thread $T by the same id throughout; detached; a background debuggee stopped with its job, ended by kill %1"
