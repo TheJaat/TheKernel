@@ -211,7 +211,7 @@ long() { # long N: N "~~"
     n=0; while [ $n -lt "$1" ]; do printf ' ~~'; n=$((n + 1)); done
 }
 steps="$steps $(keys 'time source /src/build') ret$(long 40)"
-steps="$steps $(keys 'cd /') ret ~ $(keys 'with programs src/libc/programs/clib') ret ~"
+steps="$steps $(keys 'cd /') ret ~ $(keys 'with programs src/libc/programs/clib') ret ~~ ~~"
 steps="$steps $(keys 'src/libc/programs/cprimes 100') ret ~ $(keys 'src/libc/programs/chello built here') ret ~"
 steps="$steps $(keys 'echo done') ret ~"
 
