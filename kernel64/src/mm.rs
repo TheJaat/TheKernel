@@ -1474,43 +1474,24 @@ static MMIO_NEXT: IrqLock<u64> = IrqLock::new(MMIO_START);
 /// a firmware's lie it cannot work around, and it stops, saying so. A
 /// device it can do without is mapped with `try_map_mmio`.
 pub fn map_mmio(physical: u64, size: u64) -> u64 {
-    try_map_mmio(physical, size).unwrap_or_else(|| panic!("MMIO mapping of {physical:#x} ({size:#x} bytes): past this machine's physical addresses"))
+    try_map_mmio(physical, size).unwrap_or_else(|| panic!("MMIO mapping of {physical:#x} ({size:#x} bytes): past this machine's physical addresses, or the MMIO window full"))
 }
 
 /// `map_mmio`, or None - nothing mapped - for registers past this
 /// machine's physical addresses (`paging::set_physical_limit`) or that
-/// wrap: refused, never masked to some other page (platform-dev-1).
+/// wrap: refused, never masked to some other page (platform-dev-1); and
+/// None, instead of a panic, if the MMIO window has no room left or a
+/// page cannot be mapped (big-usb-fault-1: the window's addresses it
+/// took are then left unused, never handed out again half-mapped). For
+/// mappings a caller can do without (an EHCI controller's HCCPARAMS,
+/// read for a configuration window). The two were written apart on two
+/// branches and joined at stack-night-3's merge.
 pub fn try_map_mmio(physical: u64, size: u64) -> Option<u64> {
     let start = align_down(physical, PAGE_SIZE);
     let end = align_up(physical.checked_add(size)?, PAGE_SIZE);
     if !kernel64::paging::Format::native().holds_physical(start, end - start) {
         return None;
     }
-    let flags = Flags::WRITABLE | Flags::NO_CACHE | Flags::WRITE_THROUGH | Flags::GLOBAL | no_execute();
-
-    let mut next = MMIO_NEXT.lock();
-    let virt = *next;
-    assert!(virt + (end - start) <= MMIO_START + MMIO_SIZE, "MMIO window full");
-    with_memory(|tables, frames| {
-        for offset in (0..end - start).step_by(PAGE_SIZE as usize) {
-            tables
-                .map(VirtAddr::new(virt + offset), PhysAddr::new(start + offset), PageSize::Size4K, flags, frames)
-                .unwrap_or_else(|error| panic!("MMIO mapping of {physical:#x} failed: {error:?}"));
-        }
-    });
-    mmu::commit_mappings();
-    *next += end - start;
-    Some(virt + (physical - start))
-}
-
-/// `map_mmio` that fails instead of panicking: None if the MMIO window
-/// has no room left or a page cannot be mapped (the window's addresses
-/// it took are then left unused, never handed out again half-mapped).
-/// For mappings a caller can do without (big-usb-fault-1: an EHCI
-/// controller's HCCPARAMS, read for a configuration window).
-pub fn try_map_mmio(physical: u64, size: u64) -> Option<u64> {
-    let start = align_down(physical, PAGE_SIZE);
-    let end = align_up(physical.checked_add(size)?, PAGE_SIZE);
     let flags = Flags::WRITABLE | Flags::NO_CACHE | Flags::WRITE_THROUGH | Flags::GLOBAL | no_execute();
 
     let mut next = MMIO_NEXT.lock();
