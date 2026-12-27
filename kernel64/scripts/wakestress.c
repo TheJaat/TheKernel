@@ -33,6 +33,41 @@
  *                   "wakestress: 250 waited for" and, at the end,
  *                   "wakestress: N waited for, watched"
  *
+ *   wakestress handlers N   N children, a SIGCHLD handler that does
+ *                   what a shell's or libuv's does and more (signal-safe-1):
+ *                   it reaps with waitpid(WNOHANG), writes a byte to a
+ *                   blocking pipe, mallocs and frees, reads a pipe it
+ *                   has never read before, sets a timer again - while
+ *                   the parent spawns, mallocs and frees, reads its
+ *                   child's pipe, reaps with waitpid and sets the timer,
+ *                   all the time. A handler that met a lock its own
+ *                   thread held - spawn's lists of children, the heap's,
+ *                   malloc's, the timers' - waited for ever.
+ *                   "wakestress: 250 handled children" ... and at the end
+ *                   "wakestress: N handled children, all reaped"
+ *
+ *   wakestress altstack N   N children, the SIGCHLD handler on a signal
+ *                   stack of MINSIGSTKSZ (4 KiB) bytes, writing to a pipe
+ *                   one byte, 2000 bytes (one message, whole) and 20000
+ *                   (more than one): a write once kept 16 KiB on the
+ *                   stack and ran far past its end. The memory below
+ *                   the signal stack is checked after each child. (A
+ *                   signal deferred - it came inside malloc, say - runs
+ *                   its handler as that part ends, off the signal stack:
+ *                   counted, not checked.)
+ *                   "wakestress: altstack: deepest D of 4096 bytes; ..." and
+ *                   "wakestress: N altstack children, all reaped"
+ *
+ *   wakestress deferred N   N signals from a timer, each while this
+ *                   program does nothing but malloc and free - no read,
+ *                   no write, nothing that ends another part where no
+ *                   handler runs: a signal that lands inside malloc is
+ *                   deferred, and must be delivered as malloc's part ends,
+ *                   not whenever something else happens to look. The
+ *                   handler mallocs too, and fills its blocks: one
+ *                   handed out twice changes the program's.
+ *                   "wakestress: N deferred signals, all delivered"
+ *
  * A lost wake-up leaves the parent in poll for ever: no more lines.
  */
 #include <errno.h>
@@ -44,6 +79,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/wait.h>
+#include <time.h>
 #include <unistd.h>
 
 static int signal_pipe[2];
@@ -197,6 +233,386 @@ static int watch(char *count)
     return 0;
 }
 
+/* `handlers`' and `altstack`'s: children reaped in the handler, and in
+ * the parent. */
+static volatile sig_atomic_t reaped_by_handler;
+static int reaped_by_parent;
+/* How many times the handler has run: once for each child, whoever reaps
+ * it - a signal deferred while the parent was where no handler may run
+ * (inside malloc, say) must still be delivered as that part ends. */
+static volatile sig_atomic_t handler_runs;
+
+/* `handlers`: pipes the handler writes a byte to and reads it back from,
+ * each new to it - the parent makes the next before each child (`hand`
+ * says which of the two is current, and only the other is ever
+ * closed). The handler runs on the parent's thread, between two of its
+ * instructions, so it always sees one of them open. */
+static int hand[2][2];
+static volatile sig_atomic_t hand_now;
+static volatile sig_atomic_t hand_bad;
+static timer_t timer;
+
+static void handler_reaps(int signal)
+{
+    int saved = errno;
+    handler_runs++;
+    int status;
+    while (waitpid(-1, &status, WNOHANG) > 0)
+        reaped_by_handler++;
+    char byte = (char)signal;
+    (void)!write(signal_pipe[1], &byte, 1);
+    /* Not async-signal-safe by POSIX, but common: malloc in a handler. */
+    for (int k = 0; k < 4; k++) {
+        char *block = malloc(k == 3 ? 100000 : 24 + 300 * k);
+        if (block != NULL)
+            block[0] = 1;
+        free(block);
+    }
+    int now = hand_now;
+    char back = 0;
+    if (write(hand[now][1], "h", 1) != 1 || read(hand[now][0], &back, 1) != 1 || back != 'h')
+        hand_bad = 1;
+    struct itimerspec far = {{0, 0}, {3600, 0}};
+    (void)timer_settime(timer, 0, &far, NULL);
+    errno = saved;
+}
+
+/* The parent's work while a child runs: small blocks (the thread's cache
+ * and the pieces), big ones (the heap, under its lock, each free a system
+ * call there), the timer and waitpid - each a lock the handler needs. */
+static void handled_work(int n)
+{
+    for (int k = 0; k < 64; k++) {
+        size_t size = (k % 4 == 3) ? 256 * 1024 : (size_t)(16 + (n * 7 + k * 131) % 4000);
+        volatile char *block = malloc(size);
+        if (block == NULL) {
+            printf("wakestress: failed: malloc\n");
+            exit(1);
+        }
+        block[0] = (char)k;
+        block[size - 1] = (char)k;
+        free((void *)block);
+        if (k % 8 == 0) {
+            struct itimerspec far = {{0, 0}, {3600, 0}};
+            (void)timer_settime(timer, 0, &far, NULL);
+            int status;
+            while (waitpid(-1, &status, WNOHANG) > 0)
+                reaped_by_parent++;
+        }
+    }
+}
+
+/* One child of `handlers` or `altstack`: started with its output on a
+ * pipe, which is read to its end while `work` runs between reads; then
+ * waited for until the handler or the parent has reaped it. */
+static int handled_child(int n, void (*work)(int), void (*drain)(void))
+{
+    int out[2];
+    if (pipe(out) != 0) {
+        printf("wakestress: failed: pipe, child %d\n", n);
+        return 1;
+    }
+    posix_spawn_file_actions_t actions;
+    posix_spawn_file_actions_init(&actions);
+    posix_spawn_file_actions_adddup2(&actions, out[1], 1);
+    char *argv[] = {"wakestress", "child", NULL};
+    pid_t child;
+    int code = posix_spawnp(&child, "wakestress", &actions, NULL, argv, NULL);
+    posix_spawn_file_actions_destroy(&actions);
+    close(out[1]);
+    if (code != 0) {
+        printf("wakestress: failed: spawn %d, child %d\n", code, n);
+        return 1;
+    }
+    char buffer[256];
+    for (;;) {
+        work(n);
+        ssize_t got = read(out[0], buffer, sizeof buffer);
+        if (got == 0)
+            break;
+        if (got < 0 && errno != EINTR) {
+            printf("wakestress: failed: read errno %d, child %d\n", errno, n);
+            return 1;
+        }
+    }
+    close(out[0]);
+    /* Reaped by one or the other by now, or soon, and its SIGCHLD's
+     * handler run: the signal may still be on its way. The signal pipe
+     * drained as it waits. */
+    for (int tries = 0; reaped_by_handler + reaped_by_parent < n || handler_runs < n; tries++) {
+        struct pollfd fds[1] = {{signal_pipe[0], POLLIN, 0}};
+        if (poll(fds, 1, 100) > 0)
+            (void)!read(signal_pipe[0], buffer, sizeof buffer);
+        work(n);
+        if (drain != NULL)
+            drain();
+        if (tries == 300) {
+            printf("wakestress: failed: child %d never reaped, or its SIGCHLD lost (%d by the handler, %d by the parent, "
+                   "%d handlers run)\n", n, (int)reaped_by_handler, reaped_by_parent, (int)handler_runs);
+            return 1;
+        }
+    }
+    struct pollfd fds[1] = {{signal_pipe[0], POLLIN, 0}};
+    while (poll(fds, 1, 0) > 0)
+        (void)!read(signal_pipe[0], buffer, sizeof buffer);
+    return 0;
+}
+
+static int handlers(int count)
+{
+    struct sigevent event;
+    memset(&event, 0, sizeof event);
+    event.sigev_notify = SIGEV_SIGNAL;
+    event.sigev_signo = SIGUSR2;
+    signal(SIGUSR2, SIG_IGN);
+    if (timer_create(CLOCK_MONOTONIC, &event, &timer) != 0) {
+        printf("wakestress: failed: timer_create errno %d\n", errno);
+        return 1;
+    }
+    if (pipe(hand[0]) != 0) {
+        printf("wakestress: failed: the handler's pipe\n");
+        return 1;
+    }
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = handler_reaps;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGCHLD, &action, NULL);
+    for (int n = 1; n <= count; n++) {
+        /* A pipe the handler has never read: the other place, made new. */
+        int next = 1 - hand_now;
+        if (n > 1) {
+            close(hand[next][0]);
+            close(hand[next][1]);
+        }
+        if (pipe(hand[next]) != 0) {
+            printf("wakestress: failed: the handler's pipe, child %d\n", n);
+            return 1;
+        }
+        hand_now = next;
+        if (handled_child(n, handled_work, NULL) != 0)
+            return 1;
+        if (hand_bad) {
+            printf("wakestress: failed: the handler's pipe did not give its byte back, child %d\n", n);
+            return 1;
+        }
+        if (n % 250 == 0)
+            printf("wakestress: %d handled children\n", n);
+    }
+    printf("wakestress: %d handled children, all reaped (%d by the handler)\n", count, (int)reaped_by_handler);
+    return 0;
+}
+
+/* `altstack`: the signal stack, MINSIGSTKSZ bytes in the middle of an
+ * area whose rest is a known pattern - what is below it is where a
+ * handler that runs past its end writes. */
+#define BELOW (32 * 1024)
+static unsigned char area[BELOW + MINSIGSTKSZ + 4096];
+static int out_pipe[2];
+/* Handlers run on the signal stack, and off it: one deferred - the
+ * signal came while the parent was where no handler may run, inside
+ * malloc say - runs as that part ends, on the stack it is on (signal.c's
+ * `__taaj_signal_run_waiting`). */
+static volatile sig_atomic_t on_signal_stack, off_signal_stack;
+static volatile long written_by_handler;
+static long read_back;
+/* Each handler's writes: 1 + 2000 + 20000 bytes. */
+#define HANDLER_BYTES 22001
+
+static void handler_writes(int signal)
+{
+    int saved = errno;
+    char here;
+    if (&here < (char *)&area[BELOW] || &here >= (char *)&area[BELOW + MINSIGSTKSZ])
+        off_signal_stack++;
+    else
+        on_signal_stack++;
+    handler_runs++;
+    int status;
+    while (waitpid(-1, &status, WNOHANG) > 0)
+        reaped_by_handler++;
+    static char bytes[20000];
+    static const size_t sizes[] = {1, 2000, 20000};
+    for (int k = 0; k < 3; k++) {
+        memset(bytes, 'a' + k, sizes[k]);
+        ssize_t went = write(out_pipe[1], bytes, sizes[k]);
+        if (went > 0)
+            written_by_handler += went;
+    }
+    char byte = (char)signal;
+    (void)!write(signal_pipe[1], &byte, 1);
+    errno = saved;
+}
+
+static void altstack_work(int n)
+{
+    (void)n;
+    int status;
+    while (waitpid(-1, &status, WNOHANG) > 0)
+        reaped_by_parent++;
+}
+
+/* What the handler wrote, read as it comes: the pipe holds 64 KiB, and
+ * each handler writes 22001 bytes. */
+static void altstack_drain(void)
+{
+    static char buffer[16384];
+    for (;;) {
+        struct pollfd fds[1] = {{out_pipe[0], POLLIN, 0}};
+        if (poll(fds, 1, 0) <= 0)
+            return;
+        ssize_t got = read(out_pipe[0], buffer, sizeof buffer);
+        if (got <= 0)
+            return;
+        read_back += got;
+    }
+}
+
+static void altstack_work_and_drain(int n)
+{
+    altstack_work(n);
+    altstack_drain();
+}
+
+static int altstack(int count)
+{
+    memset(area, 0xa5, sizeof area);
+    stack_t stack = {.ss_sp = &area[BELOW], .ss_flags = 0, .ss_size = MINSIGSTKSZ};
+    if (sigaltstack(&stack, NULL) != 0) {
+        printf("wakestress: failed: sigaltstack errno %d\n", errno);
+        return 1;
+    }
+    if (pipe(out_pipe) != 0) {
+        printf("wakestress: failed: the handler's pipe\n");
+        return 1;
+    }
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = handler_writes;
+    action.sa_flags = SA_ONSTACK | SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGCHLD, &action, NULL);
+    for (int n = 1; n <= count; n++) {
+        if (handled_child(n, altstack_work_and_drain, altstack_drain) != 0)
+            return 1;
+        for (size_t i = 0; i < BELOW; i++)
+            if (area[i] != 0xa5) {
+                printf("wakestress: failed: the handler ran %d bytes past the end of its signal stack, child %d\n",
+                       (int)(BELOW - i), n);
+                return 1;
+            }
+        if (n % 250 == 0)
+            printf("wakestress: %d altstack children\n", n);
+    }
+    for (int tries = 0; read_back < written_by_handler && tries < 100; tries++) {
+        altstack_drain();
+        struct timespec tick = {0, 10000000};
+        nanosleep(&tick, NULL);
+    }
+    size_t deepest = 0;
+    for (size_t i = BELOW; i < BELOW + MINSIGSTKSZ; i++)
+        if (area[i] != 0xa5) {
+            deepest = BELOW + MINSIGSTKSZ - i;
+            break;
+        }
+    printf("wakestress: altstack: deepest %d of %d bytes; %d handlers on the signal stack, %d deferred off it\n",
+           (int)deepest, MINSIGSTKSZ, (int)on_signal_stack, (int)off_signal_stack);
+    if (on_signal_stack == 0) {
+        printf("wakestress: failed: no handler ran on its signal stack\n");
+        return 1;
+    }
+    if (written_by_handler != (long)handler_runs * HANDLER_BYTES || read_back != written_by_handler) {
+        printf("wakestress: failed: %d handlers wrote %ld bytes, %ld read\n", (int)handler_runs, written_by_handler, read_back);
+        return 1;
+    }
+    printf("wakestress: %d altstack children, all reaped (%ld bytes written by the handler)\n", count, written_by_handler);
+    return 0;
+}
+
+/* `deferred`: the handler's mark, and the work while it is awaited. */
+static volatile sig_atomic_t alarmed;
+
+static void on_alarm(int signal)
+{
+    (void)signal;
+    /* malloc in the handler too (common, if not async-signal-safe):
+     * blocks of the classes the program's loop uses, filled whole - one
+     * handed to both, or a cache spoiled, shows in the loop's check. */
+    for (int i = 0; i < 4; i++) {
+        size_t size = 16 + (size_t)(alarmed * 131 + i * 509) % 2000;
+        unsigned char *block = malloc(size);
+        if (block != NULL)
+            memset(block, 0xee, size);
+        free(block);
+    }
+    alarmed++;
+}
+
+static long nanoseconds_now(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return now.tv_sec * 1000000000L + now.tv_nsec;
+}
+
+static int deferred(int count)
+{
+    struct sigaction action;
+    memset(&action, 0, sizeof action);
+    action.sa_handler = on_alarm;
+    action.sa_flags = SA_RESTART;
+    sigemptyset(&action.sa_mask);
+    sigaction(SIGALRM, &action, NULL);
+    struct sigevent event;
+    memset(&event, 0, sizeof event);
+    event.sigev_notify = SIGEV_SIGNAL;
+    event.sigev_signo = SIGALRM;
+    timer_t alarm_timer;
+    if (timer_create(CLOCK_MONOTONIC, &event, &alarm_timer) != 0) {
+        printf("wakestress: failed: timer_create errno %d\n", errno);
+        return 1;
+    }
+    static unsigned char *blocks[64];
+    static size_t sizes[64];
+    for (int n = 1; n <= count; n++) {
+        int before = alarmed;
+        /* 0.2 to 1.7 ms: lands anywhere in the loop below. */
+        struct itimerspec soon = {{0, 0}, {0, 200000 + (n * 7919) % 1500000}};
+        timer_settime(alarm_timer, 0, &soon, NULL);
+        long give_up = nanoseconds_now() + 3000000000L;
+        unsigned k = 0;
+        while (alarmed == before) {
+            /* Small blocks (the cache, the pieces) and, now and then, a
+             * big one (the heap's lock): nothing else. */
+            for (int i = 0; i < 64; i++) {
+                size_t size = (k++ % 16 == 0) ? 70000 : 16 + (k * 37) % 2000;
+                if (blocks[i] != NULL && (blocks[i][0] != (unsigned char)i || blocks[i][sizes[i] - 1] != (unsigned char)i)) {
+                    printf("wakestress: failed: a block of malloc's changed under the program (signal %d)\n", n);
+                    return 1;
+                }
+                free(blocks[i]);
+                blocks[i] = malloc(size);
+                if (blocks[i] == NULL) {
+                    printf("wakestress: failed: malloc\n");
+                    return 1;
+                }
+                sizes[i] = size;
+                blocks[i][0] = (unsigned char)i;
+                blocks[i][size - 1] = (unsigned char)i;
+            }
+            if (nanoseconds_now() > give_up) {
+                printf("wakestress: failed: signal %d, deferred inside malloc, was never delivered\n", n);
+                return 1;
+            }
+        }
+        if (n % 250 == 0)
+            printf("wakestress: %d deferred signals\n", n);
+    }
+    printf("wakestress: %d deferred signals, all delivered\n", count);
+    return 0;
+}
+
 int main(int argc, char **argv)
 {
     if (argc > 1 && strcmp(argv[1], "quiet") == 0)
@@ -212,6 +628,12 @@ int main(int argc, char **argv)
         printf("wakestress: failed: the signal pipe\n");
         return 1;
     }
+    if (argc > 2 && strcmp(argv[1], "handlers") == 0)
+        return handlers(atoi(argv[2]));
+    if (argc > 2 && strcmp(argv[1], "altstack") == 0)
+        return altstack(atoi(argv[2]));
+    if (argc > 2 && strcmp(argv[1], "deferred") == 0)
+        return deferred(atoi(argv[2]));
     struct sigaction action;
     memset(&action, 0, sizeof action);
     action.sa_handler = on_child;
