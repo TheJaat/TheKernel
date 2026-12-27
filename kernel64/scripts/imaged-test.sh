@@ -356,7 +356,7 @@ GOT=$(part asked | sed -n 's/^imagedask: chello-interp: an image of \([0-9]*\) b
 [ -n "$GOT" ] && [ "$GOT" -ge "$SIZE" ] && [ "$GOT" -lt $((SIZE + 65536)) ] ||
     fail "imaged did not prepare a sealed image of chello-interp of $SIZE bytes, rounded up to a page (got: ${GOT:-none})"
 has asked '^imagedask: dynmissing: refused: its library libmissing.so is not in /system/lib' "imaged did not refuse dynmissing, and say why"
-has asked '^imagedask: imaged speaks version 4$' "imaged did not say its version (4 since k261-macros-2)"
+has asked '^imagedask: imaged speaks version 5$' "imaged did not say its version (5 since loader-safe-1: WORKING)"
 has asked '^imagedask: LoadFile on imaged: refused: only a program given build-code' "imaged did not refuse LoadFile asked on \"imaged\" (k261-macros-2)"
 has asked '^imagedask: a clean paged object of its own: refused, AccessDenied$' "the kernel made a clean paged object for imagedask, which holds no clean-pages right (clean-pager-1)"
 has asked '^imagedask: a mixed image of its own: not composed$' "a mixed image was composed of a swap object (clean-pager-1)"

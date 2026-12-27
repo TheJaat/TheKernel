@@ -737,7 +737,14 @@ pub mod call {
     /// So a reader - imaged, copying what a program start hands it -
     /// is never ended by a lost page, nor held past its deadline by a
     /// disk that stopped answering. Any other paged object is still
-    /// WrongType: its pager may be the asker.
+    /// WrongType: its pager may be the asker. A page is asked of its
+    /// pager only with a tick or more left before the deadline
+    /// (`memory_read::may_ask`).
+    ///
+    /// On an error part way (a page lost, the deadline come), the pages
+    /// before it are in the buffer and the rest of it is as it was: the
+    /// caller learns nothing of how far it got, and throws the buffer
+    /// away (imaged does).
     pub const MEMORY_READ: u64 = 95;
     /// memory_write(object, offset, buffer, length) - the other way: the
     /// caller's `buffer` copied into the object at `offset`. Needs WRITE,
@@ -1987,6 +1994,21 @@ pub mod memory_read {
             (true, true) => Ok(Source::Clean),
             (true, false) => Err(Error::WrongType),
         }
+    }
+
+    /// The least time left before a reader's deadline for a page not
+    /// there to be asked of its pager: a tick (loader-safe-1's review).
+    /// So every ask a reader with a deadline makes costs it a tick of its
+    /// own waiting, or the page - as a touch of a mapping waits for its
+    /// page - and a reader whose deadline has passed asks nothing: it
+    /// cannot sweep a file, filling the pager's channel with asks it
+    /// never waits for.
+    pub const ASK_LEAST_NS: u64 = 10_000_000;
+
+    /// Whether a page not there is asked for at `now` by a reader whose
+    /// deadline is `deadline` (nanoseconds of the monotonic clock).
+    pub fn may_ask(now: u64, deadline: u64) -> bool {
+        deadline.saturating_sub(now) >= ASK_LEAST_NS
     }
 }
 
@@ -9782,6 +9804,18 @@ mod tests {
         assert_eq!(source(true, true, false, false, true), Ok(Source::Clean), "a file service's clean object, with a deadline");
         assert_eq!(source(true, true, false, false, false), Err(Error::WrongType), "without one, as before memrw-1's rule");
         assert_eq!(source(true, true, false, true, true), Ok(Source::Clean));
+    }
+
+    /// loader-safe-1's review: a page is asked for only with a tick or
+    /// more left before the reader's deadline.
+    #[test]
+    fn a_page_is_asked_for_only_with_a_tick_left() {
+        use super::memory_read::{may_ask, ASK_LEAST_NS};
+        assert!(may_ask(100, 100 + ASK_LEAST_NS));
+        assert!(may_ask(0, u64::MAX));
+        assert!(!may_ask(100, 100 + ASK_LEAST_NS - 1));
+        assert!(!may_ask(100, 100), "the deadline now");
+        assert!(!may_ask(200, 100), "the deadline gone");
     }
 
     /// NAMES_AT (k286-2): a startup handle's number in, the same out;

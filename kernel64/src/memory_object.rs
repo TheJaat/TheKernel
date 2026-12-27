@@ -607,6 +607,13 @@ impl Paged {
             if self.take_loss(n) {
                 return Err(abi::Error::BadAddress);
             }
+            // A deadline with less than ASK_LEAST_NS left (or gone): not
+            // asked at all (loader-safe-1's review) - else a reader with a
+            // deadline already past could sweep a file, filling its
+            // pager's channel with asks it never waits for.
+            if deadline.is_some_and(|deadline| !abi::memory_read::may_ask(crate::threads::now_ns(), deadline)) {
+                return Err(abi::Error::TimedOut);
+            }
             match self.ask(n) {
                 Ok(()) => {}
                 // Its channel full: asked again in a moment - or, the
