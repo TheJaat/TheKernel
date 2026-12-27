@@ -103,7 +103,7 @@ mcopy -i "$LOG.esp" "$LOG.state" ::/kernel/boot.state || fail "mcopy boot.state"
 MACHINE="-machine q35 -bios $OVMF -drive file=$DRIVE,format=raw,if=none,id=d0 -device nvme,serial=taajab,drive=d0 -nic user,model=virtio-net-pci"
 
 # --- 1. B tried, and good. -----------------------------------------------
-keys1="see:[kernels],kernel,B,came,up"
+keys1="see~~:[kernels],kernel,B,came,up"
 keys1="$keys1 $(step show 'kernels')"
 keys1="$keys1 $(keys 'echo == try ==') ret ~ $(keys 'kernels try boot/kernel.elf') ret see~~:the,next,start,tries"
 keys1="$keys1 $(step after 'kernels')"
@@ -194,7 +194,7 @@ mcopy -o -i "$ESP" "$LOG.state" ::/kernel/boot.state || fail "mcopy boot.state"
 MACHINE="-machine q35 -drive file=$DRIVE,format=raw,if=none,id=d0 -device nvme,serial=taajab,drive=d0 -nic user,model=virtio-net-pci"
 
 echo "Booting it by BIOS, kernel A to be tried (log: $LOG.bios-good)..."
-KEYS="see:[kernels],kernel,A,came,up $(keys 'echo == end ==') ret ~" QEMU_ARGS="$MACHINE" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" none "$LOG.bios-good" 90
+KEYS="see~~:[kernels],kernel,A,came,up $(keys 'echo == end ==') ret ~" QEMU_ARGS="$MACHINE" SMP=2 SLOTS=3 "$HERE/qemu-boot.sh" none "$LOG.bios-good" 90
 tr -d '\r' < "$LOG.bios-good" > "$LOG.bios-good.text"
 L=$LOG.bios-good.text
 grep -aq '^== end ==$' "$L" || fail "bios-good: the steps did not all run"
