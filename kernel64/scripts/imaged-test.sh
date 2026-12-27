@@ -108,7 +108,10 @@
 #                  own, its pager never answering, refused within the
 #                  second as a Prepare's program file (clean-pager-1)
 #                  and as a Load's image (k261-rest-1): imaged neither
-#                  waits on that pager nor reads the object
+#                  waits on that pager nor reads the object; 20 more
+#                  such Prepares refused, imaged's log saying them at
+#                  most once a second; a Prepare with an unsealed file
+#                  refused
 #                  by imaged; codecheck typed by name: the shell starts a
 #                  dynamic program from imaged's image (no names)
 #   cargo (from /target), echo >> /bin/rustc, cargo unsigned
@@ -359,6 +362,10 @@ has asked '^imagedask: a mixed image of its own: not composed$' "a mixed image w
 has asked '^imagedask: Prepare with a paged program file of its own: refused: the program.s file is paged by a program, not a file service \([0-9]+ us\)$' "imaged did not refuse, at once, a Prepare whose program file the asker pages (clean-pager-1)"
 has asked '^imagedask: Load with a paged image of its own: refused: an image imaged did not make, or one another program pages \([0-9]+ us\)$' "imaged did not refuse, at once, a Load with a paged image the asker pages (k261-rest-1)"
 grep -aq '^\[imaged\] refused /paged: the program.s file is paged by a program' "$WORK/log" || fail "imaged did not say why it refused imagedask's paged program file"
+has asked '^imagedask: 20 more Prepares with a paged program file of its own: all refused$' "imaged did not refuse every one of imagedask's repeated Prepares with a paged program file (clean-pager-1)"
+SAID=$(grep -ac '^\[imaged\] refused /paged: ' "$WORK/log")
+[ "$SAID" -le 2 ] || fail "imaged said $SAID of 21 refusals sent within a second or so; at most one a second (clean-pager-1's review)"
+has asked '^imagedask: Prepare with an unsealed program file of its own: refused: the program.s file is not sealed: it could change while imaged reads it \([0-9]+ us\)$' "imaged did not refuse a Prepare whose program file is not sealed (clean-pager-1's review)"
 has asked '"imagedask" exited with code 0' "imagedask did not exit with code 0"
 # Through posix_spawn: chello as always, without imaged.
 [ "$(part spawned | grep -ac '^Hello from C')" -eq 3 ] || fail "chello, chello-interp and dchello did not all say hello"
