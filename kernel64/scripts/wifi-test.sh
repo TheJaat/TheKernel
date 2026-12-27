@@ -128,13 +128,39 @@
 #                                          certificate, its ECDSA key
 #                                          signing in keyd; ping
 #
+# k218-auth-1: Enterprise networks with a password, and fast transition
+# (802.11r). TheTaaJ-peap (two access points, a6 on channel 4 and a7 on
+# 8; 802.1X and FT-802.1X; PEAP and EAP-TTLS against a RADIUS-like server
+# whose log wlan prints as "[wlan] sim radius" lines) and TheTaaJ-ft (a8
+# on 2, a9 on 10; PSK and FT-PSK), out of range until brought in:
+#   wifi password TheTaaJ-peap bob@taaj.test taaj.test /eap-other-ca.der
+#     peap < /radius.pw                    refused: the server's CA is not
+#                                          the one pinned - no password
+#                                          asked, none sent: the server's
+#                                          log has TLS refused and nothing
+#                                          from inside the tunnel
+#   ... /eap-ca.der peap < /wrong.pw       refused: the password (the
+#                                          server's log: wrong)
+#   ... peap, ttls-pap, ttls-mschapv2 < /radius.pw
+#                                          joined each, with FT-802.1X;
+#                                          DHCP 192.168.54.20 and pings
+#   wifi sim signal ...:a7 -45, ...:a6 -78 wlan roams to a7 by fast
+#                                          transition: no EAP, no 4-way
+#                                          handshake; pings
+#   wifi join TheTaaJ-ft < /ft.psk         joined with FT-PSK, DHCP
+#                                          192.168.55.20
+#   wifi sim signal ...:a9 -45, ...:a8 -78 roamed by fast transition;
+#                                          wifi status: 1 roam with no
+#                                          4-way handshake, 1 handshake
+#
 #   niccheck stall nic.wlan                wlan made to hang: init's
 #                                          watchdog stops it, another
 #                                          answers
 #
 # Then: neither passphrase is anywhere in the serial log or the system
 # log on the disk, nor in the clear in /var/wifi/networks; nor the
-# client certificate's key.
+# client certificate's key; nor the Enterprise passwords or the FT
+# network's passphrase.
 
 set -u
 ISO_DIR=$1
@@ -153,6 +179,13 @@ RING=wifi-sim-ring-passphrase
 # The Enterprise network's certificates (k218-eap-1): TLS's test ones.
 CERTS=$ROOT/tls/tests/certs
 EAP="wifi enterprise TheTaaJ-eap ann@taaj.test"
+# k218-auth-1: the RADIUS-like server's user's password
+# (wifi::sim::eap_test), a wrong one, and the FT network's passphrase
+# (user/src/bin/wlan.rs) - test networks', guarding nothing.
+RADIUS_PW=taaj-radius-test
+WRONG_PW=not-the-radius-password
+FT_PSK=taaj-ft-test-pass
+PEAP="wifi password TheTaaJ-peap bob@taaj.test taaj.test"
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -189,6 +222,13 @@ printf '%s\n' "$RING" > "$WORK/pass"
 "$TFSTOOL" put "$DISK" wrong.psk "$WORK/wrong.psk" > /dev/null || fail "cannot put the wrong passphrase's file on the disk"
 "$TFSTOOL" put "$DISK" pass "$WORK/pass" > /dev/null || fail "cannot put the ring's passphrase's file on the disk"
 rm -f "$WORK/right.psk" "$WORK/wrong.psk" "$WORK/pass"
+printf '%s\n' "$RADIUS_PW" > "$WORK/radius.pw"
+printf '%s\n' "$WRONG_PW" > "$WORK/wrong.pw"
+printf '%s\n' "$FT_PSK" > "$WORK/ft.psk"
+"$TFSTOOL" put "$DISK" radius.pw "$WORK/radius.pw" > /dev/null || fail "cannot put the Enterprise password's file on the disk"
+"$TFSTOOL" put "$DISK" wrong.pw "$WORK/wrong.pw" > /dev/null || fail "cannot put the wrong password's file on the disk"
+"$TFSTOOL" put "$DISK" ft.psk "$WORK/ft.psk" > /dev/null || fail "cannot put the FT network's passphrase's file on the disk"
+rm -f "$WORK/radius.pw" "$WORK/wrong.pw" "$WORK/ft.psk"
 # The Enterprise network's: its CA (DER), another CA, the client's chain
 # (PEM: its certificate, then the intermediate) and its key's seed.
 cat "$CERTS/ed-client.pem" > "$WORK/eap-chain.pem"
@@ -266,12 +306,33 @@ $(keys "$EAP taaj.test /eap-ca.der /eap-ec-chain.pem wifi.eap.ann") ret ~~ \
 $(step 'keyring import sign-p256 wifi.eap.ec /eap-ec.key')$(step 'rm /eap-ec.key')\
 $(keys "$EAP taaj.test /eap-ca.der /eap-ec-chain.pem wifi.eap.ec") ret ~~ next~~:is,192.168.53.20 \
 $(step 'ping 192.168.53.1 2')\
+$(step 'wifi sim signal TheTaaJ-peap -45')\
+$(keys "$PEAP /eap-other-ca.der peap < /radius.pw") ret ~~ \
+$(keys "$PEAP /eap-ca.der peap < /wrong.pw") ret ~~ \
+$(keys "$PEAP /eap-ca.der peap < /radius.pw") ret ~~ next~~:is,192.168.54.20 \
+$(step 'ping 192.168.54.1 2')\
+$(keys "$PEAP /eap-ca.der ttls-pap < /radius.pw") ret ~~ next~~:is,192.168.54.20 \
+$(step 'ping 192.168.54.1 2')\
+$(keys "$PEAP /eap-ca.der ttls-mschapv2 < /radius.pw") ret ~~ next~~:is,192.168.54.20 \
+$(step 'ping 192.168.54.1 2')\
+$(step 'wifi sim signal 02:54:61:61:4a:a7 -45')\
+$(keys 'wifi sim signal 02:54:61:61:4a:a6 -78') ret next~~:roamed,to,TheTaaJ-peap \
+$(step 'ping 192.168.54.1 2')\
+$(step 'wifi status')\
+$(step 'wifi sim signal TheTaaJ-ft -45')\
+$(keys 'wifi join TheTaaJ-ft < /ft.psk') ret ~~ next~~:is,192.168.55.20 \
+$(step 'ping 192.168.55.1 2')\
+$(step 'wifi sim signal 02:54:61:61:4a:a9 -45')\
+$(keys 'wifi sim signal 02:54:61:61:4a:a8 -78') ret next~~:roamed,to,TheTaaJ-ft \
+$(step 'ping 192.168.55.1 2')\
+$(step 'wifi status')\
+$(step 'rm /radius.pw')$(step 'rm /wrong.pw')$(step 'rm /ft.psk')\
 $(keys 'niccheck stall nic.wlan') ret next~~:another,answers ~ \
 $(step 'rm /right.psk')$(step 'rm /wrong.psk')"
 
 echo "Booting with wifisim (log: $LOG)..."
 rm -f "$LOG" "$LOG.text"
-DISK="$DISK" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$WORK/wifi.iso" "$LOG" 480
+DISK="$DISK" KEYS="$KEYS" "$HERE/qemu-boot.sh" "$WORK/wifi.iso" "$LOG" 660
 tr -d '\r' < "$LOG" > "$LOG.text"
 
 said "^\[wlan\] a simulated Wi-Fi card $CARD \(wifisim\): its access points \"TheTaaJ-sim\" 02:54:61:61:4a:a0 on channel 6, WPA2-Personal, and \"TheTaaJ-sim3\" 02:54:61:61:4a:a3 on channel 11, WPA3-Personal, 802\.11w required; and \"TheTaaJ-open\" 02:54:61:61:4a:a1 on channel 1, open \(not encrypted\)" "wlan did not say its simulated card and access points"
@@ -399,6 +460,31 @@ said '^keyring: imported wifi\.eap\.ec, a sign-p256 key, from /eap-ec\.key' "the
 # The key is opened only to sign, once the server is the one pinned:
 # never for the server of another CA or name.
 [ "$(grep -ac "^\[wlan\] the client certificate's key wifi\.eap\.ann could not be used: no key by that name" "$LOG.text")" -eq 0 ] || fail "the client certificate's key was asked for a server not pinned"
+# k218-auth-1: PEAP and EAP-TTLS. The wrong CA refused before any
+# password - the server's log has TLS refused and no inner identity
+# before the first one inside a tunnel - the wrong password refused,
+# then each method joined, its password checked by the server.
+said '^\[wlan\] and "TheTaaJ-peap" 02:54:61:61:4a:a6 and 02:54:61:61:4a:a7 on channels 4 and 8, WPA2/WPA3-Enterprise with FT-802\.1X: PEAP and EAP-TTLS against its RADIUS-like server \(taaj\.test\); and "TheTaaJ-ft" 02:54:61:61:4a:a8 and 02:54:61:61:4a:a9 on channels 2 and 10, FT-PSK' "wlan did not say its password and FT access points"
+said '^\[wlan\] joining TheTaaJ-peap, an Enterprise network \(PEAP-MSCHAPv2\) as bob@taaj\.test, its server taaj\.test pinned; the password goes only inside TLS to it' "wlan did not say it joins the PEAP network"
+said "^wifi: refused: the network.s server certificate is not signed by the CA pinned for it" "the PEAP server of another CA was not refused"
+said '^\[wlan\] sim radius \(TheTaaJ-peap\): TLS refused by the peer \(alert' "the RADIUS-like server did not log TLS refused for the wrong CA"
+[ "$(grep -an '\[wlan\] sim radius (TheTaaJ-peap): TLS refused by the peer' "$LOG.text" | head -1 | cut -d: -f1)" -lt "$(grep -an '\[wlan\] sim radius (TheTaaJ-peap): inner identity' "$LOG.text" | head -1 | cut -d: -f1)" ] || fail "something reached the inside of a tunnel before the wrong CA was refused"
+said '^\[wlan\] sim radius \(TheTaaJ-peap\): MS-CHAPv2 answer wrong for bob@taaj\.test' "the server did not log the wrong password"
+said '^wifi: the network refused the identity or password \(PEAP/TTLS\)' "the wrong password was not said as the password's"
+[ "$(grep -ac '^\[wlan\] sim radius (TheTaaJ-peap): MS-CHAPv2 answer checked for bob@taaj\.test' "$LOG.text")" -eq 2 ] || fail "PEAP and TTLS-MSCHAPv2 were not both checked by the server"
+said '^\[wlan\] sim radius \(TheTaaJ-peap\): PAP password checked for bob@taaj\.test' "TTLS-PAP was not checked by the server"
+said '^\[wlan\] sim radius \(TheTaaJ-peap\): TTLS: the tunnel is up' "the server did not log a TTLS tunnel"
+[ "$(grep -ac '^\[wlan\] joined TheTaaJ-peap (02:54:61:61:4a:a6) on channel 4, WPA2-Enterprise with fast transition (802\.11r): the link is up' "$LOG.text")" -eq 3 ] || fail "the three password methods did not each join with FT-802.1X"
+[ "$(grep -ac '^2 sent to 192\.168\.54\.1, 2 answered' "$LOG.text")" -eq 4 ] || fail "pings through the password network were not all answered"
+# Fast transition: FT-802.1X roamed with no EAP (no new server log
+# lines) and no 4-way handshake; FT-PSK the same.
+said '\[wlan\] roamed to TheTaaJ-peap \(02:54:61:61:4a:a7\) on channel 8, WPA2-Enterprise: fast transition \(802\.11r\): keys in the reassociation, no 4-way handshake; the link kept' "wlan did not roam by FT on the password network"
+said "^\[net\] the Wi-Fi station $CARD is 192\.168\.55\.20/24" "DHCP over the FT-PSK network gave no address"
+said '^\[wlan\] joined TheTaaJ-ft \(02:54:61:61:4a:a8\) on channel 2, WPA2-Personal with fast transition \(802\.11r\): the link is up' "the FT-PSK network was not joined with FT"
+said '\[wlan\] roamed to TheTaaJ-ft \(02:54:61:61:4a:a9\) on channel 10, WPA2-Personal: fast transition \(802\.11r\): keys in the reassociation, no 4-way handshake; the link kept' "wlan did not roam by FT on the FT-PSK network"
+[ "$(grep -ac '^fast transition (802\.11r): 1 roam with no 4-way handshake; 1 4-way handshake this connection' "$LOG.text")" -eq 2 ] || fail "wifi status did not count one fast roam and one handshake on each FT network"
+[ "$(grep -ac '^2 sent to 192\.168\.55\.1, 2 answered' "$LOG.text")" -eq 2 ] || fail "pings through the FT-PSK network were not all answered"
+grep -aq '\[wlan\] roaming failed' "$LOG.text" && fail "a roam failed"
 # Init's watchdog: wlan made to hang is stopped and started again.
 said '\[niccheck\] stall: the driver was stopped, and another answers' "init's watchdog did not replace a hung wlan"
 [ "$(grep -ac '^\[wlan\] a simulated Wi-Fi card' "$LOG.text")" -ge 3 ] || fail "wlan was not started again after it hung"
@@ -411,6 +497,8 @@ grep -aq -e "$RIGHT" -e "$WRONG" -e "$RING" "$LOG.text" && fail "a passphrase is
 "$TFSTOOL" get "$DISK" var/log/system.log > "$WORK/system.log" 2>/dev/null || fail "no system log on the disk"
 grep -aq -e "$RIGHT" -e "$WRONG" -e "$RING" "$WORK/system.log" && fail "a passphrase is in the system log"
 grep -aiq -e "$EAP_KEY" -e "$EAP_EC_KEY" "$LOG.text" "$WORK/system.log" && fail "a client certificate's key is in a log"
+grep -aq -e "$RADIUS_PW" -e "$WRONG_PW" -e "$FT_PSK" "$LOG.text" "$WORK/system.log" && fail "an Enterprise password or the FT passphrase is in a log"
+"$TFSTOOL" get "$DISK" radius.pw > /dev/null 2>&1 && fail "the Enterprise password's file was not removed"
 "$TFSTOOL" get "$DISK" eap-ec.key > /dev/null 2>&1 && fail "the P-256 client key's file was not removed"
 "$TFSTOOL" get "$DISK" eap.key > /dev/null 2>&1 && fail "the client key's file was not removed"
 "$TFSTOOL" get "$DISK" right.psk > /dev/null 2>&1 && fail "the passphrase's file was not removed"
@@ -423,5 +511,5 @@ grep -aq -e "$RIGHT" -e "TWN" -e "TheTaaJ-sim3" "$WORK/networks" && fail "/var/w
 "$TFSTOOL" get "$DISK" var/wifi/networks.new > /dev/null 2>&1 && fail "/var/wifi/networks.new was left"
 rm -rf "$WORK"
 
-grep -a '^\[wlan\]\|^\[net\] .*Wi-Fi\|^wifi: \|^connected: \|^kept\|^keyring: imported\|^[23] sent\|^tcpsend: |\|^management\|^\[niccheck\]' "$LOG.text"
-echo "wifi-test: scanned four networks; WPA2 and WPA3 (SAE): wrong passphrases refused, joined, DHCP, pings and TCP through CCMP; a network kept sealed, read back and joined by a restarted wlan, then forgotten; 802.11w: a forged deauthentication checked by an SA Query and ignored on WPA3, obeyed on WPA2 and joined again; the link dropped and joined again with DHCP; an open network only as open, said unencrypted; scanned while connected and roamed between two access points of one network (SAE, then the PMKSA cached), the link kept; a forged beacon ignored under beacon protection; counters per connection; a failed hand join back to the network left; an Enterprise network (EAP-TLS) refused for the wrong CA, the wrong server name and no client certificate, joined with the certificate, its key signing in keyd, DHCP and pings through it, and again with a P-256 certificate and key (a key of the wrong kind refused); a hung wlan replaced by init's watchdog; no passphrase in any log or in the clear on the disk"
+grep -a '^\[wlan\]\|^\[net\] .*Wi-Fi\|^wifi: \|^connected: \|^kept\|^keyring: imported\|^[23] sent\|^tcpsend: |\|^management\|^fast transition\|^\[niccheck\]' "$LOG.text"
+echo "wifi-test: scanned four networks; WPA2 and WPA3 (SAE): wrong passphrases refused, joined, DHCP, pings and TCP through CCMP; a network kept sealed, read back and joined by a restarted wlan, then forgotten; 802.11w: a forged deauthentication checked by an SA Query and ignored on WPA3, obeyed on WPA2 and joined again; the link dropped and joined again with DHCP; an open network only as open, said unencrypted; scanned while connected and roamed between two access points of one network (SAE, then the PMKSA cached), the link kept; a forged beacon ignored under beacon protection; counters per connection; a failed hand join back to the network left; an Enterprise network (EAP-TLS) refused for the wrong CA, the wrong server name and no client certificate, joined with the certificate, its key signing in keyd, DHCP and pings through it, and again with a P-256 certificate and key (a key of the wrong kind refused); PEAP and EAP-TTLS (PAP, MS-CHAPv2) against a RADIUS-like server - the wrong CA refused before any password, a wrong password refused - each joined with FT-802.1X; fast transition roams (FT-802.1X, FT-PSK) with no EAP and no 4-way handshake; a hung wlan replaced by init's watchdog; no passphrase or password in any log or in the clear on the disk"
