@@ -12,15 +12,26 @@
 //! until it takes one of its lines' interrupts again and runs a thread.
 //! The shell's load must end whole: every ping answered, every byte
 //! read back - an interrupt lost would have stalled a queue.
+//!
+//! On AArch64 too (K79's move test, small-kernel-1): there CPU 1 goes off
+//! by PSCI's CPU_OFF, its lines moved first - shared interrupts from the
+//! v2m frame rerouted in the distributor, the ITS's LPIs moved to another
+//! collection (MOVI, a SYNC for each redistributor) - and comes back by
+//! CPU_ON, its lines home again. The PC's other check, a line left
+//! pending on the CPU as it goes and sent on, is the PC's alone (its
+//! local APIC holds what the GIC keeps in the distributor or the ITS).
 
 use core::sync::atomic::{AtomicBool, Ordering};
 
 use alloc::sync::Arc;
 
-use crate::arch::platform::{DEVICE_TAKEN, LEFT_LINE, LEFT_TAKEN_ON, LINE_TAKEN};
+use crate::arch::platform::{DEVICE_TAKEN, LINE_TAKEN};
+#[cfg(target_arch = "x86_64")]
+use crate::arch::platform::{LEFT_LINE, LEFT_TAKEN_ON};
 use crate::{interrupts, threads};
 
 static ASKED: AtomicBool = AtomicBool::new(false);
+#[cfg(target_arch = "x86_64")]
 static SLEEP: AtomicBool = AtomicBool::new(false);
 
 /// `cpuoff=cycle` was on the command line.
@@ -31,6 +42,8 @@ pub fn ask() {
 /// `cpuoff=sleep`: CPU 1 switched off before a suspend to RAM, and
 /// brought back after it - the sleep must not wake it (its park passes
 /// it over, `hotplug::Cpus::to_park`), and it must start again after.
+/// The PC's (AArch64 has no suspend to RAM yet).
+#[cfg(target_arch = "x86_64")]
 pub fn ask_sleep() {
     SLEEP.store(true, Ordering::Relaxed);
 }
@@ -40,7 +53,10 @@ pub fn ask_sleep() {
 pub fn start() {
     if ASKED.load(Ordering::Relaxed) {
         threads::spawn("cpuoff", cycle);
-    } else if SLEEP.load(Ordering::Relaxed) {
+        return;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if SLEEP.load(Ordering::Relaxed) {
         threads::spawn("cpuoff", around_a_sleep);
     }
 }
@@ -66,6 +82,7 @@ fn runs_on(cpu: usize) -> bool {
 /// `cpuoff=sleep`: once the drivers have their lines, CPU 1 switched
 /// off; then, after the next suspend to RAM, it must still be off, and
 /// start again when brought back.
+#[cfg(target_arch = "x86_64")]
 fn around_a_sleep() {
     use crate::arch::suspend::SLEPT;
     use kernel64::hotplug::State;
@@ -93,6 +110,23 @@ fn around_a_sleep() {
     let ran = back && runs_on(CPU);
     let ok = still == State::Off && ran;
     kprintln!("[cpuoff] after the sleep: CPU {CPU} {still:?} (not woken by it); started again and ran a thread: {}", if ok { "yes" } else { "FAILED" });
+}
+
+/// The PC: the line left pending on CPU 1 as it went off - the CPU that
+/// took it (not CPU 1), or Err if none did within 5 s. AArch64: nothing
+/// is left pending on purpose (Ok(None)).
+#[cfg(target_arch = "x86_64")]
+fn left_pending() -> Result<Option<usize>, ()> {
+    const CPU: usize = 1;
+    let sent_on = until(5, || LEFT_TAKEN_ON.load(Ordering::Acquire) != 0);
+    let sent_to = LEFT_TAKEN_ON.load(Ordering::Acquire).wrapping_sub(1);
+    LEFT_LINE.store(0, Ordering::Release);
+    if sent_on && sent_to != CPU { Ok(Some(sent_to)) } else { Err(()) }
+}
+
+#[cfg(not(target_arch = "x86_64"))]
+fn left_pending() -> Result<Option<usize>, ()> {
+    Ok(None)
 }
 
 /// The interrupts taken so far by the lines whose home is `cpu`, and how
@@ -127,7 +161,8 @@ fn cycle() {
         return;
     }
     // Each time, one of its lines left pending on it as it goes off:
-    // to be sent on, not dropped.
+    // to be sent on, not dropped (the PC's local APIC).
+    #[cfg(target_arch = "x86_64")]
     crate::arch::smp::LEAVE_ONE_PENDING.store(true, Ordering::Relaxed);
     for round in 1..=ROUNDS {
         let state = match threads::cpu_offline(CPU) {
@@ -138,10 +173,7 @@ fn cycle() {
             }
         };
         let (lines_off, on_cpu_off) = (homed(CPU).0, DEVICE_TAKEN[CPU].load(Ordering::Relaxed));
-        let sent_on = until(5, || LEFT_TAKEN_ON.load(Ordering::Acquire) != 0);
-        let sent_to = LEFT_TAKEN_ON.load(Ordering::Acquire).wrapping_sub(1);
-        LEFT_LINE.store(0, Ordering::Release);
-        let sent_on = sent_on && sent_to != CPU;
+        let left = left_pending();
         let fired = until(60, || homed(CPU).0 >= lines_off + 3);
         let taken_off = homed(CPU).0 - lines_off;
         let on_cpu = DEVICE_TAKEN[CPU].load(Ordering::Relaxed) - on_cpu_off;
@@ -152,10 +184,15 @@ fn cycle() {
         let back_at = DEVICE_TAKEN[CPU].load(Ordering::Relaxed);
         let took = until(60, || DEVICE_TAKEN[CPU].load(Ordering::Relaxed) > back_at);
         let ran = runs_on(CPU);
-        let ok = state == kernel64::hotplug::State::Off && sent_on && fired && on_cpu == 0 && took && ran;
-        let left = if sent_on { alloc::format!("taken on CPU {sent_to}") } else { alloc::string::String::from("LOST") };
+        let ok = state == kernel64::hotplug::State::Off && left.is_ok() && fired && on_cpu == 0 && took && ran;
+        let left = match left {
+            #[cfg(target_arch = "x86_64")]
+            Ok(Some(cpu)) => alloc::format!("; the interrupt left pending on it taken on CPU {cpu}"),
+            Ok(_) => alloc::string::String::new(),
+            Err(()) => alloc::string::String::from("; the interrupt left pending on it LOST"),
+        };
         kprintln!(
-            "[cpuoff] round {round}: CPU {CPU} {state:?}; the interrupt left pending on it {left}; while off its lines took {taken_off} interrupt(s), on other CPUs, {on_cpu} on it; back, it took {} and ran a thread: {}",
+            "[cpuoff] round {round}: CPU {CPU} {state:?}{left}; while off its lines took {taken_off} interrupt(s), on other CPUs, {on_cpu} on it; back, it took {} and ran a thread: {}",
             if took { "its own again" } else { "none of its own" },
             if ok { "yes" } else { "FAILED" }
         );

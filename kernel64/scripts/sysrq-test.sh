@@ -66,6 +66,14 @@ logged '^\[dump\]   thread [0-9]+ "[^"]*" of kbd \(process [0-9]+\): running on 
 logged '^\[dump\]   thread [0-9]+ "[^"]*" of shell \(process [0-9]+\): ' "the shell's thread is not listed"
 logged '^\[dump\]   thread [0-9]+ "idle[^"]*" \(the kernel.s\): ' "the idle threads are not listed"
 logged '^\[dump\] done$' "the dump did not finish"
+# K223: the list is read a few threads at a time, nothing allocated
+# (threads::report_all): every thread once, in order of number, across
+# more than one batch of 8.
+listed_in_order() { # listed_in_order TEXT: "yes" if the ids ascend, no repeats, more than 8
+    grep -a '^\[dump\]   thread [0-9]* ' "$1" | sed 's/^\[dump\]   thread \([0-9]*\) .*/\1/' \
+        | awk 'NR > 1 && $1 <= last { bad = 1 } { last = $1 } END { print (bad || NR <= 8) ? "no" : "yes" }'
+}
+[ "$(listed_in_order "$LOG.text")" = yes ] || fail "the threads were not listed once each, in order, past one batch (K223)"
 # And the system goes on.
 logged '^== end ==$' "the system did not go on after the dump"
 
@@ -85,6 +93,13 @@ if [ -n "$A64_IMAGE" ]; then
     [ "$(grep -ac '^\[dump\] the kernel.s state, asked from CPU [0-1] (Ctrl+Alt+SysRq): 2 CPUs' "$LOG.a64.text")" = 1 ] || fail "the virtio keyboard's Ctrl+Alt+SysRq did not dump once (log: $LOG.a64)"
     # With a screen, what the shell prints is in its window, not on the
     # serial line: the shell's own line that it ran is the proof.
+    # K223: AArch64's list too, by the same code - every thread once, in
+    # order, the idle threads and hid (which asked) among them.
+    grep -aEq '^\[dump\] [0-9]+ threads:$' "$LOG.a64.text" || fail "AArch64's threads were not listed (log: $LOG.a64)"
+    grep -aEq '^\[dump\]   thread [0-9]+ "idle[^"]*" \(the kernel.s\): ' "$LOG.a64.text" || fail "AArch64's idle threads are not listed (log: $LOG.a64)"
+    grep -aEq '^\[dump\]   thread [0-9]+ "[^"]*" of hid \(process [0-9]+\): ' "$LOG.a64.text" || fail "hid is not listed (log: $LOG.a64)"
+    [ "$(listed_in_order "$LOG.a64.text")" = yes ] || fail "AArch64's threads were not listed once each, in order (log: $LOG.a64)"
+    grep -aEq '^\[dump\] done$' "$LOG.a64.text" || fail "AArch64's dump did not finish (log: $LOG.a64)"
     grep -aEq '^\[shell\] ran "echo == end =="$' "$LOG.a64.text" || fail "AArch64 did not go on after the dump (log: $LOG.a64)"
     said="$said; and AArch64's virtio keyboard's"
 fi

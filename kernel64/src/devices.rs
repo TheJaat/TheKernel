@@ -387,16 +387,17 @@ static RAM_CUT_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 /// A memory BAR the kernel will not believe (`pci::bar_lie`): said, and
 /// dropped - its driver is not given it, so never the memory it names.
 /// Against all RAM the firmware's map names (followups-1: usable, the
-/// loader's, ACPI's reclaimable and NVS, ...; `platform_devices::ram`),
+/// loader's, ACPI's reclaimable and NVS, ...; `platform_devices::bar_lie`),
 /// not memory it calls reserved, where firmware puts devices' registers.
 fn believed(device: &pci::Device, index: u8, bar: Bar) -> Option<Bar> {
     if let Bar::Memory { base, size, .. } = bar {
         let range = base..base.wrapping_add(size);
-        let (ram, whole) = crate::platform_devices::ram();
-        if !whole && !RAM_CUT_SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
-            kprintln!("[pci] the firmware's map has more RAM regions than kept: a BAR in the rest of it is not caught");
+        if let Some(gap) = crate::platform_devices::ram_joined() {
+            if !RAM_CUT_SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
+                kprintln!("[pci] the firmware's map has more RAM ranges than kept: the closest joined, over gaps of at most {gap:#x} bytes, where a BAR is refused");
+            }
         }
-        if let Some(why) = pci::bar_lie(&range, &ram, crate::platform_devices::address_limit()) {
+        if let Some(why) = crate::platform_devices::bar_lie(&range) {
             kprintln!("[pci] {}: BAR {index} at {base:#x} ({size:#x} bytes) is {why}: not believed, not given", device.address);
             return None;
         }

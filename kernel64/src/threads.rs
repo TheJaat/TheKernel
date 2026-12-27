@@ -89,6 +89,10 @@ struct Thread {
     /// A thread of a program: the stack its signals marked "on stack"
     /// are delivered on (SIGNAL_STACK) - base and size; size 0, none.
     signal_stack: (u64, u64),
+    /// In a system call (K262, `set_call_frame`): where its program's
+    /// registers are, as the call's way in saved them, and how to read
+    /// them - for a debugger's stop that finds it waiting there.
+    call: Option<CallFrame>,
     /// Its floating-point registers while it is not running, on a CPU
     /// that keeps them here rather than in the switch frame (RISC-V:
     /// arch/riscv64/context.rs; x86_64 since k254-fpu-1, a block only
@@ -144,7 +148,7 @@ impl Thread {
         let stack_top = stack.as_ref().map(KernelStack::top);
         // A program's thread uses the vector registers: its block (x86_64).
         let fp = context::FpArea::new(process.is_some());
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp, refuses_signals: false, in_signal_entry: false, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, signal_stack: (0, 0), fp, refuses_signals: false, in_signal_entry: false, call: None, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false })
     }
 
     /// Whether the switch saves and loads its vector registers: a
@@ -1257,6 +1261,29 @@ pub fn set_signal_entry(on: bool) {
     arch::restore_interrupts(were_enabled);
 }
 
+/// A thread's system call frame (K262): its address, and the function
+/// that reads a `signal::Context` from it (the CPU's frame type's
+/// `UserFrame::context`).
+pub type CallFrame = (usize, unsafe fn(usize) -> abi::signal::Context);
+
+/// The running thread is in a system call whose frame is `frame`, or
+/// (None) no longer (debug::call_begins, call_ends).
+pub fn set_call_frame(frame: Option<CallFrame>) {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    unsafe { (*here()).call = frame };
+    arch::restore_interrupts(were_enabled);
+}
+
+/// The running thread's system call frame, if it is in a call.
+pub fn call_frame() -> Option<CallFrame> {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `set_pointer`.
+    let frame = unsafe { (*here()).call };
+    arch::restore_interrupts(were_enabled);
+    frame
+}
+
 /// Whether the running thread is in a signal's entry (`set_signal_entry`).
 pub fn in_signal_entry() -> bool {
     let were_enabled = arch::disable_interrupts();
@@ -1709,16 +1736,29 @@ pub fn sleep_until_ns(until: u64) -> bool {
         let _ = interrupted();
         return true;
     }
-    let were_enabled = arch::disable_interrupts();
-    announce(State::Sleeping(until));
-    if interrupted() {
-        stay();
-    } else {
-        schedule();
-        count_wakeup();
+    // Round again after a wake-up that ends nothing (K262): a debugger's
+    // STOP wakes every thread of its process, so that one asleep in a
+    // system call records its stop there (`debug::park_in_call`) and
+    // sleeps on - the program never sees its sleep cut short by it.
+    use kernel64::incall::{after_sleep, AfterSleep};
+    loop {
+        let were_enabled = arch::disable_interrupts();
+        announce(State::Sleeping(until));
+        let cut = interrupted();
+        let park = !cut && crate::debug::park_due();
+        if cut || park {
+            stay();
+        } else {
+            schedule();
+            count_wakeup();
+        }
+        arch::restore_interrupts(were_enabled);
+        match after_sleep(cut, park, now_ns() >= until) {
+            AfterSleep::Return(whole) => return whole,
+            AfterSleep::Park => crate::debug::park_in_call(),
+            AfterSleep::Again => {}
+        }
     }
-    arch::restore_interrupts(were_enabled);
-    now_ns() >= until
 }
 
 /// Ends the current thread.
@@ -2378,48 +2418,90 @@ impl core::fmt::Display for RunningOn {
 }
 
 /// Every thread and its state, to the log, for the state dump (K222).
-/// The table's lock is waited for only so long: a machine that looks
-/// frozen may be frozen holding it, and the dump must not freeze too.
+///
+/// Nothing allocated and no lock waited for (K223, k223-arm-2's
+/// leftover): the dump is also the watchdog's report, made in an NMI
+/// (x86) or a pseudo-NMI (AArch64) on a CPU that may have hung inside
+/// the allocator or holding the table's lock. The table is read a few
+/// threads at a time into a buffer on this stack - its lock only tried,
+/// so many times, and let go before printing (printing under it would
+/// keep every other CPU from starting or ending a thread for as long as
+/// the serial line takes) - then the next few after the last one listed.
+/// Each state is the scheduler's `state_for_report`, which only tries
+/// its locks too. A program's name is copied up to `NAME` bytes.
 pub fn report_all() {
+    const BATCH: usize = 8;
+    const NAME: usize = 32;
+    #[derive(Clone, Copy)]
+    struct Line {
+        id: ThreadId,
+        name: &'static str,
+        /// The program's pid and name's first bytes (how many), or none
+        /// for the kernel's own threads.
+        process: Option<(u64, [u8; NAME], usize)>,
+        state: kernel64::sched::Reported,
+    }
     let Some(policy) = try_policy() else { return };
-    let mut spins = 0u64;
-    while THREADS.is_locked() {
-        if spins > 20_000_000 {
-            kprintln!("[dump] threads: the table's lock is held and was not let go - not listed");
+    let mut after: Option<ThreadId> = None;
+    let mut first = true;
+    loop {
+        let mut lines = [None::<Line>; BATCH];
+        let mut spins = 0u64;
+        let guard = loop {
+            if let Some(guard) = THREADS.try_lock() {
+                break guard;
+            }
+            if spins > 20_000_000 {
+                kprintln!("[dump] threads: the table's lock is held and was not let go - {}", if first { "not listed" } else { "the rest not listed" });
+                return;
+            }
+            core::hint::spin_loop();
+            spins += 1;
+        };
+        let Some(threads) = guard.as_ref() else { return };
+        if first {
+            kprintln!("[dump] {} threads:", threads.table.len());
+            first = false;
+        }
+        let from = after.map_or(core::ops::Bound::Unbounded, core::ops::Bound::Excluded);
+        let mut count = 0;
+        for ((&id, t), slot) in threads.table.range((from, core::ops::Bound::Unbounded)).zip(lines.iter_mut()) {
+            let process = t.process.as_ref().map(|p| {
+                let mut name = [0u8; NAME];
+                let length = prefix(&p.name, NAME);
+                name[..length].copy_from_slice(&p.name.as_bytes()[..length]);
+                (p.pid, name, length)
+            });
+            *slot = Some(Line { id, name: t.name, process, state: policy.state_for_report(id) });
+            count += 1;
+        }
+        drop(guard);
+        for line in lines.iter().flatten() {
+            let (id, name, state) = (line.id, line.name, line.state);
+            match &line.process {
+                // Whole characters only (`prefix`), so this is UTF-8.
+                Some((pid, program, length)) => {
+                    let program = core::str::from_utf8(&program[..*length]).unwrap_or("?");
+                    kprintln!("[dump]   thread {id} \"{name}\" of {program} (process {pid}): {state}");
+                }
+                None => kprintln!("[dump]   thread {id} \"{name}\" (the kernel's): {state}"),
+            }
+            after = Some(id);
+        }
+        if count < BATCH {
             return;
         }
-        core::hint::spin_loop();
-        spins += 1;
     }
-    // Copied out first, the lock let go, then printed: printing with it
-    // held would keep every other CPU from starting or ending a thread
-    // for as long as the serial line takes.
-    let listed: alloc::vec::Vec<(ThreadId, &'static str, Option<(u64, alloc::string::String)>)> = {
-        let guard = THREADS.lock();
-        let Some(threads) = guard.as_ref() else { return };
-        threads.table.iter().map(|(&id, t)| (id, t.name, t.process.as_ref().map(|p| (p.pid, p.name.clone())))).collect()
-    };
-    kprintln!("[dump] {} threads:", listed.len());
-    for (id, name, process) in listed {
-        let state = match policy.state(id) {
-            Some(State::Running) => alloc::format!("running on CPU {}", policy.cpu_of(id).unwrap_or(usize::MAX)),
-            Some(State::Ready) => alloc::string::String::from("ready"),
-            // The scheduler keeps a sleeper's time in nanoseconds of
-            // uptime (`now_ns`), not ticks.
-            // A wait with no time limit is kept as the last instant there
-            // is: "for ever", not 18446744073709 ms (seen in the watchdog's
-            // record, K223).
-            Some(State::Sleeping(until)) if until > u64::MAX / 2 => alloc::string::String::from("sleeping, with no time to wake"),
-            Some(State::Sleeping(until)) => alloc::format!("sleeping until {} ms after boot", until / 1_000_000),
-            Some(State::Blocked) => alloc::string::String::from("blocked (waiting)"),
-            Some(State::Exited) => alloc::string::String::from("ended"),
-            None => alloc::string::String::from("not known to the scheduler"),
-        };
-        match process {
-            Some((pid, program)) => kprintln!("[dump]   thread {id} \"{name}\" of {program} (process {pid}): {state}"),
-            None => kprintln!("[dump]   thread {id} \"{name}\" (the kernel's): {state}"),
-        }
+}
+
+/// How many of `text`'s first bytes, at most `most`, end on a character's
+/// boundary.
+fn prefix(text: &str, most: usize) -> usize {
+    let mut length = text.len().min(most);
+    while !text.is_char_boundary(length) {
+        length -= 1;
     }
+    length
 }
 
 /// The thread running on this CPU, by name and number - for a panic's
@@ -2545,8 +2627,15 @@ pub fn wake_and_wait(
     } else {
         None
     };
+    // A debugger's stop (K262): not here - the held thread released, and
+    // the wait below, which records the stop, then waits.
+    let park = ended.is_none() && crate::debug::park_due();
     match ended {
         Some(_) => {
+            stay();
+            with(|policy, cpu| release_held(policy, cpu, &held, release));
+        }
+        None if park => {
             stay();
             with(|policy, cpu| release_held(policy, cpu, &held, release));
         }
@@ -2661,9 +2750,17 @@ pub fn wait_any_until_ns(queues: &[&WaitQueue], deadline: Option<u64>, mut condi
         } else {
             None
         };
+        // A debugger's stop of its process while this thread waits in a
+        // system call (K262): not a reason to end the wait - the program
+        // must not see its call cut short - but to record the stop here,
+        // its registers those the call came in with, and wait on
+        // (`debug::park_in_call`). Looked at after "I am waiting", as the
+        // rest: STOP sets its flag, then wakes the process's threads.
+        let park = ended.is_none() && crate::debug::park_due();
 
         match ended {
             Some(_) => stay(),
+            None if park => stay(),
             // If a wake-up came since the look, this returns at once:
             // the thread is no longer marked, and keeps its CPU.
             None => {
@@ -2677,6 +2774,12 @@ pub fn wait_any_until_ns(queues: &[&WaitQueue], deadline: Option<u64>, mut condi
         arch::restore_interrupts(were_enabled);
         if let Some(how) = ended {
             return how;
+        }
+        if park {
+            // Interrupts as they came: it takes the debug lock and may
+            // allocate. Then round again, to wait.
+            crate::debug::park_in_call();
+            continue;
         }
         // Woken (or the switch found a wake-up already come). Going round
         // again would join the queues, mark this thread waiting, look,
