@@ -921,8 +921,12 @@ said '\[display\] menu: [0-9]+ entries, 2 from /system/apps' "the notes package'
 said '\[display\] menu search "notes": Notes - chosen Notes' "the menu's search did not find the notes package's entry (k275-capi-1)"
 said '\[display\] menu: start notes' "the menu did not start notes from its package's entry (k275-capi-1)"
 said "\\[display\\] window [0-9]+ \"notes\" opened, 520x340 at \\($NOTES_X, $NOTES_Y\\)" "notes' window did not open where expected (K275)"
-said '\[notes\] libtaajui 1\.2' "notes did not start, or not on libtaajui 1.2 (K275, k275-chooser-1)"
+said '\[notes\] libtaajui 1\.3' "notes did not start, or not on libtaajui 1.3 (K275, k275-theme-1)"
 said '\[notes\] window open, 520x340; sketch at \(216, 252\) 296x80' "notes' sketch is not where the test presses it (K275)"
+# The theme by role (k275-theme-1): read through taaj_ui_theme_color
+# from the window - the dark theme's text on its window's colour, as
+# gui::toolkit::Theme has them; 14 roles in libtaajui 1.3.
+said '\[notes\] theme: dark, 14 colour roles; text F0D8A0 on 283044' "notes did not read the dark theme's roles through libtaajui (k275-theme-1)"
 said '\[notes\] new note 3: shop' "Enter in notes' title field made no note (K275)"
 said '\[notes\] note 3 has 2 lines and 8 chars' "what was typed did not reach notes' text (K275)"
 said '\[notes\] sketch pressed at x 100 y 40' "the press on notes' sketch did not reach it, in its own place (K275)"
@@ -948,7 +952,8 @@ notes_pixels() {
     python3 -I "$HERE/check-pixels.py" "$1" \
         "$((SKETCH_X + 97)),$((SKETCH_Y + 37))=FF00FF:the mark where the sketch was pressed" \
         "$((SKETCH_X + 20)),$((SKETCH_Y + 10))=4CAF50:the bar of the note's first line" \
-        "$((SKETCH_X + 280)),$((SKETCH_Y + 70))=16324F:the sketch's paper"
+        "$((SKETCH_X + 280)),$((SKETCH_Y + 70))=16324F:the sketch's paper" \
+        "$((SKETCH_X + 1)),$((SKETCH_Y + 60))=90A8C8:the sketch's edge, the dark theme's EDGE role (k275-theme-1)"
 }
 notes_pixels "$LOG.notes.ppm" > "$LOG.notes.check" 2>&1 || notes_pixels "$LOG.notes-b.ppm" > "$LOG.notes.check" 2>&1 ||
     fail "notes' sketch is not on the screen as it drew it (K275): $(cat "$LOG.notes.check")"
