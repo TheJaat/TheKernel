@@ -160,9 +160,14 @@ global_asm!(
     // The same, for any context (suspend-2: each CPU's own, = rsi).
     ".global context_resume",
     "context_resume:",
-    // The image's FSGSBASE and PCIDE (K252), before its CR3: setting
-    // PCIDE wants CR3's PCID 0, as the trampoline's and the wake's
-    // tables have it; the image's CR3 may carry its own.
+    // The image's FSGSBASE and PCIDE (K252). The context is the image's
+    // (HIBERNATE_CONTEXT, in its kernel's data): not mapped by the
+    // trampoline's tables, so read only under the image's - first with
+    // PCID 0, which setting PCIDE wants; the image's CR3 may carry a
+    // PCID of its own, loaded after.
+    "    mov rax, rdi",
+    "    and rax, -4096",
+    "    mov cr3, rax",
     "    mov rax, [rsi + 192]",
     "    test rax, rax",
     "    jz 13f",
