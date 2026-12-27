@@ -233,10 +233,13 @@ impl Published {
     }
 }
 
-/// The longest exit latency the idle loop takes (idle-loop-1): a woken
-/// thread waits this long at most for its CPU to wake. A per-program
-/// request (as Linux's PM QoS) is a later step.
-pub const IDLE_LATENCY_MAX_US: u32 = 200;
+/// The longest exit latency the idle loop took (idle-loop-1): a woken
+/// thread waits this long at most for its CPU to wake. Since
+/// k157-cpu-power-1 the limit is the cpupower service's
+/// (kernel64::cpupower::LIMITS, call::CPU_POWER), and this its default
+/// (abi::cpu_power::IDLE_LIMIT_DEFAULT_US). A per-program request (as
+/// Linux's PM QoS) is a later step.
+pub const IDLE_LATENCY_MAX_US: u32 = abi::cpu_power::IDLE_LIMIT_DEFAULT_US as u32;
 
 /// Which entry of a checked table (`check`: in order of depth) an idle
 /// CPU enters, given `idle_us`, the time until its timer interrupts

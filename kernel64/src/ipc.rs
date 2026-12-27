@@ -77,6 +77,11 @@ pub enum Object {
     /// READ_EXECUTE asks for it. Offered to init ("jit"), which serves it
     /// only to programs whose manifest says `uses jit`.
     Jit,
+    /// The CPUs' power policy's levers (K157, k157-cpu-power-1):
+    /// call::CPU_POWER asks for it - the idle limit, each CPU's speed
+    /// floor, ceiling and EPP. Offered to init ("cpu-power"), which
+    /// serves it to the cpupower service alone.
+    CpuPower,
     /// The authority to ask for platform devices (abi::device::PLATFORM,
     /// platform-dev-1): offered to init ("platform"), which gives a copy
     /// to power alone and keeps its own for the device table's `dt`
@@ -2761,6 +2766,82 @@ pub fn offer_jit(to_init: &Object) {
     let rights = Rights(rights::DUPLICATE | rights::TRANSFER);
     if let Err(error) = kernel_send(to_init, b"jit", alloc::vec![(Object::Jit, rights)]) {
         kprintln!("[kernel] could not hand the jit handle to init: {error:?}");
+    }
+}
+
+/// Offers init the cpu-power handle (K157, k157-cpu-power-1): a message
+/// "cpu-power" with it. init serves it under that name, and only
+/// cpupower.service is granted it (servicefile's test).
+pub fn offer_cpu_power(to_init: &Object) {
+    let rights = Rights(rights::DUPLICATE | rights::TRANSFER);
+    if let Err(error) = kernel_send(to_init, b"cpu-power", alloc::vec![(Object::CpuPower, rights)]) {
+        kprintln!("[kernel] could not hand the cpu-power handle to init: {error:?}");
+    }
+}
+
+/// call::CPU_POWER (K157, k157-cpu-power-1): the power policy's levers,
+/// on the cpu-power handle alone - WrongType for any other (the system
+/// handle with POWER too: the power service keeps the firmware's tables
+/// and the thermal cap, not the policy). abi::cpu_power says the ops.
+pub fn cpu_power(handle: Handle, op: u64, cpu: u64, value: u64, out: u64) -> Result<u64, Error> {
+    use abi::cpu_power as cp;
+    use kernel64::cpupower::LIMITS;
+    if !matches!(me()?.handles.lock().get(handle, Rights(0))?, Object::CpuPower) {
+        return Err(Error::WrongType);
+    }
+    let cpus = crate::threads::cpus();
+    let one = |cpu: u64| -> Result<Option<usize>, Error> {
+        match cpu {
+            cp::ALL_CPUS => Ok(None),
+            n if n < cpus as u64 => Ok(Some(n as usize)),
+            _ => Err(Error::InvalidArgument),
+        }
+    };
+    match op {
+        cp::GET => {
+            let n = one(cpu)?.ok_or(Error::InvalidArgument)?;
+            let speed = LIMITS.speed(n);
+            let (perf_states, fastest, slowest) = match kernel64::perf::TABLE.try_read() {
+                Some((entries, count, _)) if count > 0 => (count as u64, u64::from(entries[0].mhz), u64::from(entries[count.min(entries.len()) - 1].mhz)),
+                _ => (0, 0, 0),
+            };
+            let idle_states = kernel64::idle::TABLE.try_read().map_or(0, |(_, count)| count as u64);
+            let (halts, halt_ns) = crate::threads::halts_on(n);
+            let mut words = [0u64; cp::WORDS];
+            words[cp::W_PROFILE] = crate::energies::profile();
+            words[cp::W_IDLE_LIMIT] = u64::from(LIMITS.idle_limit_us());
+            words[cp::W_IDLE_STATES] = idle_states;
+            words[cp::W_HWP] = u64::from(crate::energies::hwp());
+            words[cp::W_PERF_STATES] = perf_states;
+            words[cp::W_FASTEST_MHZ] = fastest;
+            words[cp::W_SLOWEST_MHZ] = slowest;
+            words[cp::W_CAP] = u64::from(crate::energies::cap());
+            words[cp::W_MIN] = u64::from(speed.min);
+            words[cp::W_MAX] = u64::from(speed.max);
+            words[cp::W_EPP] = speed.epp.map_or(0, |e| cp::EPP_GIVEN | u64::from(e));
+            words[cp::W_HALTS] = halts;
+            words[cp::W_HALT_NS] = halt_ns;
+            words[cp::W_CPUS] = cpus as u64;
+            process::copy_to_user(out, &words_to_bytes(&words))?;
+            Ok(cp::WORDS as u64)
+        }
+        cp::IDLE_LIMIT => {
+            if cpu != cp::ALL_CPUS || !LIMITS.set_idle_limit(value) {
+                return Err(Error::InvalidArgument);
+            }
+            Ok(0)
+        }
+        cp::SPEED => {
+            let speed = kernel64::cpupower::parse_speed(value).ok_or(Error::InvalidArgument)?;
+            let which = one(cpu)?;
+            if LIMITS.set_speed(which, speed).map_err(|()| Error::InvalidArgument)? {
+                // Every CPU writes its HWP request again at its next tick;
+                // the governor reads the rows at each window by itself.
+                crate::energies::apply_all();
+            }
+            Ok(0)
+        }
+        _ => Err(Error::InvalidArgument),
     }
 }
 

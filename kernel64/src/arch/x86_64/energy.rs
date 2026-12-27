@@ -83,8 +83,10 @@ pub fn hwp_highest() -> u32 {
 }
 
 /// This CPU's HWP request: the preference `epp`, and the maximum
-/// performance `max` (a ratio; 0: left as it is). HWP turned on first
-/// if it is off. Only where `energy::hwp` said so.
+/// performance in `max`'s bits 7:0 (a ratio; 0: left as it is) - with
+/// kernel64::cpupower::HWP_SET_MIN, the minimum in its bits 15:8 too
+/// (k157-cpu-power-1). HWP turned on first if it is off. Only where
+/// `energy::hwp` said so.
 pub fn set_hwp(epp: u8, max: u32) {
     // SAFETY: CPUID leaf 6 said HWP and EPP are there.
     unsafe {
@@ -92,8 +94,17 @@ pub fn set_hwp(epp: u8, max: u32) {
             super::mmu::write_msr(energy::IA32_PM_ENABLE, 1);
         }
         let mut request = energy::with_epp(super::mmu::read_msr(energy::IA32_HWP_REQUEST), epp);
-        if max != 0 {
-            request = kernel64::perf::with_hwp_max(request, super::mmu::read_msr(kernel64::perf::IA32_HWP_CAPABILITIES), max);
+        // `max`'s word (kernel64::cpupower::hwp_word, k157-cpu-power-1):
+        // the maximum in bits 7:0 (0 leaves it); with HWP_SET_MIN, the
+        // policy's floor in bits 15:8 - written first, never over the
+        // maximum this write sets, so a cap wins over a floor.
+        let (ratio, min) = (max & 0xFF, (max >> 8) & 0xFF);
+        let capabilities = super::mmu::read_msr(kernel64::perf::IA32_HWP_CAPABILITIES);
+        if max & kernel64::cpupower::HWP_SET_MIN != 0 {
+            request = kernel64::perf::with_hwp_min(request, capabilities, min, ratio);
+        }
+        if ratio != 0 {
+            request = kernel64::perf::with_hwp_max(request, capabilities, ratio);
         }
         super::mmu::write_msr(energy::IA32_HWP_REQUEST, request);
     }

@@ -97,6 +97,7 @@ pub mod tickwindow;
 pub mod energy;
 pub mod idle;
 pub mod perf;
+pub mod cpupower;
 pub mod throttle;
 pub mod hibernate;
 pub mod thermal;

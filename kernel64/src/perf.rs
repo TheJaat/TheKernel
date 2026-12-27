@@ -155,6 +155,19 @@ pub fn with_hwp_max(request: u64, capabilities: u64, ratio: u32) -> u64 {
     (request & !(0xFF << 8)) | (u64::from(max) << 8)
 }
 
+/// IA32_HWP_REQUEST with its minimum performance (bits 7:0) set to
+/// `ratio` (K157, k157-cpu-power-1: the policy's floor), kept inside the
+/// capabilities' range (0 is the CPU's lowest) and never over `ceiling`
+/// - the maximum the same write sets, or (0) the request's own - so the
+/// thermal cap and `_PPC` win over a floor. The rest as the CPU had it.
+pub fn with_hwp_min(request: u64, capabilities: u64, ratio: u32, ceiling: u32) -> u64 {
+    let highest = (capabilities & 0xFF) as u32;
+    let lowest = ((capabilities >> 24) & 0xFF) as u32;
+    let ceiling = if ceiling != 0 { ceiling } else { ((request >> 8) & 0xFF) as u32 };
+    let min = ratio.max(lowest).min(highest).min(ceiling.max(lowest));
+    (request & !0xFF) | u64::from(min)
+}
+
 /// HWP's maximum ratio under the speed cap (energy-cap-1): `ppc` is
 /// `_PPC`'s ratio (0: none handed over), `highest` the CPU's highest
 /// (IA32_HWP_CAPABILITIES' bits 7:0), `percent` the cap (1..=100, 100
@@ -446,6 +459,22 @@ mod tests {
         assert_eq!(with_hwp_max(request, caps, 26), 0x8000_1A0A);
         assert_eq!(with_hwp_max(request, caps, 99), 0x8000_280A, "never over the highest");
         assert_eq!(with_hwp_max(request, caps, 4), 0x8000_0A0A, "never under the request's minimum");
+    }
+
+    #[test]
+    fn hwp_minimum_under_the_maximum_and_inside_the_range() {
+        // Capabilities: highest 40, lowest 8; request minimum 10, max 40, EPP 0x80.
+        let caps = 0x0800_1A28;
+        let request = 0x8000_280A;
+        assert_eq!(with_hwp_min(request, caps, 20, 0), 0x8000_2814, "the floor's ratio");
+        assert_eq!(with_hwp_min(request, caps, 0, 0), 0x8000_2808, "no floor: the CPU's lowest");
+        assert_eq!(with_hwp_min(request, caps, 30, 26), 0x8000_281A, "never over the maximum this write sets (a cap wins)");
+        assert_eq!(with_hwp_min(0x8000_100A, caps, 30, 0), 0x8000_1010, "never over the request's own maximum");
+        assert_eq!(with_hwp_min(request, caps, 99, 0), 0x8000_2828, "never over the highest");
+        assert_eq!(with_hwp_min(request, caps, 30, 4), 0x8000_2808, "a ceiling under the lowest: the lowest");
+        // Then the maximum, as set_hwp does: the minimum stays under it.
+        let both = with_hwp_max(with_hwp_min(request, caps, 30, 26), caps, 26);
+        assert_eq!(both, 0x8000_1A1A);
     }
 
     #[test]

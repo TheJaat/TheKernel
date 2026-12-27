@@ -328,6 +328,9 @@ pub static MIXER: &[u8] = program!("mixer");
 /// The volume kept across boots (K237): settingsd's audio.volume put on
 /// the mixer.
 pub static VOLUMED: &[u8] = program!("volumed");
+/// The CPUs' power policy (K157, k157-cpu-power-1): the idle limit and
+/// the speed limits from the power profile, on the cpu-power handle.
+pub static CPUPOWER: &[u8] = program!("cpupower");
 /// The test device's driver (K27, K80): QEMU's edu, its DMA checked
 /// through the IOMMU - VT-d or AMD-Vi on the PC, the SMMUv3 on AArch64.
 pub static EDU: &[u8] = program!("edu");
@@ -619,6 +622,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("audio", AUDIO),
     ("mixer", MIXER),
     ("volumed", VOLUMED),
+    ("cpupower", CPUPOWER),
     ("edu", EDU),
     ("gpio", GPIO),
     ("vconsole", VCONSOLE),
@@ -689,6 +693,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("audio", AUDIO),
     ("mixer", MIXER),
     ("volumed", VOLUMED),
+    ("cpupower", CPUPOWER),
     ("edu", EDU),
     ("pl061", PL061),
     ("vconsole", VCONSOLE),
