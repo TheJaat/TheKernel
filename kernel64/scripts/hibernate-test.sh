@@ -76,6 +76,22 @@ has "$LOG.2b" '^hibernate: [0-9]+ pages \([0-9]+ MiB\) of a 25[0-9] MiB machine 
 has "$LOG.2b" '^hibernate: /var/hibernate holds a whole image - [0-9]+ pages of a 25[0-9] MiB machine, every page.s seal checked$' "the second image did not check on the boot that wrote it"
 WRITTEN=$(text "$LOG.2b" | grep -aoE '^hibernate: [0-9]+ pages' | head -n 1 | grep -aoE '[0-9]+')
 
+# REFUSE_CPU (K252): boot 3 on that QEMU CPU model instead, one without
+# what the image's kernel turned on (FSGSBASE, PCIDs: make the image on
+# TAAJ_CPU=max, refuse on qemu64) - the kernel must refuse the image
+# before the point of no return, and this boot go on. Then the test ends:
+# the image refused is put aside, as one of another CPU count is.
+if [ -n "${REFUSE_CPU:-}" ]; then
+    echo "Booting again on -cpu $REFUSE_CPU, which must refuse it (log: $LOG.3)..."
+    STEPS="$(keys 'hibernate resume tea-for-two') ret ~~ $(keys 'echo this boot went on') ret ~"
+    TAAJ_CPU=$REFUSE_CPU DISK=$DISK SMP=1 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 300 > /dev/null 2> "$LOG.3.err"
+    has "$LOG.3" '^\[hibernate\] not restored: the image.s kernel used( FSGSBASE)?( PCIDs)?, which this CPU does not have - this boot goes on$' "the image was not refused on -cpu $REFUSE_CPU"
+    has "$LOG.3" '^this boot went on$' "the boot did not go on after the refusal"
+    text "$LOG.3" | grep -aE '^\[hibernate\] not restored'
+    echo "hibernate-test: an image of a kernel that used $(text "$LOG.2b" | grep -aoE 'FSGSBASE on|PCIDs on' | tr '\n' ' ')refused on -cpu $REFUSE_CPU, the boot going on"
+    exit 0
+fi
+
 # Boot 3 (power-4): resumed. A wrong passphrase first (nothing done),
 # then the right one: the kernel restores the image and the first
 # boot's kernel, shell and `hibernate image` go on - which prints its

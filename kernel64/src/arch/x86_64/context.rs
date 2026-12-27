@@ -394,23 +394,166 @@ pub unsafe fn initial_stack(top: u64) -> u64 {
 /// it). The kernel itself never uses FS.
 const FS_BASE: u32 = 0xC000_0100;
 
-/// The thread pointer as the running program may have changed it: on
-/// x86_64 it can't (FSGSBASE is not turned on, so `wrfsbase` faults),
-/// so the thread's record is always right, and there is nothing to read.
+/// CR4.FSGSBASE: `rdfsbase`, `wrfsbase`, `rdgsbase` and `wrgsbase` in
+/// every ring (K252, k252-rest-1).
+const CR4_FSGSBASE: u64 = 1 << 16;
+
+/// FSGSBASE is on (`enable_fsgsbase`).
+static FSGSBASE: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(false);
+
+/// `fsgsbase=off` on the kernel's command line: not turned on, whatever
+/// the CPU has (K252) - the way back to MSR writes, and to a program
+/// that cannot set its own bases.
+static FSGSBASE_WANTED: core::sync::atomic::AtomicBool = core::sync::atomic::AtomicBool::new(true);
+
+/// The command line's `fsgsbase=on|off` (K252); before `enable_fsgsbase`.
+pub fn ask_for_fsgsbase(on: bool) {
+    FSGSBASE_WANTED.store(on, Ordering::Relaxed);
+}
+
+/// Whether FSGSBASE is wanted (`ask_for_fsgsbase`; yes unless asked not).
+pub fn fsgsbase_wanted() -> bool {
+    FSGSBASE_WANTED.load(Ordering::Relaxed)
+}
+
+/// Whether FSGSBASE is on: the switch then reads and writes FS's base
+/// and the program's GS base with `rdfsbase`/`wrfsbase` (a few cycles)
+/// rather than `wrmsr` (a serializing instruction, ~100 cycles and more
+/// under a hypervisor), and a program may set both bases itself.
+pub fn fsgsbase_on() -> bool {
+    FSGSBASE.load(Ordering::Relaxed)
+}
+
+/// Turns FSGSBASE on (K252) if `wanted` and the CPU has it (CPUID 7,
+/// EBX bit 0); whether it is on. CPUs started later copy this CPU's CR4
+/// (`mmu::control`), as after an S3 wake (`S3_CR4`) and a hibernation's
+/// resume (the image's CR4, hibernate.rs).
+///
+/// What it changes for a program: it may set its own FS base (its
+/// thread pointer) and GS base without a system call. The kernel keeps
+/// both per thread: each switch reads them back (`save_thread_pointer`,
+/// `save_user_gs`) and loads the next thread's. And what it changes for
+/// the kernel: a program's GS base may now be any canonical address,
+/// the kernel's half too - so no way in may tell the kernel's GS from a
+/// program's by its half. The NMI's and #DB's ways in find this CPU's
+/// block from its GDT (idt.rs, gdt.rs `BLOCK`), and every other way in
+/// goes by the ring it came from, with an `lfence` after the choice.
+///
+/// # Safety
+/// On the boot CPU, before the other CPUs start and before any program
+/// runs.
+pub unsafe fn enable_fsgsbase(wanted: bool) -> bool {
+    // With five levels (K205) a canonical address has 57 bits, not 48.
+    if super::mmu::five_levels() {
+        CANONICAL_SHIFT.store(64 - 57, Ordering::Relaxed);
+    }
+    if !wanted || core::arch::x86_64::__cpuid(0).eax < 7 || core::arch::x86_64::__cpuid_count(7, 0).ebx & 1 == 0 {
+        return false;
+    }
+    let cr4: u64;
+    asm!("mov {}, cr4", out(reg) cr4, options(nomem, nostack, preserves_flags));
+    asm!("mov cr4, {}", in(reg) cr4 | CR4_FSGSBASE, options(nostack, preserves_flags));
+    // This CPU's record of the program's GS base (percpu.rs) is right:
+    // install wrote both 0, and no program has run.
+    FSGSBASE.store(true, Ordering::Relaxed);
+    true
+}
+
+/// 64 less the bits of a canonical address: 16 with four levels of page
+/// tables, 7 with five (`enable_fsgsbase` says which, at boot).
+static CANONICAL_SHIFT: AtomicU8 = AtomicU8::new(16);
+
+/// The value `wrfsbase`/`wrgsbase` and `wrmsr` take: a canonical address
+/// (every bit above the top one the CPU translates equal to it), else 0.
+/// Either faults on another, in the kernel. A program's own `wrfsbase`
+/// refuses one too, so a value read back (`rdfsbase`) always passes;
+/// THREAD_POINTER and THREAD_CREATE check theirs are below `USER_END`.
+fn canonical_or_0(value: u64) -> u64 {
+    let shift = u32::from(CANONICAL_SHIFT.load(Ordering::Relaxed));
+    if ((value as i64) << shift >> shift) as u64 == value { value } else { 0 }
+}
+
+/// The thread pointer as the running program may have changed it - with
+/// FSGSBASE on, by `wrfsbase` (or a load of FS) - read from the CPU, for
+/// the leaving thread's record. Without it only THREAD_POINTER changes
+/// it (`set_pointer`), so the record is always right: None.
 pub fn save_thread_pointer() -> Option<u64> {
-    None
+    if !fsgsbase_on() {
+        return None;
+    }
+    Some(read_fs_base())
+}
+
+/// FS's base now. FSGSBASE on.
+fn read_fs_base() -> u64 {
+    let value: u64;
+    // SAFETY: FSGSBASE is on (CR4, every CPU): rdfsbase reads a register.
+    unsafe { asm!("rdfsbase {}", out(reg) value, options(nomem, nostack, preserves_flags)) };
+    value
 }
 
 /// Loads a thread's pointer into FS's base, for when it runs in user
-/// mode.
+/// mode. With FSGSBASE, by `wrfsbase`, and not at all when it is there
+/// already - asked of the CPU (`rdfsbase`, as cheap as a move), not of a
+/// record: the program may have changed it since anything was written
+/// (THREAD_POINTER after its own `wrfsbase`).
 ///
 /// # Safety
 /// Only a program may rely on FS: nothing of the kernel's may.
 pub unsafe fn load_thread_pointer(value: u64) {
-    // A non-canonical value would make `wrmsr` fault in the kernel;
-    // THREAD_POINTER and THREAD_CREATE check, this makes sure.
-    let value = if value < abi::USER_END { value } else { 0 };
-    super::mmu::write_msr(FS_BASE, value);
+    let value = canonical_or_0(value);
+    if !fsgsbase_on() {
+        super::mmu::write_msr(FS_BASE, value);
+    } else if read_fs_base() != value {
+        asm!("wrfsbase {}", in(reg) value, options(nomem, nostack, preserves_flags));
+    }
+}
+
+/// The program's GS base as it left it (K252), for the leaving thread's
+/// record: None without FSGSBASE, where no program can set one (it is
+/// 0, as `percpu::install` wrote it, for every thread). In ring 0 it is
+/// in KERNEL_GS_BASE: `swapgs` brings it to GS for `rdgsbase` and takes
+/// it back - two instructions in which an NMI or #DB finds the
+/// program's base in GS_BASE in ring 0, and swaps (their ways in
+/// compare with the block, idt.rs). Cheaper than `rdmsr`.
+///
+/// # Safety
+/// Interrupts off, in ring 0 with the kernel's GS.
+pub unsafe fn save_user_gs() -> Option<u64> {
+    if !fsgsbase_on() {
+        return None;
+    }
+    let value: u64;
+    asm!("swapgs", "rdgsbase {}", "swapgs", out(reg) value, options(nomem, nostack, preserves_flags));
+    *super::percpu::user_gs() = value;
+    Some(value)
+}
+
+/// Loads a thread's GS base for user mode (K252): into KERNEL_GS_BASE,
+/// which the way out swaps in - if FSGSBASE is on and it is not there
+/// already. Nothing without FSGSBASE: every thread's is 0.
+///
+/// "There already" is this CPU's record (`percpu::user_gs`), not a read
+/// (a read is two `swapgs` too). It is right at every switch: only a
+/// program changes the base, a program's thread leaves a CPU only by a
+/// switch, and every switch away from one reads the base back
+/// (`save_user_gs`) before any other thread's is loaded. Nothing else
+/// writes KERNEL_GS_BASE but `percpu::install` (which writes the record
+/// too) and the S3/hibernation resume, which puts back the value it
+/// read at the same moment the record was in memory.
+///
+/// # Safety
+/// As `save_user_gs`.
+pub unsafe fn load_user_gs(value: u64) {
+    if !fsgsbase_on() {
+        return;
+    }
+    let value = canonical_or_0(value);
+    let known = super::percpu::user_gs();
+    if *known != value {
+        asm!("swapgs", "wrgsbase {}", "swapgs", in(reg) value, options(nomem, nostack, preserves_flags));
+        *known = value;
+    }
 }
 
 /// A thread's floating-point and vector registers while it is not

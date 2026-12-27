@@ -279,6 +279,16 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
     // start, so that their stacks come from their own nodes.
     arch::smp::numa_memory(info.acpi_rsdp);
 
+    // FSGSBASE (K252): before the other CPUs start, which copy this
+    // CPU's CR4.
+    // SAFETY: on the boot CPU, before the others start and before any
+    // program runs.
+    match (unsafe { arch::context::enable_fsgsbase(arch::context::fsgsbase_wanted()) }, arch::context::fsgsbase_wanted()) {
+        (true, _) => kprintln!("[cpu] FSGSBASE on: a switch loads FS and GS bases by wrfsbase, and programs may set their own"),
+        (false, true) => kprintln!("[cpu] FSGSBASE: not on this CPU; FS's base by wrmsr"),
+        (false, false) => kprintln!("[cpu] FSGSBASE off (fsgsbase=off): FS's base by wrmsr"),
+    }
+
     // The other CPUs: woken and checked. They wait until there are
     // threads for them to run.
     // SAFETY: once, on the boot CPU, after platform::init, before any
@@ -1505,6 +1515,13 @@ fn options(line: &str) {
             // Idle CPUs' poll before the halt (K252, k252-wake-1).
             "idlepoll=on" => threads::ask_for_halt_poll(true),
             "idlepoll=off" => threads::ask_for_halt_poll(false),
+            // The switch's FS and GS bases by FSGSBASE (K252, k252-rest-1).
+            "fsgsbase=off" => arch::context::ask_for_fsgsbase(false),
+            "fsgsbase=on" => arch::context::ask_for_fsgsbase(true),
+            // PCIDs (K71), on where the CPU has them unless asked not
+            // (K252, k252-rest-1).
+            "pcid=off" => arch::mmu::ask_for_pcids(false),
+            "pcid=on" => arch::mmu::ask_for_pcids(true),
             _ => {}
         }
     }

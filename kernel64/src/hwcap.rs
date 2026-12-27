@@ -20,15 +20,22 @@ pub fn word(which: u64) -> Result<u64, Error> {
 
 /// x86_64: AT_HWCAP is CPUID leaf 1's EDX, as Linux gives it (the boot
 /// CPU's; every CPU here is the same model). AT_HWCAP2: Linux's two
-/// bits are ring-3 MWAIT and FSGSBASE, and the kernel turns on neither
-/// (a program's `wrfsbase` faults: context.rs), so 0.
+/// bits are ring-3 MWAIT (bit 0), which the kernel never turns on, and
+/// FSGSBASE (bit 1), set when the kernel turned it on (K252,
+/// k252-rest-1): a program may then use `rdfsbase` and the rest, which
+/// fault otherwise.
 #[cfg(target_arch = "x86_64")]
 fn words() -> [u64; 2] {
     // Safe to call in this Rust (it needs no `unsafe`): CPUID leaf 1
     // exists on every x86_64 CPU, and reads only.
     let edx = core::arch::x86_64::__cpuid(1).edx;
-    [u64::from(edx), 0]
+    let hwcap2 = if crate::arch::context::fsgsbase_on() { HWCAP2_FSGSBASE } else { 0 };
+    [u64::from(edx), hwcap2]
 }
+
+/// Linux's AT_HWCAP2 bit for FSGSBASE on x86 (asm/hwcap2.h).
+#[cfg(target_arch = "x86_64")]
+const HWCAP2_FSGSBASE: u64 = 1 << 1;
 
 /// AArch64: from the ID registers as programs read them (K181) - the
 /// lowest of every CPU, only the fields shown - so a bit never promises

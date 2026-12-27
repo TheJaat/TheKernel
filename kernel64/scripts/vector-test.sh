@@ -67,7 +67,10 @@ healthy() { # healthy LOG
     return 0
 }
 
-steps="$(keys 'vector') ret ~~ $(keys 'echo == end ==') ret ~"
+# `with programs`: the files, and leave to start programs - the exec of
+# itself (K252: a GS base set before an exec is 0 after it) needs both;
+# a bare name is started with neither.
+steps="$(keys 'with programs vector') ret ~~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 on QEMU's usual CPU: no XSAVE, no AVX (log: $LOG)..."
 boot "$LOG" usual
@@ -76,6 +79,7 @@ grep -aq '^== end ==$' "$WORK/log" || fail "the steps did not all run"
 grep -aEq '^\[cpu\] each thread.s registers: x87 SSE, by FXSAVE \(512 bytes\)' "$WORK/log" \
     || fail "on QEMU's usual CPU the kernel did not say it saves x87 and SSE with fxsave"
 grep -aEq '^vector: no AVX here \(OSXSAVE 0, AVX 0\)' "$WORK/log" || fail "vector did not find AVX turned off"
+grep -aEq '^vector: FSGSBASE off \(AT_HWCAP2 0x0\)' "$WORK/log" || fail "vector found FSGSBASE on QEMU's usual CPU, which has none (K252)"
 # k254-fpu-2: threads on several CPUs keep their XMM registers, MXCSR and
 # FCW across yields, sleeps and preemption, with signals coming in them.
 grep -aEq '^vector: mixed \(SSE\): 8 threads x 400 rounds \(yield, sleep, preempted, 20 yields\), [1-9][0-9]* signals in them, XMM MXCSR FCW kept' "$WORK/log" \
@@ -86,6 +90,9 @@ echo "Booting x86_64 again on -cpu ${VECTOR_CPU:-max}: XSAVE and AVX (log: $LOG.
 boot "$LOG.max" max
 tr -d '\r' < "$LOG.max" > "$WORK/max"
 grep -aq '^== end ==$' "$WORK/max" || fail "the second boot's steps did not all run"
+# The exec check first (K252): when it fails vector stops there, and the
+# phases after it are missing too.
+grep -aE '^vector: exec: (the GS base came through|.* refused)' "$WORK/max" && fail "on -cpu ${VECTOR_CPU:-max} the exec check failed (K252: a GS base set before an exec)"
 SAVED=$(grep -aE '^\[cpu\] each thread.s registers: x87 SSE AVX( AVX-512)?, by XSAVE(C|OPT|S)? \([0-9]+ bytes\)' "$WORK/max" | head -1)
 [ -n "$SAVED" ] || fail "on -cpu ${VECTOR_CPU:-max} the kernel did not save AVX's registers with xsave"
 if [ -n "${VECTOR_SAVE:-}" ]; then
@@ -94,6 +101,17 @@ fi
 grep -a '^\[cpu\] XSAVE.*: CPUID gives its block' "$WORK/max"
 grep -a '^\[cpu\] XSAVES not used' "$WORK/max"
 grep -aEq '^vector: AVX on: XCR0 0x[0-9a-f]+' "$WORK/max" || fail "vector did not find AVX on"
+# FSGSBASE (K252): on where the CPU model has it - QEMU's max does - and
+# then each thread's FS and GS bases kept, a GS base in the kernel's
+# half among them.
+if grep -aq '^\[cpu\] FSGSBASE on' "$WORK/max"; then
+    grep -aEq '^vector: bases: 8 threads x 300 rounds, each its own GS base \(the kernel.s half too\) and FS base kept' "$WORK/max" \
+        || fail "on -cpu ${VECTOR_CPU:-max} the FS and GS bases were not kept: $(grep -a '^vector: bases' "$WORK/max" | head -1)"
+    grep -aEq '^vector: exec: the GS base 0 after an exec' "$WORK/max" \
+        || fail "on -cpu ${VECTOR_CPU:-max} a GS base came through an exec: $(grep -a '^vector: exec' "$WORK/max" | head -1)"
+else
+    grep -aEq '^vector: FSGSBASE off' "$WORK/max" || fail "the kernel says FSGSBASE is off, the program found it on"
+fi
 grep -a '^vector: ' "$WORK/log" | grep -av 'no AVX here\|mixed (SSE):' | head -5
 grep -a '^vector: ' "$WORK/max" | grep -av 'AVX on\|threads:\|signals:\|mixed (AVX):' | head -5
 grep -aEq '^vector: threads: 8 threads x 300 switches, every YMM register kept' "$WORK/max" \
