@@ -2890,6 +2890,27 @@ pub fn all() -> Vec<Arc<Process>> {
     live.iter().filter(|p| !shown_twice(p)).cloned().collect()
 }
 
+/// For the state dump (cmake-hang-1): `f` of each process and its handle
+/// table, as far as both can be had without waiting - false if the list
+/// itself was locked (nothing looked at). A table whose lock is held is
+/// passed as None. Never waits: the dump may run while any lock is held.
+pub fn each_table_now(mut f: impl FnMut(&Process, Option<&CapTable<Object>>)) -> bool {
+    let Some(all) = ALL.try_lock() else { return false };
+    for weak in all.iter() {
+        let Some(process) = weak.upgrade() else { continue };
+        let table = process.handles.try_lock();
+        f(&process, table.as_deref());
+    }
+    true
+}
+
+/// A process's own exit code, if this record has ended - read with no
+/// wait, for the state dump (`exit_code` waits for the end's last step).
+pub fn ended_now(process: &Process) -> Option<i64> {
+    let code = process.exit_code.load(Ordering::Acquire);
+    (code != RUNNING).then_some(code)
+}
+
 /// Wakes everyone in `process_wait` whenever any process ends.
 pub static EXITS: threads::WaitQueue = threads::WaitQueue::new();
 
@@ -4885,7 +4906,10 @@ pub fn job_checkpoint() -> bool {
         // Cut short only by a kill or THREAD_INTERRUPT: caught signals
         // wait while stopped (`signal_waiting`). Either way, looked at
         // again: a kill lets it go, an interrupt does not.
-        if JOB.wait_while(held) || process.must_stop() {
+        let noted = crate::threads::note_wait(kernel64::waitnote::Note::new(kernel64::waitnote::Call::Stopped));
+        let woken = JOB.wait_while(held);
+        drop(noted);
+        if woken || process.must_stop() {
             return true;
         }
     }
@@ -5002,7 +5026,11 @@ pub fn signal_take(set: u64, out: u64, wait: u64, expected: u64, deadline: u64) 
     // above is pending as the wait begins (`before_waiting` asks
     // `signal_waiting`), or wakes it (decide_signal wakes every thread).
     crate::threads::set_awaited_signals(set);
+    // The dump says SIGNAL_TAKE, not the futex under it (cmake-hang-1:
+    // the inner note is not set while this one is).
+    let noted = crate::threads::note_wait(kernel64::waitnote::Note::new(kernel64::waitnote::Call::SignalTake).at(wait, set));
     let result = crate::futex::wait(wait, expected, crate::futex::Deadline::Nanoseconds(deadline));
+    drop(noted);
     crate::threads::set_awaited_signals(0);
     result.map(|_| 0)
 }

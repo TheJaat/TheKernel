@@ -83,6 +83,7 @@ pub mod topology;
 pub mod vtd;
 pub mod xstate;
 pub mod waits;
+pub mod waitnote;
 pub mod portreply;
 pub mod portkeys;
 pub mod amdvi;

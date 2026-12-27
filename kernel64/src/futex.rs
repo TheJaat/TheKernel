@@ -145,11 +145,15 @@ fn wait_at(key: Key, address: u64, expected: u64, deadline: Deadline) -> Result<
     }
 
     let woken = || !waiter.woken.load(Ordering::Acquire);
+    // What this waits on, for the dump (cmake-hang-1): the word, by the
+    // program's address. Nothing the note names is the kernel's.
+    let noted = crate::threads::note_wait(kernel64::waitnote::Note::new(kernel64::waitnote::Call::Futex).at(address, u64::from(expected)));
     let how = match deadline {
         // A deadline gone answers at once (portwait-1): no timer set.
         Deadline::Tick(at) => crate::ipc::wait_until(&[&waiter.queue], (at != 0).then_some(at), woken),
         Deadline::Nanoseconds(at) => crate::ipc::wait_until_ns(&[&waiter.queue], (at != 0).then_some(at), woken),
     };
+    drop(noted);
     if how == Waited::Done {
         return Ok(0);
     }

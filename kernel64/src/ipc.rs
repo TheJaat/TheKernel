@@ -1319,6 +1319,14 @@ fn receive_serving(
             }
             crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WAITING);
         };
+        // What this waits on, for the dump (cmake-hang-1): `end` is held
+        // for the whole call, longer than the note.
+        let _noted = {
+            use kernel64::waitnote::{Call, Kind, Note};
+            let mut note = Note::new(if serving { Call::Receive } else { Call::Answer });
+            note.add(noted_end(Kind::Channel, handle, end));
+            crate::threads::note_wait(note)
+        };
         let waited = match (deadline, deferred.take()) {
             (None, Some(deferred)) => {
                 let between = || {
@@ -2369,12 +2377,23 @@ pub fn wait_events(handles: u64, count: u64, out: u64, options: u64) -> Result<u
             Told::Nothing => return Err(Error::TimedOut),
             Told::Wait => {
                 let quiet = || watched.iter().all(|p| p.exit_code().is_none() && !p.has_job_news(asked));
+                let _noted = note_processes(kernel64::waitnote::Call::ProcessEvents, kernel64::waitnote::Kind::Job, &handles, &watched);
                 if !process::EXITS.wait_while(quiet) {
                     return Err(Error::Interrupted);
                 }
             }
         }
     }
+}
+
+/// A process wait's note, for the dump (cmake-hang-1): the processes
+/// `watched` (named by `handles`), held by the caller past the guard.
+fn note_processes(call: kernel64::waitnote::Call, kind: kernel64::waitnote::Kind, handles: &[Handle], watched: &[Arc<process::Process>]) -> crate::threads::Noted {
+    let mut note = kernel64::waitnote::Note::new(call);
+    for (&handle, p) in handles.iter().zip(watched) {
+        note.add(kernel64::waitnote::Item { kind, handle: handle as u32, end: 0, object: Arc::as_ptr(p) as usize });
+    }
+    crate::threads::note_wait(note)
 }
 
 /// The processes `handles` name, in `process`'s table.
@@ -2407,9 +2426,11 @@ pub fn wait(handles: u64, count: u64, code: u64) -> Result<u64, Error> {
             })
             .collect::<Result<_, _>>()?
     };
+    let noted = note_processes(kernel64::waitnote::Call::ProcessEnd, kernel64::waitnote::Kind::Process, &handles, &watched);
     if !process::EXITS.wait_while(|| watched.iter().all(|p| p.exit_code().is_none())) {
         return Err(Error::Interrupted);
     }
+    drop(noted);
     let (index, exit_code) = watched
         .iter()
         .enumerate()
@@ -3233,11 +3254,125 @@ pub fn object_wait_unless(entries: u64, count: u64, request: u64) -> Result<u64,
         return Err(Error::Changed);
     }
     let deadline = words[DEADLINE];
-    wait_for(&entries, (deadline != 0).then_some(deadline))
+    let note = kernel64::waitnote::Note::new(kernel64::waitnote::Call::WaitUnless).at(word, expected);
+    wait_for_noted(&entries, (deadline != 0).then_some(deadline), note)
+}
+
+impl Waitable {
+    /// For the wait's note (cmake-hang-1, kernel64::waitnote): what it
+    /// waits for, by `handle`, and the object's address - valid while the
+    /// `Waitable` (its `Arc`) lives.
+    fn noted(&self, handle: Handle) -> kernel64::waitnote::Item {
+        use kernel64::waitnote::{Item, Kind};
+        let handle = handle as u32;
+        match self {
+            Waitable::Channel(end) => Item { kind: Kind::Channel, handle, end: end.end as u8, object: Arc::as_ptr(&end.shared) as usize },
+            Waitable::Writable(end) => Item { kind: Kind::Writable, handle, end: end.end as u8, object: Arc::as_ptr(&end.shared) as usize },
+            Waitable::Process(p) => Item { kind: Kind::Process, handle, end: 0, object: Arc::as_ptr(p) as usize },
+            Waitable::Job(p) => Item { kind: Kind::Job, handle, end: 0, object: Arc::as_ptr(p) as usize },
+            Waitable::Interrupt(line) => Item { kind: Kind::Interrupt, handle, end: 0, object: Arc::as_ptr(line) as usize },
+            Waitable::Pressure => Item { kind: Kind::Pressure, handle, end: 0, object: 0 },
+            Waitable::Starved => Item { kind: Kind::Starved, handle, end: 0, object: 0 },
+            Waitable::Port(port) => Item { kind: Kind::Port, handle, end: 0, object: Arc::as_ptr(port) as usize },
+        }
+    }
+}
+
+/// A channel end's item for a wait's note (cmake-hang-1).
+fn noted_end(kind: kernel64::waitnote::Kind, handle: Handle, end: &ChannelEnd) -> kernel64::waitnote::Item {
+    kernel64::waitnote::Item { kind, handle: handle as u32, end: end.end as u8, object: Arc::as_ptr(&end.shared) as usize }
+}
+
+/// The state dump's look at what a waiting thread's note names
+/// (cmake-hang-1): each channel's queues and ends, each process's end.
+/// Called by `threads::report_all` inside the note's hazard
+/// (`Slot::read`), where every address in the note is alive. Never waits:
+/// a lock that is held is reported so (`Look::Busy`), not waited for.
+pub fn look_wait(note: &kernel64::waitnote::Note) -> kernel64::waitnote::Described {
+    use kernel64::waitnote::{ChannelLook, Described, Kind, Look, ITEMS};
+    let mut looks = [Look::Busy; ITEMS];
+    for (look, item) in looks.iter_mut().zip(note.kept()) {
+        *look = match item.kind {
+            Kind::Channel | Kind::Writable => {
+                // SAFETY: the waiting call holds this channel's `Arc` for
+                // as long as the note is set, and the hazard holds the
+                // note (kernel64::waitnote).
+                let shared = unsafe { &*(item.object as *const Shared) };
+                let end = usize::from(item.end) & 1;
+                match shared.state.try_lock() {
+                    Some(state) => Look::Channel(ChannelLook {
+                        stream: state.is_stream(),
+                        open_here: state.is_open(end),
+                        open_peer: state.is_open(peer(end)),
+                        messages_here: state.waiting_at(end),
+                        bytes_here: if state.is_stream() { state.queued_bytes(end) } else { 0 },
+                        messages_peer: state.waiting_at(peer(end)),
+                        receiver: state.waiting[end].is_some(),
+                        delivered: state.waiting[end].as_ref().is_some_and(|w| w.delivered.is_some()),
+                        holders: None,
+                    }),
+                    None => Look::Busy,
+                }
+            }
+            Kind::Process | Kind::Job => {
+                // SAFETY: as above, the process's `Arc`.
+                let process = unsafe { &*(item.object as *const process::Process) };
+                Look::Process { pid: process.pid, ended: process::ended_now(process) }
+            }
+            Kind::Pressure => Look::Ready(crate::pressure::ready()),
+            Kind::Starved => Look::Ready(crate::pressure::starved()),
+            Kind::Port => {
+                // SAFETY: as above, the port's `Arc`.
+                let port = unsafe { &*(item.object as *const Port) };
+                port.state.try_lock().map_or(Look::Busy, |state| Look::Ready(state.has_pending()))
+            }
+            // An interrupt line's look may re-arm it: not from the dump.
+            Kind::Interrupt => Look::NotLooked,
+        };
+    }
+    Described { note: *note, looks }
+}
+
+/// Who holds the other end of each channel a note waits on (cmake-hang-1):
+/// every process's handle table searched for an end of the same channel,
+/// the other one - by address only, the channel itself never read (this
+/// runs after the hazard is let go). A pipe whose writer is a child that
+/// ended, still held somewhere, shows here as a holder that is not the
+/// child. Tables whose lock is held are skipped; the list's, and none is
+/// looked for.
+pub fn find_holders(mut described: kernel64::waitnote::Described) -> kernel64::waitnote::Described {
+    use kernel64::waitnote::{Look, HOLDERS};
+    for (look, item) in described.looks.iter_mut().zip(described.note.kept()) {
+        let Look::Channel(channel) = look else { continue };
+        if !channel.open_peer {
+            continue;
+        }
+        let (object, other) = (item.object, peer(usize::from(item.end) & 1));
+        let mut pids = [0u64; HOLDERS];
+        let mut found = 0usize;
+        let looked = process::each_table_now(|p, table| {
+            let Some(table) = table else { return };
+            let holds = table.any(|o, _| matches!(o, Object::Channel(e) if Arc::as_ptr(&e.shared) as usize == object && e.end == other));
+            if holds {
+                if let Some(slot) = pids.get_mut(found) {
+                    *slot = p.pid;
+                }
+                found += 1;
+            }
+        });
+        channel.holders = looked.then_some((pids, found));
+    }
+    described
 }
 
 /// The waits' one body; `deadline` in nanoseconds of the clock.
 fn wait_for(entries: &[(Handle, u64)], deadline: Option<u64>) -> Result<u64, Error> {
+    wait_for_noted(entries, deadline, kernel64::waitnote::Note::new(kernel64::waitnote::Call::Wait))
+}
+
+/// `wait_for`, its note for the dump begun by the caller (the call, and
+/// OBJECT_WAIT_UNLESS's word); the items are added here.
+fn wait_for_noted(entries: &[(Handle, u64)], deadline: Option<u64>, mut note: kernel64::waitnote::Note) -> Result<u64, Error> {
     let process = me()?;
     let waitables: Vec<Waitable> = {
         let table = process.handles.lock();
@@ -3270,6 +3405,12 @@ fn wait_for(entries: &[(Handle, u64)], deadline: Option<u64>) -> Result<u64, Err
             .collect::<Result<_, _>>()?
     };
     let queues: Vec<&crate::threads::WaitQueue> = waitables.iter().map(Waitable::queue).collect();
+    // What this waits on, for the dump (cmake-hang-1); dropped before
+    // `waitables`, which hold what it names.
+    for (waitable, &(handle, _)) in waitables.iter().zip(entries) {
+        note.add(waitable.noted(handle));
+    }
+    let _noted = crate::threads::note_wait(note);
     match wait_until_ns(&queues, deadline, || !waitables.iter().any(Waitable::ready)) {
         crate::threads::Waited::Done => {}
         crate::threads::Waited::Interrupted => return Err(Error::Interrupted),
@@ -4721,6 +4862,7 @@ pub fn port_reply_receive(port: Handle, request: u64, reply_end: Handle) -> Resu
         if let Some(&taken) = waits_on.take(1).first() {
             break taken;
         }
+        let _noted = note_port(0, &waits_on);
         match wait_until(&[&waits_on.waiters], deadline, || !waits_on.has_pending()) {
             crate::threads::Waited::Done => {}
             crate::threads::Waited::Interrupted => return Err(Error::Interrupted),
@@ -4774,8 +4916,17 @@ pub fn port_reply_receive(port: Handle, request: u64, reply_end: Handle) -> Resu
     }
 }
 
+/// A port wait's note, for the dump (cmake-hang-1): `port`, held by the
+/// caller past the guard; `handle` 0 when the caller did not name it.
+fn note_port(handle: Handle, port: &Arc<Port>) -> crate::threads::Noted {
+    let mut note = kernel64::waitnote::Note::new(kernel64::waitnote::Call::PortWait);
+    note.add(kernel64::waitnote::Item { kind: kernel64::waitnote::Kind::Port, handle: handle as u32, end: 0, object: Arc::as_ptr(port) as usize });
+    crate::threads::note_wait(note)
+}
+
 /// call::PORT_WAIT.
 pub fn port_wait(port: Handle, keys: u64, capacity: u64, deadline: u64) -> Result<u64, Error> {
+    let handle = port;
     if capacity == 0 || capacity > abi::port::BINDINGS_MAX as u64 {
         return Err(Error::InvalidArgument);
     }
@@ -4797,6 +4948,7 @@ pub fn port_wait(port: Handle, keys: u64, capacity: u64, deadline: u64) -> Resul
             }
             return Ok(taken.len() as u64);
         }
+        let _noted = note_port(handle, &port);
         match wait_until(&[&port.waiters], deadline, || !port.has_pending()) {
             crate::threads::Waited::Done => {}
             crate::threads::Waited::Interrupted => return Err(Error::Interrupted),

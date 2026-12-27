@@ -13,6 +13,16 @@
  *                   "wakestress: N children, all reaped"
  *   wakestress child   what each child runs: one line, then exit
  *
+ *   wakestress busy N   as `wakestress N`, but the parent works while
+ *                   each child runs and ends - big blocks allocated and
+ *                   freed, as cmake does with a ninja's output - so the
+ *                   child's SIGCHLD comes while the parent is inside
+ *                   malloc or free, not asleep in poll (cmake-hang-1).
+ *                   The handler's write() once allocated: it waited for
+ *                   the heap's lock its own thread held, for ever.
+ *                   "wakestress: 250 busy children" ... and at the end
+ *                   "wakestress: N busy children, all reaped"
+ *
  *   wakestress watched N   a process that waits for N children, one after
  *                   the other, in a waitpid that sleeps, while this one
  *                   asks after it without pause (waitpid, WNOHANG): its
@@ -56,7 +66,25 @@ static void count_child(int signal)
     told++;
 }
 
-static int one_child(int n)
+/* `busy`'s work while a child runs: blocks of 256 KiB - over the size
+ * malloc keeps per thread, so each goes to the heap under its lock, and
+ * its free gives pages back to the kernel (a system call, where a signal
+ * is delivered) with that lock held. */
+static void work(void)
+{
+    for (int k = 0; k < 64; k++) {
+        volatile char *block = malloc(256 * 1024);
+        if (block == NULL) {
+            printf("wakestress: failed: malloc\n");
+            exit(1);
+        }
+        block[0] = (char)k;
+        block[256 * 1024 - 1] = (char)k;
+        free((void *)block);
+    }
+}
+
+static int one_child(int n, int busy)
 {
     int out[2];
     if (pipe(out) != 0) {
@@ -77,6 +105,8 @@ static int one_child(int n)
     }
     int ended = 0, reaped = 0, missed = 0;
     char buffer[256];
+    if (busy)
+        work();
     while (!ended || !reaped) {
         struct pollfd fds[2] = {{signal_pipe[0], POLLIN, 0}, {out[0], POLLIN, 0}};
         /* libuv's "for ever": INT_MAX milliseconds, a deadline - as ctest. */
@@ -192,12 +222,16 @@ int main(int argc, char **argv)
         sigaction(SIGCHLD, &action, NULL);
         return wait_for_each(atoi(argv[2]));
     }
+    int busy = argc > 2 && strcmp(argv[1], "busy") == 0;
+    if (busy)
+        count = atoi(argv[2]);
+    const char *kind = busy ? " busy" : "";
     for (int n = 1; n <= count; n++) {
-        if (one_child(n) != 0)
+        if (one_child(n, busy) != 0)
             return 1;
         if (n % 250 == 0)
-            printf("wakestress: %d children\n", n);
+            printf("wakestress: %d%s children\n", n, kind);
     }
-    printf("wakestress: %d children, all reaped\n", count);
+    printf("wakestress: %d%s children, all reaped\n", count, kind);
     return 0;
 }
