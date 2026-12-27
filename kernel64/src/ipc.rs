@@ -2052,7 +2052,7 @@ pub fn job_terminal(handle: u64, op: u64, value: u64) -> Result<u64, Error> {
             Ok(0)
         }
         // How many it reached (k45-tty-1's review); signal 0 counts only.
-        // Not into a group made apart inside it (APART), but SIGCONT.
+        // Not into a group made apart inside it (APART), but SIGCONT, SIGKILL.
         SIGNAL if !own && value <= abi::signal::MAX => Ok(process::signal_job(&*group(handle, rights::KILL)?, abi::signal::Info::user(value, me.pid))),
         // A process group of its own (round2-fixes-1): its maker's, KILL.
         APART if !own && value == 0 => {

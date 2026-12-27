@@ -1174,10 +1174,12 @@ pub mod job_terminal {
     /// group: SIGNAL to a group around it does not reach its processes,
     /// so a job's Ctrl+C, Ctrl+\ and Ctrl+Z are not theirs. `debug`
     /// starts its debuggee so, as a Unix debugger starts its inferior in
-    /// a group of its own. SIGCONT still reaches them (the shell's `fg`
-    /// and `bg`): a stop the kernel sent the whole job - SIGTTOU, apart
-    /// groups too, so no program escapes its job's terminal word - must
-    /// be undone by the job's continue. `value` 0; once apart, for good.
+    /// a group of its own. SIGCONT and SIGKILL still reach them (the
+    /// shell's `fg`, `bg` and `kill`): a stop the kernel sent the whole
+    /// job - SIGTTOU, apart groups too, so no program escapes its job's
+    /// terminal word - must be undone by the job's continue, or ended by
+    /// its kill. Signal 0's count does not count them. `value` 0; once
+    /// apart, for good.
     pub const APART: u64 = 4;
     /// The word's bits.
     pub const BACKGROUND: u64 = 1;

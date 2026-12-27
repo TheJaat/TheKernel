@@ -712,6 +712,20 @@ impl Group {
         self.apart.store(true, SeqCst);
     }
 
+    /// Whether a job's SIGNAL of `signal` reaches the groups made apart
+    /// inside it too (round2-fixes-1's review): SIGCONT and SIGKILL. The
+    /// kernel stops the whole job, apart groups included, with SIGTTOU
+    /// (no program escapes its job's terminal word), so what it stopped
+    /// there must be continued by the shell's `fg`/`bg` and ended by its
+    /// `kill` - shell.rs's kill_job sends SIGKILL to the job's group for
+    /// exactly that stop; else a debuggee started by `debug prog &`
+    /// stays stopped for ever. Every other signal, and signal 0's count,
+    /// stops at an apart group, as POSIX's killpg at another process
+    /// group.
+    pub fn job_signal_reaches_apart(signal: u64) -> bool {
+        signal == abi::signal::SIGCONT || signal == abi::signal::SIGKILL
+    }
+
     /// Whether a SIGNAL to `group` reaches a process whose group is this
     /// one (abi::job_terminal::SIGNAL, APART): this is `group` or inside
     /// it, and no group on the way out to it - this one included,
@@ -4020,6 +4034,28 @@ mod tests {
         // Still in the job for its terminal word: no escape from SIGTTOU.
         assert!(debuggee.is_in(&job));
         assert_eq!(its_child.terminal_levels().last().map(|&(_, level)| level), Some(Level { word: BACKGROUND, orphaned: false }));
+    }
+
+    #[test]
+    fn a_jobs_continue_and_kill_reach_its_apart_groups_and_nothing_else_does() {
+        // round2-fixes-1's review: `debug prog &` with tostop - the kernel
+        // stops the debuggee's apart group with the job (SIGTTOU); the
+        // shell's `fg` (SIGCONT) and `kill %1` (SIGKILL to the job's group)
+        // must reach it, or it stays stopped for ever.
+        use abi::signal::*;
+        let job = Group::new();
+        let debugger = Group::within(&job);
+        let debuggee = debugger.sibling();
+        debuggee.set_apart();
+        for signal in [SIGCONT, SIGKILL] {
+            assert!(Group::job_signal_reaches_apart(signal), "signal {signal}");
+            assert!(debuggee.reached_by(&job, Group::job_signal_reaches_apart(signal)));
+        }
+        for signal in [0, SIGHUP, SIGINT, SIGQUIT, SIGTERM, SIGTSTP, SIGTTOU, SIGSTOP, SIGUSR1] {
+            assert!(!Group::job_signal_reaches_apart(signal), "signal {signal}");
+            assert!(!debuggee.reached_by(&job, Group::job_signal_reaches_apart(signal)));
+            assert!(debugger.reached_by(&job, Group::job_signal_reaches_apart(signal)));
+        }
     }
 
     #[test]
