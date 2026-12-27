@@ -111,7 +111,8 @@
 #                  waits on that pager nor reads the object; 20 more
 #                  such Prepares refused, imaged's log saying them at
 #                  most once a second; a Prepare with an unsealed file
-#                  refused
+#                  refused, and a Load with an unsealed image (loader-
+#                  safe-1)
 #                  by imaged; codecheck typed by name: the shell starts a
 #                  dynamic program from imaged's image (no names)
 #   cargo (from /target), echo >> /bin/rustc, cargo unsigned
@@ -366,6 +367,7 @@ has asked '^imagedask: 20 more Prepares with a paged program file of its own: al
 SAID=$(grep -ac '^\[imaged\] refused /paged: ' "$WORK/log")
 [ "$SAID" -le 2 ] || fail "imaged said $SAID of 21 refusals sent within a second or so; at most one a second (clean-pager-1's review)"
 has asked '^imagedask: Prepare with an unsealed program file of its own: refused: the program.s file is not sealed: it could change while imaged reads it \([0-9]+ us\)$' "imaged did not refuse a Prepare whose program file is not sealed (clean-pager-1's review)"
+has asked '^imagedask: Load with an unsealed image of its own: refused: an image that is not sealed: it could change while imaged reads it \([0-9]+ us\)$' "imaged did not refuse a Load whose image is not sealed (loader-safe-1)"
 has asked '"imagedask" exited with code 0' "imagedask did not exit with code 0"
 # Through posix_spawn: chello as always, without imaged.
 [ "$(part spawned | grep -ac '^Hello from C')" -eq 3 ] || fail "chello, chello-interp and dchello did not all say hello"
