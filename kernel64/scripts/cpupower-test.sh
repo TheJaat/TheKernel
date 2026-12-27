@@ -47,7 +47,7 @@ if text "$L" | grep -aq '^\[power\] C-states: the kernel took [0-9] states from 
     has "$L" '^\[idle\] every CPU: .*mwait 0x00' "the kernel did not say the CPUID states it took"
 else
     TABLE=no
-    has "$L" '^\[power\] C-states: no _CST - from CPUID leaf 5: (leaf 5 lists no C1 sub-state|no MONITOR/MWAIT) - halt only' "power neither handed CPUID's states over nor said why not"
+    has "$L" '^\[power\] C-states: no _CST - from CPUID leaf 5: (leaf 5 lists no C1 sub-state|no MONITOR/MWAIT|MWAIT does not end on a masked interrupt \(leaf 5 ECX bits 0-1\)) - halt only' "power neither handed CPUID's states over nor said why not"
 fi
 # The policy: balanced at the start, performance, balanced again.
 [ "$(text "$L" | grep -ac "^\[cpupower\] balanced: idle states up to 200 us, speed 0-100 %, the profile's EPP$")" -eq 2 ] \

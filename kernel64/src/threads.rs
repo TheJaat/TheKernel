@@ -444,8 +444,16 @@ impl kernel64::sched::IdleCpu for IdleHere {
         let cpu = arch::cpu();
         let start = now_ns();
         IDLE_TIMERS_AT[cpu].store(timer_interrupts_on(cpu), Ordering::Relaxed);
-        self.sleep();
-        IDLE_LAST_NS[cpu].store(now_ns().saturating_sub(start), Ordering::Relaxed);
+        let halted = self.sleep();
+        let slept = now_ns().saturating_sub(start);
+        IDLE_LAST_NS[cpu].store(slept, Ordering::Relaxed);
+        // Every halt counted (K157, k157-cpu-power-1), with no table too:
+        // how often, and for how long - the halt and the interrupt that
+        // ends it, timed by this idle's own two clock reads.
+        if halted && cpu < MAX_CPUS {
+            HALTS[cpu].halts.fetch_add(1, Ordering::Relaxed);
+            HALTS[cpu].ns.fetch_add(slept, Ordering::Relaxed);
+        }
         #[cfg(target_arch = "x86_64")]
         self.learn();
     }
@@ -496,8 +504,8 @@ impl IdleHere {
     }
 
     /// The sleep itself: the deepest state that pays (idle-loop-1), or a
-    /// halt.
-    fn sleep(&mut self) {
+    /// halt - true for a halt (k157-cpu-power-1's counters).
+    fn sleep(&mut self) -> bool {
         #[cfg(target_arch = "x86_64")]
         if let Some((entries, count)) = &self.table {
             let entries = &entries[..*count];
@@ -529,31 +537,31 @@ impl IdleHere {
                     }
                     policy().set_polling(cpu, false);
                     policy().set_idle_exit(cpu, 0);
-                    return;
+                    return false;
                 }
             }
         }
-        // Every halt counted (K157, k157-cpu-power-1), with no table too:
-        // how often, and for how long - the halt and the interrupt that
-        // ends it, which runs before `halt_masked` returns.
-        let cpu = arch::cpu();
-        let start = now_ns();
         arch::halt_masked();
-        if cpu < MAX_CPUS {
-            HALTS[cpu].fetch_add(1, Ordering::Relaxed);
-            HALT_NS[cpu].fetch_add(now_ns().saturating_sub(start), Ordering::Relaxed);
-        }
+        true
     }
 }
 
-/// Per CPU: its halts, and the nanoseconds in them (K157,
-/// k157-cpu-power-1) - for the cpupower service, through CPU_POWER.
-static HALTS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
-static HALT_NS: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+/// One CPU's halts and the nanoseconds in them (K157,
+/// k157-cpu-power-1), on a cache line of its own - as the governor's rows
+/// (k252-wake-2): each CPU adds to its own at every idle, and neighbours
+/// sharing a line would make each other's idles miss.
+#[repr(align(64))]
+struct HaltCount {
+    halts: AtomicU64,
+    ns: AtomicU64,
+}
+
+/// Every CPU's - for the cpupower service, through CPU_POWER.
+static HALTS: [HaltCount; MAX_CPUS] = [const { HaltCount { halts: AtomicU64::new(0), ns: AtomicU64::new(0) } }; MAX_CPUS];
 
 /// How many times `cpu` halted, and the nanoseconds it spent halted.
 pub fn halts_on(cpu: usize) -> (u64, u64) {
-    if cpu < MAX_CPUS { (HALTS[cpu].load(Ordering::Relaxed), HALT_NS[cpu].load(Ordering::Relaxed)) } else { (0, 0) }
+    if cpu < MAX_CPUS { (HALTS[cpu].halts.load(Ordering::Relaxed), HALTS[cpu].ns.load(Ordering::Relaxed)) } else { (0, 0) }
 }
 
 /// Per CPU, per entry of the idle-state table: how often it was chosen,
