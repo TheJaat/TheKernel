@@ -263,6 +263,13 @@ pub fn wait_at_boot() {
         kprintln!("[gdb] waiting for gdb on COM2, the second serial port (target remote ...)");
     }
     ATTACHED.store(true, Ordering::Release);
+    // What was said reaches the serial line before the CPU stops
+    // (stack-night-3's E3): the kernel's lines go out by COM1's transmit
+    // interrupt (console-fast-1), and the stub's loop polls only gdb's
+    // wire with interrupts off - the line above stopped mid-way, and
+    // netdebug-test, which runs gdb once the serial log says it waits,
+    // never did. At boot, before the log service: nothing is replayed.
+    crate::console::drain();
     // SAFETY: a breakpoint: the exception handler takes it to `enter`.
     unsafe { core::arch::asm!("int3") };
     kprintln!("[gdb] going on");

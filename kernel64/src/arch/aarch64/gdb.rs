@@ -260,6 +260,11 @@ pub fn wait_at_boot() {
     *STUB.lock() = Some(Stub::default());
     kprintln!("[gdb] waiting for gdb over the network, on the kernel's card's UDP port 6667 (tools/netdebug.py --gdb-socket PATH, then target remote | nc -U PATH)");
     ATTACHED.store(true, Ordering::Release);
+    // What was said reaches the serial line before the CPU stops, as on
+    // x86_64 (stack-night-3's E3): the stub's loop polls only the network
+    // with interrupts off, and a line held behind a program's half line
+    // would wait there for gdb. At boot, before the log service.
+    crate::console::drain();
     stop();
     kprintln!("[gdb] going on");
 }
