@@ -206,6 +206,38 @@ pub fn block_size(how: How, parts: u64, standard: u32, compacted: u32, sub: impl
     Block { size, reported, computed }
 }
 
+/// The largest block the kernel makes (the review of bugfix-3-1): 16 KiB.
+/// The largest any real CPU needs is Sapphire Rapids' with AMX on, 11008
+/// bytes in the standard form (10752 compacted); the kernel turns on at
+/// most AVX-512 (2688, 2696 with PKRU), and supervisor parts add a few
+/// hundred bytes (Intel PT, CET, arch LBR's ~800). 16 KiB holds all of
+/// them with room for parts to come. A CPUID claiming more - a broken or
+/// hostile hypervisor's, up to 4 GiB now that the parts' own sizes are
+/// believed - is not: every thread's block would be that big (the heap
+/// refuses it, at the first thread), and hibernate_save's on its stack.
+pub const BLOCK_MAX: u64 = 16 * 1024;
+
+/// What XCR0 is to keep and the block to make (`block_size`, checked
+/// against BLOCK_MAX): over it, only x87 and SSE are kept - a block of
+/// 576 bytes in either form, the legacy area and the header, whose size
+/// needs no CPUID at all - and `too_big` says what CPUID claimed.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Plan {
+    pub parts: u64,
+    pub block: Block,
+    pub too_big: Option<Block>,
+}
+
+/// The plan for `how` with `parts` on (`block_size`'s arguments).
+pub fn plan_block(how: How, parts: u64, standard: u32, compacted: u32, sub: impl Fn(u32) -> (u32, u32, u32)) -> Plan {
+    let block = block_size(how, parts, standard, compacted, sub);
+    if block.size <= BLOCK_MAX {
+        return Plan { parts, block, too_big: None };
+    }
+    let legacy = Block { size: HEADER_END, reported: HEADER_END, computed: HEADER_END };
+    Plan { parts: parts & (X87 | SSE), block: legacy, too_big: Some(block) }
+}
+
 /// A new thread's header words (XSTATE_BV, XCOMP_BV): x87 and SSE as
 /// written in the legacy area (the reset values), every other part as
 /// at reset; in the compacted form, XCOMP_BV names the form and XCR0's
@@ -443,6 +475,44 @@ mod tests {
         // not checked before bugfix-3-1): the parts' end.
         let block = block_size(How::Xsaveopt, sp.xcr0, 832, 0, sp.sub());
         assert_eq!((block.size, block.short()), (2688, true));
+    }
+
+    /// The review of bugfix-3-1: a part's sub-leaf claiming nearly 4 GiB
+    /// (in any form), or CPUID's own word doing so, gives no such block:
+    /// x87 and SSE alone, 576 bytes, said; a real CPU's sizes, up to
+    /// AMX's, pass as they are.
+    #[test]
+    fn a_block_past_16_kib_keeps_x87_and_sse_only() {
+        for t in &TABLES {
+            for how in [How::Xsave, How::Xsaveopt, How::Xsavec] {
+                let plan = plan_block(how, t.xcr0, t.standard, t.compacted, t.sub());
+                assert_eq!((plan.parts, plan.too_big), (t.xcr0, None), "{}: {how:?}", t.name);
+                assert_eq!(plan.block, block_size(how, t.xcr0, t.standard, t.compacted, t.sub()));
+            }
+        }
+        let hostile = |i: u32| match i {
+            2 => (256, 576, 0),
+            5 => (0xFFFF_FF00, 1088, 0),
+            6 => (512, 0xFFFF_0000, 0),
+            7 => (1024, 1664, 0),
+            _ => panic!(),
+        };
+        let parts = X87 | SSE | AVX | AVX512;
+        for how in [How::Xsave, How::Xsaveopt, How::Xsavec] {
+            let plan = plan_block(how, parts, 2688, 2432, hostile);
+            assert_eq!(plan.parts, X87 | SSE, "{how:?}");
+            assert_eq!(plan.block.size, 576);
+            assert!(plan.too_big.is_some_and(|b| b.size > BLOCK_MAX));
+        }
+        // CPUID's word alone too big, the parts fine.
+        let sp = TABLES.iter().find(|t| t.name == "Skylake-SP").unwrap();
+        let plan = plan_block(How::Xsaveopt, sp.xcr0, u32::MAX, 0, sp.sub());
+        assert_eq!((plan.parts, plan.block.size), (X87 | SSE, 576));
+        // At the bound, kept; one 64 past it, not.
+        let at = |size: u32| move |i: u32| if i == 2 { (size, 576, 0) } else { panic!() };
+        assert_eq!(plan_block(How::Xsave, X87 | SSE | AVX, 0, 0, at(16384 - 576)).too_big, None);
+        assert!(plan_block(How::Xsave, X87 | SSE | AVX, 0, 0, at(16384 - 576 + 1)).too_big.is_some());
+        assert_eq!(plan_block(How::Fxsave, X87 | SSE, u32::MAX, u32::MAX, at(0)).block.size, 512, "FXSAVE reads no CPUID");
     }
 
     #[test]

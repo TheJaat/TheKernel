@@ -165,7 +165,7 @@ pub unsafe fn enable_fpu() {
     // bugfix-3-1 for every form): a CPUID whose EBX is short would have
     // the save write past the block.
     let how = kernel64::xstate::how(&cpuid);
-    let block = kernel64::xstate::block_size(
+    let plan = kernel64::xstate::plan_block(
         how,
         xcr0,
         core::arch::x86_64::__cpuid_count(13, 0).ebx,
@@ -175,14 +175,23 @@ pub unsafe fn enable_fpu() {
             (sub.eax, sub.ebx, sub.ecx)
         },
     );
+    let name = match how {
+        How::Xsaveopt => "XSAVEOPT",
+        How::Xsavec => "XSAVEC",
+        How::Xsave => "XSAVE",
+        How::Fxsave => "FXSAVE",
+    };
+    let block = plan.block;
     if block.short() {
-        let name = match how {
-            How::Xsaveopt => "XSAVEOPT",
-            How::Xsavec => "XSAVEC",
-            How::Xsave => "XSAVE",
-            How::Fxsave => "FXSAVE",
-        };
         kprintln!("[cpu] {name}: CPUID gives its block {} bytes, its parts add up to {}: the block made {}", block.reported, block.computed, block.size);
+    }
+    // A block past BLOCK_MAX (the review of bugfix-3-1): not believed;
+    // XCR0 back to x87 and SSE, whose 576 bytes need no CPUID.
+    let xcr0 = plan.parts;
+    if let Some(claimed) = plan.too_big {
+        kprintln!("[cpu] {name}: CPUID gives its block {} bytes, its parts {}: past {} - only x87 and SSE kept ({} bytes)", claimed.reported, claimed.computed, kernel64::xstate::BLOCK_MAX, block.size);
+        // SAFETY: as above; x87 and SSE are parts every XSAVE CPU has.
+        unsafe { set_xcr0(xcr0) };
     }
     let size = block.size;
     AREA.store(size, Ordering::Relaxed);

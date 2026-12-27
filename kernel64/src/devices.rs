@@ -392,9 +392,9 @@ static RAM_CUT_SAID: core::sync::atomic::AtomicBool = core::sync::atomic::Atomic
 fn believed(device: &pci::Device, index: u8, bar: Bar) -> Option<Bar> {
     if let Bar::Memory { base, size, .. } = bar {
         let range = base..base.wrapping_add(size);
-        if let Some(rest) = crate::platform_devices::ram_cut() {
+        if let Some(gap) = crate::platform_devices::ram_joined() {
             if !RAM_CUT_SAID.swap(true, core::sync::atomic::Ordering::Relaxed) {
-                kprintln!("[pci] the firmware's map has more RAM regions than kept: a BAR in {:#x}..{:#x}, where the rest are, is refused", rest.start, rest.end);
+                kprintln!("[pci] the firmware's map has more RAM ranges than kept: the closest joined, over gaps of at most {gap:#x} bytes, where a BAR is refused");
             }
         }
         if let Some(why) = crate::platform_devices::bar_lie(&range) {

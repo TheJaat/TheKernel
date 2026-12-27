@@ -83,7 +83,7 @@ grep -aq '^== end ==$' "$WORK/max" || fail "the second boot's steps did not all 
 SAVED=$(grep -aE '^\[cpu\] each thread.s registers: x87 SSE AVX( AVX-512)?, by XSAVE(C|OPT)? \([0-9]+ bytes\)' "$WORK/max" | head -1)
 [ -n "$SAVED" ] || fail "on -cpu ${VECTOR_CPU:-max} the kernel did not save AVX's registers with xsave"
 if [ -n "${VECTOR_SAVE:-}" ]; then
-    echo "$SAVED" | grep -aEq "by ${VECTOR_SAVE} \(" || fail "on -cpu $VECTOR_CPU the kernel did not save with $VECTOR_SAVE: $SAVED"
+    echo "$SAVED" | grep -aEq "by ${VECTOR_SAVE} \(" || fail "on -cpu ${VECTOR_CPU:-max} the kernel did not save with $VECTOR_SAVE: $SAVED"
 fi
 grep -a '^\[cpu\] XSAVE.*: CPUID gives its block' "$WORK/max"
 grep -aEq '^vector: AVX on: XCR0 0x[0-9a-f]+' "$WORK/max" || fail "vector did not find AVX on"

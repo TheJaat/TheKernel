@@ -308,28 +308,33 @@ pub fn bar_lie(range: &Range<u64>, memory: &[Range<u64>], limit: u64) -> Option<
     }
 }
 
-/// `bar_lie`'s reason for a BAR among RAM regions past the list kept
-/// (`RamList`'s `rest`).
-pub const PAST_THE_RAM_KEPT: &str = "among RAM regions past the ones kept (the map is longer): it may be RAM";
+/// `bar_lie`'s reason once a `RamList` had to join RAM ranges with a gap
+/// between them (a map longer than the list): the BAR is in RAM, or in
+/// one of the gaps joined.
+pub const IN_RAM_OR_JOINED: &str = "in RAM the firmware's map names, or between two of its RAM ranges joined (the map is longer than kept)";
 
 /// The RAM the firmware's map names, as `bar_lie` checks BARs against it
-/// (bugfix-3-1): at most N ranges, each region's joined to a range kept
-/// that it touches or overlaps - a map runs in address order, RAM of
-/// different kinds side by side (the loader's, usable, ACPI's), so a map
-/// of hundreds of regions keeps to a few ranges. Past N the regions are
-/// not dropped: `rest` grows to hold every one not kept, and a BAR there
-/// is refused (fail closed) - followups-1's list of 128 left a longer
-/// map's rest unchecked, with a line in the log.
+/// (bugfix-3-1): at most N ranges, kept in address order, whatever order
+/// the map is in. A region is joined to every kept range it touches or
+/// overlaps - a map runs RAM of different kinds side by side (the
+/// loader's, usable, ACPI's), so hundreds of regions keep to a few
+/// ranges. With N kept and a new one apart from all, the two neighbours
+/// with the smallest gap between them are joined, gap and all: the list
+/// then covers the fewest bytes that are not RAM, and a big hole (a PC's
+/// 32-bit PCI window below 4 GiB) is joined over only once every smaller
+/// gap has been. A BAR in a gap joined is refused (fail closed); one in
+/// any gap not joined is believed. followups-1's list of 128 left a
+/// longer map's rest unchecked.
 pub struct RamList<const N: usize> {
     ranges: [Range<u64>; N],
     count: usize,
-    /// The smallest range holding every RAM range not kept; empty if none.
-    rest: Range<u64>,
+    /// The largest gap joined over to keep within N (0: none).
+    joined_gap: u64,
 }
 
 impl<const N: usize> RamList<N> {
     pub const fn new() -> RamList<N> {
-        RamList { ranges: [const { 0..0 }; N], count: 0, rest: 0..0 }
+        RamList { ranges: [const { 0..0 }; N], count: 0, joined_gap: 0 }
     }
 
     /// Region `region` of the firmware's map: kept if it is RAM, of any
@@ -340,48 +345,99 @@ impl<const N: usize> RamList<N> {
         }
     }
 
-    /// RAM at `range`: joined to a kept range it touches or overlaps (the
-    /// last first: a map runs in order), else kept, else in `rest`. An
-    /// empty one is nothing.
+    /// RAM at `range`: joined to every kept range it touches or overlaps,
+    /// then put in its place in address order; with N kept already, the
+    /// closest two neighbours (the new one among them) are joined first.
+    /// An empty range is nothing.
     pub fn add(&mut self, range: Range<u64>) {
-        if range.start >= range.end {
+        if range.start >= range.end || N == 0 {
             return;
         }
-        for kept in self.ranges[..self.count].iter_mut().rev() {
+        let mut range = range;
+        let mut i = 0;
+        while i < self.count {
+            let kept = &self.ranges[i];
             if kept.start <= range.end && range.start <= kept.end {
-                kept.start = kept.start.min(range.start);
-                kept.end = kept.end.max(range.end);
-                return;
+                range = kept.start.min(range.start)..kept.end.max(range.end);
+                self.remove(i);
+            } else {
+                i += 1;
             }
         }
-        if self.count < N {
-            self.ranges[self.count] = range;
-            self.count += 1;
-        } else if self.rest.is_empty() {
-            self.rest = range;
+        // Where it goes: the kept ranges are apart from it now, in order.
+        let at = self.ranges[..self.count].partition_point(|kept| kept.end < range.start);
+        if self.count == N {
+            // The N + 1 ranges in order, `range` at `at`: the pair with the
+            // smallest gap.
+            let nth = |k: usize| -> &Range<u64> {
+                if k < at {
+                    &self.ranges[k]
+                } else if k == at {
+                    &range
+                } else {
+                    &self.ranges[k - 1]
+                }
+            };
+            let (mut best, mut gap) = (0, u64::MAX);
+            for k in 0..N {
+                let between = nth(k + 1).start - nth(k).end;
+                if between < gap {
+                    (best, gap) = (k, between);
+                }
+            }
+            self.joined_gap = self.joined_gap.max(gap);
+            if best + 1 == at {
+                // The one before it and the new one.
+                range.start = self.ranges[at - 1].start;
+                self.remove(at - 1);
+                self.insert(at - 1, range);
+            } else if best == at {
+                // The new one and the one after it.
+                range.end = self.ranges[at].end;
+                self.ranges[at] = range;
+            } else {
+                // Two kept ones: joined, and a place made for the new one.
+                let (k, l) = if best < at { (best, best + 1) } else { (best - 1, best) };
+                self.ranges[k].end = self.ranges[l].end;
+                self.remove(l);
+                let at = if l < at { at - 1 } else { at };
+                self.insert(at, range);
+            }
         } else {
-            self.rest = self.rest.start.min(range.start)..self.rest.end.max(range.end);
+            self.insert(at, range);
         }
     }
 
-    /// The range holding the RAM not kept, if the map had more than N
-    /// ranges' worth.
-    pub fn cut(&self) -> Option<Range<u64>> {
-        (!self.rest.is_empty()).then(|| self.rest.clone())
+    fn remove(&mut self, i: usize) {
+        self.ranges[i..self.count].rotate_left(1);
+        self.count -= 1;
     }
 
-    /// The ranges kept.
+    fn insert(&mut self, i: usize, range: Range<u64>) {
+        self.ranges[self.count] = range;
+        self.ranges[i..=self.count].rotate_right(1);
+        self.count += 1;
+    }
+
+    /// The largest gap between RAM regions joined over to keep within N
+    /// ranges; None if the map fitted.
+    pub fn joined(&self) -> Option<u64> {
+        (self.joined_gap > 0).then_some(self.joined_gap)
+    }
+
+    /// The ranges kept, in address order.
     pub fn kept(&self) -> &[Range<u64>] {
         &self.ranges[..self.count]
     }
 
     /// Why a memory BAR at `range` cannot be believed (`bar_lie`) against
-    /// this RAM and `also` (the kernel's image): or, past the list, in
-    /// `rest`. None: it can.
+    /// this RAM and `also` (the kernel's image). None: it can.
     pub fn lie(&self, range: &Range<u64>, also: &[Range<u64>], limit: u64) -> Option<&'static str> {
-        bar_lie(range, self.kept(), limit)
-            .or_else(|| bar_lie(range, also, limit))
-            .or_else(|| self.cut().filter(|rest| bar_lie(range, core::slice::from_ref(rest), limit).is_some()).map(|_| PAST_THE_RAM_KEPT))
+        match bar_lie(range, self.kept(), limit) {
+            Some(why) if why == "in RAM the firmware's map names" && self.joined().is_some() => Some(IN_RAM_OR_JOINED),
+            Some(why) => Some(why),
+            None => bar_lie(range, also, limit),
+        }
     }
 }
 
@@ -1563,7 +1619,7 @@ mod tests {
         // The low RAM and the run from the loader's to the unaccepted, all
         // side by side, joined: three ranges.
         assert_eq!(ram.kept(), [0..0x9_F000, 0x10_0000..0x7100_0000, 0x1_0000_0000..0x2_0000_0000]);
-        assert_eq!(ram.cut(), None);
+        assert_eq!(ram.joined(), None);
         let kernel = [0x7200_0000..0x7220_0000]; // outside the map's RAM: a loader that said reserved
         let check = |start: u64, size: u64| ram.lie(&(start..start + size), &kernel, limit);
         for (at, what) in [(0x9_E000, "usable, low"), (0x20_0000, "the loader's"), (0x7080_0000, "ACPI reclaimable"), (0x7090_0000, "ACPI NVS"), (0x70A0_0000, "bad"), (0x70A0_1000, "unaccepted"), (0x1_8000_0000, "usable, high")] {
@@ -1578,52 +1634,99 @@ mod tests {
         assert_eq!(check(0x1_0000_0000 - 0x1000, 0x2000), RAM, "into it");
     }
 
-    /// bugfix-3-1: a map with more RAM ranges than kept (hundreds of
-    /// regions, RAM and reserved by turns): what is past the list is not
-    /// dropped - a BAR over the last RAM region is refused, said as past
-    /// the list; a BAR below every RAM region kept, or above all of it,
-    /// still believed.
+    /// bugfix-3-1 (and its review): a map with more RAM ranges than kept -
+    /// 300 regions, RAM and reserved by turns, in a shuffled order, with a
+    /// PC's 32-bit PCI hole at 3-4 GiB. The closest neighbours are joined:
+    /// every RAM region still refused, a BAR in the hole (and above all
+    /// RAM, and below it) still believed; only small gaps joined.
     #[test]
-    fn ram_past_the_list_is_refused_not_dropped() {
+    fn a_long_maps_ram_is_joined_where_the_gaps_are_smallest() {
         use crate::bootinfo::*;
+        const RAM: Option<&str> = Some("in RAM the firmware's map names");
         let limit = 1 << 46;
-        let mut ram = RamList::<128>::new();
-        let mut last = 0..0;
+        // n < 150 below the hole (from 1 GiB, 8 MiB apart), the rest from
+        // 4 GiB; gaps of 1 MiB, except every tenth of 2 MiB.
+        let place = |n: u64| {
+            let base = if n < 150 { 0x4000_0000 + n * 0x80_0000 } else { 0x1_0000_0000 + (n - 150) * 0x80_0000 };
+            let ram = if n % 10 == 9 { 0x60_0000 } else { 0x70_0000 };
+            (base, ram)
+        };
+        let mut regions = alloc::vec::Vec::new();
         for n in 0..300u64 {
-            let base = 0x1_0000_0000 + n * 0x20_0000;
-            let kind = if n % 2 == 0 { MEMORY_USABLE } else { MEMORY_RESERVED };
-            ram.note(&MemoryRegion::new(base, 0x20_0000, kind));
-            if kind == MEMORY_USABLE {
-                last = base..base + 0x20_0000;
-            }
+            let (base, ram) = place(n);
+            regions.push(MemoryRegion::new(base, ram, MEMORY_USABLE));
+            regions.push(MemoryRegion::new(base + ram, 0x80_0000 - ram, MEMORY_RESERVED));
+        }
+        // Shuffled (a firmware's map need not be in order): a fixed walk.
+        let mut order: alloc::vec::Vec<usize> = (0..regions.len()).collect();
+        let mut seed = 12345u64;
+        for i in (1..order.len()).rev() {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            order.swap(i, (seed >> 33) as usize % (i + 1));
+        }
+        let mut ram = RamList::<128>::new();
+        for &i in &order {
+            ram.note(&regions[i]);
         }
         assert_eq!(ram.kept().len(), 128);
-        let rest = ram.cut().expect("150 RAM ranges, 128 kept");
-        assert!(rest.start == 0x1_0000_0000 + 256 * 0x20_0000 && rest.end == last.end, "{rest:x?}");
-        assert_eq!(ram.lie(&last, &[], limit), Some(PAST_THE_RAM_KEPT), "the last RAM region");
-        assert_eq!(ram.lie(&(last.start - 0x1000..last.start), &[], limit), Some(PAST_THE_RAM_KEPT), "a reserved gap inside the rest: refused too (fail closed)");
-        assert_eq!(ram.lie(&(0x1_0000_0000..0x1_0000_1000), &[], limit), Some("in RAM the firmware's map names"), "the first, kept");
-        assert_eq!(ram.lie(&(0x1_0020_0000..0x1_0020_1000), &[], limit), None, "a reserved gap among those kept");
-        assert_eq!(ram.lie(&(0xFEB0_0000..0xFEB0_1000), &[], limit), None, "below all RAM");
-        assert_eq!(ram.lie(&(last.end..last.end + 0x1000), &[], limit), None, "above all RAM");
+        assert!(ram.kept().windows(2).all(|w| w[0].end < w[1].start), "in order, apart");
+        // Joined online, in the map's order, so not always the smallest
+        // true gap - but never the hole (1.3 GiB), which is the largest.
+        let joined = ram.joined().expect("300 RAM regions, 128 kept");
+        assert!(joined < 0x1000_0000, "a gap of {joined:#x} joined");
+        for n in 0..300 {
+            let (base, size) = place(n);
+            assert!(ram.lie(&(base..base + size), &[], limit).is_some(), "RAM region {n}");
+            assert!(ram.lie(&(base + size - 1..base + size), &[], limit).is_some(), "RAM region {n}'s last byte");
+        }
+        for (at, what) in [(0xC000_0000, "the hole's start"), (0xE000_0000, "the 32-bit PCI hole"), (0xFEB0_0000, "the hole's top"), (0x3FFF_F000, "below all RAM")] {
+            assert_eq!(ram.lie(&(at..at + 0x1000), &[], limit), None, "{what}");
+        }
+        // The reserved gaps: some joined (refused), the rest believed.
+        let refused = (0..299).filter(|&n| {
+            let (base, size) = place(n);
+            ram.lie(&(base + size..base + size + 0x1000), &[], limit).is_some()
+        }).count();
+        assert!(refused > 0 && refused < 299, "{refused} gaps refused");
+        let (last, size) = place(299);
+        assert_eq!(ram.lie(&(last + size..last + size + 0x1000), &[], limit), None, "after the last RAM: never joined");
+        assert_eq!(ram.lie(&(last + 0x80_0000..last + 0x80_1000), &[], limit), None, "above all RAM");
+        assert_eq!(ram.lie(&(0x20_0000..0x20_1000), &[], limit), None);
+        assert_eq!(ram.lie(&(0x4000_0000..0x4000_1000), &[], limit), Some(IN_RAM_OR_JOINED), "RAM, said with the joining");
         assert_eq!(ram.lie(&(limit..limit + 0x1000), &[], limit), Some("past this machine's physical addresses"));
-        // Out of order, and overlapping: joined into what holds them.
+        // A list that fits: no joining, the plain reason.
+        let mut fits = RamList::<4>::new();
+        fits.add(0x1000..0x2000);
+        assert_eq!((fits.joined(), fits.lie(&(0x1000..0x1001), &[], limit)), (None, RAM));
+        // Joining by hand, each case: the new one with the one before it,
+        // with the one after it, and two kept ones with a place made.
         let mut ram = RamList::<2>::new();
         ram.add(0x5000..0x6000);
         ram.add(0x1000..0x2000);
         ram.add(0x1800..0x5000);
-        assert_eq!(ram.kept(), [0x5000..0x6000, 0x1000..0x5000], "the last kept, joined first");
+        assert_eq!(ram.kept(), [0x1000..0x6000], "out of order, overlapping and touching: one");
         ram.add(0x9000..0xA000);
-        ram.add(0x7000..0x8000);
-        assert_eq!(ram.cut(), Some(0x7000..0xA000));
+        ram.add(0x6800..0x7000);
+        assert_eq!(ram.kept(), [0x1000..0x7000, 0x9000..0xA000], "the new one joined to the one before it (gap 0x800)");
+        ram.add(0x9800..0x9900);
+        ram.add(0xA100..0xB000);
+        assert_eq!(ram.kept(), [0x1000..0x7000, 0x9000..0xB000], "the new one joined to the one before it (gap 0x100)");
+        ram.add(0x8F00..0x8F80);
+        assert_eq!(ram.kept(), [0x1000..0x7000, 0x8F00..0xB000], "the new one joined to the one after it (gap 0x80)");
+        let mut ram = RamList::<3>::new();
+        ram.add(0x1000..0x2000);
+        ram.add(0x2100..0x3000);
+        ram.add(0x9000..0xA000);
+        ram.add(0x20000..0x21000);
+        assert_eq!(ram.kept(), [0x1000..0x3000, 0x9000..0xA000, 0x20000..0x21000], "two kept ones joined (gap 0x100), the new one placed");
+        assert_eq!(ram.joined(), Some(0x100));
         ram.add(0x10..0x10);
-        assert_eq!(ram.kept().len(), 2, "an empty range is nothing");
+        assert_eq!(ram.kept().len(), 3, "an empty range is nothing");
         // One below a kept range, touching it: the range grows down.
         let mut ram = RamList::<1>::new();
         ram.add(0x5000..0x6000);
         ram.add(0x4000..0x5000);
-        assert_eq!((ram.kept(), ram.cut()), (&[0x4000..0x6000][..], None));
-        assert_eq!(ram.lie(&(0x4000..0x4001), &[], limit), Some("in RAM the firmware's map names"));
+        assert_eq!((ram.kept(), ram.joined()), (&[0x4000..0x6000][..], None));
     }
 
     #[test]

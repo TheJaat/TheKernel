@@ -58,8 +58,8 @@ struct Memory {
     /// whatever kind, on every machine: what no PCI BAR may be in
     /// (followups-1; `ranges` leaves out a PC's ACPI memory and the
     /// loader's). Kept on past the map's own overflow, regions side by
-    /// side joined, and what is past MEMORY_MAX ranges refused as a
-    /// whole (`RamList`, bugfix-3-1).
+    /// side joined, and past MEMORY_MAX ranges the closest neighbours
+    /// joined (`RamList`, bugfix-3-1).
     ram: kernel64::pci::RamList<MEMORY_MAX>,
 }
 static MEMORY: SpinLock<Memory> = SpinLock::new(Memory {
@@ -182,7 +182,8 @@ pub fn usable_memory() -> Vec<Range<u64>> {
 /// `believed`): in RAM the firmware's map names, of every kind
 /// (`MemoryRegion::is_ram`; followups-1 - `usable_memory` leaves out a
 /// PC's ACPI memory and the loader's), or the kernel's image; among RAM
-/// regions past the ones kept (bugfix-3-1: refused, not believed); or
+/// ranges joined over a gap to keep the list short (bugfix-3-1: refused,
+/// not believed); or
 /// past this machine's addresses. None: it can.
 pub fn bar_lie(range: &Range<u64>) -> Option<&'static str> {
     let limit = address_limit();
@@ -190,10 +191,11 @@ pub fn bar_lie(range: &Range<u64>) -> Option<&'static str> {
     memory.ram.lie(range, core::slice::from_ref(&memory.kernel), limit)
 }
 
-/// The range holding the RAM regions past the ones kept, if the
-/// firmware's map had more (devices.rs says it once).
-pub fn ram_cut() -> Option<Range<u64>> {
-    MEMORY.lock().ram.cut()
+/// The largest gap between RAM regions joined over to keep the list
+/// within MEMORY_MAX ranges, if the firmware's map was longer (devices.rs
+/// says it once).
+pub fn ram_joined() -> Option<u64> {
+    MEMORY.lock().ram.joined()
 }
 
 /// The firmware's runtime regions (UEFI's code, data and the devices
