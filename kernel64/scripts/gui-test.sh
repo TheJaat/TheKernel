@@ -768,18 +768,24 @@ said '\[display\] menu search "zz": nothing - chosen none' "a search that matche
 # second leaves the five until a later opening. Both come from the same
 # read, so both or neither.
 # The system's optional entries whose programs this disk has in /bin
-# (ui-polish-1: edit, view and mail, and the APP_PROGRAMS clock and
-# calendar), told by the first shell through desktop.installed - by
-# group, then name - then the packages' (both in no group).
-said '\[shell\] the menu.s optional programs: edit, view, clock, calendar, mail \(told\)' "the shell did not tell the display the optional programs in /bin (ui-polish-1)"
-said '\[display\] installed programs \(from the shell\): edit, view, clock, calendar, mail' "the display did not take the installed programs from desktop.installed (ui-polish-1)"
-said '\[display\] menu search "": Terminal, Counter, Calculator, Files, Settings, Calendar, Clock, Editor, Pictures, Mail(, Notes, Package counter)? - chosen Counter' "Down did not choose the next program in the menu (K233), or the optional and packages' entries were not after the system's (K275, ui-polish-1)"
+# (ui-polish-1: edit, view and mail, and on the PC the APP_PROGRAMS
+# clock and calendar), told by the first shell through
+# desktop.installed - by group, then name - then the packages' (both in
+# no group). The shell's own line is in the PC's log only.
+if [ "$ARCH" = aarch64 ]; then
+    INSTALLED='edit, view, mail'; OPTIONAL_ROWS='Editor, Pictures, Mail'; MENU_ENTRIES=10; OPTIONAL_COUNT=3
+else
+    INSTALLED='edit, view, clock, calendar, mail'; OPTIONAL_ROWS='Calendar, Clock, Editor, Pictures, Mail'; MENU_ENTRIES=12; OPTIONAL_COUNT=5
+fi
+shell_said "\\[shell\\] the menu.s optional programs: $INSTALLED \\(told\\)" "the shell did not tell the display the optional programs in /bin (ui-polish-1)"
+said "\\[display\\] installed programs \\(from the shell\\): $INSTALLED[[:space:]]*\$" "the display did not take the installed programs from desktop.installed (ui-polish-1)"
+said "\\[display\\] menu search \"\": Terminal, Counter, Calculator, Files, Settings, $OPTIONAL_ROWS(, Notes, Package counter)? - chosen Counter" "Down did not choose the next program in the menu (K233), or the optional and packages' entries were not after the system's (K275, ui-polish-1)"
 said '\[display\] menu: start calc, asked of the terminal' "Enter in the menu's search did not start the program it found (K233)"
 said '\[calc\] window [0-9]+ open' "calc's window did not open after Enter in the menu's search (K233)"
 # A package's program from the menu (j99-system-1): its entry read from
 # /system/apps, the program started from /system/bin, signed by its
 # package, and given the windows its package's manifest names.
-said '\[display\] menu: 12 entries, 2 from /system/apps, 5 of the system.s optional ones' "the menu did not read the packages' entries (notes', pcounter's) from /system/apps (K275), or lacks the optional ones (ui-polish-1)"
+said "\\[display\\] menu: $MENU_ENTRIES entries, 2 from /system/apps, $OPTIONAL_COUNT of the system.s optional ones" "the menu did not read the packages' entries (notes', pcounter's) from /system/apps (K275), or lacks the optional ones (ui-polish-1)"
 said '\[display\] menu search "pack": Package counter - chosen Package counter' "the menu's search did not find the package's entry"
 said '\[display\] menu: start pcounter, asked of the terminal' "Enter on the package's entry did not ask for pcounter"
 said '\[shell\] pcounter: /system/bin/pcounter, signed by its package' "the shell did not start pcounter from /system/bin, signed by its package (J99)"
