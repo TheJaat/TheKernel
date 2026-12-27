@@ -536,7 +536,10 @@ pub mod call {
     /// (`pager::STORE`) before it is dropped (E5); without it, pages are
     /// dropped only while nothing maps the object writable, and asked for
     /// again when next touched (K89). Returns a handle with all rights
-    /// (and, for `pager::FILE`, `rights::PAGER` too).
+    /// (and, for `pager::FILE`, `rights::PAGER` too). A fifth word, for
+    /// `pager::CLEAN` only (clean-pager-1): the kernel's clean-pages
+    /// handle - without it CLEAN is AccessDenied; other kinds ignore it
+    /// (pass 0).
     pub const MEMORY_PAGED: u64 = 65;
     /// memory_supply(handle, offset, page) - the pager's answer: the
     /// page at `offset` of a paged object becomes a copy of the page at
@@ -1609,7 +1612,23 @@ pub mod pager {
     /// only when first touched. Its pages are counted against nobody:
     /// reclaim (K89) can always give them back, and the pager fill them
     /// again. Never with SWAP or ZERO.
+    ///
+    /// A right (clean-pager-1): MEMORY_PAGED's fifth word must be the
+    /// kernel's clean-pages handle, which init grants to the file
+    /// services alone (fs, mnt, packages). Without it CLEAN is
+    /// AccessDenied (`clean_refused`): a clean object's pages are counted
+    /// against nobody, and a program may be started from one - its pager
+    /// is waited on by the kernel's loader and by imaged, so it must be a
+    /// service the system trusts, never a program that would not answer.
     pub const CLEAN: u64 = 4;
+
+    /// Whether MEMORY_PAGED refuses `flags` for want of the clean-pages
+    /// right (clean-pager-1): CLEAN asked by a caller that did not hand
+    /// over the kernel's clean-pages handle. Every other kind of paged
+    /// object asks for no right.
+    pub fn clean_refused(flags: u64, holds_right: bool) -> bool {
+        flags & CLEAN != 0 && !holds_right
+    }
     /// MEMORY_PAGED's flag, with SWAP alone (j79-shared-1, J79): a
     /// file's shared object, kept by the file service. The kernel tracks
     /// which pages were written: a page is mapped read-only until a
@@ -1806,11 +1825,27 @@ pub mod memory_map {
     /// mapping never waits on another program. For imaged, mapping the
     /// images an asker hands it (`resident_refused`).
     pub const RESIDENT: u64 = 3;
+    /// READ_ONLY, but a pager may give the pages only if it is a clean
+    /// object's (clean-pager-1): WrongType for any other paged object (a
+    /// swap object, a file's shared one) and for a mixed object
+    /// (`trusted_pager_refused`). A clean object is made only by a holder
+    /// of the clean-pages right - the file services - so a touch of the
+    /// mapping waits at most on one of them, never on the program that
+    /// handed the object over. For imaged's Prepare and LoadFile: a big
+    /// program's file is an alias of the file service's clean object.
+    pub const TRUSTED_PAGER: u64 = 4;
 
     /// Whether RESIDENT refuses an object: one with a pager (or an alias
     /// of a clean paged object), or a mixed one.
     pub fn resident_refused(paged: bool, mixed: bool) -> bool {
         paged || mixed
+    }
+
+    /// Whether TRUSTED_PAGER refuses an object: a paged one whose pager
+    /// is not a clean object's (an alias of a clean object is clean), or
+    /// a mixed one.
+    pub fn trusted_pager_refused(paged: bool, clean: bool, mixed: bool) -> bool {
+        mixed || (paged && !clean)
     }
 }
 
@@ -9468,6 +9503,28 @@ mod tests {
         assert!(!memory_map::resident_refused(false, false));
         assert!(memory_map::resident_refused(true, false));
         assert!(memory_map::resident_refused(false, true));
+    }
+
+    /// clean-pager-1: CLEAN only with the clean-pages right; nothing
+    /// else asks for it. TRUSTED_PAGER maps plain memory and clean
+    /// objects, never another pager's object nor a mixed one.
+    #[test]
+    fn clean_is_a_right_clean_pager_1() {
+        use super::pager::{clean_refused, CLEAN, FILE, SWAP, ZERO};
+        assert!(clean_refused(CLEAN, false), "a process without the right is refused CLEAN");
+        assert!(!clean_refused(CLEAN, true));
+        for flags in [0, SWAP, SWAP | ZERO, SWAP | FILE] {
+            assert!(!clean_refused(flags, false), "{flags:#x} asks for no right");
+            assert!(!clean_refused(flags, true));
+        }
+        // Not a valid mix, but still CLEAN: refused for the right as well.
+        assert!(clean_refused(CLEAN | SWAP, false));
+        use super::memory_map::trusted_pager_refused;
+        assert!(!trusted_pager_refused(false, false, false), "plain memory");
+        assert!(!trusted_pager_refused(true, true, false), "a clean object, or an alias of one");
+        assert!(trusted_pager_refused(true, false, false), "a swap or file object: the asker's pager");
+        assert!(trusted_pager_refused(false, false, true), "a mixed object");
+        assert!(trusted_pager_refused(true, true, true));
     }
 
     /// NAMES_AT (k286-2): a startup handle's number in, the same out;
