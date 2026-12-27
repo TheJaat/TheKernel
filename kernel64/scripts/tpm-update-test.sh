@@ -307,7 +307,10 @@ boot "$LOG.hang" "see:[shell],ready see~~:[keyd],unlocked,by,the,TPM $SETTLED $S
 $(keys 'keyring state') ret ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.hang"
 has "$LOG.hang" '^== end ==$' "the hang boot's steps did not all run"
-has "$LOG.hang" 'trying kernel B ' "hang: the loader did not try kernel B"
+# The line's end only: on a loaded host OVMF's console wrote part of
+# the line twice (stack-night-3: "  trying kernel rying kernel B (it
+# boots this once unless marked good)").
+has "$LOG.hang" 'kernel B \(it boots this once' "hang: the loader did not try kernel B"
 has "$LOG.hang" 'command line   recovery slot=b' "hang: B was not started with recovery"
 has "$LOG.hang" '^\[init\] a recovery start' "hang: init did not see a recovery start"
 [ "$(pcr9 "$LOG.hang")" = "$B" ] || fail "hang: the loader's PCR 9 is \"$(pcr9 "$LOG.hang")\", not B's ($B)"

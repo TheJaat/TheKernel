@@ -56,8 +56,10 @@ has '^power: no energy counters here - POWER% is each program.s share of the CPU
     || fail "top did not show the CPUs' interrupt share in both frames (K282)"
 # The busy program first in each frame, near a whole CPU (over 80%).
 # And the most of the power: over half of it (it never sleeps; the
-# rest wake and sleep).
-text | grep -aA1 '^  PID  NAME' | grep -aE "${ROW}forever +(8[0-9]|9[0-9]|1[0-9][0-9])\.[0-9]% +[0-9]+ +([5-9][0-9]|100)\.[0-9]%" | [ "$(wc -l)" -eq 2 ] \
+# rest wake and sleep). The kernel's own lines ("[process] 75 "top"
+# exited ...", stack-night-3's aarch64-top-test) can land between the
+# header and the first row on the serial line: left out first.
+text | grep -av '^\[' | grep -aA1 '^  PID  NAME' | grep -aE "${ROW}forever +(8[0-9]|9[0-9]|1[0-9][0-9])\.[0-9]% +[0-9]+ +([5-9][0-9]|100)\.[0-9]%" | [ "$(wc -l)" -eq 2 ] \
     || fail "forever spin was not at the top of both frames, near 100% of a CPU and most of the power"
 has "${ROW}init +[0-9]+\.[0-9]% +[0-9]+ +[0-9]+\.[0-9]% +[0-9]+\.[0-9]{3} s +[1-9][0-9]* KiB +[1-9][0-9]* +[1-9][0-9]*$" "init's row did not show its memory, threads and handles"
 has "${ROW}shell +[0-9]+\.[0-9]% +[0-9]+ +[0-9]+\.[0-9]% +[0-9]+\.[0-9]{3} s +[1-9][0-9]* KiB +[1-9][0-9]* +[1-9][0-9]*$" "the shell's row did not show its memory, threads and handles"

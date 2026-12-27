@@ -39,7 +39,10 @@ keys() {
 # swapcheck says nothing until it is done, which takes minutes: waited
 # for by its line (each see~~ at most ninety seconds), not by quiet.
 WAIT="see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB"
-KEYS="$(keys 'pagecheck') ret see~~:pagecheck:,memory,short $(keys 'swapcheck 160') ret $WAIT"
+# pagecheck's last line (evict-race-1's mappings) waited for before the
+# next command is typed: its echo landed in front of that line
+# (stack-night-3: "spagecheck: 49 mappings made ...").
+KEYS="$(keys 'pagecheck') ret see~~:read,whole,while,memory,was,short $(keys 'swapcheck 160') ret $WAIT"
 # The file service restarted while pages go to swap (swapd-keep-1): a
 # second swapcheck, in the background; once the kernel says pages went to
 # their pagers again, fs is killed (init starts it again). swapd keeps

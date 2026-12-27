@@ -55,7 +55,10 @@ grep -aEq '(^|> )== end ==$' "$text" || fail "the steps did not all run"
 count() { # count NUMBER PATTERN WHY
     [ "$(grep -acE "$2" "$text")" = "$1" ] || fail "$3"
 }
-count 2 '(^|> )\[init\] asked to hang: doing nothing from now on$' "init did not hang twice"
+# Not always at the line's start either: `service stall init`'s own
+# "init does nothing from now on" (no newline yet) can come just before
+# init's line (stack-night-3: "...from now on[init] asked to hang: ...").
+count 2 '(^|> |from now on)\[init\] asked to hang: doing nothing from now on$' "init did not hang twice"
 count 2 '(^|> )\[keeper\] init does not answer - stopping it$' "keeper did not stop a hung init, each time and only then"
 count 2 '(^|> )\[keeper\] init ended \(code -?[0-9]+\) - starting it again$' "keeper did not start init again"
 count 2 '(^|> )\[init\] adopted, still running:.* registry .*shell' "the next init did not adopt the services"
