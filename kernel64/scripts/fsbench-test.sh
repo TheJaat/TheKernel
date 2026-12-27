@@ -95,6 +95,7 @@ for arch in x86_64 aarch64; do
             "the ring's [0-9]+ requests cost [0-9]+ doorbells and [0-9]+ waits for an answer" \
             "a second ring on one channel refused, and [0-9]+ doorbells that are not channels" \
             "all [0-9]+ rings taken, the next refused Busy and served by calls, and one had again after" \
+            "a DropCache through a ring refused, the ring answering after it; by a call, [0-9]+ bytes given back" \
             "the block check by (PCLMULQDQ|crc32x|tables): the tables' sum at every length to 600 bytes and alignment to 15" \
             "done in [0-9]+ ms" "filled: [0-9]+ files of 1 MiB in [0-9]+ ms, and the volume is full"; do
             grep -aEq "fsbench: $what" "$T.text" || fail "$T: no \"fsbench: $what\""

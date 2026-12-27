@@ -106,7 +106,9 @@ pub fn how(cpuid: &Cpuid) -> How {
 /// The block's size for `how`, a multiple of 64: for XSAVE and XSAVEOPT,
 /// CPUID 0xD,0 EBX once XCR0 is set (the standard layout's size); for XSAVEC, CPUID
 /// 0xD,1 EBX (the compacted size of XCR0's parts - with IA32_XSS 0, as
-/// here). Never below what the form itself needs.
+/// here). Never below what the form itself needs. CPUID's words alone:
+/// `block_size` checks them against the parts' own sizes, and is what
+/// `context` allocates by (bugfix-3-1).
 pub fn area(how: How, standard: u32, compacted: u32) -> u64 {
     let size = match how {
         How::Fxsave => LEGACY_AREA,
@@ -136,15 +138,72 @@ pub fn compacted_size(parts: u64, sub: impl Fn(u32) -> (u32, u32)) -> u64 {
     end
 }
 
-/// The XSAVEC block's size (followups-1, as small-kernel-1 checks
-/// XSAVES's): the larger of CPUID 0xD,1:EBX (`reported`) and XCR0's
-/// parts' own sizes added up (`computed`, `compacted_size`), for `area`.
-/// XSAVEC has no other way to be used, so a CPUID that does not add up
-/// (a hypervisor's, say: EBX 0, or one part short) is not refused, only
-/// not believed past what the parts need - the block never smaller than
-/// what XSAVEC writes. At most u32::MAX.
-pub fn xsavec_area(reported: u32, computed: u64) -> u32 {
-    u32::try_from(u64::from(reported).max(computed)).unwrap_or(u32::MAX)
+/// The standard form's size for `parts` (XCR0), from each part's own
+/// CPUID sub-leaf (bugfix-3-1): XSAVE and XSAVEOPT write each part at
+/// its fixed offset (sub-leaf i's EBX), so the block reaches the end of
+/// the furthest one - at least the legacy area and the header. `sub(i)`
+/// gives sub-leaf i's EAX (its size) and EBX (its offset).
+pub fn standard_size(parts: u64, sub: impl Fn(u32) -> (u32, u32)) -> u64 {
+    let mut end = HEADER_END;
+    for i in 2..63 {
+        if parts & (1 << i) == 0 {
+            continue;
+        }
+        let (size, offset) = sub(i);
+        end = end.max(u64::from(offset) + u64::from(size));
+    }
+    end
+}
+
+/// A save form's block: its `size` (what `context` allocates, a
+/// multiple of 64), and what it was made from - CPUID's word for it
+/// (`reported`) and the parts' own sizes (`computed`), for the log when
+/// CPUID's is the shorter.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Block {
+    pub size: u64,
+    pub reported: u64,
+    pub computed: u64,
+}
+
+impl Block {
+    /// CPUID's word was short of what the parts need (a hypervisor's,
+    /// say): the parts' size was taken.
+    pub fn short(&self) -> bool {
+        self.reported < self.computed
+    }
+}
+
+/// The block for `how` (bugfix-3-1; followups-1 did XSAVEC alone): never
+/// smaller than what its save instruction writes, whatever CPUID says.
+///
+/// - FXSAVE: 512 bytes.
+/// - XSAVE, XSAVEOPT (the standard form): the larger of `standard`
+///   (CPUID 0xD,0:EBX, read once XCR0 is set) and `standard_size(parts)`.
+/// - XSAVEC (the compacted form): the larger of `compacted` (CPUID
+///   0xD,1:EBX, which counts XCR0 | IA32_XSS) and `compacted_size(parts)`.
+///   Never 0xD,0:EBX: once IA32_XSS has parts, a compacted block is
+///   larger than the standard one.
+///
+/// `parts` is what the instruction saves: XCR0 for XSAVEC (it never
+/// writes IA32_XSS's parts); XCR0 | IA32_XSS for XSAVES, where it is
+/// used (small-kernel-1). `sub(i)` gives sub-leaf i's EAX (size), EBX
+/// (standard offset) and ECX (bit 1: aligned to 64 when compacted).
+/// At most u32::MAX before the rounding to 64: never wraps.
+pub fn block_size(how: How, parts: u64, standard: u32, compacted: u32, sub: impl Fn(u32) -> (u32, u32, u32)) -> Block {
+    let (reported, computed) = match how {
+        How::Fxsave => (LEGACY_AREA, LEGACY_AREA),
+        How::Xsave | How::Xsaveopt => (u64::from(standard), standard_size(parts, |i| {
+            let (size, offset, _) = sub(i);
+            (size, offset)
+        })),
+        How::Xsavec => (u64::from(compacted), compacted_size(parts, |i| {
+            let (size, _, ecx) = sub(i);
+            (size, ecx)
+        })),
+    };
+    let size = reported.max(computed).min(u64::from(u32::MAX)).next_multiple_of(64);
+    Block { size, reported, computed }
 }
 
 /// A new thread's header words (XSTATE_BV, XCOMP_BV): x87 and SSE as
@@ -259,14 +318,131 @@ mod tests {
         assert_eq!(full, 2432);
         assert_eq!(compacted_size(X87 | SSE | AVX | AVX512 | (1 << 8) | (1 << 9), server), 2432 + 8 + 56 + 8, "part 9 starts on 64");
         assert_eq!(compacted_size(X87 | SSE | AVX | (1 << 9), server), 832 + 8, "832 is already on 64");
-        let size = |reported, computed| area(How::Xsavec, 0, xsavec_area(reported, computed));
-        assert_eq!(size(2440, full), 2496, "EBX the larger: it, rounded to 64");
-        assert_eq!(size(832, full), 2432, "EBX short of the parts: the parts'");
-        assert_eq!(size(0, full), 2432, "EBX 0: the parts'");
-        assert_eq!(size(0, 576), 576);
-        assert_eq!(size(2432, full), 2432);
-        assert_eq!(xsavec_area(100, u64::MAX), u32::MAX, "never wraps");
-        assert_eq!(xsavec_area(u32::MAX, 0), u32::MAX);
+        let subs = |i: u32| {
+            let (size, ecx) = server(i);
+            (size, 0, ecx)
+        };
+        let size = |reported| block_size(How::Xsavec, X87 | SSE | AVX | AVX512, 0, reported, subs).size;
+        assert_eq!(size(2440), 2496, "EBX the larger: it, rounded to 64");
+        assert_eq!(size(832), 2432, "EBX short of the parts: the parts'");
+        assert_eq!(size(0), 2432, "EBX 0: the parts'");
+        assert_eq!(block_size(How::Xsavec, X87 | SSE, 0, 0, subs).size, 576);
+        assert_eq!(size(2432), 2432);
+        let huge = |_| (u32::MAX, 0, 0);
+        assert_eq!(block_size(How::Xsavec, X87 | SSE | AVX | AVX512, 100, 100, huge).size, 1 << 32, "never wraps");
+        assert_eq!(block_size(How::Xsave, X87 | SSE | AVX, 100, 100, |_| (u32::MAX, u32::MAX, 0)).size, 1 << 32);
+        assert_eq!(block_size(How::Xsavec, X87 | SSE, u32::MAX, u32::MAX, subs).size, 1 << 32);
+    }
+
+    /// One CPU's CPUID as `block_size` reads it, once XCR0 (and
+    /// IA32_XSS) are set: the parts saved, 0xD,0:EBX, 0xD,1:EBX, and each
+    /// sub-leaf i >= 2 as (i, EAX size, EBX standard offset, ECX).
+    struct Table {
+        name: &'static str,
+        cpuid: Cpuid,
+        xcr0: u64,
+        xss: u64,
+        standard: u32,
+        compacted: u32,
+        subs: &'static [(u32, u32, u32, u32)],
+    }
+
+    impl Table {
+        fn sub(&self) -> impl Fn(u32) -> (u32, u32, u32) + '_ {
+            move |i| {
+                let &(_, eax, ebx, ecx) = self.subs.iter().find(|s| s.0 == i).unwrap_or_else(|| panic!("{}: sub-leaf {i} asked for a part not there", self.name));
+                (eax, ebx, ecx)
+            }
+        }
+    }
+
+    const AVX_SUB: (u32, u32, u32, u32) = (2, 256, 576, 0);
+    const AVX512_SUBS: [(u32, u32, u32, u32); 3] = [(5, 64, 1088, 0), (6, 512, 1152, 0), (7, 1024, 1664, 0)];
+
+    /// bugfix-3-1: CPUID tables shaped like real CPUs'. The standard and
+    /// compacted sizes of the x87/SSE/AVX/AVX-512/PKRU/AMX parts are the
+    /// SDM's fixed layout (vol. 1, 13.4); the supervisor parts' sizes
+    /// (Intel PT, CET) are illustrative, as the CPU reports them per model.
+    const TABLES: [Table; 6] = [
+        // XSAVE only: no XSAVEOPT, no XSAVEC, so no compacted size (0xD,1:EBX
+        // 0) - as QEMU's SandyBridge with xsaveopt off.
+        Table { name: "XSAVE only", cpuid: Cpuid { leaf1_ecx: CPUID_XSAVE | CPUID_AVX, can: X87 | SSE | AVX, leaf13_1_eax: 0 }, xcr0: X87 | SSE | AVX, xss: 0, standard: 832, compacted: 0, subs: &[AVX_SUB] },
+        // Skylake client: XSAVEOPT, XSAVEC, XSAVES; MPX not turned on.
+        Table { name: "Skylake client", cpuid: SKYLAKE_CLIENT, xcr0: X87 | SSE | AVX, xss: 0, standard: 832, compacted: 832, subs: &[AVX_SUB, (3, 64, 960, 0), (4, 64, 1024, 0)] },
+        // Skylake-SP: AVX-512 - standard 2688, compacted 2432.
+        Table { name: "Skylake-SP", cpuid: SERVER_512, xcr0: X87 | SSE | AVX | AVX512, xss: 0, standard: 2688, compacted: 2432, subs: &[AVX_SUB, AVX512_SUBS[0], AVX512_SUBS[1], AVX512_SUBS[2], (9, 8, 2688, 0)] },
+        // A CPU with supervisor parts on in IA32_XSS: Intel PT (8), CET's
+        // user and supervisor state (11, 12) - ECX bit 0 says supervisor,
+        // no standard offset. 0xD,1:EBX counts them: 576 + 256 + 128 +
+        // 16 + 24 = 1000, past the standard form's 832.
+        Table { name: "supervisor parts", cpuid: SKYLAKE_CLIENT, xcr0: X87 | SSE | AVX, xss: (1 << 8) | (1 << 11) | (1 << 12), standard: 832, compacted: 1000, subs: &[AVX_SUB, (8, 128, 0, 1), (11, 16, 0, 1), (12, 24, 0, 1)] },
+        // Sapphire Rapids' AMX parts (were XCR0 to have them: `parts`
+        // leaves them off): XTILEDATA (18) starts on 64 when compacted.
+        Table { name: "AMX", cpuid: SERVER_512, xcr0: X87 | SSE | AVX | AVX512 | (1 << 9) | (1 << 17) | (1 << 18), xss: 0, standard: 11008, compacted: 10752, subs: &[AVX_SUB, AVX512_SUBS[0], AVX512_SUBS[1], AVX512_SUBS[2], (9, 8, 2688, 0), (17, 64, 2752, 0), (18, 8192, 2816, 2)] },
+        // Zen 2: XSAVEOPT, XSAVEC, XSAVES; AVX only.
+        Table { name: "Zen 2", cpuid: Cpuid { leaf1_ecx: CPUID_XSAVE | CPUID_AVX, can: X87 | SSE | AVX, leaf13_1_eax: 0b1111 }, xcr0: X87 | SSE | AVX, xss: 0, standard: 832, compacted: 832, subs: &[AVX_SUB] },
+    ];
+
+    #[test]
+    fn every_form_on_real_cpus_tables_is_never_short() {
+        for t in &TABLES {
+            let sub = t.sub();
+            // The parts' own sizes agree with what each CPU reports.
+            assert_eq!(standard_size(t.xcr0, |i| { let (a, b, _) = sub(i); (a, b) }), u64::from(t.standard), "{}: standard", t.name);
+            if t.compacted != 0 {
+                assert_eq!(compacted_size(t.xcr0 | t.xss, |i| { let (a, _, c) = sub(i); (a, c) }), u64::from(t.compacted), "{}: compacted", t.name);
+            }
+            for how in [How::Fxsave, How::Xsave, How::Xsaveopt, How::Xsavec] {
+                let need = match how {
+                    How::Fxsave => 512,
+                    How::Xsave | How::Xsaveopt => u64::from(t.standard),
+                    // XSAVEC saves XCR0's parts; the compacted block of
+                    // XCR0 alone (its EBX may count IA32_XSS's too).
+                    How::Xsavec => compacted_size(t.xcr0, |i| { let (a, _, c) = sub(i); (a, c) }),
+                };
+                // CPUID right, short, 0, or one byte short: never a
+                // block below what the instruction writes; always a
+                // multiple of 64; CPUID's word when it is the larger.
+                for cut in [0, 1, 64, u32::MAX] {
+                    let block = block_size(how, t.xcr0, t.standard.saturating_sub(cut), t.compacted.saturating_sub(cut), &sub);
+                    assert!(block.size >= need, "{}: {how:?} with CPUID {cut} short: {} < {need}", t.name, block.size);
+                    assert_eq!(block.size % 64, 0);
+                    assert_eq!(block.size, block.reported.max(block.computed).next_multiple_of(64));
+                    assert_eq!(block.short(), block.reported < need, "{}: {how:?} {cut}", t.name);
+                }
+                assert!(block_size(how, t.xcr0, t.standard, t.compacted, &sub).size >= need);
+            }
+        }
+        let table = |name| TABLES.iter().find(|t| t.name == name).unwrap();
+        let size = |t: &Table, how| block_size(how, t.xcr0, t.standard, t.compacted, t.sub()).size;
+        // The form each CPU gets, and its block.
+        let xsave_only = table("XSAVE only");
+        assert_eq!(how(&xsave_only.cpuid), How::Xsave);
+        assert_eq!(size(xsave_only, How::Xsave), 832);
+        let sp = table("Skylake-SP");
+        assert_eq!(how(&sp.cpuid), How::Xsaveopt);
+        assert_eq!(size(sp, How::Xsaveopt), 2688);
+        assert_eq!(size(sp, How::Xsavec), 2432, "compacted: smaller than the standard 2688");
+        assert_eq!(size(table("Skylake client"), How::Xsaveopt), 832);
+        assert_eq!(size(table("Zen 2"), How::Xsaveopt), 832);
+        // Supervisor parts: the compacted block (EBX 1000, rounded 1024)
+        // is larger than the standard (832) - a compacted block sized
+        // from 0xD,0:EBX would be 168 bytes short for XSAVES; XSAVEC
+        // itself needs only XCR0's 832, and is given CPUID's 1024.
+        let sv = table("supervisor parts");
+        assert_eq!(size(sv, How::Xsavec), 1024);
+        assert_eq!(size(sv, How::Xsave), 832);
+        let parts = sv.xcr0 | sv.xss;
+        assert_eq!(block_size(How::Xsavec, parts, sv.standard, 0, sv.sub()).size, 1024, "XSAVES's parts, EBX 0: the sum, 1000, rounded");
+        assert!(block_size(How::Xsavec, parts, sv.standard, 0, sv.sub()).computed > u64::from(sv.standard));
+        // AMX: XTILEDATA aligned to 64 at 2560, so 10752; standard 11008.
+        let amx = table("AMX");
+        assert_eq!(size(amx, How::Xsavec), 10752);
+        assert_eq!(size(amx, How::Xsaveopt), 11008);
+        // A hypervisor reporting XSAVEOPT's EBX short (the standard form,
+        // not checked before bugfix-3-1): the parts' end.
+        let block = block_size(How::Xsaveopt, sp.xcr0, 832, 0, sp.sub());
+        assert_eq!((block.size, block.short()), (2688, true));
     }
 
     #[test]
@@ -287,6 +463,34 @@ mod tests {
         init_block(&mut block, How::Fxsave, X87 | SSE);
         assert_eq!(&block[MXCSR..MXCSR + 4], &[0x80, 0x1F, 0, 0]);
         assert!(block[MXCSR + 4..].iter().all(|&b| b == 0), "FXSAVE: no header written past 512");
+    }
+
+    /// bugfix-3-1: the host's own CPUID (a real CPU, or WSL's hypervisor's
+    /// view of one), with the host OS's XCR0: the parts' standard end is
+    /// CPUID's 0xD,0:EBX exactly, and XSAVEC's sum of XCR0's parts is
+    /// within 0xD,1:EBX (which counts the host's IA32_XSS parts too).
+    #[test]
+    #[cfg(target_arch = "x86_64")]
+    fn the_hosts_cpuid_adds_up() {
+        if !std::arch::is_x86_feature_detected!("xsave") {
+            eprintln!("no XSAVE on this host: skipped");
+            return;
+        }
+        use core::arch::x86_64::__cpuid_count;
+        let xcr0 = unsafe { core::arch::x86_64::_xgetbv(0) };
+        let sub = |i| {
+            let r = __cpuid_count(13, i);
+            (r.eax, r.ebx, r.ecx)
+        };
+        let (standard, compacted) = (__cpuid_count(13, 0).ebx, __cpuid_count(13, 1).ebx);
+        let block = block_size(How::Xsave, xcr0, standard, compacted, sub);
+        assert_eq!(block.computed, u64::from(standard), "XCR0 {xcr0:#x}");
+        assert!(!block.short());
+        if std::arch::is_x86_feature_detected!("xsavec") {
+            let block = block_size(How::Xsavec, xcr0, standard, compacted, sub);
+            assert!(block.computed <= u64::from(compacted) && !block.short(), "XCR0 {xcr0:#x}: {block:?}");
+            eprintln!("host: XCR0 {xcr0:#x}, standard {standard}, compacted {compacted}, XCR0's parts compacted {}", block.computed);
+        }
     }
 
     /// The host's own XSAVEOPT and XRSTOR (both run in user mode), on a

@@ -308,6 +308,83 @@ pub fn bar_lie(range: &Range<u64>, memory: &[Range<u64>], limit: u64) -> Option<
     }
 }
 
+/// `bar_lie`'s reason for a BAR among RAM regions past the list kept
+/// (`RamList`'s `rest`).
+pub const PAST_THE_RAM_KEPT: &str = "among RAM regions past the ones kept (the map is longer): it may be RAM";
+
+/// The RAM the firmware's map names, as `bar_lie` checks BARs against it
+/// (bugfix-3-1): at most N ranges, each region's joined to a range kept
+/// that it touches or overlaps - a map runs in address order, RAM of
+/// different kinds side by side (the loader's, usable, ACPI's), so a map
+/// of hundreds of regions keeps to a few ranges. Past N the regions are
+/// not dropped: `rest` grows to hold every one not kept, and a BAR there
+/// is refused (fail closed) - followups-1's list of 128 left a longer
+/// map's rest unchecked, with a line in the log.
+pub struct RamList<const N: usize> {
+    ranges: [Range<u64>; N],
+    count: usize,
+    /// The smallest range holding every RAM range not kept; empty if none.
+    rest: Range<u64>,
+}
+
+impl<const N: usize> RamList<N> {
+    pub const fn new() -> RamList<N> {
+        RamList { ranges: [const { 0..0 }; N], count: 0, rest: 0..0 }
+    }
+
+    /// Region `region` of the firmware's map: kept if it is RAM, of any
+    /// kind (`MemoryRegion::is_ram`).
+    pub fn note(&mut self, region: &crate::bootinfo::MemoryRegion) {
+        if region.is_ram() {
+            self.add(region.base..region.base.saturating_add(region.length));
+        }
+    }
+
+    /// RAM at `range`: joined to a kept range it touches or overlaps (the
+    /// last first: a map runs in order), else kept, else in `rest`. An
+    /// empty one is nothing.
+    pub fn add(&mut self, range: Range<u64>) {
+        if range.start >= range.end {
+            return;
+        }
+        for kept in self.ranges[..self.count].iter_mut().rev() {
+            if kept.start <= range.end && range.start <= kept.end {
+                kept.start = kept.start.min(range.start);
+                kept.end = kept.end.max(range.end);
+                return;
+            }
+        }
+        if self.count < N {
+            self.ranges[self.count] = range;
+            self.count += 1;
+        } else if self.rest.is_empty() {
+            self.rest = range;
+        } else {
+            self.rest = self.rest.start.min(range.start)..self.rest.end.max(range.end);
+        }
+    }
+
+    /// The range holding the RAM not kept, if the map had more than N
+    /// ranges' worth.
+    pub fn cut(&self) -> Option<Range<u64>> {
+        (!self.rest.is_empty()).then(|| self.rest.clone())
+    }
+
+    /// The ranges kept.
+    pub fn kept(&self) -> &[Range<u64>] {
+        &self.ranges[..self.count]
+    }
+
+    /// Why a memory BAR at `range` cannot be believed (`bar_lie`) against
+    /// this RAM and `also` (the kernel's image): or, past the list, in
+    /// `rest`. None: it can.
+    pub fn lie(&self, range: &Range<u64>, also: &[Range<u64>], limit: u64) -> Option<&'static str> {
+        bar_lie(range, self.kept(), limit)
+            .or_else(|| bar_lie(range, also, limit))
+            .or_else(|| self.cut().filter(|rest| bar_lie(range, core::slice::from_ref(rest), limit).is_some()).map(|_| PAST_THE_RAM_KEPT))
+    }
+}
+
 /// Points memory BAR `index` at `base` (on the bus), both halves of a
 /// 64-bit one (K167: no firmware has, on a machine started without it).
 /// Decoding must be off: the caller's, before the device is used.
@@ -1451,6 +1528,102 @@ mod tests {
         let base = 0xFFFF_FFFF_F000_0000u64;
         assert_eq!(check(base, base.wrapping_add(0x2000_0000)), Some("past this machine's physical addresses"));
         assert_eq!(check(0x20_0000, 0x20_0000), RAM, "an empty one at an address in RAM: not believed either");
+    }
+
+    /// bugfix-3-1: a crafted firmware map, through `RamList` as the boot
+    /// feeds it (`platform_devices::note_memory`): every RAM kind kept,
+    /// runs of RAM side by side joined, reserved, the firmware's own,
+    /// persistent and soft-reserved memory left for devices; a BAR over
+    /// any RAM refused, one in a hole or reserved range believed.
+    #[test]
+    fn a_crafted_maps_ram_refuses_the_bars_over_it() {
+        use crate::bootinfo::*;
+        const RAM: Option<&str> = Some("in RAM the firmware's map names");
+        let limit = 1 << 46;
+        let map = [
+            MemoryRegion::new(0, 0x9_F000, MEMORY_USABLE),
+            MemoryRegion::new(0x9_F000, 0x1000, MEMORY_RESERVED), // the EBDA
+            MemoryRegion::new(0x10_0000, 0x70_0000, MEMORY_LOADER),
+            MemoryRegion::new(0x80_0000, 0x7000_0000, MEMORY_USABLE),
+            MemoryRegion::new(0x7080_0000, 0x10_0000, MEMORY_ACPI_RECLAIMABLE),
+            MemoryRegion::new(0x7090_0000, 0x10_0000, MEMORY_ACPI_NVS),
+            MemoryRegion::new(0x70A0_0000, 0x1000, MEMORY_BAD),
+            MemoryRegion::new(0x70A0_1000, 0x5F_F000, MEMORY_UNACCEPTED),
+            MemoryRegion::new(0x7100_0000, 0x100_0000, MEMORY_FIRMWARE),
+            MemoryRegion::new(0xB000_0000, 0x1000_0000, MEMORY_RESERVED), // an ECAM
+            MemoryRegion::new(0x1_0000_0000, 0x1_0000_0000, MEMORY_USABLE),
+            MemoryRegion::new(0x2_0000_0000, 0x1_0000_0000, MEMORY_PERSISTENT),
+            MemoryRegion::new(0x3_0000_0000, 0x1000_0000, MEMORY_SOFT_RESERVED),
+            MemoryRegion::new(0x3_1000_0000, 0, MEMORY_USABLE), // empty
+        ];
+        let mut ram = RamList::<8>::new();
+        for region in &map {
+            ram.note(region);
+        }
+        // The low RAM and the run from the loader's to the unaccepted, all
+        // side by side, joined: three ranges.
+        assert_eq!(ram.kept(), [0..0x9_F000, 0x10_0000..0x7100_0000, 0x1_0000_0000..0x2_0000_0000]);
+        assert_eq!(ram.cut(), None);
+        let kernel = [0x7200_0000..0x7220_0000]; // outside the map's RAM: a loader that said reserved
+        let check = |start: u64, size: u64| ram.lie(&(start..start + size), &kernel, limit);
+        for (at, what) in [(0x9_E000, "usable, low"), (0x20_0000, "the loader's"), (0x7080_0000, "ACPI reclaimable"), (0x7090_0000, "ACPI NVS"), (0x70A0_0000, "bad"), (0x70A0_1000, "unaccepted"), (0x1_8000_0000, "usable, high")] {
+            assert_eq!(check(at, 0x1000), RAM, "{what}");
+        }
+        assert_eq!(check(0x70FF_F000, 0x2000), RAM, "the run's last page and the firmware's first");
+        assert_eq!(check(0x7210_0000, 0x1000), RAM, "the kernel's image");
+        for (at, what) in [(0x9_F000, "the EBDA"), (0xA_0000, "the legacy hole"), (0x7100_0000, "the firmware's own"), (0xB000_0000, "the ECAM"), (0xFEB0_0000, "the PCI hole"), (0x2_0000_0000, "persistent"), (0x3_0000_0000, "soft-reserved"), (0x3_1000_0000, "past the map")] {
+            assert_eq!(check(at, 0x1000), None, "{what}");
+        }
+        assert_eq!(check(0x1_0000_0000 - 0x1000, 0x1000), None, "beside the high RAM's start");
+        assert_eq!(check(0x1_0000_0000 - 0x1000, 0x2000), RAM, "into it");
+    }
+
+    /// bugfix-3-1: a map with more RAM ranges than kept (hundreds of
+    /// regions, RAM and reserved by turns): what is past the list is not
+    /// dropped - a BAR over the last RAM region is refused, said as past
+    /// the list; a BAR below every RAM region kept, or above all of it,
+    /// still believed.
+    #[test]
+    fn ram_past_the_list_is_refused_not_dropped() {
+        use crate::bootinfo::*;
+        let limit = 1 << 46;
+        let mut ram = RamList::<128>::new();
+        let mut last = 0..0;
+        for n in 0..300u64 {
+            let base = 0x1_0000_0000 + n * 0x20_0000;
+            let kind = if n % 2 == 0 { MEMORY_USABLE } else { MEMORY_RESERVED };
+            ram.note(&MemoryRegion::new(base, 0x20_0000, kind));
+            if kind == MEMORY_USABLE {
+                last = base..base + 0x20_0000;
+            }
+        }
+        assert_eq!(ram.kept().len(), 128);
+        let rest = ram.cut().expect("150 RAM ranges, 128 kept");
+        assert!(rest.start == 0x1_0000_0000 + 256 * 0x20_0000 && rest.end == last.end, "{rest:x?}");
+        assert_eq!(ram.lie(&last, &[], limit), Some(PAST_THE_RAM_KEPT), "the last RAM region");
+        assert_eq!(ram.lie(&(last.start - 0x1000..last.start), &[], limit), Some(PAST_THE_RAM_KEPT), "a reserved gap inside the rest: refused too (fail closed)");
+        assert_eq!(ram.lie(&(0x1_0000_0000..0x1_0000_1000), &[], limit), Some("in RAM the firmware's map names"), "the first, kept");
+        assert_eq!(ram.lie(&(0x1_0020_0000..0x1_0020_1000), &[], limit), None, "a reserved gap among those kept");
+        assert_eq!(ram.lie(&(0xFEB0_0000..0xFEB0_1000), &[], limit), None, "below all RAM");
+        assert_eq!(ram.lie(&(last.end..last.end + 0x1000), &[], limit), None, "above all RAM");
+        assert_eq!(ram.lie(&(limit..limit + 0x1000), &[], limit), Some("past this machine's physical addresses"));
+        // Out of order, and overlapping: joined into what holds them.
+        let mut ram = RamList::<2>::new();
+        ram.add(0x5000..0x6000);
+        ram.add(0x1000..0x2000);
+        ram.add(0x1800..0x5000);
+        assert_eq!(ram.kept(), [0x5000..0x6000, 0x1000..0x5000], "the last kept, joined first");
+        ram.add(0x9000..0xA000);
+        ram.add(0x7000..0x8000);
+        assert_eq!(ram.cut(), Some(0x7000..0xA000));
+        ram.add(0x10..0x10);
+        assert_eq!(ram.kept().len(), 2, "an empty range is nothing");
+        // One below a kept range, touching it: the range grows down.
+        let mut ram = RamList::<1>::new();
+        ram.add(0x5000..0x6000);
+        ram.add(0x4000..0x5000);
+        assert_eq!((ram.kept(), ram.cut()), (&[0x4000..0x6000][..], None));
+        assert_eq!(ram.lie(&(0x4000..0x4001), &[], limit), Some("in RAM the firmware's map names"));
     }
 
     #[test]
