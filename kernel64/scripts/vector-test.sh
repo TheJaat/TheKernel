@@ -14,8 +14,9 @@
 #
 # VECTOR_CPU names the second boot's QEMU CPU instead of max (bugfix-3-1:
 # each save form tried by its model under TAAJ_ACCEL=kvm - e.g.
-# "max,xsaveopt=off" for XSAVEC, "max,xsaveopt=off,xsavec=off" for XSAVE
-# alone); the kernel's line must then name it (VECTOR_SAVE, a regular
+# "max,xsaves=off,xsaveopt=off" for XSAVEC, "max,xsaves=off,xsaveopt=off,
+# xsavec=off" for XSAVE alone, "max,xsaves=off" for XSAVEOPT, "max" for
+# XSAVES where the host has it); the kernel's line must then name it (VECTOR_SAVE, a regular
 # expression: XSAVEC, XSAVE, ...).
 #
 # In both, vector's mixed phase (k254-fpu-2): 8 threads keep their
@@ -80,12 +81,13 @@ echo "Booting x86_64 again on -cpu ${VECTOR_CPU:-max}: XSAVE and AVX (log: $LOG.
 boot "$LOG.max" max
 tr -d '\r' < "$LOG.max" > "$WORK/max"
 grep -aq '^== end ==$' "$WORK/max" || fail "the second boot's steps did not all run"
-SAVED=$(grep -aE '^\[cpu\] each thread.s registers: x87 SSE AVX( AVX-512)?, by XSAVE(C|OPT)? \([0-9]+ bytes\)' "$WORK/max" | head -1)
+SAVED=$(grep -aE '^\[cpu\] each thread.s registers: x87 SSE AVX( AVX-512)?, by XSAVE(C|OPT|S)? \([0-9]+ bytes\)' "$WORK/max" | head -1)
 [ -n "$SAVED" ] || fail "on -cpu ${VECTOR_CPU:-max} the kernel did not save AVX's registers with xsave"
 if [ -n "${VECTOR_SAVE:-}" ]; then
     echo "$SAVED" | grep -aEq "by ${VECTOR_SAVE} \(" || fail "on -cpu ${VECTOR_CPU:-max} the kernel did not save with $VECTOR_SAVE: $SAVED"
 fi
 grep -a '^\[cpu\] XSAVE.*: CPUID gives its block' "$WORK/max"
+grep -a '^\[cpu\] XSAVES not used' "$WORK/max"
 grep -aEq '^vector: AVX on: XCR0 0x[0-9a-f]+' "$WORK/max" || fail "vector did not find AVX on"
 grep -a '^vector: ' "$WORK/log" | grep -av 'no AVX here\|mixed (SSE):' | head -5
 grep -a '^vector: ' "$WORK/max" | grep -av 'AVX on\|threads:\|signals:\|mixed (AVX):' | head -5

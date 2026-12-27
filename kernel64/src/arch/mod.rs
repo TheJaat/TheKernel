@@ -122,6 +122,7 @@ pub use self::aarch64::{
     disable_interrupts,
     enable_interrupts, frame_pointer, halt_forever, init_cpu, init_early_console, init_interrupts, interrupt_controller, mmu, pl031_seconds, pl031_set, report, restore_interrupts,
     selftest_interrupts, set_io_bitmap, shared_line_exists, smp, spec, stop_other_cpus, syscall, energy, thermal, timer, timer_resume_ticks, timer_stop_ticks, timer_wake_by, pci, dma_sync, watchdog,
+    home_of_line, platform,
 };
 
 #[cfg(target_arch = "aarch64")]

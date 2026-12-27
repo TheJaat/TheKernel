@@ -96,6 +96,7 @@ pub mod tscrate;
 pub mod tickwindow;
 pub mod energy;
 pub mod idle;
+pub mod incall;
 pub mod perf;
 pub mod throttle;
 pub mod hibernate;
