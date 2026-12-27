@@ -35,6 +35,32 @@ static WATCHES: [IrqLock<Watch>; MAX_CPUS + 1] = [const { IrqLock::new(Watch::ne
 #[cfg(target_arch = "x86_64")]
 static AMD: IrqLock<Option<(thermal::AmdSensor, u8)>> = IrqLock::new(None);
 
+/// A board's sensor gives the package reading (k243-sensors-1: SCMI on
+/// ARM, arch/aarch64/thermal.rs's reader thread): set when its first
+/// reading comes, with the limit it is warned near.
+static BOARD: AtomicBool = AtomicBool::new(false);
+
+/// A reading of a board's sensor (k243-sensors-1), in millidegrees, and
+/// the zone's limit in °C (0: none - nothing to warn near): kept as the
+/// package's, for THERMAL_INFO, and watched as the CPU's are. Called by
+/// the reader, not at a tick: SCMI's answer is a firmware call away.
+#[cfg(target_arch = "aarch64")]
+pub fn board_reading(millicelsius: i32, limit: u8, what: &str) {
+    // 0 is "not read yet": a reading at or under 0 °C is kept as 1.
+    let celsius = millicelsius.div_euclid(1000).clamp(1, 255) as u8;
+    TJ_MAX.store(limit, Ordering::Relaxed);
+    PACKAGE_READING.store(celsius, Ordering::Relaxed);
+    BOARD.store(true, Ordering::Relaxed);
+    if limit != 0 {
+        // The zone's trip, not a TjMax: the board's own words.
+        match WATCHES[MAX_CPUS].lock().see(thermal::Reading { celsius, critical: false, throttling: false }, limit) {
+            Said::Nothing | Said::Critical => {}
+            Said::Hot => kprintln!("[thermal] warning: {what} is at {celsius} °C, near its zone's limit of {limit} °C"),
+            Said::Cooled => kprintln!("[thermal] {what} has cooled to {celsius} °C"),
+        }
+    }
+}
+
 /// Which sensors there are, found once on the boot CPU (every CPU of a
 /// machine has the same).
 pub fn init() {
@@ -118,6 +144,9 @@ fn say(said: Said, what: &str, cpu: Option<usize>, celsius: u8, tj_max: u8) {
 pub fn info(header: &mut [u64; abi::thermal::HEADER_WORDS], cpus: &mut [u64]) -> usize {
     let core = CORE.load(Ordering::Relaxed);
     header[0] = if core { abi::thermal::SENSOR_INTEL } else { abi::thermal::SENSOR_NONE };
+    if BOARD.load(Ordering::Relaxed) {
+        header[0] = abi::thermal::SENSOR_SCMI;
+    }
     #[cfg(target_arch = "x86_64")]
     if AMD.lock().is_some() {
         header[0] = abi::thermal::SENSOR_AMD;

@@ -15,10 +15,15 @@
 //! - `cooling-maps`: which cooling device (a fan, a CPU) acts at which
 //!   trip.
 //!
-//! The kernel reads them at boot and says them; a sensor driver that
-//! reads the temperature, and power acting on the trips (as it does on
-//! ACPI's zones), are steps to come - no board TheTaaJ boots on has a
-//! sensor it drives yet, and QEMU's `virt` has no zone at all. A zone
+//! The kernel reads them at boot and says them. A zone whose sensor is
+//! an SCMI sensor (k243-sensors-1: `thermal-sensors` naming the SCMI
+//! node's `protocol@15`, the specifier its sensor id) is read through
+//! SCMI (kernel64::scmi), once a second, into THERMAL_INFO as x86's
+//! sensors are; the zone's lowest hot or critical trip is the limit
+//! warned near (`limit_millicelsius`). A SoC's own sensor (TSENS, TSADC,
+//! Broadcom's) still needs a driver of its own, and power acting on the
+//! trips (as it does on ACPI's zones) is a step to come. QEMU's `virt`
+//! has no zone at all. A zone
 //! that cannot be read whole is said with what is missing, never
 //! guessed. Host-tested; nothing here touches a machine.
 
@@ -76,6 +81,9 @@ pub struct Zone {
     /// The sensor's node name and its first `compatible`, and the
     /// specifier's first cell (its channel), where given.
     pub sensor: Option<(String, Option<String>, Option<u32>)>,
+    /// The sensor's phandle (k243-sensors-1): an SCMI sensor protocol
+    /// node's is how the kernel knows the zone is read through SCMI.
+    pub sensor_phandle: Option<u32>,
     pub polling_ms: Option<u32>,
     pub passive_ms: Option<u32>,
     pub trips: Vec<Trip>,
@@ -174,10 +182,17 @@ fn zone(tree: &Tree, node: &Node) -> Zone {
             }
         }
     }
-    Zone { name: name_of(node), sensor, polling_ms: node.number("polling-delay"), passive_ms: node.number("polling-delay-passive"), trips, maps, odd }
+    let sensor_phandle = sensor.as_ref().and_then(|_| node.numbers("thermal-sensors").next());
+    Zone { name: name_of(node), sensor, sensor_phandle, polling_ms: node.number("polling-delay"), passive_ms: node.number("polling-delay-passive"), trips, maps, odd }
 }
 
 impl Zone {
+    /// The temperature to warn near (k243-sensors-1): the lowest of its
+    /// hot and critical trips, in millidegrees - None if it has neither.
+    pub fn limit_millicelsius(&self) -> Option<i32> {
+        self.trips.iter().filter(|t| matches!(t.kind, Kind::Hot | Kind::Critical)).map(|t| t.millicelsius).min()
+    }
+
     /// The zone said on one line: "cpu-thermal: sensor thermal@7d5d2200
     /// (brcm,bcm2711-thermal), read every 1000 ms (250 ms cooling);
     /// trips 80.0 °C passive, 90.0 °C critical; cpu-alert cools with
@@ -283,11 +298,15 @@ mod tests {
         assert_eq!(z.trips[1], Trip { name: "cpu-crit".into(), phandle: Some(0x41), millicelsius: 90_000, hysteresis: 2000, kind: Kind::Critical });
         assert_eq!(z.maps, vec![("cpu-alert".into(), vec![String::from("cpu@0"), "cpu@1".into()]), ("cpu-crit".into(), vec![String::from("fan")])]);
         assert!(z.odd.is_empty(), "{:?}", z.odd);
+        assert_eq!(z.sensor_phandle, Some(0x10));
+        assert_eq!(z.limit_millicelsius(), Some(90_000), "critical; the passive trip is no limit");
         assert_eq!(
             z.describe(),
             "cpu-thermal: sensor thermal@7d5d2200 (brcm,bcm2711-thermal, channel 0), read every 1000 ms (250 ms cooling); trips 80.0 °C passive, 90.0 °C critical; cpu-alert cools with cpu@0 cpu@1; cpu-crit cools with fan"
         );
         let broken = &zones[1];
+        assert_eq!(broken.sensor_phandle, None, "a sensor not in the tree is none");
+        assert_eq!(broken.limit_millicelsius(), Some(-5_500), "the hot trip");
         assert_eq!(
             broken.describe(),
             "broken: no sensor, not polled (interrupts); trips -5.5 °C hot (its sensor (phandle 0x99) is not in the tree; trip no-temperature has no temperature; trip odd-type has no type it knows (lukewarm); map lost's trip is not one of the zone's; map none has no trip; map gone's cooling device (phandle 0x88) is not in the tree)"
