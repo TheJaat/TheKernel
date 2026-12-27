@@ -85,6 +85,9 @@ echo "Booting x86_64 again on -cpu ${VECTOR_CPU:-max}: XSAVE and AVX (log: $LOG.
 boot "$LOG.max" max
 tr -d '\r' < "$LOG.max" > "$WORK/max"
 grep -aq '^== end ==$' "$WORK/max" || fail "the second boot's steps did not all run"
+# The exec check first (K252): when it fails vector stops there, and the
+# phases after it are missing too.
+grep -aE '^vector: exec: (the GS base came through|.* refused)' "$WORK/max" && fail "on -cpu ${VECTOR_CPU:-max} the exec check failed (K252: a GS base set before an exec)"
 SAVED=$(grep -aE '^\[cpu\] each thread.s registers: x87 SSE AVX( AVX-512)?, by XSAVE(C|OPT|S)? \([0-9]+ bytes\)' "$WORK/max" | head -1)
 [ -n "$SAVED" ] || fail "on -cpu ${VECTOR_CPU:-max} the kernel did not save AVX's registers with xsave"
 if [ -n "${VECTOR_SAVE:-}" ]; then
