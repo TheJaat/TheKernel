@@ -160,9 +160,23 @@ pub unsafe fn enable_fpu() {
     unsafe { set_xcr0(xcr0) };
     // The block's size for the parts XCR0 has now: leaf 13's EBX for
     // the standard form, sub-leaf 1's EBX for the compacted (IA32_XSS
-    // is 0: no supervisor parts).
+    // is 0: no supervisor parts) - but never less than XCR0's parts'
+    // own sizes added up (followups-1, as small-kernel-1 checks
+    // XSAVES's): a CPUID whose EBX is short would have XSAVEC write
+    // past the block.
     let how = kernel64::xstate::how(&cpuid);
-    let size = kernel64::xstate::area(how, core::arch::x86_64::__cpuid_count(13, 0).ebx, core::arch::x86_64::__cpuid_count(13, 1).ebx);
+    let mut compacted = core::arch::x86_64::__cpuid_count(13, 1).ebx;
+    if how == How::Xsavec {
+        let computed = kernel64::xstate::compacted_size(xcr0, |i| {
+            let sub = core::arch::x86_64::__cpuid_count(13, i);
+            (sub.eax, sub.ecx)
+        });
+        if u64::from(compacted) < computed {
+            kprintln!("[cpu] XSAVEC: CPUID gives its block {compacted} bytes, its parts add up to {computed}: the block made {computed}");
+        }
+        compacted = kernel64::xstate::xsavec_area(compacted, computed);
+    }
+    let size = kernel64::xstate::area(how, core::arch::x86_64::__cpuid_count(13, 0).ebx, compacted);
     AREA.store(size, Ordering::Relaxed);
     XCR0.store(xcr0, Ordering::Relaxed);
     let byte = match how {
