@@ -724,6 +724,27 @@ pub mod call {
     /// file page asked of its pager (k261-rest-1); a mixed object not
     /// marked is AccessDenied (`may_read_mixed`). At most `MEMORY_COPY_MAX` bytes a call;
     /// past the object's end, or a bad buffer, InvalidArgument / BadAddress.
+    ///
+    /// Its fifth word (loader-safe-1; 0 until then, and 0 is still all
+    /// of the above): a deadline, in nanoseconds of the monotonic clock
+    /// (CLOCK MONOTONIC). With one, a clean paged object or an alias of
+    /// one - a file service's (clean-pager-1) - is read too, and every
+    /// wait for a page a pager gives, a marked mixed object's as well,
+    /// ends by the deadline: TimedOut if a page has not come by then;
+    /// BadAddress if its pager says it cannot be had (K294: a bad
+    /// block, a crafted disk) or is gone and no new one came; never a
+    /// fault, and no lock held while it waits (`memory_read::source`).
+    /// So a reader - imaged, copying what a program start hands it -
+    /// is never ended by a lost page, nor held past its deadline by a
+    /// disk that stopped answering. Any other paged object is still
+    /// WrongType: its pager may be the asker. A page is asked of its
+    /// pager only with a tick or more left before the deadline
+    /// (`memory_read::may_ask`).
+    ///
+    /// On an error part way (a page lost, the deadline come), the pages
+    /// before it are in the buffer and the rest of it is as it was: the
+    /// caller learns nothing of how far it got, and throws the buffer
+    /// away (imaged does).
     pub const MEMORY_READ: u64 = 95;
     /// memory_write(object, offset, buffer, length) - the other way: the
     /// caller's `buffer` copied into the object at `offset`. Needs WRITE,
@@ -1935,6 +1956,59 @@ pub mod memory_map {
     /// a mixed one.
     pub fn trusted_pager_refused(paged: bool, clean: bool, mixed: bool) -> bool {
         mixed || (paged && !clean)
+    }
+}
+
+/// MEMORY_READ's choice of how to read an object (loader-safe-1).
+pub mod memory_read {
+    use crate::Error;
+
+    /// How MEMORY_READ reads an object it reads.
+    #[derive(Clone, Copy, PartialEq, Eq, Debug)]
+    pub enum Source {
+        /// Plain memory, frame by frame (memrw-1; a device's is still
+        /// refused, by the kernel, as not RAM to copy).
+        Plain,
+        /// A clean paged object or an alias of one, page by page through
+        /// its pager, with the caller's deadline.
+        Clean,
+        /// A mixed object imaged composed and marked (k261-rest-1): its
+        /// file pages through their pagers, its own from its frames.
+        Mixed,
+    }
+
+    /// How MEMORY_READ reads an object that is `paged` (or an alias of a
+    /// paged object), `clean` (its pager a clean object's: a file
+    /// service's), `mixed`, and marked `linked` by imaged - with a
+    /// deadline (`timed`) or not. A mixed object only if marked
+    /// (AccessDenied otherwise, `may_read_mixed`); a paged one only with
+    /// a deadline and only if clean (WrongType otherwise: without a
+    /// deadline, the caller maps it as before; another pager may be the
+    /// asker's own, and is never waited on).
+    pub fn source(paged: bool, clean: bool, mixed: bool, linked: bool, timed: bool) -> Result<Source, Error> {
+        if mixed {
+            return if crate::may_read_mixed(linked) { Ok(Source::Mixed) } else { Err(Error::AccessDenied) };
+        }
+        match (paged, clean && timed) {
+            (false, _) => Ok(Source::Plain),
+            (true, true) => Ok(Source::Clean),
+            (true, false) => Err(Error::WrongType),
+        }
+    }
+
+    /// The least time left before a reader's deadline for a page not
+    /// there to be asked of its pager: a tick (loader-safe-1's review).
+    /// So every ask a reader with a deadline makes costs it a tick of its
+    /// own waiting, or the page - as a touch of a mapping waits for its
+    /// page - and a reader whose deadline has passed asks nothing: it
+    /// cannot sweep a file, filling the pager's channel with asks it
+    /// never waits for.
+    pub const ASK_LEAST_NS: u64 = 10_000_000;
+
+    /// Whether a page not there is asked for at `now` by a reader whose
+    /// deadline is `deadline` (nanoseconds of the monotonic clock).
+    pub fn may_ask(now: u64, deadline: u64) -> bool {
+        deadline.saturating_sub(now) >= ASK_LEAST_NS
     }
 }
 
@@ -9742,6 +9816,39 @@ mod tests {
         assert!(trusted_pager_refused(true, false, false), "a swap or file object: the asker's pager");
         assert!(trusted_pager_refused(false, false, true), "a mixed object");
         assert!(trusted_pager_refused(true, true, true));
+    }
+
+    /// loader-safe-1: MEMORY_READ reads plain memory as before, with or
+    /// without a deadline; a clean object (or an alias) only with one;
+    /// never another pager's object; a mixed one only if imaged marked
+    /// it, deadline or not.
+    #[test]
+    fn memory_read_source_loader_safe_1() {
+        use super::memory_read::{source, Source};
+        use super::Error;
+        for timed in [false, true] {
+            assert_eq!(source(false, false, false, false, timed), Ok(Source::Plain), "plain memory");
+            assert_eq!(source(false, false, false, true, timed), Ok(Source::Plain), "a marked plain image");
+            assert_eq!(source(true, false, false, false, timed), Err(Error::WrongType), "a swap or file object: maybe the asker's pager");
+            assert_eq!(source(false, false, true, true, timed), Ok(Source::Mixed), "a mixed image imaged marked");
+            assert_eq!(source(false, false, true, false, timed), Err(Error::AccessDenied), "a mixed object nobody marked");
+            assert_eq!(source(true, true, true, false, timed), Err(Error::AccessDenied));
+        }
+        assert_eq!(source(true, true, false, false, true), Ok(Source::Clean), "a file service's clean object, with a deadline");
+        assert_eq!(source(true, true, false, false, false), Err(Error::WrongType), "without one, as before memrw-1's rule");
+        assert_eq!(source(true, true, false, true, true), Ok(Source::Clean));
+    }
+
+    /// loader-safe-1's review: a page is asked for only with a tick or
+    /// more left before the reader's deadline.
+    #[test]
+    fn a_page_is_asked_for_only_with_a_tick_left() {
+        use super::memory_read::{may_ask, ASK_LEAST_NS};
+        assert!(may_ask(100, 100 + ASK_LEAST_NS));
+        assert!(may_ask(0, u64::MAX));
+        assert!(!may_ask(100, 100 + ASK_LEAST_NS - 1));
+        assert!(!may_ask(100, 100), "the deadline now");
+        assert!(!may_ask(200, 100), "the deadline gone");
     }
 
     /// NAMES_AT (k286-2): a startup handle's number in, the same out;

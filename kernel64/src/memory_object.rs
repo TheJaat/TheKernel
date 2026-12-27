@@ -324,17 +324,31 @@ impl Paged {
     /// until it was killed. False if the wait was cut short (a kill, a
     /// signal).
     pub fn wait_while_waited(&self, n: u64) -> bool {
+        self.wait_while_waited_until(n, None) == crate::threads::Waited::Done
+    }
+
+    /// `wait_while_waited`, giving up at `deadline` (nanoseconds of the
+    /// clock, `threads::now_ns`) if there is one (loader-safe-1:
+    /// MEMORY_READ with a deadline). No lock is held while it waits.
+    pub fn wait_while_waited_until(&self, n: u64, deadline: Option<u64>) -> crate::threads::Waited {
         let end = self.pager_end();
         let closed = crate::ipc::kernel_closed_queue(&end);
         let waited = |page: Page| page.waited() && !(page == Page::Asked && crate::ipc::kernel_peer_closed(&end));
         // For the dump (cmake-hang-1): a thread stopped on a page names it.
         let noted = crate::threads::note_wait(kernel64::waitnote::Note::new(kernel64::waitnote::Call::PageIn).at(self as *const Self as u64, n));
-        let done = match closed {
-            Some(closed) => crate::threads::wait_any(&[&self.changed, closed], || waited(self.page(n))),
-            None => self.changed.wait_while(|| waited(self.page(n))),
+        let done = match (closed, deadline) {
+            (Some(closed), _) => crate::threads::wait_any_until_ns(&[&self.changed, closed], deadline, || waited(self.page(n))),
+            (None, Some(_)) => crate::threads::wait_any_until_ns(&[&self.changed], deadline, || waited(self.page(n))),
+            (None, None) => {
+                if self.changed.wait_while(|| waited(self.page(n))) {
+                    crate::threads::Waited::Done
+                } else {
+                    crate::threads::Waited::Interrupted
+                }
+            }
         };
         drop(noted);
-        if done && self.page(n) == Page::Asked {
+        if done == crate::threads::Waited::Done && self.page(n) == Page::Asked {
             self.found_gone();
         }
         done
@@ -347,18 +361,28 @@ impl Paged {
     /// come (the touch fails: SIGBUS, EFAULT); Interrupted if a kill or a
     /// signal cut it short.
     pub fn wait_for_pager(&self) -> Result<(), abi::Error> {
+        self.wait_for_pager_until(None)
+    }
+
+    /// `wait_for_pager`, giving up with TimedOut at the caller's own
+    /// `deadline` (nanoseconds of the clock), if there is one and it
+    /// comes before the wait for a new pager is over (loader-safe-1).
+    pub fn wait_for_pager_until(&self, deadline: Option<u64>) -> Result<(), abi::Error> {
         self.found_gone();
         let since = self.orphaned.load(Ordering::Acquire);
-        let Some(deadline) = kernel64::memory::paged::orphan_deadline(since, abi::pager::ORPHAN_WAIT_NS) else {
+        let Some(orphan_deadline) = kernel64::memory::paged::orphan_deadline(since, abi::pager::ORPHAN_WAIT_NS) else {
             return Ok(()); // attached meanwhile
         };
+        let mine = deadline.is_some_and(|deadline| deadline < orphan_deadline);
+        let until = if mine { deadline } else { Some(orphan_deadline) };
         // Woken by MEMORY_ATTACH, which changes `orphaned` first.
-        match crate::threads::wait_any_until_ns(&[&self.changed], Some(deadline), || self.orphaned.load(Ordering::Acquire) == since) {
+        match crate::threads::wait_any_until_ns(&[&self.changed], until, || self.orphaned.load(Ordering::Acquire) == since) {
             crate::threads::Waited::Done => {
                 // A new pager - or word that none will come, which the
                 // toucher's next ask finds at once.
                 Ok(())
             }
+            crate::threads::Waited::TimedOut if mine => Err(abi::Error::TimedOut),
             crate::threads::Waited::TimedOut => Err(abi::Error::BadAddress),
             crate::threads::Waited::Interrupted => Err(abi::Error::Interrupted),
         }
@@ -553,7 +577,12 @@ impl Paged {
     /// new one came in time (k88-restart-1); OutOfMemory if the page was
     /// refused at its maker's limit; BadAddress if the pager said it
     /// cannot be had (K294).
-    pub fn read_page(&self, n: u64, within: usize, out: &mut [u8], account: Option<&Arc<Account>>) -> Result<(), abi::Error> {
+    ///
+    /// With a `deadline` (nanoseconds of the clock, loader-safe-1:
+    /// MEMORY_READ's fifth word), TimedOut once it comes while the page
+    /// is still waited for - however the pager behaves, the call ends
+    /// by then (or sooner, Interrupted, at a kill or a signal).
+    pub fn read_page(&self, n: u64, within: usize, out: &mut [u8], account: Option<&Arc<Account>>, deadline: Option<u64>) -> Result<(), abi::Error> {
         if n >= self.pages() || within + out.len() > PAGE_SIZE as usize {
             return Err(abi::Error::InvalidArgument);
         }
@@ -578,11 +607,24 @@ impl Paged {
             if self.take_loss(n) {
                 return Err(abi::Error::BadAddress);
             }
+            // A deadline with less than ASK_LEAST_NS left (or gone): not
+            // asked at all (loader-safe-1's review) - else a reader with a
+            // deadline already past could sweep a file, filling its
+            // pager's channel with asks it never waits for.
+            if deadline.is_some_and(|deadline| !abi::memory_read::may_ask(crate::threads::now_ns(), deadline)) {
+                return Err(abi::Error::TimedOut);
+            }
             match self.ask(n) {
                 Ok(()) => {}
-                // Its channel full: asked again in a moment.
+                // Its channel full: asked again in a moment - or, the
+                // deadline come, not at all.
                 Err(abi::Error::QueueFull) => {
-                    if !crate::threads::sleep(1) {
+                    let slept = match deadline {
+                        None => crate::threads::sleep(1),
+                        Some(deadline) if crate::threads::now_ns() >= deadline => return Err(abi::Error::TimedOut),
+                        Some(deadline) => crate::threads::sleep_until_ns(deadline.min(crate::threads::tick_ns(crate::interrupts::ticks() + 1))),
+                    };
+                    if !slept {
                         return Err(abi::Error::Interrupted);
                     }
                     continue;
@@ -590,13 +632,15 @@ impl Paged {
                 // Its pager gone (k88-restart-1): a new one waited for,
                 // so long - then BadAddress, as for a page lost.
                 Err(abi::Error::PeerClosed) => {
-                    self.wait_for_pager()?;
+                    self.wait_for_pager_until(deadline)?;
                     continue;
                 }
                 Err(error) => return Err(error),
             }
-            if !self.wait_while_waited(n) {
-                return Err(abi::Error::Interrupted);
+            match self.wait_while_waited_until(n, deadline) {
+                crate::threads::Waited::Done => {}
+                crate::threads::Waited::Interrupted => return Err(abi::Error::Interrupted),
+                crate::threads::Waited::TimedOut => return Err(abi::Error::TimedOut),
             }
         }
     }
@@ -1463,8 +1507,15 @@ impl MemoryObject {
     /// alias) into `out`, asking its pager for each page not there and
     /// waiting (`Paged::read_page`). Never with a lock held.
     pub fn read_paged(&self, offset: u64, out: &mut [u8]) -> Result<(), abi::Error> {
+        self.read_paged_until(offset, out, None)
+    }
+
+    /// `read_paged`, each wait for a page given up at `deadline`
+    /// (nanoseconds of the clock), if there is one: TimedOut then
+    /// (loader-safe-1, MEMORY_READ's fifth word).
+    pub fn read_paged_until(&self, offset: u64, out: &mut [u8], deadline: Option<u64>) -> Result<(), abi::Error> {
         if self.is_mixed() {
-            return self.read_mixed(offset, out);
+            return self.read_mixed(offset, out, deadline);
         }
         let paged = self.pager().ok_or(abi::Error::InvalidArgument)?;
         let account = self.alias().map_or(self.account.as_ref(), |clean| clean.account.as_ref());
@@ -1473,7 +1524,7 @@ impl MemoryObject {
             let at = offset + done as u64;
             let within = (at % PAGE_SIZE) as usize;
             let n = (PAGE_SIZE as usize - within).min(out.len() - done);
-            paged.read_page(at / PAGE_SIZE, within, &mut out[done..done + n], account)?;
+            paged.read_page(at / PAGE_SIZE, within, &mut out[done..done + n], account, deadline)?;
             done += n;
         }
         Ok(())
@@ -1482,7 +1533,7 @@ impl MemoryObject {
     /// `read_paged` of a mixed object (j29-paged-2): each page from its
     /// piece - a clean one's asked of its pager and waited for, plain
     /// memory's copied from its frame.
-    fn read_mixed(&self, offset: u64, out: &mut [u8]) -> Result<(), abi::Error> {
+    fn read_mixed(&self, offset: u64, out: &mut [u8], deadline: Option<u64>) -> Result<(), abi::Error> {
         if offset.checked_add(out.len() as u64).is_none_or(|end| end > self.size()) {
             return Err(abi::Error::InvalidArgument);
         }
@@ -1494,7 +1545,7 @@ impl MemoryObject {
             match self.piece_page(at / PAGE_SIZE).ok_or(abi::Error::InvalidArgument)? {
                 PiecePage::Clean(clean, k) => {
                     let paged = clean.paged.as_deref().ok_or(abi::Error::InvalidArgument)?;
-                    paged.read_page(k, within, &mut out[done..done + n], clean.account.as_ref())?;
+                    paged.read_page(k, within, &mut out[done..done + n], clean.account.as_ref(), deadline)?;
                 }
                 PiecePage::Frame(frame) => {
                     // SAFETY: a frame of a sealed part this object holds,

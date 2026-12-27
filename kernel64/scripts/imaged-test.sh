@@ -111,7 +111,8 @@
 #                  waits on that pager nor reads the object; 20 more
 #                  such Prepares refused, imaged's log saying them at
 #                  most once a second; a Prepare with an unsealed file
-#                  refused
+#                  refused, and a Load with an unsealed image (loader-
+#                  safe-1)
 #                  by imaged; codecheck typed by name: the shell starts a
 #                  dynamic program from imaged's image (no names)
 #   cargo (from /target), echo >> /bin/rustc, cargo unsigned
@@ -355,7 +356,7 @@ GOT=$(part asked | sed -n 's/^imagedask: chello-interp: an image of \([0-9]*\) b
 [ -n "$GOT" ] && [ "$GOT" -ge "$SIZE" ] && [ "$GOT" -lt $((SIZE + 65536)) ] ||
     fail "imaged did not prepare a sealed image of chello-interp of $SIZE bytes, rounded up to a page (got: ${GOT:-none})"
 has asked '^imagedask: dynmissing: refused: its library libmissing.so is not in /system/lib' "imaged did not refuse dynmissing, and say why"
-has asked '^imagedask: imaged speaks version 4$' "imaged did not say its version (4 since k261-macros-2)"
+has asked '^imagedask: imaged speaks version 5$' "imaged did not say its version (5 since loader-safe-1: WORKING)"
 has asked '^imagedask: LoadFile on imaged: refused: only a program given build-code' "imaged did not refuse LoadFile asked on \"imaged\" (k261-macros-2)"
 has asked '^imagedask: a clean paged object of its own: refused, AccessDenied$' "the kernel made a clean paged object for imagedask, which holds no clean-pages right (clean-pager-1)"
 has asked '^imagedask: a mixed image of its own: not composed$' "a mixed image was composed of a swap object (clean-pager-1)"
@@ -366,6 +367,7 @@ has asked '^imagedask: 20 more Prepares with a paged program file of its own: al
 SAID=$(grep -ac '^\[imaged\] refused /paged: ' "$WORK/log")
 [ "$SAID" -le 2 ] || fail "imaged said $SAID of 21 refusals sent within a second or so; at most one a second (clean-pager-1's review)"
 has asked '^imagedask: Prepare with an unsealed program file of its own: refused: the program.s file is not sealed: it could change while imaged reads it \([0-9]+ us\)$' "imaged did not refuse a Prepare whose program file is not sealed (clean-pager-1's review)"
+has asked '^imagedask: Load with an unsealed image of its own: refused: an image that is not sealed: it could change while imaged reads it \([0-9]+ us\)$' "imaged did not refuse a Load whose image is not sealed (loader-safe-1)"
 has asked '"imagedask" exited with code 0' "imagedask did not exit with code 0"
 # Through posix_spawn: chello as always, without imaged.
 [ "$(part spawned | grep -ac '^Hello from C')" -eq 3 ] || fail "chello, chello-interp and dchello did not all say hello"
