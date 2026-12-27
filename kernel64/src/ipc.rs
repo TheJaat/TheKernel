@@ -1475,11 +1475,22 @@ fn receive_serving(
         }
         // Nothing can fail now: take the message, install its handles.
         let message = state.receive_up_to(end.end, up_to).expect("peeked");
+        // Room for one more, if there is (`Channel::can_send`, as
+        // `Waitable::Writable` asks): only then is anyone woken who
+        // waits to send to this end (K64). A part of a stream's message
+        // taken (pipe-capacity-1) leaves the rest queued, and rarely
+        // makes a message's room: a writer woken by each read of a byte
+        // sent again, was refused and waited again - on another CPU, one
+        // round for each byte read. clib's 1 MB record read a byte at a
+        // time took over 120 s so on AArch64 with 2 and 4 CPUs, and its
+        // alarm ended it (stack-night-3's S: aarch64-keys, -imaged, -tcc).
+        let room = !matches!(state.can_send(peer(end.end)), Err(Error::QueueFull));
         drop(state);
         let (sender, client) = (message.priority, message.client);
         end.shared.carried.fetch_sub(ends_in(&message.handles), Ordering::Relaxed);
-        // Room for one more: who waits to send to this end (K64).
-        end.shared.writable_now(peer(end.end));
+        if room {
+            end.shared.writable_now(peer(end.end));
+        }
         // Their numbers on the stack (K251): no Vec.
         let mut numbers = [0u8; CARRIED_MAX * 8];
         for (n, (object, rights)) in message.handles.into_iter().enumerate() {
