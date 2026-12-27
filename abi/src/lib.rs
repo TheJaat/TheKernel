@@ -3721,6 +3721,39 @@ pub mod keeper {
     pub const ALIVE: u8 = 5;
     pub const OK: u8 = 0;
     pub const NONE: u8 = 1;
+    /// A service's hold only (K146): init could not ask keeper - the
+    /// answer is neither what is kept nor NONE, which a service must not
+    /// take for "nothing kept" (TheTaaJ j115-rest-1). Sent, not left
+    /// unanswered: a service that pairs each answer with its oldest
+    /// request (the registry) would pair every later one wrongly.
+    pub const FAILED: u8 = 2;
+
+    /// What a TAKE's answer, starting with `status` (None: an empty
+    /// one), says: Some(true) - what is kept follows; Some(false) -
+    /// nothing is kept under the name; None - not known (FAILED, or
+    /// anything else): never to be taken for "nothing kept".
+    pub fn taken(status: Option<u8>) -> Option<bool> {
+        match status {
+            Some(OK) => Some(true),
+            Some(NONE) => Some(false),
+            _ => None,
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn only_none_says_nothing_is_kept() {
+            assert_eq!(taken(Some(OK)), Some(true));
+            assert_eq!(taken(Some(NONE)), Some(false));
+            assert_eq!(taken(Some(FAILED)), None, "init could not ask keeper: not known");
+            assert_eq!(taken(None), None, "an empty answer");
+            assert_eq!(taken(Some(200)), None, "a status from a later protocol");
+            assert!(OK != NONE && NONE != FAILED && OK != FAILED);
+        }
+    }
     /// The longest name a handle is kept under.
     pub const NAME_MAX: usize = 64;
     /// The most bytes kept with a name. (2 KiB since registry-hold-1: a
