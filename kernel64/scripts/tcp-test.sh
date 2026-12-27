@@ -169,12 +169,22 @@ wait $peer
 cat "$LOG.host" 2>/dev/null
 grep -q '^host: ok: 5 checks; 3 connections from the machine served, 300029 bytes' "$LOG.host" || fail "the host did not see what it should have"
 
-said '^tcpsend: connected to 10\.0\.2\.2:[0-9]+ from port 49152' "tcpsend did not connect from the first free port"
+# From the first free port (49152) - or, with the connections spread over
+# several shards (TAAJ_NET_SHARDS, said by net), the first of the next
+# eight free ones whose connection lands on the least-loaded shard (K203's
+# port_for, PORT_TRIES).
+first_port=49152
+grep -aq 'connections spread over [0-9]* shards' "$LOG" && first_port='4915[2-9]'
+said "^tcpsend: connected to 10\\.0\\.2\\.2:[0-9]+ from port $first_port" "tcpsend did not connect from the first free port"
 said '^tcpsend: \| hello from taaj' "the line sent to the host did not come back"
 said '^tcpsend: 300000 bytes sent, sum ([0-9a-f]{8})' "tcpsend did not send 300000 bytes"
 sent=$(grep -ao 'tcpsend: 300000 bytes sent, sum [0-9a-f]*' "$LOG" | sed 's/.* sum //')
 said "^tcpsend: 300000 bytes back, sum $sent" "the 300000 bytes did not come back as they were sent"
-said '^cnet: connected to 10\.0\.2\.2:[0-9]+ from port 4915[0-9]' "cnet send did not connect"
+# (With several shards, one of the next eight free ports after tcpsend's:
+# up to 49167.)
+cnet_port='4915[0-9]'
+[ "$first_port" = 49152 ] || cnet_port='491(5[0-9]|6[0-7])'
+said "^cnet: connected to 10\\.0\\.2\\.2:[0-9]+ from port $cnet_port" "cnet send did not connect"
 said '^hello from c' "what cnet sent did not come back"
 said '^cnet: 13 bytes back, and the other side is done' "cnet did not read to the end"
 said "^tcpsend: 10\.0\.2\.2:$closed_port: nothing is listening on that port there" "a connection to a closed port was not refused"

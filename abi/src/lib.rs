@@ -7143,6 +7143,63 @@ pub mod nic {
     pub const fn ring_send_at(k: usize) -> usize {
         RING_MEMORY + k * RING_SEND_SIZE
     }
+    /// Further rings of frames received (K228, k228-rest-1), one for each
+    /// of a client's threads that receives - net's shard threads, a
+    /// thread a card queue pair: `[LISTEN_RING, types]` with handles
+    /// (channel, memory, bell 0, ..., bell r-1) asks for r of them
+    /// (RING_RECEIVES_MAX at most), each bell a channel for that ring's
+    /// doorbells alone (RING_READY), so that the driver wakes only the
+    /// thread whose ring it wrote. The memory holds them after the
+    /// further rings to send - RING_MEMORY + (k + r) * RING_SEND_SIZE
+    /// bytes for k of those and r of these - the j-th at
+    /// `ring_receive_at(k, j)`, written by the driver as RING_IN. A TCP
+    /// segment (`is_tcp_segment`) that the card received on its queue
+    /// pair p goes to receive ring p mod r; every other frame to RING_IN,
+    /// as before. The driver puts how many it took in the u32 at
+    /// RING_RECEIVES_AT before it sets RING_TAKEN. A driver older than
+    /// this refuses a LISTEN_RING with more than two handles (it closes
+    /// them, and RING_TAKEN stays 0): the client then listens with no
+    /// further receive rings.
+    pub const RING_RECEIVES_AT: usize = 8;
+    pub const RING_RECEIVES_MAX: usize = 4;
+    /// Where the `j`-th further ring of frames received is (from 0), in
+    /// a memory with `sends` further rings to send.
+    pub const fn ring_receive_at(sends: usize, j: usize) -> usize {
+        ring_send_at(sends) + j * RING_SEND_SIZE
+    }
+    /// Steering (K228: RSS, virtio's VIRTIO_NET_F_RSS), asked by the
+    /// client before it sends LISTEN_RING: over how many of its receive
+    /// rings (a u32 at RING_STEER_AT: 0 or 1 asks none), by the
+    /// RSS_KEY-byte key at RING_KEY_AT. A card that can has its frames
+    /// hashed (Toeplitz, under that key: source address, destination
+    /// address, source port, destination port), and the hash's low
+    /// bits an entry of an RSS_TABLE-entry table whose entry i sends to
+    /// queue pair `toeplitz::entry(i, steer)` (the `net` crate's: the
+    /// client chooses its threads by the same) - so a connection's
+    /// frames all come in on one pair, to one ring. The driver writes 1
+    /// in the u32 at RING_STEERED_AT, before RING_TAKEN, if the card does
+    /// so now; 0, and frames come in on whatever pair the card chooses.
+    pub const RING_STEER_AT: usize = 12;
+    pub const RING_KEY_AT: usize = 16;
+    pub const RSS_KEY: usize = 40;
+    pub const RING_STEERED_AT: usize = RING_KEY_AT + RSS_KEY;
+    pub const RSS_TABLE: usize = 128;
+
+    /// Whether `frame` is a TCP segment whole (K228: what goes to a
+    /// further receive ring): IPv4 whose protocol is TCP and that is not
+    /// a fragment, or IPv6 whose first next header is TCP. Anything else
+    /// - ARP, ICMP, UDP, a fragment, an IPv6 extension header, a VLAN's
+    /// tag - is not.
+    pub fn is_tcp_segment(frame: &[u8]) -> bool {
+        match frame_type(frame) {
+            Some(0x0800) => match frame.get(14..34) {
+                Some(ip) => ip[0] >> 4 == 4 && ip[0] & 0xF >= 5 && ip[9] == 6 && u16::from_be_bytes([ip[6], ip[7]]) & 0x3FFF == 0,
+                None => false,
+            },
+            Some(0x86DD) => frame.get(14..54).is_some_and(|ip| ip[0] >> 4 == 6 && ip[6] == 6),
+            _ => false,
+        }
+    }
     /// A frame received's tag: the card checked its checksums and found
     /// them right (as CHECKED).
     pub const RING_CHECKED: u32 = 1;
@@ -7512,6 +7569,44 @@ pub mod nic {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn a_tcp_segment_whole_and_nothing_else() {
+            let mut v4 = [0u8; 60];
+            v4[12..14].copy_from_slice(&[0x08, 0x00]);
+            v4[14] = 0x45;
+            v4[23] = 6;
+            assert!(is_tcp_segment(&v4));
+            let mut udp = v4;
+            udp[23] = 17;
+            assert!(!is_tcp_segment(&udp), "UDP");
+            let mut first = v4;
+            first[20] = 0x20; // more fragments
+            assert!(!is_tcp_segment(&first), "the first fragment");
+            let mut later = v4;
+            later[21] = 1; // an offset
+            assert!(!is_tcp_segment(&later), "a later fragment");
+            let mut df = v4;
+            df[20] = 0x40; // don't fragment: whole
+            assert!(is_tcp_segment(&df));
+            let mut short = v4;
+            short[14] = 0x44;
+            assert!(!is_tcp_segment(&short), "a header shorter than 20");
+            assert!(!is_tcp_segment(&v4[..33]), "cut short");
+            let mut v6 = [0u8; 74];
+            v6[12..14].copy_from_slice(&[0x86, 0xDD]);
+            v6[14] = 0x60;
+            v6[20] = 6;
+            assert!(is_tcp_segment(&v6));
+            let mut hop = v6;
+            hop[20] = 0; // a hop-by-hop header first
+            assert!(!is_tcp_segment(&hop));
+            let mut arp = v4;
+            arp[12..14].copy_from_slice(&[0x08, 0x06]);
+            assert!(!is_tcp_segment(&arp));
+            assert!(RING_STEERED_AT + 4 <= RING_IN && RING_RECEIVES_AT + 4 <= RING_STEER_AT && RING_STEER_AT + 4 <= RING_KEY_AT);
+            assert_eq!(ring_receive_at(2, 1), RING_MEMORY + 3 * RING_SEND_SIZE);
+        }
 
         #[test]
         fn a_group_is_neither_one_card_nor_everyone() {
