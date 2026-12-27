@@ -263,6 +263,13 @@ pub fn wait_at_boot() {
         kprintln!("[gdb] waiting for gdb on COM2, the second serial port (target remote ...)");
     }
     ATTACHED.store(true, Ordering::Release);
+    // What was said goes out on the serial line before the CPU stops:
+    // the `int3` enters through an interrupt gate, and the stub's loop
+    // polls only gdb's wire - COM1's transmit interrupt (console-fast-1)
+    // cannot write the queue meanwhile. Left there, the line stopped
+    // mid-sentence and a test watching it for "[gdb] waiting" never saw
+    // it (stack-night-3's netdebug64).
+    crate::console::drain();
     // SAFETY: a breakpoint: the exception handler takes it to `enter`.
     unsafe { core::arch::asm!("int3") };
     kprintln!("[gdb] going on");
