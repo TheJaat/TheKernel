@@ -35,13 +35,25 @@ use alloc::vec::Vec;
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
 
 use kernel64::memory::addr::{PhysAddr, PAGE_SIZE};
-use kernel64::sync::SpinLock;
 
+use crate::irqlock::IrqLock;
 use crate::memory_object::MemoryObject;
 use crate::{mm, process};
 
 /// Every paged object made, while it lives.
-static PAGED: SpinLock<Vec<Weak<MemoryObject>>> = SpinLock::new(Vec::new());
+///
+/// An IrqLock, not a plain SpinLock (init-watchdog-1): the kernel
+/// switches threads at the end of any interrupt, also in the middle of
+/// a system call, and a holder of a plain SpinLock switched out leaves
+/// every other thread that wants it spinning until the holder is chosen
+/// again - each spinner a thread the scheduler may choose first. Under
+/// memory pressure every MEMORY_PAGED (each swapped heap's piece since
+/// k286-2, each file mapped shared since j79-shared-1) and every reclaim
+/// takes this lock: stack-night-2's screenoff64 dump had CPUs 1-3
+/// spinning in `paged_made` on it. What is done under it is short (a
+/// pass over the list, then a push or a collect), so interrupts off for
+/// it cost little.
+static PAGED: IrqLock<Vec<Weak<MemoryObject>>> = IrqLock::new(Vec::new());
 /// How many are in the list (stale ones too): none, nothing to do.
 static PAGED_COUNT: AtomicUsize = AtomicUsize::new(0);
 /// One reclaim at a time: the others go on.
