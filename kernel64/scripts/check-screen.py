@@ -1,6 +1,7 @@
 """check-screen.py - checks a QEMU screendump (binary PPM) shows what the
-display service paints: a navy-to-teal gradient with an amber band
-across the top, and the console's text below it.
+display service paints: a navy panel across the top, the wallpaper
+below it (a navy gradient with a warm and a cool glow), and the
+console's text.
 
     usage: check-screen.py SCREEN.ppm [MAX_INK]
 
@@ -44,10 +45,15 @@ def main():
         o = 3 * (y * width + x)
         return tuple(pixels[o:o + 3])
 
+    # The panel: a twelfth of the screen, 40 rows at most (ui-polish-1),
+    # its middle clear of the start button, the task buttons and the
+    # clock; the wallpaper below it, gui::look's - its colours at the
+    # same places of every screen's size, so one set of values.
+    band = min(height // 12, 40)
     checks = [
-        ("the amber band", at(width // 2, height // 24), (0xE8, 0xA8, 0x38)),
-        ("the gradient just below the band", at(width // 2, height // 12 + 2), (0x10, 0x18 + 21 // 6, 0x30 + 21 // 4)),
-        ("the bottom of the gradient", at(width // 2, height - 1), (0x10, 0x18 + 254 // 6, 0x30 + 254 // 4)),
+        ("the panel's navy", at(width // 2, band // 2), (0x0E, 0x15, 0x28)),
+        ("the wallpaper just below the panel", at(width // 2, band + 2), (0x0E, 0x26, 0x43)),
+        ("the wallpaper's bottom, lit by its warm glow", at(width // 2, height - 1), (0x1B, 0x35, 0x4F)),
     ]
     for what, got, want in checks:
         if any(abs(g - w) > 8 for g, w in zip(got, want)):
@@ -56,7 +62,7 @@ def main():
     # Text: the console's light grey-blue, below the band. Some hundreds
     # of pixels of it at least - the welcome lines and the typed line.
     text = (0xE0, 0xE8, 0xF0)
-    top = height // 12
+    top = band
     ink = sum(
         1
         for y in range(top, height, 2)
