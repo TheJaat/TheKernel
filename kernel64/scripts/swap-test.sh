@@ -37,8 +37,21 @@ keys() {
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
 # swapcheck says nothing until it is done, which takes minutes: waited
-# for by its line (each see~~ at most ninety seconds), not by quiet.
-WAIT="see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB see~~:swapcheck:,160,MiB"
+# for by its own end line (each see~~ or next~~ at most ninety seconds,
+# and the next one at once once the line is there), not by quiet. How
+# many: about twice the longest measured (for swapd-keep-1's test,
+# stack-night-3) - on AArch64 under TCG, on a quiet host, one swapcheck
+# 160 took 338 s (33804 ticks), and the second, across fs's restart,
+# was still going when four waits (360 s) had run out. Eight: 720 s.
+SWAP_WAITS=8
+waits() { # waits KEY: KEY, SWAP_WAITS times
+    n=0
+    while [ $n -lt $SWAP_WAITS ]; do
+        printf '%s ' "$1"
+        n=$((n + 1))
+    done
+}
+WAIT=$(waits see~~:swapcheck:,160,MiB)
 # pagecheck's last line (evict-race-1's mappings) waited for before the
 # next command is typed: its echo landed in front of that line
 # (stack-night-3: "spagecheck: 49 mappings made ...").
@@ -48,7 +61,7 @@ KEYS="$(keys 'pagecheck') ret see~~:read,whole,while,memory,was,short $(keys 'sw
 # their pagers again, fs is killed (init starts it again). swapd keeps
 # what it could not write and tries again: every page comes back.
 KEYS="$KEYS $(keys 'swapcheck 160 &') ret next~~:sent,to,their,pagers $(keys 'service kill fs') ret ~"
-KEYS="$KEYS next~~:swapcheck:,160,MiB next~~:swapcheck:,160,MiB next~~:swapcheck:,160,MiB next~~:swapcheck:,160,MiB $(keys 'echo == end ==') ret ~"
+KEYS="$KEYS $(waits next~~:swapcheck:,160,MiB) $(keys 'echo == end ==') ret ~"
 
 echo "Booting $ARCH with 192 MiB of memory: a pager's pages given back and asked for again, then 160 MiB of swap (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
