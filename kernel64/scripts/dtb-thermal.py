@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""dtb-thermal.py IN OUT - copies a device tree blob, adding a thermal
+"""dtb-thermal.py IN OUT [--scmi] - copies a device tree blob, adding a thermal
 zone as a board's tree has one (m7-power-1, K243 on ARM).
 
 QEMU's virt machine has no thermal zones; a board's tree (a Raspberry
@@ -16,6 +16,26 @@ binding `thermal-zones` says. Added at the end of the root:
                     cpu-crit 90000 (critical, phandle 0x7003);
                     cooling-maps/map0: trip cpu-alert, the fan.
 
+With --scmi (k243-sensors-1), an SCMI platform as an ARM board's tree
+has one, and a zone read through it:
+
+  scmi-shmem@5ff00000  compatible "arm,scmi-shmem", reg 0x5ff00000, 4 KiB,
+                    phandle 0x7010 (the test reserves the top MiB, so it
+                    is no memory the kernel hands out)
+  scmi              compatible "arm,scmi-smc", arm,smc-id 0x82000010,
+                    shmem <0x7010>; protocol@15 (the sensors), phandle
+                    0x7011, #thermal-sensor-cells 1
+  thermal-zones/soc-thermal
+                    polling-delay 2000, thermal-sensors <0x7011 0>;
+                    trips: soc-crit 95000 (critical, phandle 0x7012).
+
+QEMU has no SCMI platform. The function id is a SiP's fast call, as a
+board's firmware gives its SCMI channel (the kernel refuses a PSCI or
+architecture id, which would do something else). QEMU answers every
+call on its PSCI conduit, and one it does not know with SMCCC's
+NOT_SUPPORTED (-1): the kernel must take that as no SCMI at once, say
+so and leave.
+
 QEMU's own phandles start at 0x8000, so these do not meet them. The
 strings block is assumed to follow the structure block, as QEMU's
 dumpdtb and dtc lay them out.
@@ -28,6 +48,7 @@ BEGIN, END, PROP, NOP, FINISH = 1, 2, 3, 4, 9
 
 def main():
     source, target = sys.argv[1:3]
+    scmi = "--scmi" in sys.argv[3:]
     blob = bytearray(open(source, "rb").read())
     (magic, total, structure, strings, reserved, version, last, boot_cpu, strings_size, structure_size) = struct.unpack(">10I", blob[:40])
     assert magic == 0xD00DFEED, "not a device tree"
@@ -78,6 +99,24 @@ def main():
     cells("#cooling-cells", 2)
     cells("phandle", 0x7004)
     end()
+    if scmi:
+        begin("scmi-shmem@5ff00000")
+        text("compatible", "arm,scmi-shmem")
+        cells("reg", 0, 0x5FF00000, 0, 0x1000)
+        cells("phandle", 0x7010)
+        end()
+        begin("scmi")
+        text("compatible", "arm,scmi-smc")
+        cells("arm,smc-id", 0x82000010)
+        cells("shmem", 0x7010)
+        cells("#address-cells", 1)
+        cells("#size-cells", 0)
+        begin("protocol@15")
+        cells("reg", 0x15)
+        cells("#thermal-sensor-cells", 1)
+        cells("phandle", 0x7011)
+        end()
+        end()
     begin("thermal-zones")
     begin("cpu-thermal")
     cells("polling-delay", 1000)
@@ -99,6 +138,19 @@ def main():
     end()
     end()
     end()
+    if scmi:
+        begin("soc-thermal")
+        cells("polling-delay", 2000)
+        cells("thermal-sensors", 0x7011, 0)
+        begin("trips")
+        begin("soc-crit")
+        cells("temperature", 95000)
+        cells("hysteresis", 2000)
+        text("type", "critical")
+        cells("phandle", 0x7012)
+        end()
+        end()
+        end()
     end()
 
     # The root's END is the last END before FINISH.

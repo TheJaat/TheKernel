@@ -1599,6 +1599,13 @@ pub mod thermal {
     /// readings; the second word is AMD's limit for the family (95 °C
     /// on Zen), not a TjMax register's.
     pub const SENSOR_AMD: u64 = 2;
+    /// A board's sensor read through SCMI (k243-sensors-1, K243 on ARM):
+    /// the device tree's first zone with an SCMI temperature sensor, as
+    /// the package's reading (the third word; 0 not read yet), no
+    /// per-core readings; the second word is that zone's lowest hot or
+    /// critical trip in °C (0: it gives none), the fourth where the
+    /// warnings start.
+    pub const SENSOR_SCMI: u64 = 3;
     pub const CPUS_MAX: usize = 256;
 }
 

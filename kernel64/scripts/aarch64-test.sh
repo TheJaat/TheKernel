@@ -36,6 +36,8 @@
 #   thermal    a device tree with a board's thermal zone (m7-power-1,
 #              K243): its sensor, trips and cooling map said by the
 #              kernel; the plain boot says the tree has none
+#   scmi       a tree with an SCMI channel (k243-sensors-1) whose call
+#              the firmware refuses: said, and the boot goes on
 #   disk       a virtio disk and a virtio source of random numbers: the
 #              kernel must find both among the thirty-two places the
 #              tree describes, and say what each is. Then the disk is
@@ -561,6 +563,19 @@ TIMER="not described" QEMU_ARGS="-dtb $OUT/notimer.dtb" job notimer boot notimer
 # sensor, a fan and /thermal-zones/cpu-thermal added (dtb-thermal.py).
 "$HERE/scripts/dtb-thermal.py" "$OUT/virt.dtb" "$OUT/thermal.dtb"
 QEMU_ARGS="-dtb $OUT/thermal.dtb" ALSO="\[thermal\] device tree zone cpu-thermal: sensor thermal-sensor \(taaj,fake-thermal, channel 0\), read every 1000 ms \(250 ms cooling\); trips 80\.0 °C passive, 90\.0 °C critical; cpu-alert cools with fan - no driver reads its sensor yet" job thermal boot thermal 1 512 1 2 hvc
+# An SCMI platform (k243-sensors-1, K243 on ARM): QEMU has none, so the
+# tree's arm,scmi-smc node rings with a SiP's function id (dtb-thermal.py
+# --scmi): the kernel maps the shared memory (in the top MiB, reserved;
+# QEMU's loader marks the channel free, as a platform's firmware does at
+# its start), sends the base protocol's version, rings by the conduit,
+# and - QEMU answering the unknown call with SMCCC's NOT_SUPPORTED - says
+# the firmware does not know it, at once, and reads nothing; the zone it
+# names said as before, the boot goes on.
+"$HERE/scripts/dtb-reserve.py" "$OUT/virt.dtb" "$OUT/scmi-reserved.dtb" 0x5ff00000 0x100000
+"$HERE/scripts/dtb-thermal.py" "$OUT/scmi-reserved.dtb" "$OUT/scmi.dtb" --scmi
+KEPT=1 QEMU_ARGS="-dtb $OUT/scmi.dtb -device loader,addr=0x5ff00004,data=1,data-len=4" ALSO="\[scmi\] scmi \(smc id 0x82000010, shared memory at 0x5ff00000, 4096 bytes\): the firmware does not know the channel's function id \(SMCCC NOT_SUPPORTED\) - no SCMI sensors
+\[thermal\] device tree zone soc-thermal: sensor protocol@15, read every 2000 ms; trips 95\.0 °C critical - no driver reads its sensor yet
+\[tree\] reserved    0x5ff00000 - 0x60000000" job scmi boot scmi 1 512 1 2 hvc
 # The loader keeps memory for itself: the top 16 MiB, and the first
 # 64 KiB - which is exactly where the kernel would otherwise put its
 # frame bitmap. The kernel must say so, have that much less, find its

@@ -611,15 +611,23 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
         kprintln!("  boot disk      {disk}");
     }
     // The tree's thermal zones (m7-power-1, K243 on ARM): each said -
-    // its sensor, trips and cooling devices. No sensor driver reads
-    // them yet (kernel64::dtthermal's note); QEMU's virt has none.
+    // its sensor, trips and cooling devices. A zone whose sensor is the
+    // tree's SCMI sensor protocol is read through SCMI (k243-sensors-1:
+    // the platform asked here, the readings from a thread once threads
+    // run - arch::thermal::start); other sensors have no driver yet
+    // (kernel64::dtthermal's note). QEMU's virt has no zone and no SCMI.
     if let Some(Ok(tree)) = &tree {
         let zones = kernel64::dtthermal::zones(tree);
+        let (said, read) = arch::thermal::probe(tree, machine.firmware_call, &zones);
+        for line in &said {
+            kprintln!("{line}");
+        }
         if zones.is_empty() {
             kprintln!("[thermal] the device tree has no thermal zones");
         }
         for zone in &zones {
-            kprintln!("[thermal] device tree zone {} - no driver reads its sensor yet", zone.describe());
+            let how = read.iter().find(|(name, _)| *name == zone.name).map_or("no driver reads its sensor yet", |(_, how)| how.as_str());
+            kprintln!("[thermal] device tree zone {} - {how}", zone.describe());
         }
     }
     // Its TaajFS volume id (usb-volid-1): a property of its own, 16
@@ -753,6 +761,9 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
             arch::smp::release();
             #[cfg(target_arch = "aarch64")]
             arch::smp::numa(&machine);
+            // The zones read through SCMI (k243-sensors-1), from a thread.
+            #[cfg(target_arch = "aarch64")]
+            arch::thermal::start();
             if selftest::full() {
                 selftest::smp();
                 selftest::numa();

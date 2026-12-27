@@ -84,6 +84,14 @@
 #           its 60 s), start passive cooling, and work out the passive
 #           formula's first sample with _TC1 4, _TC2 3: 3 x 2.0 K off
 #           100 %, the CPU capped at 94 %.
+#   boot 11: ACPI 4.0's fan with levels (k243-sensors-1): a zone at 50 °C
+#           whose _AC0 (60) and _AC1 (45) list \_SB.FAN1, whose _FPS
+#           names _AC1 at 1200 RPM and _AC0 at 4800 (a 2400 RPM state
+#           between names none) and whose _FIF offers low speed
+#           notification. power must run it at _AC1's own state (level
+#           1), not the proportional guess (level 2); its _FSL notifies
+#           (0x80), and power reads _FST again - 1150 RPM, under the
+#           state's 1200, said; `sysinfo` shows the fan and its speed.
 set -u
 ISO=$1
 DISK=$2
@@ -92,7 +100,7 @@ TOOL=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6, $LOG.7, $LOG.8, $LOG.9, $LOG.10)"
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6, $LOG.7, $LOG.8, $LOG.9, $LOG.10, $LOG.11)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -111,6 +119,7 @@ python3 -I "$TOOL" "$LOG.cst.aml" --cst 1 --pss 1 --tss 1 --cpc 1 --psd 1 || fai
 python3 -I "$TOOL" "$LOG.trip.aml" --battery 1,30000,45000,10000 --ac 0 --drain 1000,26000 || fail "the notifying battery's SSDT could not be made"
 python3 -I "$TOOL" "$LOG.touchpad.aml" --touchpad 1 --pins 1 || fail "the touchpad's SSDT could not be made"
 python3 -I "$TOOL" "$LOG.tznotify.aml" --tmp 50 --crt 100 --psv 60 --tz-notify 3,62 || fail "the notifying zone's SSDT could not be made"
+python3 -I "$TOOL" "$LOG.fanlevels.aml" --tmp 50 --crt 100 --fan-levels 1 || fail "the fan with levels' SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
 STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~ $(keys 'sysinfo') ret ~"
@@ -126,6 +135,8 @@ has "$LOG.1" '^profile: saver \(held at the saver: a thermal zone asks for passi
 # power.watch), which reads the zone then: its temperature and trips in
 # whole degrees, the trips the table gives (no _HOT in it).
 has "$LOG.1" '^  zone +\\_TZ_\.TZ00 70 °C; critical 100 °C, passive 60 °C$' "sysinfo did not show the thermal zone"
+# k243-sensors-1: and the fan power drives, switched on at 40 °C.
+has "$LOG.1" '^  fan +\\_SB_\.FAN0 on$' "sysinfo did not show the fan power switched on"
 
 echo "Booting with a zone over its critical trip (log: $LOG.2)..."
 DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.hot.aml" "$HERE/qemu-boot.sh" "$ISO" "$LOG.2" 180 > /dev/null 2> "$LOG.2.err"
@@ -361,7 +372,17 @@ told_at=$(grep -an 'TZ00: the firmware notifies it' "$LOG.10" | head -1 | cut -d
 warm_at=$(grep -an 'TZ00 at 62.0 °C - passive cooling on' "$LOG.10" | head -1 | cut -d: -f1)
 [ -n "$told_at" ] && [ -n "$warm_at" ] && [ "$told_at" -lt "$warm_at" ] || fail "the zone was read warm before its Notify was taken"
 
-for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8" "$LOG.9" "$LOG.10"; do
+echo "Booting with a fan with levels (log: $LOG.11)..."
+STEPS="see~~:state,changed ~ $(keys 'sysinfo') ret ~ $(keys 'poweroff') ret"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.fanlevels.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.11" 180 > /dev/null 2> "$LOG.11.err"
+has "$LOG.11" '^\[power\] thermal: \\_TZ_\.TZ00 at 50\.0 °C, critical 100\.0 °C, active 0 60\.0 °C \(\\_SB_\.FAN1\), active 1 45\.0 °C \(\\_SB_\.FAN1\)$' "the zone with two active levels was not read"
+has "$LOG.11" '^\[power\] fan \\_SB_\.FAN1: variable speed \(0 RPM, 1200 RPM, 2400 RPM, 4800 RPM\); by _FPS.s trip points: _AC1 1200 RPM, _AC0 4800 RPM; it notifies a low speed \(_FIF\)$' "the fan's _FPS trip points and _FIF were not read"
+has "$LOG.11" '^\[power\] fan \\_SB_\.FAN1: level 1 \(1150 RPM\) - \\_TZ_\.TZ00 at 50\.0 °C$' "the fan was not run at the state _FPS names for _AC1"
+text "$LOG.11" | grep -aq 'fan \\_SB_\.FAN1: level 2' && fail "the fan was run at the proportional guess, not at _AC1's state"
+has "$LOG.11" "\\[power\\] fan \\\\_SB_\\.FAN1: the firmware says its state changed \\(Notify 0x80\\) - level 1, 1150 RPM - slower than its state's 1200 RPM \\(the firmware's low speed notification, _FIF\\)$" "the fan's Notify was not taken, or its slow speed not said"
+has "$LOG.11" '^  fan +\\_SB_\.FAN1 on, level 1 \(1150 RPM\)$' "sysinfo did not show the fan's level and speed"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8" "$LOG.9" "$LOG.10" "$LOG.11"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
-echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted; power.button was watched, across settingsd's restart; a zone that notifies was read at once and capped by its passive formula"
+echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted; power.button was watched, across settingsd's restart; a zone that notifies was read at once and capped by its passive formula; a fan with levels ran at the state its _FPS names, and its Notify was read"
