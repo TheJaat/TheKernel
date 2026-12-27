@@ -392,7 +392,10 @@ static void children_checks(void)
           "waitid: a child ended by SIGTERM (CLD_KILLED)");
 
     errno = 0;
-    check(waitid(P_PGID, 0, &info, WEXITED) == -1 && errno == EINVAL, "waitid of a process group: EINVAL");
+    /* A process group (k45-tty-1: real groups): this program's own, every
+     * child already waited for - ECHILD, as POSIX says; EINVAL was its
+     * answer before groups were real. */
+    check(waitid(P_PGID, 0, &info, WEXITED) == -1 && errno == ECHILD, "waitid of a process group with no child left: ECHILD");
     errno = 0;
     check(waitid(P_ALL, 0, &info, WNOHANG) == -1 && errno == EINVAL, "waitid without WEXITED: EINVAL");
 

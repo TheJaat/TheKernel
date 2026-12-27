@@ -96,6 +96,10 @@ pub fn start() {
 }
 
 /// A timer tick on this CPU (interrupts off).
+// Never inlined: aarch64-hang-test reads `watchdog::beat` in the stopped
+// CPU's record (the timer's interrupt calls it); inlined into
+// timer::on_interrupt it was not there (stack-night-2's full test).
+#[inline(never)]
 pub fn beat() {
     if !WATCHING.load(Ordering::Acquire) {
         return;

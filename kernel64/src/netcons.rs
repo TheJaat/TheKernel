@@ -158,21 +158,27 @@ impl Realtek {
 // multiple of its width - the crate's registers are.
 impl rtl8168::Bus for Realtek {
     fn read8(&mut self, register: usize) -> u8 {
+        // SAFETY: inside the mapping (`at` checks), uncached, at a multiple of its width.
         unsafe { self.at::<u8>(register).read_volatile() }
     }
     fn read16(&mut self, register: usize) -> u16 {
+        // SAFETY: inside the mapping (`at` checks), uncached, at a multiple of its width.
         u16::from_le(unsafe { self.at::<u16>(register).read_volatile() })
     }
     fn read32(&mut self, register: usize) -> u32 {
+        // SAFETY: inside the mapping (`at` checks), uncached, at a multiple of its width.
         u32::from_le(unsafe { self.at::<u32>(register).read_volatile() })
     }
     fn write8(&mut self, register: usize, value: u8) {
+        // SAFETY: inside the mapping (`at` checks), uncached, at a multiple of its width.
         unsafe { self.at::<u8>(register).write_volatile(value) }
     }
     fn write16(&mut self, register: usize, value: u16) {
+        // SAFETY: inside the mapping (`at` checks), uncached, at a multiple of its width.
         unsafe { self.at::<u16>(register).write_volatile(value.to_le()) }
     }
     fn write32(&mut self, register: usize, value: u32) {
+        // SAFETY: inside the mapping (`at` checks), uncached, at a multiple of its width.
         unsafe { self.at::<u32>(register).write_volatile(value.to_le()) }
     }
     /// No sleeping here (interrupts may be off): a short spin.

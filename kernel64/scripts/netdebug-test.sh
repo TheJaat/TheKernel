@@ -275,9 +275,16 @@ iso gdb gdb-stub
 LINE=$PLAIN_LINE
 OFFER=$(nm -C "$KERNEL_ELF" | sed -n 's/^\([0-9a-f]*\) . kernel64::devices::offer$/0x\1/p' | head -1)
 [ -n "$OFFER" ] || fail "no kernel64::devices::offer in the gdb kernel's symbols"
+# The breakpoint by its linkage name (stack-night-2): a closure in offer
+# (k221-rest-2's framebuffer check) makes `kernel64::devices::offer` a
+# scope in the debug info too, and gdb then reads the quoted name as a
+# type ("Attempt to use a type name as an expression"). The mangled name
+# is the function's alone, and gdb still moves it by qOffsets.
+OFFER_SYMBOL=$(nm "$KERNEL_ELF" | awk '$3 ~ /8kernel647devices5offer$/ { print $3; exit }')
+[ -n "$OFFER_SYMBOL" ] || fail "no linkage name for kernel64::devices::offer in the gdb kernel's symbols"
 UDP=$(python3 -I -c 'import socket; s = socket.socket(socket.AF_INET, socket.SOCK_DGRAM); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
 DEBUG_NET="hostfwd=udp:127.0.0.1:$UDP-:6667" HOST_ARGS="--gdb-socket $OUT/gdb.sock --kernel 127.0.0.1:$UDP --token-file $OUT/token" \
-GDB_COMMANDS="-ex 'target remote | nc -U $OUT/gdb.sock' -ex 'info registers rip rsp' -ex 'bt 4' -ex 'x/2xg \$rsp' -ex 'set language c' -ex \"break *'kernel64::devices::offer'\" -ex 'continue' -ex 'info registers rip' -ex 'bt 3' -ex 'detach'" \
+GDB_COMMANDS="-ex 'target remote | nc -U $OUT/gdb.sock' -ex 'info registers rip rsp' -ex 'bt 4' -ex 'x/2xg \$rsp' -ex 'set language c' -ex \"break *'$OFFER_SYMBOL'\" -ex 'continue' -ex 'info registers rip' -ex 'bt 3' -ex 'detach'" \
     run gdb '\[kernel\] idle|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED'
 gdbout() { grep -aEq "$1" "$OUT/gdb.gdb" || fail "gdb: $2 (gdb said: $(tail -3 "$OUT/gdb.gdb" | tr '\n' ' '))"; }
 serial gdb '^\[gdb\] Secure Boot: (off|the firmware has none)$' "the kernel did not ask the firmware about Secure Boot (k225-rest-2)"
