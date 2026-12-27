@@ -69,6 +69,8 @@ KEPT='see~~:[logd],the,system,log,is,on,the,disk:'
 BURST_LINES=400
 BURST="i=1; while [ \$i -le $BURST_LINES ]; do echo \"logstop \$i of $BURST_LINES\"; i=\$((i+1)); done; poweroff"
 BURST_LINE="logstop [0-9][0-9]* of $BURST_LINES\$"
+# Counted in the whole log, under any writer: the shell's echo is the
+# shell's on the PC, the serial terminal's on AArch64.
 boot "$LOG.first" 90 "$KEPT $(keys 'log -s hello') ret ~ $(keys 'log -s kernel -n 2') ret ~ $(keys 'ls /var/log/crashes') ret ~ \
 $(keys 'log -s peek -n 20') ret ~ $(keys 'cat /var/log/crashes/latest') ret ~ $(keys "$BURST") ret"
 has "$LOG.first" '^\[kernel\] system log: 256 KiB ring, handed to init$' "the kernel did not hand the system log to init"
@@ -122,7 +124,7 @@ fi
 text "$LOG.first" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|\[logd\] (could not|no system)' && fail "$LOG.first: something failed"
 
 boot "$LOG.second" 40 "$KEPT $(keys 'log -a -s logd') ret ~ $(keys 'log -b -s logd') ret ~ $(keys 'log -a -s hello') ret ~ \
-$(keys "echo kept: \$(log -a -s shell | grep -c '$BURST_LINE') of $BURST_LINES") ret ~"
+$(keys "echo kept: \$(log -a | grep -c '$BURST_LINE') of $BURST_LINES") ret ~"
 [ "$(count "$LOG.second" "${LINE}logd +info +--- the system started ---$")" -eq 3 ] \
     || fail "$LOG.second: log -a -s logd did not show both boots' start, and log -b this one's only (the first boot's log not kept?)"
 [ "$(count "$LOG.second" "$HELLO")" -eq 4 ] || fail "$LOG.second: log -a -s hello did not show both boots' two hellos"
