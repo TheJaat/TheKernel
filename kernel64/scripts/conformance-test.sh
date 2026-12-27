@@ -46,6 +46,10 @@ fi
 for test in $(cat "$OUT/list"); do
     "$TFSTOOL" put "$DISK" "ct/$test" "$OUT/ct/$test" > /dev/null || fail "cannot put $test"
 done
+# Its /bin signed, as a real disk's is (K106, big-disks-hib-1): the
+# shell checks each program it starts there against /bin/signed,
+# rather than nothing on a disk with no key.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 # ~~ waits up to 90 s for the line just entered; the whole run is
 # minutes emulated.

@@ -35,7 +35,12 @@ keys() {
 
 rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
-"$TFSTOOL" put "$DISK" escape "$ESCAPE" > /dev/null || fail "cannot put escape on the disk"
+"$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
+"$TFSTOOL" put "$DISK" bin/escape "$ESCAPE" > /dev/null || fail "cannot put escape on the disk"
+# In /bin and signed, as a real disk's programs are (K106,
+# big-disks-hib-1): the shell checks each program it starts there
+# against /bin/signed, rather than nothing on a disk with no key.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 # Up to ten seconds a child: "~~" (ninety seconds each) a few times.
 steps="$(keys "with programs escape $CHILDREN $ROUNDS $SEED") ret ~~ ~~ ~~ ~~ ~~"

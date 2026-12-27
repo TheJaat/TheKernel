@@ -89,11 +89,16 @@ put() {
 rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 4096 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-tcc.sh" "$DISK" "$TCC_DIR" "$LIBC_A" || fail "cannot put tcc on the disk"
-put make "$MAKE"
-put append "$APPEND"
-put sh "$SH"
+"$TFSTOOL" mkdir "$DISK" bin > /dev/null 2>&1 || true
+put bin/make "$MAKE"
+put bin/append "$APPEND"
+put bin/sh "$SH"
 "$TFSTOOL" mkdir "$DISK" proj > /dev/null || fail "cannot make proj on the disk"
 for file in Makefile main.c util.c util.h bad.c; do put "proj/$file" "$WORK/$file"; done
+# In /bin and signed, as a real disk's programs are (K106,
+# big-disks-hib-1): the shell checks each program it starts there
+# against /bin/signed, rather than nothing on a disk with no key.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 # Each step is marked in the log by a line of its own, "== NAME ==".
 step() { # step NAME COMMAND...

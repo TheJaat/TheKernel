@@ -37,7 +37,12 @@ rm -f "$DISK"
 # A64_PAGES.)
 case "${PAGE_KIB:-4}" in 64) BLOCKS=4096 ;; *) BLOCKS=1024 ;; esac
 "$TFSTOOL" mkfs "$DISK" $BLOCKS > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
-"$TFSTOOL" put "$DISK" pages "$PAGES" > /dev/null || fail "cannot put pages on the disk"
+"$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
+"$TFSTOOL" put "$DISK" bin/pages "$PAGES" > /dev/null || fail "cannot put pages on the disk"
+# In /bin and signed, as a real disk's programs are (K106,
+# big-disks-hib-1): the shell checks each program it starts there
+# against /bin/signed, rather than nothing on a disk with no key.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 steps="$(keys 'echo == checks ==') ret ~ $(keys 'with programs pages') ret ~~"
 steps="$steps $(keys 'echo == end ==') ret ~ $(keys 'echo done') ret ~"

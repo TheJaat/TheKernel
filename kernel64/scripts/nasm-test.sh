@@ -104,6 +104,10 @@ for file in $sources; do
     mkdir -p "$WORK/bl/$(dirname "$file")"
     cp "$BOOT_DIR/$file" "$WORK/bl/$file"
 done
+# In /bin and signed, as a real disk's programs are (K106,
+# big-disks-hib-1): the shell checks each program it starts there
+# against /bin/signed, rather than nothing on a disk with no key.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 steps="$(keys 'time source /bl/assemble') ret ~~ ~~"
 steps="$steps $(keys 'nasm /bl/bad.asm') ret ~"

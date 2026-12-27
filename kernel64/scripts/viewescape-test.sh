@@ -31,7 +31,12 @@ keys() {
 
 rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
-"$TFSTOOL" put "$DISK" viewescape "$VIEWESCAPE" > /dev/null || fail "cannot put viewescape on the disk"
+"$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
+"$TFSTOOL" put "$DISK" bin/viewescape "$VIEWESCAPE" > /dev/null || fail "cannot put viewescape on the disk"
+# In /bin and signed, as a real disk's programs are (K106,
+# big-disks-hib-1): the shell checks each program it starts there
+# against /bin/signed, rather than nothing on a disk with no key.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 # "~~" waits up to ninety seconds for the line to have run, and once it
 # has, at once: twelve of them are up to 18 minutes, inside the boot's

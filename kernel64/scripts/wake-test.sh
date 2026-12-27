@@ -37,7 +37,12 @@ keys() {
 
 rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 2048 > /dev/null && truncate -s 8M "$DISK" || fail "cannot make the disk"
-"$TFSTOOL" put "$DISK" wakestress "$PROGRAM" > /dev/null || fail "cannot put wakestress on the disk"
+"$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
+"$TFSTOOL" put "$DISK" bin/wakestress "$PROGRAM" > /dev/null || fail "cannot put wakestress on the disk"
+# In /bin and signed, as a real disk's programs are (K106,
+# big-disks-hib-1): the shell checks each program it starts there
+# against /bin/signed, rather than nothing on a disk with no key.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 # A step a quarter of a thousand children: each "see~~" waits up to
 # ninety seconds for the next progress line.

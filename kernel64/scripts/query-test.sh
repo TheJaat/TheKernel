@@ -62,6 +62,9 @@ disk() { # disk FILE BIN
         "$TFSTOOL" setattr "$1" docs/bravo from bob > /dev/null &&
         "$TFSTOOL" setattr "$1" docs/old/charlie from alice > /dev/null || fail "cannot give the files attributes on $1"
     "$TFSTOOL" mkindex "$1" from string > /dev/null || fail "cannot index from on $1"
+    # Its /bin signed, as a real disk's is (K106, big-disks-hib-1): the
+    # shell checks each program it starts there against /bin/signed.
+    "$HERE/sign-disk.sh" "$1" || fail "cannot sign $1"
 }
 
 line() { echo "$(keys "$1") ret ~"; }

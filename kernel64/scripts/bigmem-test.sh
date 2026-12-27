@@ -70,10 +70,15 @@ mkdir -p "$WORK"
 
 rm -f "$DISK"
 "$TFSTOOL" mkfs "$DISK" 1024 > /dev/null && truncate -s 4M "$DISK" || fail "cannot make the disk"
-"$TFSTOOL" put "$DISK" bigmem "$BIGMEM" > /dev/null || fail "cannot put bigmem on the disk"
+"$TFSTOOL" mkdir "$DISK" bin > /dev/null || fail "cannot make /bin on the disk"
+"$TFSTOOL" put "$DISK" bin/bigmem "$BIGMEM" > /dev/null || fail "cannot put bigmem on the disk"
 if [ -n "$BIGOBJ" ]; then
-    "$TFSTOOL" put "$DISK" bigobj "$BIGOBJ" > /dev/null || fail "cannot put bigobj on the disk"
+    "$TFSTOOL" put "$DISK" bin/bigobj "$BIGOBJ" > /dev/null || fail "cannot put bigobj on the disk"
 fi
+# In /bin and signed, as a real disk's programs are (K106,
+# big-disks-hib-1): the shell checks each program it starts there
+# against /bin/signed, rather than nothing on a disk with no key.
+"$HERE/sign-disk.sh" "$DISK" || fail "cannot sign the disk"
 
 steps="$(keys 'echo == checks ==') ret ~ $(keys 'with files bigmem') ret ~~ ~~"
 steps="$steps $(keys 'echo == big ==') ret ~ $(keys 'bigmem big') ret ~~ ~~ ~~"

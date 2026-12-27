@@ -49,6 +49,9 @@ disk() { # disk FILE BIN
     done
     printf 'Hello\n' > "$1.mail" && "$TFSTOOL" put "$1" mail "$1.mail" > /dev/null || fail "cannot put mail on $1"
     "$TFSTOOL" setattr "$1" mail MAIL:from alice > /dev/null || fail "cannot give mail an attribute on $1"
+    # Its /bin signed, as a real disk's is (K106, big-disks-hib-1): the
+    # shell checks each program it starts there against /bin/signed.
+    "$HERE/sign-disk.sh" "$1" || fail "cannot sign $1"
 }
 
 line() { echo "$(keys "$1") ret ~"; }
