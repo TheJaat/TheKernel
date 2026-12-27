@@ -65,7 +65,7 @@ for cpus in 1 4; do
         || fail "$cpus CPU(s): the display did not time a composition" "$log"
     grep -aEq '\[display\] dragging a window a pixel at a time: 200 frames in [0-9]+ ms, [0-9]+ frames/s' "$log" \
         || fail "$cpus CPU(s): the display did not time the drag" "$log"
-    grep -aEq '\[display\] window 1 moved to \(19, 80\)' "$log" \
+    grep -aEq '\[display\] window 1 moved to \(141, 116\)' "$log" \
         || fail "$cpus CPU(s): the dragged terminal did not end where it was" "$log"
     grep -aEq '\[display\] the pointer moved 200 times: [0-9]+ ns of the display.s CPU a move' "$log" \
         || fail "$cpus CPU(s): the display did not time the pointer's moves" "$log"

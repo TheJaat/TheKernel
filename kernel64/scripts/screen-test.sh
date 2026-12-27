@@ -105,7 +105,7 @@ if [ "$ARCH" = x86_64 ]; then
     # Its EDID's size, QEMU's 100 dpi, said and not used (k234-k232-rest-1):
     # the standard VGA is only an emulator's, the size rule stays.
     said '\[bochs\] its size, [0-9]+x[0-9]+ mm, is an emulator.s: the display keeps the size rule' "bochs did not say its EDID's size and the rule kept for it"
-    said '\[display\] window 1 "terminal" opened, [0-9]+x[0-9]+ at \(21, 82\)' "the terminal is not where a 1280x800 desktop puts it"
+    said '\[display\] window 1 "terminal" opened, [0-9]+x[0-9]+ at \(215, 126\)' "the terminal is not where a 1280x800 desktop puts it (ui-polish-1: 80x24 cells beside the desktop's icons)"
     said '\[display\] left button at \(740, 450\)' "the click was not at (740, 450) of the desktop"
     [ -s "$BIG.ppm" ] || fail "no picture of the 2560x1600 screen"
     python3 -I -c '
@@ -128,7 +128,7 @@ for y in range(0, height, 2):
     # controller in pieces of at most 2 MiB (K232; until then the
     # biggest that fitted 2 MiB, 800x600) - and the display draws into
     # it, each change flushed to the host. QEMU's screendump reads the
-    # GPU's scanout: the band's amber there is the flushes arriving.
+    # GPU's scanout: the panel's navy there is the flushes arriving.
     GPU="$LOG.gpu"
     cp "$DISK" "$GPU.disk" || fail "cannot copy the disk"
     echo "Booting again with a virtio GPU for a screen (log: $GPU)..."
@@ -169,8 +169,8 @@ for y in range(0, height, 2):
     grep -aq "not started again\|would not start again\|could not be shown" "$LOG" && fail "the GPU's driver was not started again on its screen"
     said '\[shell\] ran "echo after"' "the shell did not run a line typed after the GPU's driver restarts"
     [ -s "$GPU.again.ppm" ] || fail "no picture of the GPU's screen after its driver's restarts"
-    python3 -I "$HERE/check-pixels.py" "$GPU.again.ppm" "5,5=E8A838:the band, amber, after nine restarts of the GPU's driver" || fail "the GPU's screen does not show the desktop after its driver's restarts"
-    python3 -I "$HERE/check-pixels.py" "$GPU.ppm" "5,5=E8A838:the band, amber, on the GPU's screen" || fail "the GPU's screen does not show the desktop"
+    python3 -I "$HERE/check-pixels.py" "$GPU.again.ppm" "600,20=0E1528:the panel, navy, after nine restarts of the GPU's driver" || fail "the GPU's screen does not show the desktop after its driver's restarts"
+    python3 -I "$HERE/check-pixels.py" "$GPU.ppm" "600,20=0E1528:the panel, navy, on the GPU's screen" || fail "the GPU's screen does not show the desktop"
 
     # Two monitors (K232): a GPU with two outputs, the first a 2560x1440
     # panel (doubled: its desktop 1280x720). QEMU shows nothing on the
@@ -201,12 +201,13 @@ for y in range(0, height, 2):
     said '\[display\] output 0: 2560x1440, 650x365 mm, 100 dpi: scale 1' "the 2560x1440 monitor of QEMU's 100 dpi was not at scale 1"
     said '\[display\] output 0: scale 2' "display scale 2 0 was not taken"
     # The terminal's window follows the monitor's scale (k234-k232-rest-1):
-    # placed for the whole 2560x1440 at QEMU's 100 dpi - the terminal
-    # itself sized it by the size rule, for 1280x720 - and for 1280x720
-    # again once doubled by hand; the terminal answers each as a resize.
-    said "\[display\] the terminal's window fitted to a 2560x1440 desktop: " "the terminal's window was not fitted to the 2560x1440 desktop of a monitor at scale 1"
-    said "\[display\] the terminal's window fitted to a 1280x720 desktop: " "the terminal's window was not fitted again when the monitor was doubled by hand"
-    [ "$(grep -ac '\[term\] window [0-9]*: now [0-9]*x[0-9]*, its text wrapped again' "$LOG")" -ge 2 ] || fail "the terminal did not take the two sizes the display asked of it"
+    # placed for the whole 2560x1440 at QEMU's 100 dpi, and for 1280x720
+    # once doubled by hand. Since ui-polish-1 it is 80x24 cells at most,
+    # beside the desktop's icons, so both desktops give it the same size
+    # (972x492) and only its place changes: (215, 100) on 1280x720.
+    said '\[display\] window 1 "terminal" opened, 972x492 at ' "the terminal's window did not open at 80x24 cells on the 2560x1440 monitor"
+    said '\[display\] window 1 moved to \(215, 100\)' "the terminal's window was not placed again when the monitor was doubled by hand"
+    grep -aq "the terminal's window fitted to a" "$LOG" && fail "the terminal's window was resized, though 80x24 cells fit both desktops"
     said '\[gpu\] the screen laid out again: 2 output\(s\), 2560x1440 1024x768, 3584x1440 in all' "Ctrl+Alt+P did not lay the GPU's screen out on two outputs"
     # Two outputs, memory for both from the start (desktop-7): the
     # second's turned-on size, 1024x768, beside the first - 3584x1440x4,
@@ -225,8 +226,8 @@ def size(path):
 assert size(sys.argv[1]) == (2560, 1440), size(sys.argv[1])
 assert size(sys.argv[2]) == (1024, 768), size(sys.argv[2])
 PY
-    python3 -I "$HERE/check-pixels.py" "$TWO.0.ppm" "5,5=E8A838:the band on the first monitor" || fail "the first monitor does not show the desktop"
-    python3 -I "$HERE/check-pixels.py" "$TWO.1.ppm" "5,5=E8A838:the band, on across the second monitor" || fail "the second monitor does not show the desktop"
+    python3 -I "$HERE/check-pixels.py" "$TWO.0.ppm" "1200,20=0E1528:the panel on the first monitor (600, 10 of its doubled desktop)" || fail "the first monitor does not show the desktop"
+    python3 -I "$HERE/check-pixels.py" "$TWO.1.ppm" "5,20=0E1528:the panel, on across the second monitor" || fail "the second monitor does not show the desktop"
     for part in 1 2 3; do
         grep -aEq "\\[gpu\\] bench part $part: " "$LOG" || fail "the benchmark on two monitors: no part $part"
     done

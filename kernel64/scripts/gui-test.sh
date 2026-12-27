@@ -13,7 +13,9 @@
 # Where things are, on the 1024x768 screen (the window server logs each
 # of them, and the test checks the log says so):
 #
-#   the terminal's frame       at (19, 80); its title bar from y 81 to 102
+#   the terminal's frame       at (141, 116), 80x24 cells at most beside
+#                              the desktop's icons (ui-polish-1; 71x24
+#                              here); its title bar from y 117 to 138
 #   counter's frame            at (200, 150), content 240x110 at (201, 173)
 #     its "+1" button          content (16, 56) to (112, 92): (265, 247) is on it
 #     its close box            (423, 155), 14x14: (430, 162) is in it
@@ -30,7 +32,7 @@
 #   click (600, 500)           on the terminal: the focus goes back to it
 #   echo back                  the shell gets exactly that - no "+a"
 #   echo, Ctrl+Shift+V         counter's text pasted: "echo clicks: 2" (K41)
-#   drag (30, 118) to (103, 118)   "Welcome", the start of the terminal's
+#   drag (152, 154) to (225, 154)  "Welcome", the start of the terminal's
 #                              first row, selected; Ctrl+Shift+C copies it,
 #                              and "echo" and a paste make "echo Welcome"
 #   display layout dvorak      then the keys d i j s spc h . s o a v: the
@@ -42,14 +44,14 @@
 #                              init starts it again, and the display tells
 #                              the new one its two windows - so the drag and
 #                              the close box below are the new manager's
-#   drag (100, 90) to (600, 340)   the terminal by its title bar, to (519, 330)
+#   drag (300, 128) to (800, 378)  the terminal by its title bar, to (641, 366)
 #   click (394, 162)           counter's minimise box (K40; left of its
 #                              maximise box since K119): put away, not drawn
-#   click (585, 32)            counter's task bar button, in the band: back,
+#   click (414, 20)            counter's task bar button, in the panel: back,
 #                              on top, with the focus
 #   click (412, 162)           counter's maximise box (K119): moved to the
-#                              panel's foot, (0, 48), and drawn at 1022x696
-#   click (994, 60)            its maximise box there: back at (200, 150),
+#                              panel's foot, (0, 40), and drawn at 1022x704
+#   click (994, 52)            its maximise box there: back at (200, 150),
 #                              240x110
 #   drag (435, 277) to (495, 317)  counter's grip (K40): asked for 300x150, it
 #                              draws at that size; its close box moves with it
@@ -62,7 +64,8 @@
 #   stty size                  that terminal says 39x15
 #   exit                       that shell ends, and its terminal closes
 #   echo three                 the first shell's again
-#   click (40, 30), (40, 90)   the panel's menu (K119), its second entry:
+#   click (40, 30), (40, 130)  the start button (K119, ui-polish-1): the
+#                              menu, its search line, then its second entry:
 #                              counter, started by the first shell
 #   Alt+Tab, Alt+Tab, Alt+F4   the focus to the terminal and back; counter
 #                              closed by key (K127)
@@ -171,10 +174,10 @@ steps="$steps $(keys 'echo back') ret ~"
 steps="$steps $(keys 'echo ') ctrl-shift-v ret ~"
 # The terminal's own selection (K120): the first row is the shell's
 # greeting, "Welcome to TheTaaJ..." - nothing has scrolled yet. Its
-# cells start at (26, 109), 12x20 each: "Welcome" is columns 0 to 6 of
-# row 0, dragged across from (30, 118) to (103, 118).
-go 30 118; steps="$steps $MOVES $(press)"
-go 103 118; steps="$steps $MOVES $(release) ctrl-shift-c see:copied,7,bytes"
+# cells start at (148, 145), 12x20 each: "Welcome" is columns 0 to 6 of
+# row 0, dragged across from (152, 154) to (225, 154).
+go 152 154; steps="$steps $MOVES $(press)"
+go 225 154; steps="$steps $MOVES $(release) ctrl-shift-c see:copied,7,bytes"
 steps="$steps $(keys 'echo ') ctrl-shift-v ret ~"
 # The layout (K116): Dvorak, typed on its keys, and back to US.
 # Their keys through key-names.py: `keys` above spells only letters and
@@ -185,12 +188,12 @@ steps="$steps $(python3 -I "$HERE/key-names.py" 'hg;rpat patsfk f;') ret ~"
 # and E is EUR, as on Linux; and back to US - its y is the Z key there.
 steps="$steps $(keys 'display layout de') ret ~ $(keys 'echo ') alt_r-q alt_r-e ret ~ $(python3 -I "$HERE/key-names.py" 'displaz lazout us') ret ~"
 steps="$steps $(keys 'display crash wm') ret see:told,it,2,windows"
-go 100 90; steps="$steps $MOVES $(press)"
-go 600 340; steps="$steps $MOVES $(release) see:moved,to"
+go 300 128; steps="$steps $MOVES $(press)"
+go 800 378; steps="$steps $MOVES $(release) see:moved,to"
 go 394 162; steps="$steps $MOVES $(click) see:window,2,minimised"
-go 585 32; steps="$steps $MOVES $(click) see:window,2,restored"
-go 412 162; steps="$steps $MOVES $(click) see:window,2,resized,to,1022x696"
-go 994 60; steps="$steps $MOVES $(click) see:window,2,resized,to,240x110"
+go 414 20; steps="$steps $MOVES $(click) see:window,2,restored"
+go 412 162; steps="$steps $MOVES $(click) see:window,2,resized,to,1022x704"
+go 994 52; steps="$steps $MOVES $(click) see:window,2,resized,to,240x110"
 go 435 277; steps="$steps $MOVES $(press)"
 go 495 317; steps="$steps $MOVES $(release) next:window,2,resized"
 go 490 162; steps="$steps $MOVES $(click) see:window,2,closed"
@@ -208,7 +211,9 @@ go 40 30; steps="$steps $MOVES $(click) see:menu,opened"
 # before the release is sent - under KVM it did, nearly every run - so
 # the wait is for a window after the press, and the release comes after
 # it (gui64-stall-1: `next:` after the release never saw the line).
-go 40 90; steps="$steps $MOVES $(press) see:the,panel,asked,for,counter next:[counter],window $(release)"
+# The menu's rows are under its search line (ui-polish-1): 44 rows
+# from the panel's foot (40), 36 each - the second, counter, at 130.
+go 40 130; steps="$steps $MOVES $(press) see:the,panel,asked,for,counter next:[counter],window $(release)"
 steps="$steps alt-tab next:focus:,window,1 alt-tab alt-f4 next:closed,by,its,close,box"
 # The menu's search (K233, desktop-12): letters narrow the programs,
 # Backspace widens them again, Down chooses the next; nothing is started
@@ -218,17 +223,19 @@ steps="$steps alt-tab next:focus:,window,1 alt-tab alt-f4 next:closed,by,its,clo
 # earlier line.
 # The disk has two packages with menu entries: notes' (k275-capi-1) and
 # pcounter's "Package counter" (put-menu-package, j99-system-1). The
-# empty search's list ends "settings" or "settings, Notes, Package
+# empty search's list ends "Settings" or "Settings, Notes, Package
 # counter" (the entries from /system/apps after the system's five,
 # sorted by name), if /system/apps was read by then: only the end of the
-# line is looked for.
-steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:fileman,-,chosen,fileman backspace backspace see:,-,chosen,terminal"
-steps="$steps $(keys 'zz') see:nothing,-,chosen,none backspace backspace down see:,-,chosen,counter esc see:menu,closed"
+# line is looked for. The system's entries are named as people say
+# them (ui-polish-1: "Files", program fileman), and the search matches
+# the program too: "fm" finds Files.
+steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:Files,-,chosen,Files backspace backspace see:,-,chosen,Terminal"
+steps="$steps $(keys 'zz') see:nothing,-,chosen,none backspace backspace down see:,-,chosen,Counter esc see:menu,closed"
 # Moving and resizing the terminal by keys (K127): there and back again,
 # so the clicks after this find it where they did before.
 # Keypad Enter ends it: the script's "ret" waits for a shell line. Each
 # move ends with a line for the shell, so the next waits for it.
-steps="$steps alt-f7 see:by,keys:,arrows right right kp_enter see:moved,to,(551 $(keys 'echo k') ret ~"
+steps="$steps alt-f7 see:by,keys:,arrows right right kp_enter see:moved,to,(673 $(keys 'echo k') ret ~"
 steps="$steps alt-f7 left left kp_enter $(keys 'echo k') ret ~ alt-f7 down esc $(keys 'echo k') ret ~"
 steps="$steps alt-f8 right down kp_enter $(keys 'echo k') ret ~ alt-f8 left up kp_enter $(keys 'echo k') ret ~"
 steps="$steps $(keys 'notify hello from the panel') ret see:notification: !screendump,$LOG.panel.ppm"
@@ -238,7 +245,7 @@ steps="$steps $(keys 'notify hello from the panel') ret see:notification: !scree
 # click is left (five moves of 0.2 s each were made after it, and with a
 # dozen boots on the host one run's click came after the 2 s it had:
 # "never saw asks for attention", gui64-stall-1); and it waits 4 s.
-go 600 500; steps="$steps $MOVES"
+go 800 500; steps="$steps $MOVES"
 steps="$steps $(keys 'counter attention 4') spc shift-7 ret next:[counter],window"
 steps="$steps $(click) see:asks,for,attention"
 steps="$steps ctrl-alt-delete see:own,screen l see:choose,a,passphrase a b c ctrl-j see:passphrase,again"
@@ -335,7 +342,7 @@ fi
 # ends when it has the press's and the release's reports. (What it says
 # of their bytes goes to the terminal's screen; the terminal logs each.)
 steps="$steps $(python3 -I "$HERE/key-names.py" 'printf "\033[?1000h"') ret ~ $(keys 'stty raw 2') ret see:reading,2,keys"
-go 600 500; steps="$steps $MOVES $(click) see:mouse,report,for,the,program:,release $(python3 -I "$HERE/key-names.py" 'printf "\033[?1000l"') ret ~"
+go 800 500; steps="$steps $MOVES $(click) see:mouse,report,for,the,program:,release $(python3 -I "$HERE/key-names.py" 'printf "\033[?1000l"') ret ~"
 # term-6: a report asked for (CSI 5 n) is answered as if typed - the
 # shell's raw read takes its four bytes, one piece; and after CSI ? 1 h the Up key
 # comes in the application's form, ESC O A.
@@ -387,7 +394,7 @@ steps="$steps alt-tab next:focus:,window,6 shift-equal next:[counter],key,+"
 # every check that counts windows by number: it opens one more. calc is
 # started nowhere before in this boot, so its lines here are new ones (a
 # `see` takes any earlier line; there is no wait for only the next).
-steps="$steps ctrl-esc see:menu,opened $(keys 'calc') see:calc,-,chosen,calc ret see:menu:,start,calc see:[calc],window"
+steps="$steps ctrl-esc see:menu,opened $(keys 'calc') see:Calculator,-,chosen,Calculator ret see:menu:,start,calc see:[calc],window"
 # A package's program from the menu (j99-system-1, J99 with K275): the
 # package pcounter (put-menu-package) carries bin/pcounter, a copy of
 # counter, and its menu entry "Package counter". Ctrl+Escape, "pack",
@@ -522,7 +529,7 @@ cat "$LOG.waits" >&2
 grep -a 'never saw\|did not run\|stall' "$LOG.waits" | grep -av "never saw 'reading [12] keys'\|never saw 'raw: " > "$LOG.waits.bad"
 [ -s "$LOG.waits.bad" ] && fail "a wait of the typer ran out: $(head -1 "$LOG.waits.bad") ($(wc -l < "$LOG.waits.bad") in all, in $LOG.waits)"
 
-said '\[display\] window 1 "terminal" opened, [0-9]+x[0-9]+ at \(19, 80\)' "the terminal is not where the test expects it"
+said '\[display\] window 1 "terminal" opened, 864x492 at \(141, 116\)' "the terminal is not where the test expects it (ui-polish-1: 71x24 cells beside the desktop's icons)"
 said '\[display\] window 2 "counter" opened, 240x110 at \(200, 150\)' "counter's window did not open where expected"
 said '\[counter\] window 2 open, 240x110' "counter did not say its window is open"
 said '\[display\] focus: window 2 "counter"' "the new window did not get the focus"
@@ -582,7 +589,7 @@ said '\[display\] a window manager said hello: told it 2 windows' "the new windo
 # the windows, and decides nothing about them.
 sed -n '/a window manager said hello: told it 2 windows/,/window 1 moved to/p' "$LOG" | grep -aq 'focus: window 2' \
     && fail "the focus moved to counter when the new window manager was told the windows"
-said '\[display\] window 1 moved to \(519, 330\)' "the terminal was not dragged to (519, 330)"
+said '\[display\] window 1 moved to \(641, 366\)' "the terminal was not dragged to (641, 366)"
 said '\[display\] window 2 minimised' "counter's minimise box did not put it away (K40)"
 said '\[display\] window 2 restored' "counter's task bar button did not bring it back (K40)"
 said '\[display\] window 2: its program is asked to draw at 300x150' "counter's grip did not ask for 300x150 (K40)"
@@ -627,7 +634,7 @@ said '\[display\] key for the window manager: EndKeys\(false\)' "Escape did not 
 said '\[display\] key for the window manager: KeyResize' "Alt+F8 did not start resizing by keys (K127)"
 # Two steps right with Enter, then two left: moved there, and back.
 KEYED=$(grep -aoE '\[display\] window 1 moved to \([0-9]+, [0-9]+\)' "$LOG" | tail -n 2 | tr '\n' ' ')
-echo "$KEYED" | grep -qE '\(([0-9]+), ([0-9]+)\) .*\(519, 330\) $' || fail "the terminal was not moved by keys and back to (519, 330) (K127): $KEYED"
+echo "$KEYED" | grep -qE '\(([0-9]+), ([0-9]+)\) .*\(641, 366\) $' || fail "the terminal was not moved by keys and back to (641, 366) (K127): $KEYED"
 # The terminal takes whole cells, so its window may not be the size
 # asked for: check the asks - one bigger, then one smaller.
 ASKS=$(grep -aoE '\[display\] window 1: its program is asked to draw at [0-9]+x[0-9]+' "$LOG" | tail -n 2 | grep -oE '[0-9]+x[0-9]+' | tr '\n' ' ')
@@ -753,14 +760,14 @@ said '\[term\] window [0-9]+: every move of the pointer asked for' "the terminal
 shell_said 'raw: 1b 5b 4d 43' "a move with no button held did not reach the program as a 1003 report (term-8)"
 said '\[term\] window [0-9]+: every move of the pointer no longer asked for' "the terminal did not give the pointer's moves back after 1003 was reset (term-8)"
 said '\[display\] high contrast on' "display contrast on did nothing"
-said '\[display\] menu search "fm": fileman - chosen fileman' "typing in the open menu did not search its programs (K233)"
+said '\[display\] menu search "fm": Files - chosen Files' "typing in the open menu did not search its programs by name or program (K233, ui-polish-1)"
 said '\[display\] menu search "zz": nothing - chosen none' "a search that matches nothing did not say so (K233)"
 # Notes and Package counter, the notes package's entry (k275-capi-1)
 # and pcounter's (j99-system-1), after the system's five - if the menu
 # had read /system/apps by then: a read not answered in a fifth of a
 # second leaves the five until a later opening. Both come from the same
 # read, so both or neither.
-said '\[display\] menu search "": terminal, counter, calc, fileman, settings(, Notes, Package counter)? - chosen counter' "Down did not choose the next program in the menu (K233), or the packages' entries were not after the system's (K275)"
+said '\[display\] menu search "": Terminal, Counter, Calculator, Files, Settings(, Notes, Package counter)? - chosen Counter' "Down did not choose the next program in the menu (K233), or the packages' entries were not after the system's (K275)"
 said '\[display\] menu: start calc, asked of the terminal' "Enter in the menu's search did not start the program it found (K233)"
 said '\[calc\] window [0-9]+ open' "calc's window did not open after Enter in the menu's search (K233)"
 # A package's program from the menu (j99-system-1): its entry read from
@@ -774,13 +781,13 @@ grep -aq '\[shell\] pcounter is not signed' "$LOG" && fail "pcounter was started
 sed -n '/menu: start pcounter/,$p' "$LOG" | grep -aqE '\[counter\] window [0-9]+ open' || fail "pcounter's window did not open: its package's manifest's windows were not given (J99)"
 said '\[display\] zoom 2' "display zoom 2 did nothing"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
-# The pictures: the clock in the band (navy digits on amber), the
-# notification's box at the top right under the panel; high contrast's
-# yellow band; the magnifier, every desktop pixel a 2x2 square.
+# The pictures: the notification's box at the top right under the
+# panel (its foot at 40 since ui-polish-1); the magnifier, every desktop
+# pixel a 2x2 square.
 for picture in panel contrast contrast-off zoom zoom-b zoom-c; do [ -s "$LOG.$picture.ppm" ] || fail "no picture of the screen: $picture"; done
 python3 -I "$HERE/check-pixels.py" "$LOG.panel.ppm" \
-    "636,56=E8A838:the notification's amber edge (K126)" \
-    "640,88=101830:the notification's navy inside" || fail "the notification is not drawn where it should be"
+    "636,48=E8A838:the notification's amber edge (K126)" \
+    "640,80=101830:the notification's navy inside" || fail "the notification is not drawn where it should be"
 python3 -I -c '
 import sys
 def torn(path):
@@ -851,7 +858,7 @@ echo "$AFTER" | grep -aqE '"counter" exited|\[counter\].*no window' && fail "cou
 # no window's frame - nor its shadow (K231), which falls up to 8 pixels
 # right of and below its frame, never left or above - lies over them.
 # At the picture the only window is the terminal (1), dragged to
-# (519, 330): both points are left of it. So, first: every other window
+# (641, 366): both points are left of it. So, first: every other window
 # closed before the picture, and window 1 last moved where those points
 # stay clear - otherwise the colour check would test the wrong thing.
 sed -n '1,/\[display\] asked to crash/p' "$LOG" | python3 -I -c '
@@ -869,20 +876,20 @@ if left:
 if not moves:
     sys.exit("the terminal was never moved")
 x, y = map(int, moves[-1])
-for (px, py) in ((320, 228), (100, 90)):
+for (px, py) in ((320, 228), (180, 300)):
     if not (px < x or py < y):
         sys.exit("the terminal at (%d, %d), or its shadow, may cover (%d, %d)" % (x, y, px, py))
 ' || fail "the desktop pixels checked are not clear of every window and its shadow"
 python3 -I "$HERE/check-pixels.py" "$LOG.end.ppm" \
-    "900,335=E8A838:the terminal's title bar, dragged" \
-    "320,228=102442:the desktop where counter was" \
-    "100,90=101C37:the desktop where the terminal was" \
-    "480,20=101830:the terminal's task bar button, navy: it has the focus (K40)" \
-    "600,20=E8A838:the band where counter's button was (K40)" || fail "the windows are not drawn where they should be"
+    "900,377=EEB449:the terminal's title bar, dragged (its amber gradient, 11 rows down)" \
+    "320,228=0F2947:the wallpaper where counter was" \
+    "180,300=0F2643:the wallpaper where the terminal was" \
+    "300,20=2A385A:the terminal's task bar button, lit: it has the focus (K40)" \
+    "414,20=0E1528:the panel where counter's button was (K40)" || fail "the windows are not drawn where they should be"
 python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is not where the pointer is"
 
 # The wallpaper (K231): given by view's w, the desk below the band
-# (768 / 12 = 64 rows) changed in most of its pixels not under a window;
+# (from row 64, below the panel and then some) changed in most of its pixels not under a window;
 # taken away by W, the desk as it was. The best of each state's two
 # pictures counts. A window drawn late changes at most a window's worth
 # (view's is 200x120), far below the bounds.
