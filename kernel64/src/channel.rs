@@ -260,6 +260,14 @@ impl<H> Channel<H> {
         self.can_queue(end, DATA_MAX + 1)
     }
 
+    /// How many more messages from `end` its peer's queue has places for
+    /// now: 0 if the peer is closed (reclaim-recency-1: a pager's
+    /// channel keeps places for FILLs that STOREs may not take).
+    pub fn room(&self, end: usize) -> usize {
+        let to = peer(end);
+        if self.open[to] { self.capacity.saturating_sub(self.inbox[to].len()) } else { 0 }
+    }
+
     /// Whether a message of `length` bytes from `end` could be queued in
     /// a place of its own now.
     pub fn can_queue(&self, end: usize, length: usize) -> Result<(), Error> {

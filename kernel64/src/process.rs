@@ -1926,6 +1926,18 @@ fn maps_paged_at(process: &Process, mappings: &Regions<Mapping>, object: &Arc<Me
     }
 }
 
+/// Whether this CPU's page tables keep an accessed bit that `Young`
+/// reads (`paging::Format::accessed_bit`): not ARMv7's LPAE as the kernel
+/// uses it, nor the tables of the CPUs whose TLB the kernel fills.
+const ACCESSED_BIT: bool = !cfg!(any(
+    target_arch = "arm",
+    target_arch = "loongarch64",
+    target_arch = "mips64",
+    target_arch = "sparc64",
+    target_arch = "s390x",
+    target_arch = "powerpc64"
+));
+
 /// Reclaim's looks at the accessed bits of paged objects' pages
 /// (reclaim-recency-1, kernel64::memory::clock): each look clears the
 /// bits it reads, and every CPU must forget those entries before a
@@ -1962,6 +1974,11 @@ impl Young {
     /// Takes each process's mappings' lock, then its tables' - the order
     /// `unmap_paged` takes them in - and no other.
     pub fn used(&mut self, mappings: &[(Arc<Process>, u64)], object: &Arc<MemoryObject>, n: u64, frame: PhysAddr) -> bool {
+        // No bit to read in these CPUs' tables (`paging::Format::
+        // accessed_bit`): nothing taken, not a lock either.
+        if !ACCESSED_BIT {
+            return false;
+        }
         let mut used = false;
         for (process, start) in mappings {
             let page = start.wrapping_add(n.wrapping_mul(PAGE_SIZE));

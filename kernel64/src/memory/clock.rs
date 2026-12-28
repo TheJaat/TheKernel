@@ -90,6 +90,12 @@ pub trait Ring {
     /// next passes the ring's end (`round`), before it comes back to the
     /// page.
     fn look(&mut self, i: usize, page: u64) -> Found;
+    /// The first page of object `i` from `from` (before `to`) that is in
+    /// memory, or `to`: the pages between are passed over without a look
+    /// (reclaim.rs reads many under one lock).
+    fn next(&mut self, _i: usize, from: u64, _to: u64) -> u64 {
+        from
+    }
     /// The hand went past the ring's end, from its last object to its
     /// first. Between two looks at a page the hand goes once round, so
     /// it passes the end once in between: the accessed bits cleared
@@ -108,9 +114,23 @@ pub struct Swept {
     pub at: usize,
 }
 
+/// Pages looked at, at most, for each page a sweep wants: a reclaim
+/// runs after every system call while memory is short, so what one may
+/// cost is bounded by what it is asked for, not by the ring - the next
+/// one goes on from where it stopped. Pages not in memory are passed
+/// over without a look (`Ring::next`) and not counted. Only once it has
+/// taken one: a sweep that has taken nothing goes on, round at most, so
+/// that a reclaim gives nothing only when there is nothing to give (a
+/// first touch calls reclaim stalled after a few such, `process.rs`).
+pub const LOOKS_PER_PAGE: u64 = 8;
+/// And at least this many, however few pages are wanted.
+pub const LOOKS_MIN: u64 = 64;
+
 /// Up to `want` pages taken, the hand starting in object `start` (taken
-/// modulo the ring's length) at that object's own hand. Looks at most
-/// once at every page that the ring holds at the start.
+/// modulo the ring's length) at that object's own hand. Goes at most
+/// once round: each object once, and the first again only up to where
+/// the sweep began in it; and looks at `LOOKS_PER_PAGE` pages for each
+/// page wanted at most (`LOOKS_MIN` at least).
 pub fn sweep(ring: &mut impl Ring, start: usize, want: usize) -> Swept {
     let objects = ring.objects();
     let mut swept = Swept { taken: 0, full: false, at: if objects == 0 { 0 } else { start % objects } };
@@ -118,14 +138,17 @@ pub fn sweep(ring: &mut impl Ring, start: usize, want: usize) -> Swept {
     if start >= objects && objects > 0 {
         ring.round();
     }
-    let budget: u64 = (0..objects).map(|i| ring.pages(i)).fold(0, u64::saturating_add);
-    if want == 0 || budget == 0 {
+    if want == 0 || objects == 0 {
         return swept;
     }
+    let budget = (want as u64).saturating_mul(LOOKS_PER_PAGE).max(LOOKS_MIN);
+    let first = swept.at;
+    let first_hand = match ring.hand(first) {
+        hand if hand < ring.pages(first) => hand,
+        _ => 0,
+    };
     let mut looked = 0u64;
     // Objects come to: once round, and the first again, up to its hand.
-    // The budget alone ends no sweep in which objects left for it (a
-    // full channel) take their pages out of the count.
     let mut visited = 0usize;
     loop {
         let i = swept.at;
@@ -138,11 +161,19 @@ pub fn sweep(ring: &mut impl Ring, start: usize, want: usize) -> Swept {
             if page >= pages {
                 page = 0;
             }
-            let mut round = true;
-            while page < pages {
-                if swept.taken >= want || looked >= budget {
+            // Back in the first object, once round: only up to where
+            // this sweep began in it.
+            let again = visited == objects && i == first;
+            let end = if again { first_hand.min(pages) } else { pages };
+            let mut full_here = false;
+            while page < end {
+                if swept.taken >= want || (looked >= budget && swept.taken > 0) {
                     ring.set_hand(i, page);
                     return swept;
+                }
+                page = ring.next(i, page, end);
+                if page >= end {
+                    break;
                 }
                 looked += 1;
                 match ring.look(i, page) {
@@ -151,7 +182,7 @@ pub fn sweep(ring: &mut impl Ring, start: usize, want: usize) -> Swept {
                     Found::Full => {
                         swept.full = true;
                         ring.set_hand(i, page + 1);
-                        round = false;
+                        full_here = true;
                         break;
                     }
                 }
@@ -159,7 +190,12 @@ pub fn sweep(ring: &mut impl Ring, start: usize, want: usize) -> Swept {
             }
             // Round this object: its hand back at its start for the
             // next turn, and the hand on to the next.
-            if round {
+            if full_here {
+            } else if again {
+                // Where it began: the hand rests here.
+                ring.set_hand(i, page.min(end));
+                return swept;
+            } else {
                 ring.set_hand(i, 0);
             }
         }
@@ -168,9 +204,31 @@ pub fn sweep(ring: &mut impl Ring, start: usize, want: usize) -> Swept {
             ring.round();
         }
         visited += 1;
-        if swept.taken >= want || looked >= budget || visited > objects {
+        if swept.taken >= want || (looked >= budget && swept.taken > 0) || visited > objects {
             return swept;
         }
+    }
+}
+
+/// Whether reclaim is held up by a full pager's channel (m5-swap-1),
+/// after a reclaim that met a full channel (`full`) or not, gave all it
+/// wanted (`met`) or not, and saw the swap hand pass the list's end
+/// `rounds` times; `was` the answer before, `since` the hand's rounds
+/// since a channel was last full. The new answer, and `since`.
+///
+/// A sweep looks at a few pages only, then stops (its budget): one that
+/// did not come to the object whose channel is full has not seen it
+/// read up. So held up stays until a reclaim gives all it wanted, or
+/// the hand has passed the list's end twice with no channel full - by
+/// then it came to that object again.
+pub fn held_up(was: bool, since: u32, full: bool, met: bool, rounds: u32) -> (bool, u32) {
+    if full {
+        (!met, 0)
+    } else if met {
+        (false, since.saturating_add(rounds))
+    } else {
+        let since = since.saturating_add(rounds);
+        (was && since < 2, since)
     }
 }
 
@@ -237,6 +295,10 @@ mod tests {
         }
         fn round(&mut self) {
             self.rounds.push(self.looks.len());
+        }
+        // As reclaim's ring: pages not in memory passed over unlooked.
+        fn next(&mut self, i: usize, from: u64, to: u64) -> u64 {
+            (from..to).find(|&page| self.objects[i][page as usize] != Page::Out).unwrap_or(to)
         }
         fn look(&mut self, i: usize, page: u64) -> Found {
             self.looks.push((i, page));
@@ -315,6 +377,37 @@ mod tests {
 
     /// The mutant "never clear": with the bits never cleared, a used page
     /// would never go - a sweep over used pages takes nothing, ever.
+    /// The first object's hand past its end (made shorter): the sweep
+    /// starts it from its start, and so, back at it once round, has
+    /// nothing more to look at there - no page is looked at twice.
+    #[test]
+    fn a_hand_past_its_objects_end_starts_it_from_its_start_once() {
+        let mut sim = Sim::of(&[3], USED);
+        sim.hands[0] = 5;
+        let swept = sweep(&mut sim, 0, 3);
+        assert_eq!(swept.taken, 0);
+        assert_eq!(sim.looks, [(0, 0), (0, 1), (0, 2)]);
+        assert_eq!(sim.hands[0], 0);
+    }
+
+    /// Held up stays over sweeps that did not come to the full object,
+    /// until the hand passed the list's end twice, or a reclaim met its
+    /// want.
+    #[test]
+    fn held_up_lasts_until_the_hand_has_been_round_again() {
+        assert_eq!(held_up(false, 7, true, false, 0), (true, 0));
+        assert_eq!(held_up(false, 7, true, true, 0), (false, 0));
+        // Short, no channel full: still held up within the turn.
+        assert_eq!(held_up(true, 0, false, false, 0), (true, 0));
+        assert_eq!(held_up(true, 0, false, false, 1), (true, 1));
+        assert_eq!(held_up(true, 1, false, false, 1), (false, 2));
+        assert_eq!(held_up(true, 0, false, false, 2), (false, 2));
+        // Never held up from nothing.
+        assert_eq!(held_up(false, 0, false, false, 0), (false, 0));
+        // A reclaim that gave all it wanted ends it.
+        assert_eq!(held_up(true, 0, false, true, 0), (false, 0));
+    }
+
     #[test]
     fn never_clearing_the_bit_takes_nothing() {
         let mut sim = Sim::of(&[4], USED);
@@ -335,7 +428,7 @@ mod tests {
         sim.objects[0][1] = IDLE;
         sim.skipped[0] = false;
         let swept = sweep(&mut sim, swept.at, 3);
-        assert_eq!(sim.looks[4..], [(0, 2), (1, 0), (1, 1), (0, 0), (0, 1)]);
+        assert_eq!(sim.looks[4..], [(0, 2), (0, 1)], "pages not in memory passed over unlooked");
         assert_eq!(swept, Swept { taken: 2, full: false, at: 0 });
     }
 
@@ -378,7 +471,7 @@ mod tests {
         let mut sim = Sim::of(&[], IDLE);
         assert_eq!(sweep(&mut sim, 3, 5), Swept { taken: 0, full: false, at: 0 });
         let mut sim = Sim::of(&[0, 0], IDLE);
-        assert_eq!(sweep(&mut sim, 1, 5), Swept { taken: 0, full: false, at: 1 });
+        assert_eq!(sweep(&mut sim, 1, 5).taken, 0);
         let mut sim = Sim::of(&[4], IDLE);
         assert_eq!(sweep(&mut sim, 0, 0).taken, 0);
         assert!(sim.looks.is_empty());
@@ -555,5 +648,29 @@ mod tests {
         let mut sim = Sim::of(&[2, 2], IDLE);
         sweep(&mut sim, 3, 1);
         assert_eq!(sim.rounds, [0]);
+    }
+
+    /// A sweep's cost is bounded by what it is asked for: eight looks for
+    /// each page wanted (sixty-four at least), the next sweep going on
+    /// from there; pages not in memory cost no look.
+    #[test]
+    fn a_sweep_looks_at_a_few_pages_for_each_page_wanted() {
+        let mut sim = Sim::new(vec![[vec![IDLE], vec![USED; 300]].concat()]);
+        let swept = sweep(&mut sim, 0, 2);
+        assert_eq!((swept.taken, sim.looks.len()), (1, LOOKS_MIN as usize));
+        assert_eq!(sim.hands[0], LOOKS_MIN);
+        // One that has taken nothing yet goes on past it - round at most,
+        // as before the budget: a reclaim that gives nothing would have
+        // a first touch call reclaim stalled while pages are still there
+        // to take once their bits are cleared.
+        let swept = sweep(&mut sim, swept.at, 1);
+        assert_eq!(swept.taken, 1);
+        assert_eq!(sim.looks[LOOKS_MIN as usize], (0, LOOKS_MIN), "on from where the last stopped");
+        assert_eq!(sim.looks.len(), LOOKS_MIN as usize + (301 - LOOKS_MIN as usize) + 1);
+        assert_eq!(*sim.looks.last().unwrap(), (0, 1));
+        // Pages not in memory: passed over, no look.
+        let mut sim = Sim::new(vec![[vec![Page::Out; 1000], vec![IDLE]].concat()]);
+        assert_eq!(sweep(&mut sim, 0, 1).taken, 1);
+        assert_eq!(sim.looks, [(0, 1000)]);
     }
 }

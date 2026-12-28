@@ -673,6 +673,12 @@ fn from_program(frame: &mut Frame) {
     // straight back - call it real. A hart that sets A itself never
     // comes here for it.
     if spurious::Access::from_cause(frame.cause()).is_some() && crate::process::accessed_in(frame.address()) {
+        // A page fault too: the judge's last one is no longer the one
+        // just before the next (it would take a later fault at the same
+        // place for the same fault back, and say it recurred).
+        let cpu = super::cpu();
+        LAST_PC[cpu].store(NONE, Ordering::Relaxed);
+        LAST_PAGE[cpu].store(NONE, Ordering::Relaxed);
         crate::signals::on_return(frame);
         return;
     }
