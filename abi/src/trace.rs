@@ -14,6 +14,12 @@
 //! | 8 | 8 | how many CPUs (blocks) |
 //! | 16 | 8 | events in each CPU's ring |
 //! | 24 | 8 | on: not 0 while tracing (the holder's to write) |
+//! | 32 | 8 | only: the kinds recorded, bit `1 << kind` each; 0 for every kind (the holder's to write; fs-pages-1) |
+//!
+//! `only` is for the profiler: with every kind on, each system call and
+//! message writes events, which slowed a file request under `profile`
+//! from 55 to 200 us and overflowed the rings (fs-pages-1); its samples
+//! alone cost nothing between them.
 //!
 //! A CPU's block: its `written` count (8 bytes: events ever written,
 //! each CPU's own), padding to `BLOCK_HEADER`, then its ring of events,
@@ -186,6 +192,7 @@ impl Trace {
         trace.word(8).store(cpus as u64, Ordering::Relaxed);
         trace.word(16).store(slots as u64, Ordering::Relaxed);
         trace.word(24).store(0, Ordering::Relaxed);
+        trace.word(32).store(0, Ordering::Relaxed);
         for cpu in 0..cpus {
             trace.word(trace.block(cpu)).store(0, Ordering::Relaxed);
         }
@@ -242,6 +249,23 @@ impl Trace {
     /// Switches tracing on or off: the holder's.
     pub fn set_on(&self, on: bool) {
         self.word(24).store(u64::from(on), Ordering::Release);
+    }
+
+    /// Whether events of `kind` are recorded while tracing is on: all of
+    /// them unless `set_only` said which (fs-pages-1). Asked only once
+    /// `on` said yes.
+    #[inline]
+    pub fn wants(&self, kind: u16) -> bool {
+        let only = self.word(32).load(Ordering::Relaxed);
+        only == 0 || (kind < 64 && only & (1u64 << kind) != 0)
+    }
+
+    /// Records only the kinds in `kinds` from now on (an empty list:
+    /// every kind again): the holder's, before `set_on`, and back to
+    /// every kind after it.
+    pub fn set_only(&self, kinds: &[u16]) {
+        let only = kinds.iter().filter(|&&kind| kind < 64).fold(0u64, |mask, &kind| mask | 1u64 << kind);
+        self.word(32).store(only, Ordering::Release);
     }
 
     /// Events ever written on `cpu`.
@@ -708,6 +732,27 @@ mod tests {
         assert_eq!((again, from), (std::vec![2], [3, 1]));
         holder.set_on(false);
         assert!(!kernel.on());
+    }
+
+    #[test]
+    fn only_the_kinds_asked_for_are_wanted() {
+        let mut m = memory(1, 16);
+        let kernel = unsafe { Trace::create(m.as_mut_ptr().cast(), m.len() * 8, 1) }.unwrap();
+        let holder = unsafe { Trace::open(m.as_mut_ptr().cast(), m.len() * 8) }.unwrap();
+        // Every kind until asked.
+        assert!(kernel.wants(kind::SYSCALL) && kernel.wants(kind::SAMPLE) && kernel.wants(kind::POKED));
+        holder.set_only(&[kind::SAMPLE]);
+        assert!(kernel.wants(kind::SAMPLE));
+        assert!(!kernel.wants(kind::SYSCALL) && !kernel.wants(kind::SYSCALL_END) && !kernel.wants(kind::IPC));
+        // A kind past the mask is never wanted, nor taken into it.
+        holder.set_only(&[kind::SEND, 64, 200]);
+        assert!(kernel.wants(kind::SEND) && !kernel.wants(kind::SAMPLE) && !kernel.wants(64));
+        holder.set_only(&[]);
+        assert!(kernel.wants(kind::SYSCALL) && kernel.wants(200));
+        // A made header starts with every kind, whatever was there.
+        m.iter_mut().for_each(|w| *w = u64::MAX);
+        let again = unsafe { Trace::create(m.as_mut_ptr().cast(), m.len() * 8, 1) }.unwrap();
+        assert!(again.wants(kind::SYSCALL) && !again.on());
     }
 
     #[test]
