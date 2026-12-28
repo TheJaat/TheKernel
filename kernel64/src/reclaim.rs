@@ -331,11 +331,23 @@ impl<'a> Hand<'a> {
 
     /// Whether object `i`'s pages go in turn (`in_turn`), worked out
     /// once while the hand is in it.
+    ///
+    /// By its maker's account, which is the program that uses it for a
+    /// heap's swap piece (its maker and its only toucher: swapcheck's 160
+    /// MiB is nine pieces, none a quarter alone). Not for the objects
+    /// whose maker is a service holding them for others: a FILE object
+    /// (j79-shared-1) is the file service's, charged to it, and mapped by
+    /// whoever shares the file - the file service holding much of memory
+    /// says nothing of how those programs use each page. Those keep their
+    /// second chance; a clean object (code, read-only files) is charged
+    /// to nobody and keeps it too.
     fn in_turn(&mut self, i: usize) -> bool {
         match self.in_turn {
             Some((at, in_turn)) if at == i => in_turn,
             _ => {
-                let in_turn = self.objects[i].account().is_some_and(|account| clock::in_turn(account.used(), self.total));
+                let object = &self.objects[i];
+                let in_turn = !object.pager().is_some_and(|paged| paged.file)
+                    && object.account().is_some_and(|account| clock::in_turn(account.used(), self.total));
                 self.in_turn = Some((i, in_turn));
                 in_turn
             }

@@ -653,3 +653,32 @@ pub unsafe fn hardware_access_flag_on() -> bool {
     }
     true
 }
+
+/// Whether this CPU sets the access flag itself (FEAT_HAFDBS); where it
+/// cannot, `TCR_EL1.HA` - taken from the boot CPU - is cleared here, the
+/// bit being RES0 on it (reclaim-recency-1).
+///
+/// # Safety
+/// On this CPU, as it is set up, before it runs any thread.
+pub unsafe fn hardware_access_flag_here() -> bool {
+    let features: u64;
+    // SAFETY: reading an ID register.
+    unsafe { asm!("mrs {}, id_aa64mmfr1_el1", out(reg) features, options(nomem, nostack, preserves_flags)) };
+    if kernel64::aarch64::hardware_access_flag(features) {
+        return true;
+    }
+    // SAFETY: one bit of TCR_EL1 cleared, which only makes this CPU
+    // fault where it would have set AF; the tables stay valid.
+    unsafe {
+        asm!(
+            "mrs {t}, tcr_el1",
+            "bic {t}, {t}, {ha}",
+            "msr tcr_el1, {t}",
+            "isb",
+            t = out(reg) _,
+            ha = in(reg) kernel64::aarch64::TRANSLATION_HARDWARE_ACCESS,
+            options(nostack, preserves_flags),
+        );
+    }
+    false
+}

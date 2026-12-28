@@ -144,14 +144,25 @@ pub fn sweep(ring: &mut impl Ring, start: usize, want: usize) -> Swept {
         return swept;
     }
     let budget = (want as u64).saturating_mul(LOOKS_PER_PAGE).max(LOOKS_MIN);
-    let first = swept.at;
-    let first_hand = match ring.hand(first) {
-        hand if hand < ring.pages(first) => hand,
-        _ => 0,
-    };
+    // Where a turn begins in its first object: its hand, or its start if
+    // the hand is past its end.
+    fn first_hand_of(ring: &impl Ring, first: usize) -> u64 {
+        match ring.hand(first) {
+            hand if hand < ring.pages(first) => hand,
+            _ => 0,
+        }
+    }
+    let mut first = swept.at;
+    let mut first_hand = first_hand_of(&*ring, first);
     let mut looked = 0u64;
     // Objects come to: once round, and the first again, up to its hand.
     let mut visited = 0usize;
+    // A turn that found every page used took none (their bits cleared,
+    // and forgotten at the list's end): a second turn then takes them,
+    // as textbook CLOCK does - a reclaim that gives nothing while every
+    // page could go would have a first touch call reclaim stalled.
+    let mut used_seen = false;
+    let mut second = false;
     loop {
         let i = swept.at;
         let pages = ring.pages(i);
@@ -179,7 +190,8 @@ pub fn sweep(ring: &mut impl Ring, start: usize, want: usize) -> Swept {
                 }
                 looked += 1;
                 match ring.look(i, page) {
-                    Found::Absent | Found::Used => {}
+                    Found::Absent => {}
+                    Found::Used => used_seen = true,
                     Found::Taken => swept.taken += 1,
                     Found::Full => {
                         swept.full = true;
@@ -194,9 +206,17 @@ pub fn sweep(ring: &mut impl Ring, start: usize, want: usize) -> Swept {
             // next turn, and the hand on to the next.
             if full_here {
             } else if again {
-                // Where it began: the hand rests here.
+                // Where it began: the hand rests here - or, the turn
+                // having taken nothing of used pages, goes round again.
                 ring.set_hand(i, page.min(end));
-                return swept;
+                if second || swept.taken > 0 || swept.full || !used_seen {
+                    return swept;
+                }
+                second = true;
+                visited = 0;
+                first = i;
+                first_hand = first_hand_of(&*ring, first);
+                continue;
             } else {
                 ring.set_hand(i, 0);
             }
@@ -206,8 +226,17 @@ pub fn sweep(ring: &mut impl Ring, start: usize, want: usize) -> Swept {
             ring.round();
         }
         visited += 1;
-        if swept.taken >= want || (looked >= budget && swept.taken > 0) || visited > objects {
+        if swept.taken >= want || (looked >= budget && swept.taken > 0) {
             return swept;
+        }
+        if visited > objects {
+            if second || swept.taken > 0 || swept.full || !used_seen {
+                return swept;
+            }
+            second = true;
+            visited = 0;
+            first = swept.at;
+            first_hand = first_hand_of(&*ring, first);
         }
     }
 }
@@ -400,39 +429,57 @@ mod tests {
         assert!(sim.is_in(0, 2), "used again: kept again");
     }
 
-    /// A sweep looks at each page at most once: when every page was used
-    /// it takes none, and the next one takes those not used since.
+    /// Every page used: the first turn clears every bit and takes
+    /// nothing; the same sweep goes round once more - its bits forgotten
+    /// at the list's end between - and takes what it wants then, as
+    /// textbook CLOCK does. A reclaim of all-hot pages still gives.
     #[test]
-    fn one_turn_at_most_then_the_next_reclaim_takes() {
+    fn all_pages_used_a_second_turn_takes_them() {
         let mut sim = Sim::of(&[3, 2], USED);
         sim.hands[0] = 1;
+        let swept = sweep(&mut sim, 0, 2);
+        assert_eq!(swept.taken, 2);
+        assert_eq!(sim.looks[..5], [(0, 1), (0, 2), (1, 0), (1, 1), (0, 0)], "the first turn: every page once, round from where it was");
+        assert_eq!(sim.looks[5..], [(0, 1), (0, 2)], "the second: from where the first began");
+        assert!(sim.rounds.iter().any(|&at| at <= 5), "the list's end passed between the two looks at a page");
+        // Wanting more than there is: two turns at most, then it ends.
+        let mut sim = Sim::of(&[3, 2], USED);
         let swept = sweep(&mut sim, 0, 10);
-        assert_eq!(swept.taken, 0);
-        assert_eq!(sim.looks, [(0, 1), (0, 2), (1, 0), (1, 1), (0, 0)], "every page once, round from where it was");
-        assert_eq!(swept.at, 0);
-        assert_eq!(sim.hands[0], 1, "it ends where it began");
-        let swept = sweep(&mut sim, swept.at, 10);
-        assert_eq!(swept.taken, 5, "not used since: all taken");
+        assert_eq!(swept.taken, 5);
+        assert_eq!(sim.looks.len(), 10);
     }
 
-    /// The mutant "never clear": with the bits never cleared, a used page
-    /// would never go - a sweep over used pages takes nothing, ever.
+    /// A turn that took a page, met a full channel, or found nothing
+    /// used goes round once only.
+    #[test]
+    fn a_second_turn_only_when_the_first_found_only_used_pages() {
+        let mut sim = Sim::new(vec![vec![USED, IDLE, USED]]);
+        let swept = sweep(&mut sim, 0, 3);
+        assert_eq!((swept.taken, sim.looks.len()), (1, 3));
+        let mut sim = Sim::new(vec![vec![USED, Page::Refused], vec![USED]]);
+        let swept = sweep(&mut sim, 0, 3);
+        assert!(swept.full);
+        assert_eq!((swept.taken, sim.looks.len()), (0, 3));
+        let mut sim = Sim::of(&[3], Page::Out);
+        assert_eq!(sweep(&mut sim, 0, 3).taken, 0);
+        assert!(sim.looks.is_empty());
+    }
+
     /// The first object's hand past its end (made shorter): the sweep
     /// starts it from its start, and so, back at it once round, has
-    /// nothing more to look at there - no page is looked at twice.
+    /// nothing more to look at there - no page is looked at twice in a
+    /// turn.
     #[test]
     fn a_hand_past_its_objects_end_starts_it_from_its_start_once() {
-        let mut sim = Sim::of(&[3], USED);
+        let mut sim = Sim::of(&[3], IDLE);
         sim.hands[0] = 5;
+        sim.objects[0][2] = USED;
         let swept = sweep(&mut sim, 0, 3);
-        assert_eq!(swept.taken, 0);
+        assert_eq!(swept.taken, 2);
         assert_eq!(sim.looks, [(0, 0), (0, 1), (0, 2)]);
         assert_eq!(sim.hands[0], 0);
     }
 
-    /// Held up stays over sweeps that did not come to the full object,
-    /// until the hand passed the list's end twice, or a reclaim met its
-    /// want.
     /// RISC-V: recency only where the hart updates A itself.
     #[test]
     fn a_riscv_hart_sets_a_itself_only_with_svadu_alone() {
@@ -451,6 +498,9 @@ mod tests {
         assert!(!recency());
     }
 
+    /// Held up stays over sweeps that did not come to the full object,
+    /// until the hand passed the list's end twice, or a reclaim met its
+    /// want.
     #[test]
     fn held_up_lasts_until_the_hand_has_been_round_again() {
         assert_eq!(held_up(false, 7, true, false, 0), (true, 0));
@@ -466,6 +516,9 @@ mod tests {
         assert_eq!(held_up(true, 0, false, true, 0), (false, 0));
     }
 
+    /// The mutant "never clear": with the bits never cleared, a used page
+    /// would never go - a sweep over used pages takes nothing, ever,
+    /// its second turn included.
     #[test]
     fn never_clearing_the_bit_takes_nothing() {
         let mut sim = Sim::of(&[4], USED);

@@ -693,8 +693,17 @@ extern "C" fn secondary_main(index: u64) -> ! {
         mmu::low_half_off();
         gic::init_here(index as usize);
     }
+    // The access flag set by this CPU too, or reclaim's recency off for
+    // all (reclaim-recency-1): it took the boot CPU's TCR_EL1.HA, which
+    // a core without FEAT_HAFDBS (a big.LITTLE part's other kind) does
+    // not have. Its HA cleared, and every page in turn from now on.
+    // SAFETY: this CPU, interrupts off, before it runs any thread.
+    let hardware_access_flag = unsafe { super::mmu::hardware_access_flag_here() };
     let again = if UP_BEFORE[index as usize].load(Ordering::Acquire) { " again (K256)" } else { "" };
     kprintln!("[smp] CPU {} awake{again}: named {:#x}, stack below {:#x}", super::cpu(), psci::name(own_mpidr()), START.stack_top.load(Ordering::Relaxed));
+    if !hardware_access_flag && kernel64::memory::clock::recency() {
+        kprintln!("[smp] CPU {} does not set the access flag itself: {}", super::cpu(), kernel64::memory::clock::set_recency(false));
+    }
     // Release: the boot CPU, seeing this, also sees everything above.
     if STATE.compare_exchange(ARRIVED, AWAKE, Ordering::AcqRel, Ordering::Acquire).is_err() {
         // The boot CPU gave up waiting while this one set itself up,
