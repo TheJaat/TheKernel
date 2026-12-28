@@ -425,6 +425,11 @@ if [ "$ARCH" = x86_64 ]; then
     # line typed did not run", a stall report and Ctrl+Alt+SysRq at
     # every boot (gui64-stall-1).
     steps="$steps q next:[shell],ran,\"view"
+    # The wallpaper's memory must be sealed (desktop-basics-1 round 2):
+    # wallcheck (on this disk only) gives a DESK_PICTURE whose memory it
+    # still maps writable - refused - then a sealed one, then none. No
+    # window of its own, so the windows below open where they did.
+    steps="$steps $(keys 'wallcheck') ret see:[wallcheck],done"
 fi
 
 # A C program's window (K275, k275-capi-1): notes, written in C on
@@ -910,6 +915,9 @@ python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is
 if [ "$ARCH" = x86_64 ]; then
     said '\[display\] wallpaper 64x32, from window [0-9]+' "view's w did not give the display a wallpaper (K231)"
     said '\[display\] wallpaper: none, from window [0-9]+' "view's W did not take the wallpaper away (K231)"
+    said '\[display\] wallpaper: its wallpaper.s memory is not sealed, refused' "a wallpaper whose memory is not sealed was taken (desktop-basics-1)"
+    said '\[display\] wallpaper 2x2 \(fill\), from wallpaper' "a sealed desk picture was not taken (desktop-basics-1)"
+    said '\[display\] wallpaper: none, from wallpaper' "the desk picture's none was not taken (desktop-basics-1)"
     python3 -I -c '
 import sys
 def load(name):
