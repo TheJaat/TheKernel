@@ -130,6 +130,8 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     // The other CPUs (k175-7), one after another.
     kprintln!();
     // SAFETY: once, on the boot CPU, after platform::init; no process yet.
+    // Reclaim's recency (reclaim-recency-1): x86 sets A itself.
+    kprintln!("{}", kernel64::memory::clock::set_recency(true));
     unsafe { arch::smp::start(&madt) };
     arch::spec::init(None);
 

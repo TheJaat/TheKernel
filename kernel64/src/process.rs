@@ -1975,8 +1975,10 @@ impl Young {
     /// `unmap_paged` takes them in - and no other.
     pub fn used(&mut self, mappings: &[(Arc<Process>, u64)], object: &Arc<MemoryObject>, n: u64, frame: PhysAddr) -> bool {
         // No bit to read in these CPUs' tables (`paging::Format::
-        // accessed_bit`): nothing taken, not a lock either.
-        if !ACCESSED_BIT {
+        // accessed_bit`), or none the hardware sets for nothing
+        // (`clock::recency`): nothing taken, not a lock either. No bit
+        // is cleared then, so no access fault comes of reclaim.
+        if !ACCESSED_BIT || !kernel64::memory::clock::recency() {
             return false;
         }
         let mut used = false;

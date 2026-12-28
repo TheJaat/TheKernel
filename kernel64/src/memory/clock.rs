@@ -46,6 +46,8 @@
 //! then, and the next reclaim - after the next system call - takes those
 //! still not used again.
 
+use core::sync::atomic::{AtomicBool, Ordering};
+
 /// Past this share of the machine's memory, a program's pages go in
 /// turn (`in_turn`): a quarter.
 pub const MOST_OF_MEMORY: u64 = 4;
@@ -208,6 +210,44 @@ pub fn sweep(ring: &mut impl Ring, start: usize, want: usize) -> Swept {
             return swept;
         }
     }
+}
+
+/// Whether reclaim reads the accessed bits at all (reclaim-recency-1):
+/// only where the hardware sets them for nothing - x86's A, AArch64's AF
+/// with FEAT_HAFDBS, RISC-V's A with Svadu. Where every first use after
+/// a clear is a fault the kernel takes (AArch64 without HAFDBS, RISC-V
+/// without Svadu), the faults cost more than the second chances save:
+/// on AArch64 under TCG swapcheck 160's median went from 21394 ticks to
+/// 27120. There, and on the ports that read no bit, pages go in turn,
+/// as before. Set once at boot, before the other CPUs start.
+static RECENCY: AtomicBool = AtomicBool::new(false);
+
+/// Sets `recency` (at boot); what the boot's log says of it.
+pub fn set_recency(on: bool) -> &'static str {
+    RECENCY.store(on, Ordering::Relaxed);
+    recency_said(on)
+}
+
+/// Whether reclaim reads the accessed bits (`RECENCY`).
+pub fn recency() -> bool {
+    RECENCY.load(Ordering::Relaxed)
+}
+
+/// The boot's line for `set_recency`.
+pub const fn recency_said(on: bool) -> &'static str {
+    if on {
+        "[memory] reclaim: recency on (hardware accessed bit): a page used since the hand last came by is kept"
+    } else {
+        "[memory] reclaim: recency off (no hardware accessed bit): pages go in turn"
+    }
+}
+
+/// Whether a RISC-V hart sets A (and D) itself (`RECENCY`): it has
+/// Svadu, and not Svade as well - with both, whether it does is
+/// `menvcfg.ADUE`'s, which the kernel neither reads nor asks the
+/// firmware to set, so it takes the faulting behaviour as the one there.
+pub const fn riscv_hardware_accessed(svadu: bool, svade: bool) -> bool {
+    svadu && !svade
 }
 
 /// Whether reclaim is held up by a full pager's channel (m5-swap-1),
@@ -393,6 +433,24 @@ mod tests {
     /// Held up stays over sweeps that did not come to the full object,
     /// until the hand passed the list's end twice, or a reclaim met its
     /// want.
+    /// RISC-V: recency only where the hart updates A itself.
+    #[test]
+    fn a_riscv_hart_sets_a_itself_only_with_svadu_alone() {
+        assert!(riscv_hardware_accessed(true, false));
+        assert!(!riscv_hardware_accessed(true, true));
+        assert!(!riscv_hardware_accessed(false, false));
+        assert!(!riscv_hardware_accessed(false, true));
+    }
+
+    #[test]
+    fn recency_is_off_until_set_and_said_either_way() {
+        assert!(recency_said(true).contains("recency on") && recency_said(false).contains("recency off"));
+        assert_eq!(set_recency(true), recency_said(true));
+        assert!(recency());
+        assert_eq!(set_recency(false), recency_said(false));
+        assert!(!recency());
+    }
+
     #[test]
     fn held_up_lasts_until_the_hand_has_been_round_again() {
         assert_eq!(held_up(false, 7, true, false, 0), (true, 0));

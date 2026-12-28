@@ -849,12 +849,14 @@ impl Format {
     /// it; None where it does not, and every page counts as unused.
     ///
     /// - x86's A (bit 5): set by the CPU itself on any access.
-    /// - AArch64's AF: set by nobody but the kernel here - the CPUs the
-    ///   kernel runs on are not asked to manage it (TCR_EL1.HA), so a
-    ///   use of a page whose AF is clear is an access flag fault, which
-    ///   sets it (`mark_accessed`) and runs the instruction again.
-    /// - RISC-V's A: set by the hart (Svadu, and QEMU's harts) or, on
-    ///   one without, a page fault that sets it the same way.
+    /// - AArch64's AF: set by the CPU where it has FEAT_HAFDBS, asked to
+    ///   at boot (TCR_EL1.HA, `arch::mmu::hardware_access_flag_on`).
+    ///   Elsewhere a use of a page whose AF is clear is an access flag
+    ///   fault, which sets it (`mark_accessed`) - and reclaim then reads
+    ///   no bit at all (`memory::clock::recency`).
+    /// - RISC-V's A: set by the hart (Svadu) or, on one without, a page
+    ///   fault that sets it the same way - and reclaim then reads no bit
+    ///   (`memory::clock::recency`).
     ///
     /// Not ARMv7's LPAE entries: their access flag faults would need
     /// the ARMv7 port's fault path, which does not handle them yet. Nor
