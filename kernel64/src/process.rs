@@ -848,6 +848,11 @@ impl Process {
         self.kill_requested.load(Ordering::Acquire)
     }
 
+    /// Whether any signal is pending for it (`take_signal`'s first look).
+    pub fn has_signals_pending(&self) -> bool {
+        self.signals_pending.load(Ordering::Acquire) != 0
+    }
+
     /// Whether a thread of it (but the exec's own: threads.rs) is to stop:
     /// a kill, or an exec stopping the others (J57).
     pub fn must_stop(&self) -> bool {
@@ -4955,17 +4960,14 @@ pub fn signal_waiting() -> bool {
 pub fn take_signal() -> Option<(abi::signal::Info, u64)> {
     // Not on a thread that refuses them (SIGNALS_REFUSE): left pending
     // for the next of the process's other threads on its way back.
-    if !crate::threads::takes_signals() {
-        return None;
-    }
     // Nothing pending (nearly every return): no clone of the process's
     // `Arc` and no lock of its infos, both on lines its other threads'
     // CPUs write at their own returns (k252-wake-2). The bits change
     // only under that lock: a signal whose bit is not seen here was sent
     // after this look, as one sent after the lock was let go would have
     // been, and is taken at the next return - the sender interrupts a
-    // thread running elsewhere.
-    if threads::with_current_process(|process| process.is_none_or(|process| process.signals_pending.load(Ordering::Acquire) == 0)) {
+    // thread running elsewhere. Both looked at in one (spawn-fast-1).
+    if !threads::signal_waiting() {
         return None;
     }
     let process = current()?;

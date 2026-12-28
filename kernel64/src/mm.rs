@@ -1356,6 +1356,12 @@ static TRIM_WANTED: AtomicBool = AtomicBool::new(false);
 /// freed. The heap's end comes down only if nothing grew the heap
 /// meanwhile - growing maps at the end, past the tail, so the two never
 /// meet; if it did grow, the tail stays a hole in the heap's addresses.
+/// Whether a free left a tail worth giving back (`trim_heap`'s first
+/// look): for a system call's way back (spawn-fast-1).
+pub fn trim_wanted() -> bool {
+    TRIM_WANTED.load(Ordering::Relaxed)
+}
+
 pub fn trim_heap() -> usize {
     // Read first, and swapped only when set (k252-wake-2): this runs at
     // the end of every system call on every CPU, and the swap was a

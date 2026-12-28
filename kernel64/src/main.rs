@@ -74,6 +74,7 @@ mod efi;
 mod logtap;
 mod machine;
 mod tracing;
+mod timepage;
 mod debug;
 mod dump;
 mod watchdog;
@@ -1006,6 +1007,8 @@ pub(crate) fn start_init(
     power::offer(&to_init, machine.firmware_call);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
+    // The clock's line for programs to read (spawn-fast-1).
+    timepage::init();
     ipc::offer_linker(&to_init);
     ipc::offer_jit(&to_init);
     // The clean-pages handle (clean-pager-1): the file services' alone.
@@ -1627,6 +1630,8 @@ fn start_init(info: &BootInfo) {
     platform_devices::offer(&to_init);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
+    // The clock's line for programs to read (spawn-fast-1).
+    timepage::init();
     ipc::offer_linker(&to_init);
     ipc::offer_jit(&to_init);
     // The clean-pages handle (clean-pager-1): the file services' alone.

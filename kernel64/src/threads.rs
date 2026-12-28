@@ -1434,6 +1434,44 @@ pub fn with_current_process<R>(f: impl FnOnce(Option<&Arc<Process>>) -> R) -> R 
     result
 }
 
+/// Whether a system call's way back to user mode has work to do on this
+/// CPU (spawn-fast-1): a wake-up or a request to choose again made here
+/// (`preempt_if_asked`'s two hints), a scheduling context whose budget
+/// may be spent (`throttle_if_spent`), or the process asked to stop - a
+/// kill, or an exec stopping its other threads (`process::stop_if_killed`).
+/// One look at each, as Linux's way back looks at its thread's work
+/// flags, where each of those functions took interrupts off and on again
+/// for its own: nearly always nothing is asked, and the call then goes
+/// back with none of them called (`syscall::dispatch_inner`).
+///
+/// With interrupts off, kept off by the caller until it is back in user
+/// mode: whatever an interrupt asks after this look is then taken on the
+/// interrupt's own way back (`signals::on_return`, the timer's
+/// `preempt_if_needed`), the moment the program runs again - as for
+/// anything asked after those functions' own looks, before.
+pub fn way_back_work() -> bool {
+    let hot = &HOT[arch::cpu()];
+    if hot.sync_woken.load(Ordering::Relaxed) != 0 || hot.asked.load(Ordering::Relaxed) {
+        return true;
+    }
+    // SAFETY: as in `charge`: the running thread's record lives while it
+    // runs, and with interrupts off it runs here until this returns.
+    let thread = unsafe { &*here() };
+    thread.context.is_some() || thread.process.as_ref().is_some_and(|process| process.must_stop())
+}
+
+/// Whether a signal may be waiting for the running thread (spawn-fast-1):
+/// it takes signals (SIGNALS_REFUSE) and its process has one pending -
+/// `process::take_signal`'s first two looks, at once.
+pub fn signal_waiting() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `charge`.
+    let thread = unsafe { &*here() };
+    let waiting = !thread.refuses_signals && thread.process.as_ref().is_some_and(|process| process.has_signals_pending());
+    arch::restore_interrupts(were_enabled);
+    waiting
+}
+
 /// The process the running thread belongs to, if any.
 pub fn current_process() -> Option<Arc<Process>> {
     let were_enabled = arch::disable_interrupts();

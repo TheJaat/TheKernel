@@ -65,13 +65,22 @@ fn change_time(change: impl FnOnce(u64, u64) -> (u64, i64, u64)) {
     SLEW_TOTAL.store(total as u64, Ordering::Relaxed);
     SLEW_START.store(start, Ordering::Relaxed);
     TIME_SEQ.store(seq + 2, Ordering::Release);
+    // Programs' readings follow (spawn-fast-1): after TIME_SEQ is even
+    // again, which `page_line` waits for, and before interrupts are let
+    // in - preempted between the two, programs would read the old line
+    // for as long as this thread waited, and a slew replaced by one the
+    // other way (the new line meets the old one only at this instant)
+    // would put their time of day back by the rates' difference over
+    // that wait (review of spawn-fast-1).
+    crate::timepage::publish();
     arch::restore_interrupts(were_enabled);
 }
 
-/// The time of day at MONOTONIC `mono`, from the three.
+/// The time of day at MONOTONIC `mono`, from the three: the time page's
+/// sum (abi::timepage, spawn-fast-1), so a program's reading there and
+/// CLOCK's agree.
 fn day(epoch: u64, total: i64, start: u64, mono: u64) -> u64 {
-    let slewed = kernel64::slew::taken(total, mono.saturating_sub(start));
-    (i128::from(epoch) + i128::from(mono) + i128::from(slewed)).clamp(0, i128::from(u64::MAX)) as u64
+    abi::timepage::day(epoch, total, start, mono)
 }
 
 /// Starts the clock: now is 0 since boot, and `rtc` - seconds since
@@ -84,6 +93,7 @@ pub fn start(rtc: Option<u64>) {
         EPOCH.store(seconds * NANOS, Ordering::Relaxed);
     }
     HZ.store(arch::clock_hz(), Ordering::Release);
+    crate::timepage::publish();
 }
 
 pub fn started() -> bool {
@@ -130,6 +140,9 @@ pub fn resume_at(ns: u64) {
     REBASED_NS.store(ns, Ordering::Relaxed);
     REFINED_HZ.store(hz, Ordering::Relaxed);
     REFINED.store(true, Ordering::Release);
+    // The time page's line too (spawn-fast-1): a program's reading begun
+    // before the snapshot starts over (abi::timepage's read rule).
+    crate::timepage::publish();
 }
 
 pub fn monotonic() -> u64 {
@@ -174,6 +187,7 @@ pub fn refine_rate(hz: u64) -> bool {
     REFINED_HZ.store(hz, Ordering::Relaxed);
     REFINED.store(true, Ordering::Release);
     arch::restore_interrupts(were_enabled);
+    crate::timepage::publish();
     true
 }
 
@@ -201,6 +215,28 @@ pub fn adjust_realtime(offset_ns: i64) -> kernel64::slew::How {
         }
     });
     how
+}
+
+/// The clock's line and the time of day's three, as the time page holds
+/// them (spawn-fast-1, abi::timepage), `counter` the way programs read
+/// the counter: EPOCH and the slew read while nothing changed them.
+/// Unlike `realtime`, never given up on: what it reads goes on to every
+/// program, so a torn one must never be taken. It cannot wait for ever:
+/// it is called (timepage::publish) only from threads and the resume,
+/// never from an interrupt that may have stopped a change on its own
+/// CPU, and a change on another ends without waiting for it.
+pub fn page_line(counter: u64) -> abi::timepage::Line {
+    let (at, ns, hz) = line();
+    let (epoch, slew_total, slew_start) = loop {
+        let seq = TIME_SEQ.load(Ordering::Acquire);
+        let three = (EPOCH.load(Ordering::Relaxed), SLEW_TOTAL.load(Ordering::Relaxed) as i64, SLEW_START.load(Ordering::Relaxed));
+        core::sync::atomic::fence(Ordering::Acquire);
+        if seq % 2 == 0 && TIME_SEQ.load(Ordering::Relaxed) == seq {
+            break three;
+        }
+        core::hint::spin_loop();
+    };
+    abi::timepage::Line { counter, at, ns, hz, epoch, slew_total, slew_start }
 }
 
 pub fn realtime() -> u64 {
