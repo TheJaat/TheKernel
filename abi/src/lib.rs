@@ -6603,6 +6603,12 @@ pub mod power {
     /// A thermal zone at a trip point: value the tenths of a degree
     /// Celsius; the text names the zone and the trip.
     pub const EVENT_THERMAL: u8 = 7;
+    /// Whether the batteries charge (power-watch-1): value 1 charging,
+    /// 0 not - on the battery, or on the mains and full or held below
+    /// full (a charge limit). Told with the state where a battery's
+    /// charge is known, then when it changes; the source (EVENT_SOURCE)
+    /// says whether the mains are there.
+    pub const EVENT_CHARGING: u8 = 8;
     /// The levels EVENT_BATTERY is told at as soon as they are reached,
     /// on battery: a desktop warns at the first, and should save at the
     /// second.
