@@ -270,10 +270,12 @@ fn kvm_has_pv_eoi() -> bool {
 /// has a host CPU of its own (K252, k252-wake-1): the idle loop polls
 /// before halting only with both, by default (`threads::decide_halt_poll`).
 pub fn under_kvm() -> (bool, bool) {
-    use core::arch::x86_64::__cpuid;
+    // CPUID by this file's alias, not core::arch::x86_64's: i686 builds
+    // this file too (K175 - k252-wake-1's x86_64 name broke its build).
+    use self::cpuid_arch::__cpuid;
     use kernel64::hypervisor::{self, Answer};
     let ask = |leaf| {
-        let r = __cpuid(leaf); // CPUID exists on every x86_64 CPU
+        let r = __cpuid(leaf); // CPUID exists on every x86_64 CPU, and every i686 one K175 runs on
         Answer { eax: r.eax, ebx: r.ebx, ecx: r.ecx, edx: r.edx }
     };
     let (ecx, top) = (ask(1).ecx, ask(0x4000_0000));

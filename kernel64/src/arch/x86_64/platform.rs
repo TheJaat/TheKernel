@@ -816,6 +816,11 @@ pub fn pit_windows() -> (u64, u64, u64, u64, bool, Option<u64>) {
 /// take, less TME-MK's key-id bits - `platform_check::x86_address_limit`
 /// on what the CPU says.
 pub fn address_limit() -> u64 {
+    // core::arch::x86's on i686, which builds this file too by path (K175:
+    // platform-dev-1's x86_64 name broke its build); the same instructions.
+    #[cfg(target_arch = "x86")]
+    use core::arch::x86::{__cpuid, __cpuid_count};
+    #[cfg(target_arch = "x86_64")]
     use core::arch::x86_64::{__cpuid, __cpuid_count};
     // CPUID is on every x86_64 CPU; leaves past the highest one the CPU
     // reports are not read.

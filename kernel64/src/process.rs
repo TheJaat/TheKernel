@@ -5562,11 +5562,17 @@ pub fn copy_message_from_user(pointer: u64, length: u64) -> Result<kernel64::cha
     let mut bytes = kernel64::channel::Bytes::reserved(length).ok_or(Error::OutOfMemory)?;
     with_user_pages(pointer, length as u64, false, |pieces| {
         for &(physical, length) in pieces {
-            let source = phys_to_virt(PhysAddr::new(physical)).as_ptr::<u8>();
+            // Through mm::with_page, as copy_from_user, not phys_to_virt:
+            // on i686 a program's page may be high memory, which has no
+            // direct mapping (k175-8) - phys_to_virt panicked there, in
+            // the first message from such a page (i686-test's 3G and 8G
+            // boots, stack-night-5). Elsewhere with_page is the direct map.
             // SAFETY: the page is mapped (checked) and stays so while
-            // the locks are held; read through the direct map. Inside the
-            // room reserved: the pieces add up to `length`.
-            let pushed = bytes.push(unsafe { core::slice::from_raw_parts(source, length) });
+            // the locks are held; read through the direct map or a
+            // temporary mapping. Inside the room reserved (the pieces add
+            // up to `length`): `push` allocates nothing with the mapping
+            // held.
+            let pushed = mm::with_page(PhysAddr::new(physical), |source| bytes.push(unsafe { core::slice::from_raw_parts(source, length) }));
             debug_assert!(pushed);
         }
     })?;

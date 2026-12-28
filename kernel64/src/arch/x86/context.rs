@@ -303,9 +303,18 @@ pub unsafe fn load_thread_pointer(value: u64) {
 
 /// What a thread's record keeps of its FP registers: nothing on this
 /// CPU, whose switch saves them itself (FXSAVE in the switch's frame),
-/// as on x86_64.
+/// as x86_64's did before k254-fpu-1.
 #[derive(Default)]
 pub struct FpArea;
+
+impl FpArea {
+    /// A thread's (k254-fpu-1's call, from threads.rs, which gave
+    /// x86_64 a block of its own per thread): nothing to make on i686,
+    /// whose switch still saves the registers in its frame (above).
+    pub fn new(_uses: bool) -> FpArea {
+        FpArea
+    }
+}
 
 pub fn set_fpu(_on: bool) {}
 

@@ -31,8 +31,12 @@ pub mod spec;
 pub mod thermal;
 pub mod timer;
 mod vectors;
-/// The hardware watchdog (K223): none, as on AArch64 - the same stubs.
-#[path = "../aarch64/watchdog.rs"]
+/// The hardware watchdog (K223): none - the stubs every port without one
+/// shares. Not aarch64/watchdog.rs, which these were when K175 began:
+/// k223-arm-1 made that AArch64's real one (SBSA's watchdog, pseudo-NMIs
+/// on the 64-bit timer registers) and moved the stubs to
+/// watchdog_none.rs.
+#[path = "../watchdog_none.rs"]
 pub mod watchdog;
 
 use core::arch::asm;
@@ -162,7 +166,9 @@ pub fn cpu_leaving(_cpu: usize) {}
 
 pub fn cpu_back(_cpu: usize) {}
 
-pub fn can_power_off() -> bool {
+/// No CPU is switched off when offline here (K256). `cpu` asked as
+/// x86_64's and AArch64's (k256-offline-1's signature).
+pub fn can_power_off(_cpu: usize) -> bool {
     false
 }
 
