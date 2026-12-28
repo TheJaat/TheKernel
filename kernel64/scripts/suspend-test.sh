@@ -34,7 +34,17 @@
 #           running after. Read, and not waited for: QEMU's TCO stands
 #           still in S3 whatever the kernel does, so a machine that
 #           slept past the 24 s proved nothing (a kernel that did not
-#           hold it passed).
+#           hold it passed). And the lock before the sleep (power-watch-1):
+#           a passphrase chosen first (Ctrl+Alt+Delete, L, twice) and
+#           the screen unlocked; then `suspend`: the display, holding
+#           every suspend, locks and draws the lock before it says READY,
+#           and only then the machine sleeps; after the wake the display
+#           started again comes back locked, the keys typed go to the
+#           lock and never to the shell, and after the passphrase the
+#           shell answers.
+# Boot 1: no passphrase chosen and nobody logged in - nothing could
+# unlock a lock - so the display says it sleeps unlocked, and is still
+# ready before the sleep (power-watch-1: the display watches power).
 # Boot 1 also runs `powerwatch 3 hold 100` (suspend-3, K158): waited
 # for, it answers, and is told the wake.
 # TCG or KVM alike; every wait is bounded (qemu-boot.sh's steps).
@@ -139,6 +149,14 @@ text "$LOG.1" | grep -aE '^\[power\] suspend: [0-9]+ of [0-9]+ holders ready$' |
 has "$LOG.1" 'powerwatch: suspending to RAM \(suspending 0\)$' "powerwatch was not told of the suspend"
 has "$LOG.1" 'powerwatch: ready after 100 ms$' "powerwatch did not answer"
 has "$LOG.1" 'powerwatch: suspend: slept [0-9]+ s, and back \(woke 1\)$' "powerwatch was not told of the wake"
+# power-watch-1: the display watches power on its own names and holds
+# the suspend; with nothing to lock with it says so, and is ready
+# before the sleep.
+has "$LOG.1" '^\[display\] watching power: the panel.s battery, and each suspend held until the lock is drawn$' "the display did not watch power"
+has "$LOG.1" '^\[display\] the machine sleeps unlocked: no passphrase chosen and no session.s password to check$' "the display did not say the machine sleeps unlocked"
+ready_at=$(text "$LOG.1" | grep -an '^\[display\] ready for the machine to sleep$' | head -1 | cut -d: -f1)
+s3_at=$(text "$LOG.1" | grep -an '^\[acpi\] suspend: to S3 ' | head -1 | cut -d: -f1)
+[ -n "$ready_at" ] && [ -n "$s3_at" ] && [ "$ready_at" -lt "$s3_at" ] || fail "the display was not ready before the sleep"
 # The clock: the second uptime at least 3 s (the time asleep) past the first.
 text "$LOG.1" | grep -aoE '^up [0-9]+\.[0-9]+ s' | awk '{ print $2 }' > "$LOG.1.uptimes"
 [ "$(wc -l < "$LOG.1.uptimes")" -ge 2 ] || fail "uptime did not answer before and after"
@@ -189,8 +207,13 @@ awk 'NR == 1 { a = $1 } NR == 2 { b = $1 } END { exit !(b >= a + 3) }' "$LOG.3.u
 
 echo "Booting q35 with the firmware's watchdog, read before, in and after a sleep (log: $LOG.4)..."
 python3 -I "$WDAT_TOOL" "$LOG.wdat" || fail "the WDAT could not be made"
-STEPS="see~~:this,machine,is ask:i,/h,0x668 $(keys 'suspend') ret asleep ask:i,/h,0x668 !system_wakeup see~~:suspend:,slept ask:i,/h,0x668 $SCREEN_BACK"
-STEPS="$STEPS $(keys 'uptime') ret ~ $(keys 'poweroff') ret ~~"
+# power-watch-1: a passphrase (qwz) chosen and the screen unlocked
+# first; after the wake, the lock, then qwz to open it.
+# The holders' wait back at its 2 s (boot 3 left 1 s on this disk): the
+# display locks and draws the whole screen in it under TCG.
+LOCK="ctrl-alt-delete next:own,screen l next:choose,a,passphrase q w z ctrl-j next:passphrase,again q w z ctrl-j next:passphrase,chosen q w z ctrl-j next:unlocked pause"
+STEPS="see~~:this,machine,is $(keys 'setting set power.suspend-wait 2000') ret ~ $LOCK ask:i,/h,0x668 $(keys 'suspend') ret asleep ask:i,/h,0x668 !system_wakeup see~~:suspend:,slept ask:i,/h,0x668 $SCREEN_BACK"
+STEPS="$STEPS next~~:it,still,is !screendump,$LOG.4.locked.ppm q w z ctrl-j next:unlocked pause $(keys 'uptime') ret ~ $(keys 'poweroff') ret ~~"
 DISK=$DISK SMP=2 KEYS="$STEPS" QEMU_ARGS="-machine q35 -global ICH9-LPC.noreboot=off $S3 -acpitable file=$LOG.wdat" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG.4" 300 > /dev/null 2> "$LOG.4.err"
 has "$LOG.4" "^\[watchdog\] the firmware's watchdog \(ACPI's WDAT\): the machine resets 24 s after" "watchdog: the firmware's was not armed"
@@ -202,6 +225,48 @@ done)
 has "$LOG.4" '^\[watchdog\] the hardware watchdog, held through the sleep, runs again$' "watchdog: it was not started again after the wake"
 has "$LOG.4" '^up [0-9]+\.[0-9]+ s' "watchdog: the shell did not answer after the wake"
 [ "$(text "$LOG.4" | grep -acE '^Hello from TheTaaJ')" -eq 1 ] || fail "watchdog: the machine was reset"
+# power-watch-1: the lock before the sleep. In order: the passphrase
+# chosen and the screen unlocked; then, the suspend asked, the screen
+# locked, the display ready, the machine asleep; awake, the display
+# started again still locked; the passphrase; the shell's uptime.
+line_of() { text "$LOG.4" | grep -anE "$1" | awk -F: -v after="${2:-0}" '$1 > after { print $1; exit }'; }
+chosen=$(line_of "^\[display\] the system.s screen: a passphrase chosen: the screen is locked$")
+[ -n "$chosen" ] || fail "lock: the passphrase was not chosen"
+opened=$(line_of "^\[display\] the system.s screen: unlocked" "$chosen")
+[ -n "$opened" ] || fail "lock: the screen was not unlocked before the suspend"
+locked=$(line_of "^\[display\] the system.s screen: the screen is locked$" "$opened")
+[ -n "$locked" ] || fail "lock: the display did not lock the screen when the machine was to sleep"
+ready=$(line_of "^\[display\] ready for the machine to sleep$" "$locked")
+[ -n "$ready" ] || fail "lock: the display was not ready after locking"
+asleep=$(line_of "^\[acpi\] suspend: to S3 " "$ready")
+[ -n "$asleep" ] || fail "lock: the machine slept before the display had locked and drawn the screen"
+awake=$(line_of "^\[acpi\] suspend: awake after " "$asleep")
+[ -n "$awake" ] || fail "lock: no wake after the locked sleep"
+still=$(line_of "^\[display\] the screen was locked: it still is$" "$awake")
+[ -n "$still" ] || fail "lock: the display after the wake was not locked"
+again=$(line_of "^\[display\] the system.s screen: unlocked" "$still")
+[ -n "$again" ] || fail "lock: the passphrase did not open the lock after the wake"
+up=$(line_of "^up [0-9]+\.[0-9]+ s" "$again")
+[ -n "$up" ] || fail "lock: the shell did not answer once the lock was opened"
+# What was typed at the lock went to it, never to the shell; and power
+# waited for every holder, the display among them.
+text "$LOG.4" | grep -aqE '\[shell\] line: "qwz"' && fail "lock: the passphrase typed at the lock reached the shell"
+text "$LOG.4" | grep -aE '^\[power\] suspend: [0-9]+ of [0-9]+ holders ready$' | awk '$3 == $5 && $3 > 0 { ok = 1 } END { exit !ok }' \
+    || fail "lock: power did not have every holder ready (the display among them)"
+has "$LOG.4" '^\[power\] suspend: power\.suspend-wait - holders waited for 2000 ms at most$' "lock: the holders' wait was not set back to 2 s"
+# The lock drawn after the wake: the screen's mode, and not one colour.
+[ -f "$LOG.4.locked.ppm" ] || fail "lock: no screen dump of the lock after the wake"
+python3 -I -c '
+import sys
+import re
+data = open(sys.argv[1], "rb").read()
+header = re.match(rb"P6\s+(\d+)\s+(\d+)\s+255\s", data)
+if not header:
+    sys.exit("the screen dump is not a binary PPM")
+pixels = data[header.end():]
+if len(set(pixels[i:i + 3] for i in range(0, len(pixels), 3))) < 2:
+    sys.exit("the lock after the wake is one colour")
+' "$LOG.4.locked.ppm" || fail "lock: the screen after the wake was not drawn"
 
 for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
@@ -210,4 +275,4 @@ for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4"; do
     # drivers), not left stalled for the kernel to cover with COM1.
     text "$l" | grep -aq '\[log\] the log service carried nothing for a second' && fail "the console was taken back from logd ($l): the virtio console stopped writing"
 done
-echo "suspend-test: suspended from the shell and by the lid, with 1 CPU and with 4, woken; the shell, the clock, the disk, the network and every CPU worked after"
+echo "suspend-test: suspended from the shell and by the lid, with 1 CPU and with 4, woken; the shell, the clock, the disk, the network and every CPU worked after; with a passphrase the screen was locked and drawn before the sleep, came back locked, and opened to the shell"
