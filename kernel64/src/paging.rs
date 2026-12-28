@@ -844,6 +844,48 @@ impl Format {
         matches!(self, Format::X86_64 | Format::X86_64La57 | Format::X86Pae)
     }
 
+    /// The bit of a 4 KiB leaf that says the page was used since the bit
+    /// was last cleared (reclaim-recency-1), where reclaim's clock reads
+    /// it; None where it does not, and every page counts as unused.
+    ///
+    /// - x86's A (bit 5): set by the CPU itself on any access.
+    /// - AArch64's AF: set by the CPU where it has FEAT_HAFDBS, asked to
+    ///   at boot (TCR_EL1.HA, `arch::mmu::hardware_access_flag_on`).
+    ///   Elsewhere a use of a page whose AF is clear is an access flag
+    ///   fault, which sets it (`mark_accessed`) - and reclaim then reads
+    ///   no bit at all (`memory::clock::recency`).
+    /// - RISC-V's A: set by the hart (Svadu) or, on one without, a page
+    ///   fault that sets it the same way - and reclaim then reads no bit
+    ///   (`memory::clock::recency`).
+    ///
+    /// Not ARMv7's LPAE entries: their access flag faults would need
+    /// the ARMv7 port's fault path, which does not handle them yet. Nor
+    /// the formats whose TLB the kernel fills itself (LoongArch, MIPS,
+    /// SPARC) or that have no such bit in this tree's leaves (s390x),
+    /// nor PowerPC64's radix tree, whose referenced bit the kernel keeps
+    /// set because a POWER9 may fault rather than set it: there reclaim
+    /// takes pages in turn, as it did before.
+    const fn accessed_bit(self) -> Option<u64> {
+        match self {
+            Format::X86_64 | Format::X86_64La57 | Format::X86Pae => Some(1 << 5),
+            Format::AArch64 => Some(a64::ACCESSED),
+            Format::Sv39 | Format::Sv48 | Format::Sv57 | Format::Sv32 => Some(rv::ACCESSED),
+            Format::ArmLpae | Format::LoongArch | Format::Mips | Format::Sparc | Format::S390x | Format::Radix => None,
+        }
+    }
+
+    /// Whether a present leaf is a program's (its USER bit, in the
+    /// format's own sense), for `mark_accessed`. Only for the formats
+    /// `accessed_bit` names.
+    const fn is_user_leaf(self, entry: u64) -> bool {
+        match self {
+            Format::X86_64 | Format::X86_64La57 | Format::X86Pae => entry & Flags::USER.bits() != 0,
+            Format::AArch64 => entry & a64::USER != 0,
+            Format::Sv39 | Format::Sv48 | Format::Sv57 | Format::Sv32 => entry & rv::USER != 0,
+            _ => false,
+        }
+    }
+
     /// Whether the entry is in use. Bit 0 on all, but s390x, whose
     /// entries say "invalid" (`s390::INVALID`, at every level).
     fn is_present(self, entry: u64) -> bool {
@@ -1622,6 +1664,38 @@ impl Table<'_> {
             self.set(i, source.get(i));
         }
     }
+
+    /// Entry `i` with `bits` cleared (`set` false) or set, in one atomic
+    /// step, and what it was before (reclaim-recency-1). Atomic because
+    /// a CPU may set the entry's accessed and dirty bits itself at any
+    /// moment (x86, RISC-V with Svadu): a plain read and write could
+    /// lose a dirty bit set between them.
+    fn update_bits(&mut self, i: usize, bits: u64, set: bool) -> u64 {
+        use core::sync::atomic::Ordering::AcqRel;
+        match self {
+            #[cfg(target_has_atomic = "64")]
+            Table::Wide(entries) => {
+                // SAFETY: the entry is a valid, aligned u64 for the
+                // borrow's life; every other access to it while it is an
+                // atomic here is the CPU's own, which is atomic too.
+                let entry = unsafe { core::sync::atomic::AtomicU64::from_ptr(&mut entries[i]) };
+                if set { entry.fetch_or(bits, AcqRel) } else { entry.fetch_and(!bits, AcqRel) }
+            }
+            // No 64-bit atomics (RV32): its tables are narrow, never wide.
+            #[cfg(not(target_has_atomic = "64"))]
+            Table::Wide(entries) => {
+                let old = entries[i];
+                entries[i] = if set { old | bits } else { old & !bits };
+                old
+            }
+            Table::Narrow(entries) => {
+                // SAFETY: as above, for a 4-byte entry.
+                let entry = unsafe { core::sync::atomic::AtomicU32::from_ptr(&mut entries[i]) };
+                let bits = bits as u32;
+                u64::from(if set { entry.fetch_or(bits, AcqRel) } else { entry.fetch_and(!bits, AcqRel) })
+            }
+        }
+    }
 }
 
 /// A big page's size: 2 MiB with 4 KiB pages; 32 or 512 MiB with
@@ -2087,6 +2161,65 @@ impl PageTables {
         }
         table.set(i, self.format.empty(1));
         Some(PhysAddr::new(self.format.address(entry)))
+    }
+
+    /// The last-level table `virt`'s 4 KiB entry is in, and its index:
+    /// None if a table above is missing or a big page covers `virt`.
+    fn last_level(&mut self, virt: VirtAddr) -> Option<(Table<'_>, usize)> {
+        if !self.format.holds(virt) {
+            return None;
+        }
+        let mut table = self.table_at(self.root, self.format.levels());
+        for level in (2..=self.format.levels()).rev() {
+            let entry = table.get(self.index(virt, level));
+            if !self.format.is_present(entry) || !self.format.is_table(entry) {
+                return None;
+            }
+            table = self.table_at(PhysAddr::new(self.format.address(entry)), level - 1);
+        }
+        let i = self.index(virt, 1);
+        Some((table, i))
+    }
+
+    /// Reclaim's look at the 4 KiB page at `virt` (reclaim-recency-1):
+    /// whether it was used since the last look, its accessed bit
+    /// cleared in the same atomic step. None if no 4 KiB page is mapped
+    /// there, or the format keeps no such bit (`Format::accessed_bit`).
+    ///
+    /// The caller must make every CPU forget the entry before the next
+    /// look relies on the bit: a CPU that still holds the translation
+    /// from before does not set the bit again when it uses the page.
+    /// Many may be forgotten together (one shootdown per pass): until
+    /// then a page only looks unused when it was not, never the other
+    /// way round.
+    pub fn take_accessed(&mut self, virt: VirtAddr) -> Option<bool> {
+        let format = self.format;
+        let bit = format.accessed_bit()?;
+        let (mut table, i) = self.last_level(virt)?;
+        if !format.is_present(table.get(i)) {
+            return None;
+        }
+        Some(table.update_bits(i, bit, false) & bit != 0)
+    }
+
+    /// A use of the program's page at `virt` faulted because its
+    /// accessed bit was clear (AArch64's access flag fault; a RISC-V hart
+    /// that does not set A itself): the bit set, so that the instruction
+    /// can run again. True if it was clear, on a present 4 KiB leaf of
+    /// the program's; false for anything else - then the fault is some
+    /// other kind, for the usual path. Needs no TLB flush: no CPU keeps
+    /// a translation whose accessed bit was clear (neither architecture
+    /// caches one that faults for it), and the caller makes the write
+    /// seen before the instruction runs again (`mmu::user_page_added`).
+    pub fn mark_accessed(&mut self, virt: VirtAddr) -> bool {
+        let format = self.format;
+        let Some(bit) = format.accessed_bit() else { return false };
+        let Some((mut table, i)) = self.last_level(virt) else { return false };
+        let entry = table.get(i);
+        if !format.is_present(entry) || !format.is_user_leaf(entry) || entry & bit != 0 {
+            return false;
+        }
+        table.update_bits(i, bit, true) & bit == 0
     }
 
     /// The page directory's entry for the 2 MiB window `virt` is in, and
@@ -4978,5 +5111,86 @@ mod tests {
         }
     }
 
-}
+    // ---- reclaim-recency-1: the accessed bit -------------------------
 
+    /// Reclaim's look reads and clears the leaf's accessed bit in one
+    /// step - x86's A, AArch64's AF, RISC-V's A (Sv39 to Sv57 and Sv32) -
+    /// and touches no other bit; a fault's `mark_accessed` sets it again,
+    /// once, on a program's page only.
+    #[test]
+    fn the_accessed_bit_is_read_cleared_and_set_again() {
+        let user = VirtAddr::new(0x4000_0000);
+        let kernel = VirtAddr::new(0x7FF0_0000);
+        for (format, bit) in [
+            (Format::X86_64, 1u64 << 5),
+            (Format::X86_64La57, 1 << 5),
+            (Format::X86Pae, 1 << 5),
+            (Format::AArch64, 1 << 10),
+            (Format::Sv39, 1 << 6),
+            (Format::Sv48, 1 << 6),
+            (Format::Sv57, 1 << 6),
+            (Format::Sv32, 1 << 6),
+        ] {
+            let (mut memory, mut tables) = setup_in(32, format);
+            tables.map(user, PhysAddr::new(0x12_3000), PageSize::Size4K, Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE | Flags::OWNED, &mut memory).unwrap();
+            tables.map(kernel, PhysAddr::new(0x45_6000), PageSize::Size4K, Flags::WRITABLE | Flags::NO_EXECUTE, &mut memory).unwrap();
+            let entry = |tables: &mut PageTables, virt: VirtAddr| {
+                let (table, i) = tables.last_level(virt).unwrap();
+                table.get(i)
+            };
+            // x86 maps with A clear (the CPU sets it at the first use);
+            // the others with it set, as a page just filled was just used.
+            let mapped = entry(&mut tables, user);
+            assert_eq!(mapped & bit != 0, !format.is_x86(), "{format:?}: as mapped");
+            if format.is_x86() {
+                // The CPU's use, as it would set it.
+                let (mut table, i) = tables.last_level(user).unwrap();
+                table.set(i, mapped | bit);
+            }
+            let used = entry(&mut tables, user);
+            assert_eq!(tables.take_accessed(user), Some(true), "{format:?}: used");
+            assert_eq!(entry(&mut tables, user), used & !bit, "{format:?}: only the bit cleared");
+            assert_eq!(tables.take_accessed(user), Some(false), "{format:?}: not used since");
+            let translation = tables.translate(user).unwrap();
+            assert_eq!(translation.physical, PhysAddr::new(0x12_3000), "{format:?}: still mapped");
+            assert!(translation.flags.contains(Flags::USER | Flags::WRITABLE | Flags::OWNED), "{format:?}");
+            // The fault: set once; a second fault is some other kind.
+            assert!(tables.mark_accessed(user), "{format:?}: set by the fault");
+            assert_eq!(entry(&mut tables, user), used, "{format:?}: as before the look");
+            assert!(!tables.mark_accessed(user), "{format:?}: set already");
+            assert_eq!(tables.take_accessed(user), Some(true), "{format:?}: used again");
+            // The kernel's own pages are never the fault's to set.
+            tables.take_accessed(kernel);
+            assert!(!tables.mark_accessed(kernel), "{format:?}: a kernel page");
+            // Nothing mapped: no answer, and nothing made.
+            let used_frames = memory.used();
+            let nothing = VirtAddr::new(0x4000_1000);
+            assert_eq!(tables.take_accessed(nothing), None, "{format:?}");
+            assert!(!tables.mark_accessed(nothing), "{format:?}");
+            assert_eq!(tables.take_accessed(VirtAddr::new(0x2000_0000)), None, "{format:?}: no table there");
+            assert_eq!(memory.used(), used_frames, "{format:?}: a table made by a look");
+            // A big page is not reclaim's (paged objects map 4 KiB pages).
+            let big = VirtAddr::new(0x1000_0000);
+            tables.map(big, PhysAddr::new(format.big() * 4), PageSize::Size2M, Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE, &mut memory).unwrap();
+            assert_eq!(tables.take_accessed(big), None, "{format:?}: a big page");
+            assert!(!tables.mark_accessed(big), "{format:?}: a big page");
+        }
+    }
+
+    /// Where the bit is not kept, reclaim gets no answer - every page then
+    /// counts as unused, as before recency - and no fault is taken as an
+    /// accessed bit's.
+    #[test]
+    fn formats_without_the_accessed_bit_answer_nothing() {
+        let user = VirtAddr::new(0x4000_0000);
+        for format in [Format::ArmLpae, Format::LoongArch, Format::Mips, Format::Sparc, Format::S390x, Format::Radix] {
+            let (mut memory, mut tables) = setup_in(64, format);
+            tables.map(user, PhysAddr::new(0x12_3000), PageSize::Size4K, Flags::USER | Flags::WRITABLE | Flags::NO_EXECUTE, &mut memory).unwrap();
+            let before = tables.translate(user);
+            assert!(before.is_some(), "{format:?}");
+            assert_eq!(tables.take_accessed(user), None, "{format:?}");
+            assert!(!tables.mark_accessed(user), "{format:?}");
+            assert_eq!(tables.translate(user), before, "{format:?}: unchanged");
+        }
+    }
+}

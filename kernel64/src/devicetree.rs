@@ -851,6 +851,11 @@ pub struct Riscv {
     /// the tree gives its block size (`riscv,cbom-block-size`, a power
     /// of two): that size in bytes; 0 without either.
     pub cbom_block: u32,
+    /// The first CPU has Svadu (the hart sets A and D itself) and Svade
+    /// (it faults instead): with Svadu alone, reclaim reads A
+    /// (`memory::clock::riscv_hardware_accessed`, reclaim-recency-1).
+    pub svadu: bool,
+    pub svade: bool,
     /// The first CPU has Ssaia: the supervisor's CSRs for the AIA
     /// (`siselect`, `sireg`, `stopei`), without which an IMSIC cannot be
     /// driven (rv-aia-1).
@@ -1109,6 +1114,8 @@ impl<'a> Machine<'a> {
                 let block = node.number("riscv,cbom-block-size").or_else(|| tree.find("/cpus").and_then(|cpus| cpus.number("riscv,cbom-block-size")));
                 machine.riscv.cbom_block = if has("zicbom") { crate::riscv64::cbom::block_size(block).unwrap_or(0) } else { 0 };
                 machine.riscv.ssaia = has("ssaia");
+                machine.riscv.svadu = has("svadu");
+                machine.riscv.svade = has("svade");
                 machine.riscv.mmu = node.text("mmu-type").and_then(|name| crate::riscv64::Mode::from_mmu_type(name.as_bytes()));
             }
             if node.name == "cpus" || node.name.starts_with("cpus@") {
@@ -2762,7 +2769,7 @@ pub(crate) mod tests {
             .begin("cpu@0")
             .text("device_type", &["cpu"])
             .text("compatible", &["riscv"])
-            .text("riscv,isa-extensions", &["i", "m", "a", "sstc", "zicsr"])
+            .text("riscv,isa-extensions", &["i", "m", "a", "sstc", "svadu", "zicsr"])
             .text("mmu-type", &["riscv,sv39"])
             .cells("reg", &[0])
             .begin("interrupt-controller")
@@ -2807,6 +2814,7 @@ pub(crate) mod tests {
         assert_eq!(machine.cpus(), [0, 1]);
         assert_eq!(machine.riscv.timebase_hz, Some(10_000_000));
         assert!(machine.riscv.sstc && !machine.riscv.svpbmt);
+        assert!(machine.riscv.svadu && !machine.riscv.svade, "Svadu, not Svade (reclaim-recency-1)");
         assert_eq!(machine.riscv.mmu, Some(crate::riscv64::Mode::Sv39), "cpu@0's mmu-type (k169-sv39-1)");
         let plic = machine.riscv.plic.unwrap();
         assert_eq!((plic.registers.start, plic.sources), (0xc00_0000, 95));

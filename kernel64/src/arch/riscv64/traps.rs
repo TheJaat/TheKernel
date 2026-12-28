@@ -665,6 +665,23 @@ fn from_program(frame: &mut Frame) {
         crate::signals::on_return(frame);
         return;
     }
+    // A page whose A bit reclaim's clock cleared (reclaim-recency-1),
+    // on a hart that faults rather than set it itself (no Svadu, or
+    // its hardware updating off): set here, and the instruction run
+    // again. Before the spurious-fault check, which would take the
+    // fault for a stale translation, fence, and then - the same fault
+    // straight back - call it real. A hart that sets A itself never
+    // comes here for it.
+    if spurious::Access::from_cause(frame.cause()).is_some() && crate::process::accessed_in(frame.address()) {
+        // A page fault too: the judge's last one is no longer the one
+        // just before the next (it would take a later fault at the same
+        // place for the same fault back, and say it recurred).
+        let cpu = super::cpu();
+        LAST_PC[cpu].store(NONE, Ordering::Relaxed);
+        LAST_PAGE[cpu].store(NONE, Ordering::Relaxed);
+        crate::signals::on_return(frame);
+        return;
+    }
     // A fault on a page that is mapped, with the rights the access
     // needs (rv-fill-fence-1): another hart added it and fenced only
     // itself, and this one remembered it missing. Forgotten here, and

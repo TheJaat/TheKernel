@@ -289,6 +289,9 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         (false, false) => kprintln!("[cpu] FSGSBASE off (fsgsbase=off): FS's base by wrmsr"),
     }
 
+    // Reclaim's recency (reclaim-recency-1): x86 sets A itself.
+    kprintln!("{}", kernel64::memory::clock::set_recency(true));
+
     // The other CPUs: woken and checked. They wait until there are
     // threads for them to run.
     // SAFETY: once, on the boot CPU, after platform::init, before any
@@ -749,6 +752,12 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
                     }
                 }
             }
+            // Reclaim's recency (reclaim-recency-1): only if this CPU
+            // sets the access flag itself, asked to here - before the
+            // other CPUs start, which take this CPU's TCR_EL1.
+            // SAFETY: on the boot CPU, before the others start.
+            #[cfg(target_arch = "aarch64")]
+            kprintln!("{}", kernel64::memory::clock::set_recency(unsafe { arch::mmu::hardware_access_flag_on() }));
             // SAFETY: once, on the boot CPU, the controller and the
             // timer set up above, before any process exists.
             unsafe { arch::smp::start(&machine) };

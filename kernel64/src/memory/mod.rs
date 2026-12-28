@@ -6,6 +6,7 @@ pub mod frame;
 pub mod filepages;
 pub mod layout;
 pub mod numa;
+pub mod clock;
 pub mod paged;
 pub mod ram;
 pub mod reclaim_level;

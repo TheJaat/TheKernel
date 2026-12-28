@@ -20,9 +20,18 @@
 //! again. A STORE is in the pager's channel before any FILL for the same
 //! page can be, so the pager always has the bytes it is asked for.
 //!
-//! Which pages, of which object: each object has a hand that moves on
-//! from where it stopped - every page gets its turn, and the one just
-//! filled is the last to go. What is policy beyond that (whom to make
+//! Which pages (reclaim-recency-1): a clock, kernel64::memory::clock.
+//! One hand goes round all the paged objects - from where the last
+//! reclaim stopped, not from the oldest object each time - and a page
+//! used since the hand last came by keeps its place for another turn:
+//! its accessed bits are read and cleared (`process::Young`), in every
+//! mapping of it, and only a page none of them used is taken. Clean
+//! pages and swap pages each have a hand of their own (`CLEAN`,
+//! `SWAP`), since each kind is gone round in its own pass; an object's
+//! own hand is where in it the hand is. Where the tables keep no
+//! accessed bit (`paging::Format::accessed_bit`: ARMv7 and the CPUs
+//! whose TLB the kernel fills), no page counts as used, and pages go in
+//! turn as they did before. What is policy beyond that (whom to make
 //! wait, which service to tell to shrink) is the user-space memory
 //! manager's (K86), not this.
 //!
@@ -32,12 +41,15 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 
 use kernel64::memory::addr::{PhysAddr, PAGE_SIZE};
+use kernel64::memory::clock::{self, Found, Ring};
 
 use crate::irqlock::IrqLock;
-use crate::memory_object::MemoryObject;
+use kernel64::sync::SpinLock;
+use crate::memory_object::{MemoryObject, Page, Paged};
+use crate::process::{Process, Young};
 use crate::{mm, process};
 
 /// Every paged object made, while it lives.
@@ -158,69 +170,310 @@ pub fn note_stalled(given: u64) {
 /// it calls reclaim stalled.
 static HELD_UP: AtomicBool = AtomicBool::new(false);
 
+/// The swap hand's passes of the list's end since a pager's channel was
+/// last found full (`clock::held_up`).
+static ROUNDS_SINCE_FULL: AtomicU32 = AtomicU32::new(0);
+
 /// `HELD_UP`: reclaim is held up by a pager that has not read its
 /// STOREs yet.
 pub fn held_up() -> bool {
     HELD_UP.load(Ordering::Relaxed)
 }
 
-/// Gives back up to `want` pages: clean ones first, then swap pages.
+/// Gives back up to `want` pages: clean ones first, then swap pages,
+/// each kind by its own hand round the list (kernel64::memory::clock).
 fn reclaim(want: usize) {
     if RUNNING.swap(true, Ordering::Acquire) {
         return;
     }
-    let objects: Vec<Arc<MemoryObject>> = PAGED.lock().iter().filter_map(Weak::upgrade).collect();
+    // The list's objects, held for the reclaim, in a vector kept between
+    // reclaims (`OBJECTS`): one allocation in all, not one a reclaim.
+    let mut objects = core::mem::take(&mut *OBJECTS.lock());
+    objects.extend(PAGED.lock().iter().filter_map(Weak::upgrade));
+    let now = crate::interrupts::ticks();
+    let total = total_frames();
     let mut given = 0;
     let mut full = false;
-    let now = crate::interrupts::ticks();
-    for swap in [false, true] {
-        for object in &objects {
-            if given >= want {
-                break;
-            }
-            let Some(paged) = object.pager() else { continue };
-            // Clean: nothing maps it writable, so every page is as the
-            // pager gave it. A swap object's pages are written: they go
-            // to the pager first.
-            if paged.swap != swap || (!swap && !object.writable_mapped_now_none()) {
-                continue;
-            }
-            // Its pager gave a page back within the second: it keeps
-            // nothing now, and a page sent would come straight back
-            // (K288, swap-limits-1).
-            if swap && paged.held(now) {
-                continue;
-            }
-            // Its pager gone (k88-restart-1): a page dropped now could not
-            // be filled again until a new one is attached, if ever - a
-            // program whose pages were all read before its file service
-            // died would be ended by memory short. Kept.
-            if !paged.has_pager() {
-                continue;
-            }
-            let (taken, stopped) = take_pages(object, want - given);
-            given += taken;
-            full |= stopped;
+    let mut rounds = 0;
+    for (swap, at) in [(false, &CLEAN), (true, &SWAP)] {
+        if given >= want {
+            break;
+        }
+        // The bits cleared since the hand last passed the list's end, not
+        // forgotten yet: every CPU forgets them when it next does
+        // (`Ring::round`) - one shootdown per process and turn of the
+        // hand, not per reclaim, which runs after every system call
+        // while memory is short.
+        let young = core::mem::replace(&mut *at.young.lock(), Young::new());
+        let mut hand = Hand::new(&objects, swap, now, total, young);
+        let swept = clock::sweep(&mut hand, at.find(&objects), want - given);
+        at.rest(&objects, swept.at);
+        *at.young.lock() = core::mem::replace(&mut hand.young, Young::new());
+        given += swept.taken;
+        full |= swept.full;
+        if swap {
+            rounds = hand.rounds;
         }
     }
-    HELD_UP.store(given < want && full, Ordering::Relaxed);
+    // Not only this reclaim's say (reclaim-recency-1): a sweep that
+    // stopped short of the full object has not seen it read up.
+    let (held_up, since) = clock::held_up(HELD_UP.load(Ordering::Relaxed), ROUNDS_SINCE_FULL.load(Ordering::Relaxed), full, given >= want, rounds);
+    HELD_UP.store(held_up, Ordering::Relaxed);
+    ROUNDS_SINCE_FULL.store(since, Ordering::Relaxed);
+    // Let go here, not under the lock: a last hold may free an object.
+    objects.clear();
+    *OBJECTS.lock() = objects;
     RUNNING.store(false, Ordering::Release);
     say();
 }
 
-/// Up to `want` pages of `object`, from its hand on: how many went, and
-/// whether it stopped at its pager's full channel.
-fn take_pages(object: &Arc<MemoryObject>, want: usize) -> (usize, bool) {
-    let Some(paged) = object.pager() else { return (0, false) };
-    let pages = paged.pages();
-    let mut mappings = paged.mappings();
-    let mut given = 0;
-    for _ in 0..pages {
-        if given >= want {
-            break;
+/// The vector `reclaim` holds the list's objects in, kept between
+/// reclaims for its room (empty between them). Taken only by the one
+/// reclaim running (`RUNNING`), as `At::young`.
+static OBJECTS: SpinLock<Vec<Arc<MemoryObject>>> = SpinLock::new(Vec::new());
+
+/// The machine's frames, asked of the frame allocator once.
+fn total_frames() -> u64 {
+    static TOTAL: AtomicU64 = AtomicU64::new(0);
+    match TOTAL.load(Ordering::Relaxed) {
+        0 => {
+            let total = mm::with_frames(|frames| frames.total_frames()) as u64;
+            TOTAL.store(total, Ordering::Relaxed);
+            total
         }
-        let n = paged.hand.fetch_add(1, Ordering::Relaxed) % pages;
-        let Some(frame) = paged.begin_eviction(n) else { continue };
+        total => total,
+    }
+}
+
+/// Where one kind's hand is between reclaims: the object it is in, by
+/// its address, and that object's place in the list then - the place
+/// is where the hand goes on from if the object is gone meanwhile (the
+/// list only loses objects that died, and gains new ones at its end).
+/// Changed only under RUNNING.
+struct At {
+    object: AtomicUsize,
+    index: AtomicUsize,
+    /// The accessed bits its looks cleared since it last passed the
+    /// list's end. Taken only by the one reclaim running (`RUNNING`), so
+    /// never waited for: a plain lock, not an IrqLock, whose interrupts
+    /// masked and unmasked twice a pass cost a reclaim more on AArch64
+    /// under TCG than its looks (reclaim-recency-1's second round).
+    young: SpinLock<Young>,
+}
+
+/// The clean pages' hand, and the swap pages'.
+static CLEAN: At = At::new();
+static SWAP: At = At::new();
+
+impl At {
+    const fn new() -> At {
+        At { object: AtomicUsize::new(0), index: AtomicUsize::new(0), young: SpinLock::new(Young::new()) }
+    }
+
+    /// The hand's object's place in `objects` now.
+    fn find(&self, objects: &[Arc<MemoryObject>]) -> usize {
+        let object = self.object.load(Ordering::Relaxed);
+        objects.iter().position(|o| Arc::as_ptr(o) as usize == object).unwrap_or_else(|| self.index.load(Ordering::Relaxed))
+    }
+
+    /// The hand rests in `objects[at]`.
+    fn rest(&self, objects: &[Arc<MemoryObject>], at: usize) {
+        if let Some(object) = objects.get(at) {
+            self.object.store(Arc::as_ptr(object) as usize, Ordering::Relaxed);
+            self.index.store(at, Ordering::Relaxed);
+        }
+    }
+}
+
+/// One pass of one kind - clean pages, or swap pages - as the clock
+/// sees it (`clock::Ring`). Builds nothing per object: what the clock
+/// asks of an object is worked out when the hand comes to it.
+struct Hand<'a> {
+    objects: &'a [Arc<MemoryObject>],
+    /// Swap pages, or clean ones.
+    swap: bool,
+    /// The tick, for `Paged::held`.
+    now: u64,
+    /// The machine's frames, for `clock::in_turn`.
+    total: u64,
+    /// Objects whose pager's channel refused a page in this pass: left
+    /// for the rest of it. Seldom more than one.
+    full: Vec<usize>,
+    /// The object the hand is in, and its mappings as last looked at.
+    mappings: Option<(usize, Mappings)>,
+    /// The object the hand is in, and whether its pages go in turn, with
+    /// no second chance: its maker holds most of memory
+    /// (`clock::in_turn`).
+    in_turn: Option<(usize, bool)>,
+    /// Pages there, found ahead under one hold of the object's pages'
+    /// lock (`Paged::present`): the object, the page the scan began at,
+    /// and (page, frame) in order - every page there from that one on, up
+    /// to the last found.
+    found: (usize, u64, Vec<(u64, PhysAddr)>),
+    /// The accessed bits cleared since the hand last passed the list's
+    /// end, for every CPU to forget when it next does.
+    young: Young,
+    /// Its passes of the list's end in this sweep (`clock::held_up`).
+    rounds: u32,
+}
+
+/// Pages found ahead at once (`Hand::found`), and looked at, at most,
+/// under one hold of an object's pages' lock.
+const FOUND: usize = 32;
+const SCAN: u64 = 512;
+
+impl<'a> Hand<'a> {
+    /// The pass over `objects` for swap pages (`swap`) or clean ones,
+    /// at tick `now`, the machine having `total` frames.
+    fn new(objects: &'a [Arc<MemoryObject>], swap: bool, now: u64, total: u64, young: Young) -> Hand<'a> {
+        Hand { objects, swap, now, total, full: Vec::new(), mappings: None, in_turn: None, found: (usize::MAX, 0, Vec::with_capacity(FOUND)), young, rounds: 0 }
+    }
+
+    /// Whether object `i`'s pages go in turn (`in_turn`), worked out
+    /// once while the hand is in it.
+    ///
+    /// By its maker's account, which is the program that uses it for a
+    /// heap's swap piece (its maker and its only toucher: swapcheck's 160
+    /// MiB is nine pieces, none a quarter alone). Not for the objects
+    /// whose maker is a service holding them for others: a FILE object
+    /// (j79-shared-1) is the file service's, charged to it, and mapped by
+    /// whoever shares the file - the file service holding much of memory
+    /// says nothing of how those programs use each page. Those keep their
+    /// second chance; a clean object (code, read-only files) is charged
+    /// to nobody and keeps it too.
+    fn in_turn(&mut self, i: usize) -> bool {
+        match self.in_turn {
+            Some((at, in_turn)) if at == i => in_turn,
+            _ => {
+                let object = &self.objects[i];
+                let in_turn = !object.pager().is_some_and(|paged| paged.file)
+                    && object.account().is_some_and(|account| clock::in_turn(account.used(), self.total));
+                self.in_turn = Some((i, in_turn));
+                in_turn
+            }
+        }
+    }
+}
+
+/// A paged object's mappings, as last looked at: (process, start), and
+/// how many had been added then (`Paged::mappings`).
+type Mappings = (Vec<(Arc<Process>, u64)>, u64);
+
+/// Object `i`'s mappings (`paged`'s), kept in `slot` while the hand is
+/// in it, and looked at again if any was added since the last look
+/// (evict-race-1).
+fn mappings_of<'m>(slot: &'m mut Option<(usize, Mappings)>, paged: &Paged, i: usize) -> &'m Vec<(Arc<Process>, u64)> {
+    if slot.as_ref().is_none_or(|(at, _)| *at != i) {
+        *slot = Some((i, paged.mappings()));
+    }
+    let (_, mappings) = slot.as_mut().expect("just set");
+    paged.mappings_since(mappings);
+    &mappings.0
+}
+
+impl Ring for Hand<'_> {
+    fn objects(&self) -> usize {
+        self.objects.len()
+    }
+
+    fn pages(&self, i: usize) -> u64 {
+        let object = &self.objects[i];
+        let Some(paged) = object.pager() else { return 0 };
+        // Clean: nothing maps it writable, so every page is as the pager
+        // gave it. A swap object's pages are written: they go to the
+        // pager first.
+        if paged.swap != self.swap || (!self.swap && !object.writable_mapped_now_none()) {
+            return 0;
+        }
+        // Its pager gave a page back within the second: it keeps nothing
+        // now, and a page sent would come straight back (K288,
+        // swap-limits-1).
+        if self.swap && paged.held(self.now) {
+            return 0;
+        }
+        // Its pager gone (k88-restart-1): a page dropped now could not be
+        // filled again until a new one is attached, if ever - a program
+        // whose pages were all read before its file service died would
+        // be ended by memory short. Kept.
+        if !paged.has_pager() {
+            return 0;
+        }
+        // Its pager's channel refused a page in this pass (`look`).
+        if self.full.contains(&i) {
+            return 0;
+        }
+        paged.pages()
+    }
+
+    /// The pages there from `from` on, found ahead in batches under one
+    /// hold of the object's pages' lock each.
+    fn next(&mut self, i: usize, from: u64, to: u64) -> u64 {
+        let Some(paged) = self.objects[i].pager() else { return to };
+        let (at, began, found) = &mut self.found;
+        if *at == i && from >= *began {
+            // What was found ahead, if it reaches this far.
+            let passed = found.iter().position(|&(n, _)| n >= from).unwrap_or(found.len());
+            found.drain(..passed);
+            if let Some(&(n, _)) = found.first() {
+                return n.min(to);
+            }
+        }
+        *at = i;
+        let mut from = from;
+        loop {
+            found.clear();
+            *began = from;
+            let stopped = paged.present(from, to, SCAN, found);
+            if let Some(&(n, _)) = found.first() {
+                return n;
+            }
+            // Not one there in SCAN pages: the lock let go, and on - unless
+            // the list ended first.
+            if stopped >= to || stopped <= from {
+                return to;
+            }
+            from = stopped;
+        }
+    }
+
+    fn hand(&self, i: usize) -> u64 {
+        self.objects[i].pager().map_or(0, |paged| paged.hand.load(Ordering::Relaxed))
+    }
+
+    fn set_hand(&mut self, i: usize, page: u64) {
+        if let Some(paged) = self.objects[i].pager() {
+            paged.hand.store(page, Ordering::Relaxed);
+        }
+    }
+
+    /// Past the list's end: every CPU forgets the entries whose bits
+    /// were cleared since the last time, before the hand comes back to
+    /// any of them. No lock is held between looks.
+    fn round(&mut self) {
+        self.young.forget();
+        self.rounds = self.rounds.saturating_add(1);
+    }
+
+    /// Page `n` of object `i`: kept if used since the hand last came by,
+    /// else taken - out of every mapping, sent to its pager first if it
+    /// is a swap page, and its frame freed.
+    fn look(&mut self, i: usize, n: u64) -> Found {
+        let objects = self.objects;
+        let object = &objects[i];
+        let Some(paged) = object.pager() else { return Found::Absent };
+        // Found ahead (`next`), as it was then: begin_eviction below looks
+        // again under the lock.
+        let found = match &self.found {
+            (at, _, found) if *at == i => found.iter().find(|(page, _)| *page == n).map(|&(_, frame)| frame),
+            _ => None,
+        };
+        let frame = match found {
+            Some(frame) => frame,
+            None => match paged.page(n) {
+                Page::Present(frame) => frame,
+                _ => return Found::Absent,
+            },
+        };
         // A swap page goes only if its STORE can: the pager's channel is
         // looked at before the page is taken out of its mappings
         // (swap-stall-1). Looked at only after, as it was, each reclaim
@@ -230,28 +483,41 @@ fn take_pages(object: &Arc<MemoryObject>, want: usize) -> (usize, bool) {
         // 5's aarch64-swap-test it ran ~6000 times a second with swapd's
         // channel full, each time a TLB invalidation and the toucher's
         // fault again, while swapd, which was to empty the channel,
-        // waited for the CPU. Now the page is only marked and unmarked,
-        // still mapped.
+        // waited for the CPU. Now the page is not touched at all.
         //
-        // The look is after the hand has moved on to a page that is
-        // there, as the refused STORE was: the page is left for the
-        // hand's next round, so the order pages go in is as it was.
-        // Looked at before the hand moved, the hand waited at the page
-        // and evicted strictly in order - and a program reading its
-        // memory in order, as swapcheck does, found every page gone just
-        // before it got there: 48763 STOREs by the end of swapcheck
-        // 160's first run, not ~16000, and its read back three times
-        // slower (a boot of that version). (The channel can still fill
-        // between the look and the send: the page is then kept, below,
-        // as before.)
+        // The look is made at a page that is there, and the hand moves
+        // past it (`Found::Full`): the page is left for the hand's next
+        // round, so the order pages go in is as it was. Looked at before
+        // the hand moved, the hand waited at the page and evicted
+        // strictly in order - and a program reading its memory in order,
+        // as swapcheck does, found every page gone just before it got
+        // there: 48763 STOREs by the end of swapcheck 160's first run,
+        // not ~16000, and its read back three times slower (a boot of
+        // that version). (The channel can still fill between the look
+        // and the send: the page is then kept, below, as before.)
+        // The rest of the object is left for this sweep, not looked at
+        // again if the hand comes round to it (`pages`): the others' pages
+        // go meanwhile.
         if paged.swap && !paged.can_store() {
+            self.full.push(i);
+            return Found::Full;
+        }
+        // Used since the hand last came by, in any mapping: kept, the
+        // bits cleared - its second chance. Not for a program holding
+        // most of memory: its pages go in turn (`clock::in_turn`).
+        if !self.in_turn(i) && self.young.used(mappings_of(&mut self.mappings, paged, i), object, n, frame) {
+            return Found::Used;
+        }
+        let Some(evicting) = paged.begin_eviction(n) else { return Found::Absent };
+        // Another frame since it was found (filled again meanwhile): its
+        // bits were not the ones read. Left for the next round.
+        if evicting != frame {
             paged.end_eviction(n, true);
-            return (given, true);
+            return Found::Absent;
         }
         // A mapping made since the look above may hold the page
         // (evict-race-1): looked at again.
-        paged.mappings_since(&mut mappings);
-        for (process, start) in &mappings.0 {
+        for (process, start) in mappings_of(&mut self.mappings, paged, i) {
             process::unmap_paged(process, object, *start, n, frame);
         }
         // A swap page's bytes to its pager first; if its channel will
@@ -259,18 +525,18 @@ fn take_pages(object: &Arc<MemoryObject>, want: usize) -> (usize, bool) {
         // touched).
         if paged.swap && !paged.store(n, frame) {
             paged.end_eviction(n, true);
-            return (given, true);
+            self.full.push(i);
+            return Found::Full;
         }
         paged.end_eviction(n, false);
         free(object, frame);
-        given += 1;
         if paged.swap {
             STORED.fetch_add(1, Ordering::Relaxed);
         } else {
             DROPPED.fetch_add(1, Ordering::Relaxed);
         }
+        Found::Taken
     }
-    (given, false)
 }
 
 /// A page's frame given back, and its maker's count of it.

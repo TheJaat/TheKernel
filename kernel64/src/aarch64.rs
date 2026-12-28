@@ -163,6 +163,20 @@ pub const fn has_granule(memory_features: u64, page_size: u64) -> bool {
     }
 }
 
+/// Whether this CPU sets a page's access flag itself (FEAT_HAFDBS,
+/// `ID_AA64MMFR1_EL1` bits 0-3: 1 the access flag, 2 also the dirty
+/// state), once asked to (`TRANSLATION_HARDWARE_ACCESS`). Without it a
+/// use of a page whose flag is clear is an access flag fault. A
+/// cortex-a72 has it not; QEMU's `max` CPU has it (reclaim-recency-1).
+pub const fn hardware_access_flag(memory_features_1: u64) -> bool {
+    memory_features_1 & 0xF >= 1
+}
+
+/// `TCR_EL1.HA` (bit 39): the CPU sets the access flag of an entry it
+/// uses, rather than fault. Only where `hardware_access_flag`; the bit
+/// is RES0 elsewhere.
+pub const TRANSLATION_HARDWARE_ACCESS: u64 = 1 << 39;
+
 /// How many bits of physical address a `physical_range` code means.
 pub const fn physical_bits(physical_range: u64) -> u32 {
     match physical_range {
@@ -621,6 +635,19 @@ pub mod id_registers {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// HAFDBS 0 is a cortex-a72 (faults); 1 and 2 set the flag; the
+    /// fields above it say nothing here.
+    #[test]
+    fn the_hardware_access_flag_is_hafdbs_one_or_more() {
+        assert!(!hardware_access_flag(0));
+        assert!(!hardware_access_flag(0xFFFF_FFF0));
+        assert!(hardware_access_flag(1));
+        assert!(hardware_access_flag(2));
+        assert!(hardware_access_flag(0x10_0002));
+        assert_eq!(TRANSLATION_HARDWARE_ACCESS, 1 << 39);
+        assert_eq!(translation_control(5) & TRANSLATION_HARDWARE_ACCESS, 0, "off unless asked for");
+    }
 
     #[test]
     fn falkor_erratum_1003_is_matched_as_linux_matches_it() {
