@@ -429,6 +429,11 @@ if [ "$ARCH" = x86_64 ]; then
     # line typed did not run", a stall report and Ctrl+Alt+SysRq at
     # every boot (gui64-stall-1).
     steps="$steps q next:[shell],ran,\"view"
+    # The wallpaper's memory must be sealed (desktop-basics-1 round 2):
+    # wallcheck (on this disk only) gives a DESK_PICTURE whose memory it
+    # still maps writable - refused - then a sealed one, then none. No
+    # window of its own, so the windows below open where they did.
+    steps="$steps $(keys 'wallcheck') ret see:[wallcheck],done"
 fi
 
 # A C program's window (K275, k275-capi-1): notes, written in C on
@@ -783,7 +788,9 @@ else
 fi
 shell_said "\\[shell\\] the menu.s optional programs: $INSTALLED \\(told\\)" "the shell did not tell the display the optional programs in /bin (ui-polish-1)"
 said "\\[display\\] installed programs \\(from the shell\\): $INSTALLED[[:space:]]*\$" "the display did not take the installed programs from desktop.installed (ui-polish-1)"
-said "\\[display\\] menu search \"\": Terminal, Counter, Calculator, Files, Settings, $OPTIONAL_ROWS(, Notes, Package counter)? - chosen Counter" "Down did not choose the next program in the menu (K233), or the optional and packages' entries were not after the system's (K275, ui-polish-1)"
+# Then the power group at the foot of the rows shown (desktop-basics-1):
+# Lock, Sleep where the machine can suspend, Restart, Shut down.
+said "\\[display\\] menu search \"\": Terminal, Counter, Calculator, Files, Settings, $OPTIONAL_ROWS(, Notes, Package counter)?, Lock(, Sleep)?, Restart, Shut down - chosen Counter" "Down did not choose the next program in the menu (K233), or the optional and packages' entries were not after the system's (K275, ui-polish-1), or the power group not at the foot (desktop-basics-1)"
 said '\[display\] menu: start calc, asked of the terminal' "Enter in the menu's search did not start the program it found (K233)"
 said '\[calc\] window [0-9]+ open' "calc's window did not open after Enter in the menu's search (K233)"
 # A package's program from the menu (j99-system-1): its entry read from
@@ -918,6 +925,9 @@ python3 -I "$HERE/check-pointer.py" "$LOG.end.ppm" 707 511 || fail "the arrow is
 if [ "$ARCH" = x86_64 ]; then
     said '\[display\] wallpaper 64x32, from window [0-9]+' "view's w did not give the display a wallpaper (K231)"
     said '\[display\] wallpaper: none, from window [0-9]+' "view's W did not take the wallpaper away (K231)"
+    said '\[display\] wallpaper: its wallpaper.s memory is not sealed, refused' "a wallpaper whose memory is not sealed was taken (desktop-basics-1)"
+    said '\[display\] wallpaper 2x2 \(fill\), from wallpaper' "a sealed desk picture was not taken (desktop-basics-1)"
+    said '\[display\] wallpaper: none, from wallpaper' "the desk picture's none was not taken (desktop-basics-1)"
     python3 -I -c '
 import sys
 def load(name):
