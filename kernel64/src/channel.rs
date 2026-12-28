@@ -547,6 +547,24 @@ mod tests {
     }
 
     #[test]
+    fn a_full_stream_read_a_byte_at_a_time_has_room_only_once_a_messages_worth_is_read() {
+        // ipc.rs's receive wakes the writers only when `can_send` says
+        // so (stack-night-3's S): a byte taken from a full stream is no
+        // room for the writer's next message, nor are DATA_MAX - 1.
+        let mut c = Channel::new_stream(abi::CHANNEL_QUEUE_MAX);
+        let big = vec![7u8; DATA_MAX];
+        while c.send(0, data(&big)).is_ok() {}
+        let left = STREAM_CAPACITY - c.queued_bytes(1);
+        assert!(left < DATA_MAX, "full: {left} bytes left");
+        for n in 0..DATA_MAX - left {
+            assert_eq!(c.can_send(0), Err(Error::QueueFull), "after {n} bytes read");
+            let part = c.receive_up_to(1, 2).unwrap();
+            assert_eq!(payload(part), [7], "one byte, its tag before it");
+        }
+        assert_eq!(c.can_send(0), Ok(()), "a message's worth read: room for one");
+    }
+
+    #[test]
     fn a_message_up_to_pipe_buf_is_never_split_or_mixed() {
         // Two writers' messages, each joined whole or queued whole: what
         // the reader takes is whole messages, so each writer's run of
