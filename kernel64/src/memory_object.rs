@@ -134,6 +134,9 @@ pub struct Paged {
     /// end it: once the pager keeps pages again it gives none back, and
     /// the hold runs out.
     held_until: AtomicU64,
+    /// Counted among reclaim's live paged objects (`reclaim::paged_made`):
+    /// its drop counts it down (`reclaim::paged_gone`).
+    listed: AtomicBool,
     /// Who pays for its lists' kernel memory (`Pages::cost` of their
     /// length, the fourth review): its maker, charged before they were
     /// made or grown, given back when it goes. None for an object made
@@ -1266,6 +1269,7 @@ impl MemoryObject {
             mapped_count: AtomicU64::new(0),
             hand: AtomicU64::new(0),
             held_until: AtomicU64::new(0),
+            listed: AtomicBool::new(false),
             lists_account: None,
         };
         Some(MemoryObject {
@@ -1460,6 +1464,13 @@ impl MemoryObject {
     pub fn limited_by(&mut self, account: Arc<Account>) {
         debug_assert!(!self.parts.is_empty());
         self.account = Some(account);
+    }
+
+    /// Notes it counted among reclaim's paged objects: true the first
+    /// time, false after, or if it is not itself a paged object (an alias
+    /// is not: its clean object is counted).
+    pub fn list_for_reclaim(&self) -> bool {
+        self.paged.as_deref().is_some_and(|paged| !paged.listed.swap(true, Ordering::Relaxed))
     }
 
     /// Its pages and pager, if it is a paged object (K88) - or an alias
@@ -1733,6 +1744,11 @@ impl kernel64::elf::Source for MemoryObject {
 
 impl Drop for MemoryObject {
     fn drop(&mut self) {
+        // Out of reclaim's count of paged objects first, whatever else it
+        // holds (spawn-fast-1's second round).
+        if self.paged.as_deref().is_some_and(|paged| paged.listed.load(Ordering::Relaxed)) {
+            crate::reclaim::paged_gone();
+        }
         // First what it holds of others (its device's mappings of it),
         // so that nothing reaches its frames once they are free - unless
         // that could not be made sure of: then they are never freed.

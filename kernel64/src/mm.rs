@@ -203,6 +203,8 @@ pub fn with_frames<R>(f: impl FnOnce(&mut FrameAllocator) -> R) -> R {
     // Programs' frames are all taken through here. Low memory's count
     // too: on 32 bits it runs out on its own (k175-9).
     crate::pressure::note(frames.free_frames(), frames.free_low_frames(), frames.reserve());
+    // And reclaim's look, for the way back of system calls (reclaim::due).
+    crate::reclaim::note_free(frames.free_frames(), frames.reserve());
     result
 }
 

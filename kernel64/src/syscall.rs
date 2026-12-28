@@ -263,7 +263,7 @@ fn dispatch_inner(number: u64, args: &mut [u64; 6], returning_args: bool) -> u64
     // Anything asked after the look comes with an interrupt, and is
     // taken on that interrupt's way back (`threads::way_back_work`).
     arch::disable_interrupts();
-    if crate::mm::trim_wanted() || crate::reclaim::any_paged() || threads::way_back_work() {
+    if crate::mm::trim_wanted() || crate::reclaim::due() || threads::way_back_work() {
         arch::enable_interrupts();
         // The heap's free tail given back, if a free made one (K85): here,
         // where waiting for the other CPUs is safe.

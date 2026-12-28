@@ -32,7 +32,7 @@
 
 use alloc::sync::{Arc, Weak};
 use alloc::vec::Vec;
-use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use kernel64::memory::addr::{PhysAddr, PAGE_SIZE};
 
@@ -54,8 +54,11 @@ use crate::{mm, process};
 /// pass over the list, then a push or a collect), so interrupts off for
 /// it cost little.
 static PAGED: IrqLock<Vec<Weak<MemoryObject>>> = IrqLock::new(Vec::new());
-/// How many are in the list (stale ones too): none, nothing to do.
-static PAGED_COUNT: AtomicUsize = AtomicUsize::new(0);
+/// How many live (`MemoryObject`'s drop counts each down): none, nothing
+/// to do. It was the list's length, dead ones too - pruned only when the
+/// next was made, so once a boot had made one, reclaim was asked of after
+/// every system call (with `due`, only while memory is short) for ever.
+static LIVE: kernel64::memory::paged::Live = kernel64::memory::paged::Live::new();
 /// One reclaim at a time: the others go on.
 static RUNNING: AtomicBool = AtomicBool::new(false);
 /// Pages given back so far: clean, and sent to a pager first.
@@ -83,15 +86,53 @@ const fn pages_of(bytes: u64) -> usize {
 
 /// A paged object is made (MEMORY_PAGED).
 pub fn paged_made(object: &Arc<MemoryObject>) {
+    // Counted once, and down again by its drop (`paged_gone`).
+    if object.list_for_reclaim() {
+        LIVE.made();
+    }
     let mut list = PAGED.lock();
     list.retain(|weak| weak.strong_count() > 0);
     list.push(Arc::downgrade(object));
-    PAGED_COUNT.store(list.len(), Ordering::Relaxed);
 }
 
-/// Whether any paged object may exist.
+/// A paged object that `paged_made` counted is gone (its drop).
+pub fn paged_gone() {
+    LIVE.gone();
+}
+
+/// Whether any paged object exists.
 pub fn any_paged() -> bool {
-    PAGED_COUNT.load(Ordering::Relaxed) > 0
+    LIVE.any()
+}
+
+/// Whether free frames were under the swap level - reclaim wanted
+/// (`reclaim_level::short` is `wanted() > 0`: that crate's
+/// `the_pressure_signal_and_reclaim_start_at_one_level`) - when the
+/// allocator last looked: at every `mm::with_frames`, through which
+/// programs' frames are all taken, and at every tick on CPU 0 (the
+/// pressure check's look), whatever took frames meanwhile.
+static DUE: AtomicBool = AtomicBool::new(false);
+
+/// `mm::with_frames`'s look, after each use of the allocator. Written
+/// only when it changes: the line is read on every system call's way
+/// back.
+pub fn note_free(free: usize, reserve: usize) {
+    let due = kernel64::memory::reclaim_level::short(free, reserve);
+    if DUE.load(Ordering::Relaxed) != due {
+        DUE.store(due, Ordering::Relaxed);
+    }
+}
+
+/// Whether a system call's way back is to run `run` (spawn-fast-1's
+/// second round): paged objects there, and memory short at the last
+/// look. `any_paged` alone stayed true once any paged object had been
+/// made - a swap file or a pager, on most machines - and every call
+/// then took the slow way back for nothing. Memory turning short while
+/// no frame is taken through `with_frames` is seen by the next tick at
+/// most; `run` itself asks the allocator, as before, and so do a pager's
+/// answer (`make_room`) and a first touch (`short`).
+pub fn due() -> bool {
+    DUE.load(Ordering::Relaxed) && any_paged()
 }
 
 /// Frames to give back now: how far free frames are under the aim, once

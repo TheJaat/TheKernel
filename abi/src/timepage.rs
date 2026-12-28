@@ -32,6 +32,8 @@
 //! | 6 `EPOCH` | the time of day at MONOTONIC 0, ns since 1970 |
 //! | 7 `SLEW_TOTAL` | a slew's nanoseconds, an i64's bits; 0 for none |
 //! | 8 `SLEW_START` | MONOTONIC where it began |
+//! | 9 `MULT` | nanoseconds a count, times 2^`SHIFT` (`factor`) |
+//! | 10 `SHIFT` | as above |
 //!
 //! **The read rule** (`read`), a sequence lock, as Linux's vDSO reads its
 //! page: SEQ (Acquire), even, or wait; the words and the counter; a fence;
@@ -44,6 +46,13 @@
 //! SEQ to the next even (Release). One writer at a time: the kernel's
 //! lock around it.
 //!
+//! **The sum** (`scale`), as Linux's clocksource: nanoseconds are the
+//! counts since `AT` times `MULT`, shifted right by `SHIFT` - a multiply
+//! and a shift, where `counts * 10^9 / HZ` was a 128-bit division (a
+//! library routine on x86-64, about 40 cycles). `factor` makes the two
+//! from the rate, as finely as 64 bits hold: off from the exact sum by
+//! under a nanosecond in a century of counting at any rate there is.
+//!
 //! The sums are the kernel's own, exactly - `monotonic`, `realtime` and
 //! `slew_taken` are what clock.rs and kernel64's slew.rs compute, which
 //! call these - so a time read here and one CLOCK gives agree to the
@@ -51,8 +60,12 @@
 
 use core::sync::atomic::{fence, AtomicU64, Ordering};
 
-/// The layout's version: `LAYOUT`'s word.
-pub const VERSION: u64 = 1;
+/// The layout's version: `LAYOUT`'s word. 2 from spawn-fast-1's second
+/// round, which added MULT and SHIFT: a program built with version 1's
+/// reader (counts * 10^9 / hz) asks CLOCK on this page, and one built
+/// with this reader asks CLOCK on a version 1 page (whose MULT is 0, which
+/// would stop its clock) - neither reads a sum other than the kernel's.
+pub const VERSION: u64 = 2;
 
 pub const SEQ: usize = 0;
 pub const LAYOUT: usize = 1;
@@ -63,8 +76,10 @@ pub const HZ: usize = 5;
 pub const EPOCH: usize = 6;
 pub const SLEW_TOTAL: usize = 7;
 pub const SLEW_START: usize = 8;
+pub const MULT: usize = 9;
+pub const SHIFT: usize = 10;
 /// The words the kernel writes.
-pub const WORDS: usize = 9;
+pub const WORDS: usize = 11;
 
 /// How many times a reader starts over before it asks CLOCK instead: a
 /// write takes the kernel well under a microsecond, so only a reader
@@ -100,28 +115,79 @@ pub struct Line {
     pub epoch: u64,
     pub slew_total: i64,
     pub slew_start: u64,
+    /// `factor(hz)`: the kernel works them out once, where the rate is
+    /// set, and both it and a program count with them.
+    pub mult: u64,
+    pub shift: u64,
 }
 
 impl Line {
     /// MONOTONIC at counter `count`: clock.rs's `monotonic`. Never behind
     /// the line's start (a counter read a little before it gives `ns`);
     /// 0 before the clock starts (`hz` 0).
+    #[inline]
     pub fn monotonic(&self, count: u64) -> u64 {
         if self.hz == 0 {
             return 0;
         }
-        self.ns + (u128::from(count.saturating_sub(self.at)) * u128::from(NANOS) / u128::from(self.hz)) as u64
+        self.ns.wrapping_add(scale(count.saturating_sub(self.at), self.mult, self.shift))
     }
 
     /// The time of day at MONOTONIC `mono`: clock.rs's `day`.
+    #[inline]
     pub fn realtime(&self, mono: u64) -> u64 {
         day(self.epoch, self.slew_total, self.slew_start, mono)
     }
 }
 
+/// `(MULT, SHIFT)` for a counter at `hz`: nanoseconds a count, as
+/// `MULT / 2^SHIFT`, with the largest SHIFT (at most 63) that leaves
+/// MULT in 64 bits - the finest - and MULT rounded to the nearest. (0, 0)
+/// for a rate of 0 (the clock not started).
+pub const fn factor(hz: u64) -> (u64, u64) {
+    if hz == 0 {
+        return (0, 0);
+    }
+    // A shift of 0 always fits (10^9 / hz is at most 10^9): the loop
+    // ends there at the latest.
+    let mut shift = 63;
+    loop {
+        let mult = (((NANOS as u128) << shift) + (hz as u128) / 2) / hz as u128;
+        if mult <= u64::MAX as u128 || shift == 0 {
+            return (mult as u64, shift);
+        }
+        shift -= 1;
+    }
+}
+
+/// `counts` in nanoseconds by a factor (`factor`): one 64 x 64 multiply
+/// and a shift. Never smaller for more counts; cut to 64 bits as the
+/// kernel's sum always was.
+#[inline]
+pub const fn scale(counts: u64, mult: u64, shift: u64) -> u64 {
+    ((counts as u128 * mult as u128) >> shift) as u64
+}
+
+/// The fewest counts that `scale` makes `ns` or more: what a timer is
+/// set to, to be due by `ns` (clock.rs's `counter_at`). u64::MAX if no
+/// count does.
+pub fn counts_for(ns: u64, mult: u64, shift: u64) -> u64 {
+    if mult == 0 {
+        return u64::MAX;
+    }
+    // ceil(ns * 2^shift / mult): then scale(counts) >= ns, and one count
+    // fewer is below it.
+    let counts = ((u128::from(ns) << shift) + u128::from(mult) - 1) / u128::from(mult);
+    if counts > u128::from(u64::MAX) || scale(counts as u64, mult, shift) < ns {
+        return u64::MAX;
+    }
+    counts as u64
+}
+
 /// How much of a slew of `total_ns` has been taken in `elapsed_ns` after
 /// it began: SLEW_RATE_PPM of the time, never more than the total, with
 /// its sign (kernel64's slew.rs, `taken`).
+#[inline]
 pub fn slew_taken(total_ns: i64, elapsed_ns: u64) -> i64 {
     let most = (u128::from(elapsed_ns) * u128::from(SLEW_RATE_PPM) / 1_000_000).min(u128::from(total_ns.unsigned_abs())) as i64;
     if total_ns < 0 {
@@ -134,6 +200,7 @@ pub fn slew_taken(total_ns: i64, elapsed_ns: u64) -> i64 {
 /// The time of day at MONOTONIC `mono`, from the boot's time of day
 /// `epoch` and a slew of `total` begun at `start` (clock.rs's `day`):
 /// never below 0 nor past u64::MAX.
+#[inline]
 pub fn day(epoch: u64, total: i64, start: u64, mono: u64) -> u64 {
     let slewed = slew_taken(total, mono.saturating_sub(start));
     (i128::from(epoch) + i128::from(mono) + i128::from(slewed)).clamp(0, i128::from(u64::MAX)) as u64
@@ -160,7 +227,7 @@ impl Page {
         let odd = seq | 1;
         self.words[SEQ].store(odd, Ordering::Relaxed);
         fence(Ordering::Release);
-        let values = [VERSION, line.counter, line.at, line.ns, line.hz, line.epoch, line.slew_total as u64, line.slew_start];
+        let values = [VERSION, line.counter, line.at, line.ns, line.hz, line.epoch, line.slew_total as u64, line.slew_start, line.mult, line.shift];
         for (word, value) in self.words[LAYOUT..].iter().zip(values) {
             word.store(value, Ordering::Relaxed);
         }
@@ -181,6 +248,9 @@ impl Default for Page {
 /// one it reads - is not read. None then, and if the page is of another
 /// layout, the clock has not started, or TRIES readings all met a
 /// write: CLOCK is then to be asked.
+// Inlined into its caller (spawn-fast-1's second round): the Line then
+// stays in registers, not copied out through memory at every reading.
+#[inline(always)]
 pub fn read(page: &Page, kind: u64, mut count: impl FnMut() -> u64) -> Option<(Line, u64)> {
     let w = &page.words;
     for _ in 0..TRIES {
@@ -198,8 +268,10 @@ pub fn read(page: &Page, kind: u64, mut count: impl FnMut() -> u64) -> Option<(L
             epoch: w[EPOCH].load(Ordering::Relaxed),
             slew_total: w[SLEW_TOTAL].load(Ordering::Relaxed) as i64,
             slew_start: w[SLEW_START].load(Ordering::Relaxed),
+            mult: w[MULT].load(Ordering::Relaxed),
+            shift: w[SHIFT].load(Ordering::Relaxed),
         };
-        if layout != VERSION || kind == counter::NONE || line.counter != kind || line.hz == 0 {
+        if layout != VERSION || kind == counter::NONE || line.counter != kind || line.hz == 0 || line.mult == 0 || line.shift > 63 {
             return None;
         }
         let now = count();
@@ -217,17 +289,20 @@ mod tests {
     use super::*;
     use core::cell::Cell;
 
-    const LINE: Line = Line { counter: counter::X86_TSC, at: 1000, ns: 5_000_000, hz: 3_000_000_000, epoch: 1_700_000_000_000_000_000, slew_total: 0, slew_start: 0 };
+    const FACTOR: (u64, u64) = factor(3_000_000_000);
+    const LINE: Line = Line { counter: counter::X86_TSC, at: 1000, ns: 5_000_000, hz: 3_000_000_000, epoch: 1_700_000_000_000_000_000, slew_total: 0, slew_start: 0, mult: FACTOR.0, shift: FACTOR.1 };
 
     #[test]
     fn the_words_are_where_the_table_says() {
-        assert_eq!((SEQ, LAYOUT, COUNTER, AT, NS, HZ, EPOCH, SLEW_TOTAL, SLEW_START, WORDS), (0, 1, 2, 3, 4, 5, 6, 7, 8, 9));
+        assert_eq!((SEQ, LAYOUT, COUNTER, AT, NS, HZ, EPOCH, SLEW_TOTAL, SLEW_START, MULT, SHIFT, WORDS), (0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11));
         assert_eq!(core::mem::size_of::<Page>(), WORDS * 8);
         assert!(core::mem::size_of::<Page>() <= 4096, "one page, the smallest any CPU has");
         let page = Page::new();
         page.write(&Line { slew_total: -7, ..LINE });
         let words: std::vec::Vec<u64> = page.words.iter().map(|w| w.load(Ordering::Relaxed)).collect();
-        assert_eq!(words, [2, VERSION, counter::X86_TSC, 1000, 5_000_000, 3_000_000_000, LINE.epoch, (-7i64) as u64, 0]);
+        // 2: the layout with MULT and SHIFT (version 1 had neither).
+        assert_eq!(VERSION, 2);
+        assert_eq!(words, [2, VERSION, counter::X86_TSC, 1000, 5_000_000, 3_000_000_000, LINE.epoch, (-7i64) as u64, 0, FACTOR.0, FACTOR.1]);
     }
 
     #[test]
@@ -256,9 +331,20 @@ mod tests {
         // The clock not started.
         page.write(&Line { hz: 0, ..LINE });
         assert_eq!(read(&page, counter::X86_TSC, || 1), None);
+        // A shift no 64-bit sum takes (never the kernel's).
+        page.write(&Line { shift: 64, ..LINE });
+        assert_eq!(read(&page, counter::X86_TSC, || 1), None);
         // Another layout than this crate knows.
         page.write(&LINE);
         page.words[LAYOUT].store(VERSION + 1, Ordering::Relaxed);
+        assert_eq!(read(&page, counter::X86_TSC, || 1), None);
+        // Version 1's page, an older kernel's: no MULT or SHIFT words
+        // (both 0), which would stop the clock at its line.
+        page.write(&Line { mult: 0, shift: 0, ..LINE });
+        page.words[LAYOUT].store(1, Ordering::Relaxed);
+        assert_eq!(read(&page, counter::X86_TSC, || 1), None);
+        // Its words with this layout's number: a mult of 0 still refused.
+        page.write(&Line { mult: 0, ..LINE });
         assert_eq!(read(&page, counter::X86_TSC, || 1), None);
     }
 
@@ -314,6 +400,57 @@ mod tests {
         // Rounded down, as the kernel's.
         assert_eq!(LINE.monotonic(1000 + 2), 5_000_000);
         assert_eq!(LINE.monotonic(1000 + 3), 5_000_001);
+    }
+
+    /// The factor's sum against the exact one, `counts * 10^9 / hz`
+    /// rounded down: never more than a nanosecond apart, at the rates of
+    /// every counter TheTaaJ runs on and the extremes, over a century.
+    #[test]
+    fn the_factor_is_the_exact_sum_to_a_nanosecond() {
+        let century = |hz: u64| (u128::from(hz) * 100 * 365 * 86_400).min(u128::from(u64::MAX)) as u64;
+        for hz in [1, 7, 1_000_000, 10_000_000, 19_200_000, 24_000_000, 62_500_000, 1_000_000_000, 1_193_182, 2_399_999_999, 3_071_999_000, 3_000_000_000, 5_000_000_000, u64::MAX] {
+            let (mult, shift) = factor(hz);
+            assert!(shift <= 63, "{hz} Hz");
+            assert!(mult > 0, "{hz} Hz");
+            // The finest: one shift more would not fit in 64 bits.
+            assert!(shift == 63 || mult > u64::MAX / 2, "{hz} Hz: shift {shift} is not the finest");
+            let top = century(hz);
+            for counts in [0, 1, 2, 3, hz / 2, hz.saturating_sub(1), hz, hz.saturating_add(1), top / 3, top / 2, top.saturating_sub(1), top] {
+                let exact = (u128::from(counts) * u128::from(NANOS) / u128::from(hz)) as u64;
+                let got = scale(counts, mult, shift);
+                assert!(got.abs_diff(exact) <= 1, "{hz} Hz, {counts} counts: {got} against {exact}");
+            }
+            // Never smaller for more counts.
+            let mut previous = 0;
+            for step in 0..2000u64 {
+                let counts = step.saturating_mul(hz / 997 + 1).min(top);
+                let got = scale(counts, mult, shift);
+                assert!(got >= previous, "{hz} Hz: back at {counts}");
+                previous = got;
+            }
+        }
+        assert_eq!(factor(0), (0, 0));
+        // 3 GHz: a third of a nanosecond a count.
+        assert_eq!(scale(3_000_000_000, FACTOR.0, FACTOR.1), NANOS);
+    }
+
+    /// A timer set by `counts_for` is due by its time, and not a count
+    /// sooner.
+    #[test]
+    fn counts_for_is_the_first_count_due() {
+        for hz in [1, 24_000_000, 1_193_182, 3_071_999_000, 5_000_000_000] {
+            let (mult, shift) = factor(hz);
+            for ns in [1, 2, 333, 1_000, 999_999_999, NANOS, 3_600 * NANOS, 86_400 * NANOS * 365] {
+                let counts = counts_for(ns, mult, shift);
+                assert!(scale(counts, mult, shift) >= ns, "{hz} Hz, {ns} ns");
+                assert!(counts == 0 || scale(counts - 1, mult, shift) < ns, "{hz} Hz, {ns} ns: not the first");
+            }
+        }
+        assert_eq!(counts_for(0, 5, 3), 0);
+        assert_eq!(counts_for(5, 0, 0), u64::MAX, "no rate: never");
+        // Past what 64 bits of counts reach: never.
+        let (mult, shift) = factor(1);
+        assert_eq!(counts_for(u64::MAX, mult, shift), u64::MAX);
     }
 
     #[test]

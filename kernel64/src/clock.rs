@@ -18,10 +18,12 @@
 use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::arch;
-// x * mul / div: in u128 on 64-bit CPUs, as it always was; from u64
-// pieces on 32-bit ones, where u128's division is a long routine on
-// every reading (K175, k175-4). The same answers either way.
-use kernel64::muldiv::native as scale;
+// Nanoseconds from counts by abi::timepage's multiply and shift
+// (spawn-fast-1's second round), on every CPU: it was x * 10^9 / hz,
+// in u128 on 64-bit CPUs and from u64 pieces on 32-bit ones (K175,
+// k175-4), whose u128 division is a long routine. A multiply has no
+// such routine on 64-bit CPUs, and a short one on 32-bit ones; only
+// setting a timer (`counter_at`) still divides.
 
 const NANOS: u64 = 1_000_000_000;
 
@@ -29,6 +31,12 @@ const NANOS: u64 = 1_000_000_000;
 static START: AtomicU64 = AtomicU64::new(0);
 /// The counter's rate, 0 until `start`.
 static HZ: AtomicU64 = AtomicU64::new(0);
+/// `abi::timepage::factor(HZ)`, set before HZ (spawn-fast-1's second
+/// round): nanoseconds are counted by a multiply and a shift - the time
+/// page's sum, so a program's reading and the kernel's agree - not a
+/// 128-bit division at every reading.
+static MULT: AtomicU64 = AtomicU64::new(0);
+static SHIFT: AtomicU64 = AtomicU64::new(0);
 /// The time of day at the start, in nanoseconds since 1970 - from the
 /// real-time clock, or 0 if there was none, which makes the "date"
 /// the time since boot in January 1970, as it was before.
@@ -92,7 +100,11 @@ pub fn start(rtc: Option<u64>) {
     if let Some(seconds) = rtc {
         EPOCH.store(seconds * NANOS, Ordering::Relaxed);
     }
-    HZ.store(arch::clock_hz(), Ordering::Release);
+    let hz = arch::clock_hz();
+    let (mult, shift) = abi::timepage::factor(hz);
+    MULT.store(mult, Ordering::Relaxed);
+    SHIFT.store(shift, Ordering::Relaxed);
+    HZ.store(hz, Ordering::Release);
     crate::timepage::publish();
 }
 
@@ -109,16 +121,52 @@ pub fn started() -> bool {
 /// time at the moment of the change.
 static REFINED: AtomicBool = AtomicBool::new(false);
 static REFINED_HZ: AtomicU64 = AtomicU64::new(0);
+static REFINED_MULT: AtomicU64 = AtomicU64::new(0);
+static REFINED_SHIFT: AtomicU64 = AtomicU64::new(0);
 static REBASED_AT: AtomicU64 = AtomicU64::new(0);
 static REBASED_NS: AtomicU64 = AtomicU64::new(0);
 
-/// The clock's line at the moment: (counter, nanoseconds there, rate).
-fn line() -> (u64, u64, u64) {
-    if REFINED.load(Ordering::Acquire) {
-        (REBASED_AT.load(Ordering::Relaxed), REBASED_NS.load(Ordering::Relaxed), REFINED_HZ.load(Ordering::Relaxed))
-    } else {
-        (START.load(Ordering::Relaxed), 0, HZ.load(Ordering::Acquire))
+/// The clock's line at the moment.
+#[derive(Clone, Copy)]
+struct Line {
+    /// The counter where it starts, and the nanoseconds there.
+    at: u64,
+    ns: u64,
+    /// The rate, and `abi::timepage::factor` of it.
+    hz: u64,
+    mult: u64,
+    shift: u64,
+}
+
+impl Line {
+    /// The nanoseconds `counts` past `at` make.
+    fn scale(&self, counts: u64) -> u64 {
+        abi::timepage::scale(counts, self.mult, self.shift)
     }
+}
+
+fn line() -> Line {
+    if REFINED.load(Ordering::Acquire) {
+        Line {
+            at: REBASED_AT.load(Ordering::Relaxed),
+            ns: REBASED_NS.load(Ordering::Relaxed),
+            hz: REFINED_HZ.load(Ordering::Relaxed),
+            mult: REFINED_MULT.load(Ordering::Relaxed),
+            shift: REFINED_SHIFT.load(Ordering::Relaxed),
+        }
+    } else {
+        let hz = HZ.load(Ordering::Acquire);
+        Line { at: START.load(Ordering::Relaxed), ns: 0, hz, mult: MULT.load(Ordering::Relaxed), shift: SHIFT.load(Ordering::Relaxed) }
+    }
+}
+
+/// Sets the refined line's rate and its factor - before REFINED says so,
+/// or, on a resume, with the only CPU's interrupts off.
+fn set_refined_rate(hz: u64) {
+    let (mult, shift) = abi::timepage::factor(hz);
+    REFINED_HZ.store(hz, Ordering::Relaxed);
+    REFINED_MULT.store(mult, Ordering::Relaxed);
+    REFINED_SHIFT.store(shift, Ordering::Relaxed);
 }
 
 /// Nanoseconds since `start`; 0 before it.
@@ -135,10 +183,10 @@ fn line() -> (u64, u64, u64) {
 /// resumed by a boot of about 60 s; hibernate64 made its image at 9 s,
 /// so it never saw this). Called with interrupts off, on the only CPU.
 pub fn resume_at(ns: u64) {
-    let hz = if REFINED.load(Ordering::Acquire) { REFINED_HZ.load(Ordering::Relaxed) } else { HZ.load(Ordering::Acquire) };
+    let hz = line().hz;
     REBASED_AT.store(arch::clock(), Ordering::Relaxed);
     REBASED_NS.store(ns, Ordering::Relaxed);
-    REFINED_HZ.store(hz, Ordering::Relaxed);
+    set_refined_rate(hz);
     REFINED.store(true, Ordering::Release);
     // The time page's line too (spawn-fast-1): a program's reading begun
     // before the snapshot starts over (abi::timepage's read rule).
@@ -146,28 +194,29 @@ pub fn resume_at(ns: u64) {
 }
 
 pub fn monotonic() -> u64 {
-    let (at, ns, hz) = line();
-    if hz == 0 {
+    let line = line();
+    if line.hz == 0 {
         return 0;
     }
     // Never behind the line's start: a CPU whose counter read a little
     // before the rebase (another CPU's counter, or a read begun before
     // it) gets the rebase's time, not a wrapped one.
-    let counted = arch::clock().saturating_sub(at);
-    // In 128 bits (or as if): counted * 10^9 overflows 64 after 18
-    // seconds of a 1 GHz counter.
-    ns + scale::low(counted, NANOS, hz)
+    let counted = arch::clock().saturating_sub(line.at);
+    // A 64 x 64 multiply into 128 bits, and a shift: the time page's
+    // sum (abi::timepage::scale), to a nanosecond of counted * 10^9 / hz.
+    line.ns.wrapping_add(line.scale(counted))
 }
 
 /// The counter's value at `ns` nanoseconds since `start`: what a timer is
 /// set to, to interrupt then. u64::MAX before the clock starts - no time
 /// can be reached yet.
 pub fn counter_at(ns: u64) -> u64 {
-    let (at, base, hz) = line();
-    if hz == 0 {
+    let line = line();
+    if line.hz == 0 {
         return u64::MAX;
     }
-    at.saturating_add(scale::saturating(ns.saturating_sub(base), hz, NANOS))
+    // The first count `monotonic` reads as `ns` or later.
+    line.at.saturating_add(abi::timepage::counts_for(ns.saturating_sub(line.ns), line.mult, line.shift))
 }
 
 /// The counter's rate, better known now than at boot (tsc-2): time goes
@@ -180,11 +229,11 @@ pub fn refine_rate(hz: u64) -> bool {
     }
     let were_enabled = arch::disable_interrupts();
     let at = arch::clock();
-    let (from, base, old) = line();
-    let ns = base + scale::low(at.saturating_sub(from), NANOS, old);
+    let old = line();
+    let ns = old.ns.wrapping_add(old.scale(at.saturating_sub(old.at)));
     REBASED_AT.store(at, Ordering::Relaxed);
     REBASED_NS.store(ns, Ordering::Relaxed);
-    REFINED_HZ.store(hz, Ordering::Relaxed);
+    set_refined_rate(hz);
     REFINED.store(true, Ordering::Release);
     arch::restore_interrupts(were_enabled);
     crate::timepage::publish();
@@ -226,7 +275,7 @@ pub fn adjust_realtime(offset_ns: i64) -> kernel64::slew::How {
 /// never from an interrupt that may have stopped a change on its own
 /// CPU, and a change on another ends without waiting for it.
 pub fn page_line(counter: u64) -> abi::timepage::Line {
-    let (at, ns, hz) = line();
+    let Line { at, ns, hz, mult, shift } = line();
     let (epoch, slew_total, slew_start) = loop {
         let seq = TIME_SEQ.load(Ordering::Acquire);
         let three = (EPOCH.load(Ordering::Relaxed), SLEW_TOTAL.load(Ordering::Relaxed) as i64, SLEW_START.load(Ordering::Relaxed));
@@ -236,7 +285,7 @@ pub fn page_line(counter: u64) -> abi::timepage::Line {
         }
         core::hint::spin_loop();
     };
-    abi::timepage::Line { counter, at, ns, hz, epoch, slew_total, slew_start }
+    abi::timepage::Line { counter, at, ns, hz, epoch, slew_total, slew_start, mult, shift }
 }
 
 pub fn realtime() -> u64 {
