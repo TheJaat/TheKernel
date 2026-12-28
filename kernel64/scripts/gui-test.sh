@@ -238,7 +238,11 @@ steps="$steps $(keys 'zz') see:nothing,-,chosen,none backspace backspace down se
 steps="$steps alt-f7 see:by,keys:,arrows right right kp_enter see:moved,to,(673 $(keys 'echo k') ret ~"
 steps="$steps alt-f7 left left kp_enter $(keys 'echo k') ret ~ alt-f7 down esc $(keys 'echo k') ret ~"
 steps="$steps alt-f8 right down kp_enter $(keys 'echo k') ret ~ alt-f8 left up kp_enter $(keys 'echo k') ret ~"
-steps="$steps $(keys 'notify hello from the panel') ret see:notification: !screendump,$LOG.panel.ppm"
+# Three pictures of it: "[display] notification:" is said as the
+# display takes the notification, before it is painted, and on AArch64
+# under TCG on a loaded host the first picture came before the paint
+# (stack-night-4: the panel at (636, 48) still the desktop, 0e2642).
+steps="$steps $(keys 'notify hello from the panel') ret see:notification: !screendump,$LOG.panel.ppm !screendump,$LOG.panel-b.ppm !screendump,$LOG.panel-c.ppm"
 # counter asks only while it has not the focus, so the click that
 # takes the focus must come within the seconds it waits. The pointer is
 # moved to the terminal first, so that after the window opens only the
@@ -797,9 +801,15 @@ grep -a 'has not answered for' "$LOG" && fail "a service stopped answering durin
 # panel (its foot at 40 since ui-polish-1); the magnifier, every desktop
 # pixel a 2x2 square.
 for picture in panel contrast contrast-off zoom zoom-b zoom-c; do [ -s "$LOG.$picture.ppm" ] || fail "no picture of the screen: $picture"; done
-python3 -I "$HERE/check-pixels.py" "$LOG.panel.ppm" \
-    "636,48=E8A838:the notification's amber edge (K126)" \
-    "640,80=101830:the notification's navy inside" || fail "the notification is not drawn where it should be"
+# In any of the three pictures (taken one after another, above).
+drawn=0
+for picture in panel panel-b panel-c; do
+    [ -s "$LOG.$picture.ppm" ] || continue
+    python3 -I "$HERE/check-pixels.py" "$LOG.$picture.ppm" \
+        "636,48=E8A838:the notification's amber edge (K126)" \
+        "640,80=101830:the notification's navy inside" && { drawn=1; break; }
+done
+[ $drawn = 1 ] || fail "the notification is not drawn where it should be, in any of three pictures"
 python3 -I -c '
 import sys
 def torn(path):
