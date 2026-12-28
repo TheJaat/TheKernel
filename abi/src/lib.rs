@@ -3449,6 +3449,45 @@ pub mod stream {
         ok.then(|| core::str::from_utf8(name).ok()).flatten()
     }
 
+    /// A LAUNCH whose name starts with '!' (desktop-basics-1): the
+    /// desktop's own - one of DESKTOP_COMMANDS after it. The menu's power
+    /// group: "poweroff", "reboot" or "suspend", which the shell does as
+    /// if that command were typed (the same path to init, the same
+    /// rights: the shell's); and "wallpaper", the kept wallpaper's setting
+    /// changed, which the shell starts `wallpaper` for, as at boot. '!' is
+    /// never in a program's name, so a LAUNCH is one or the other.
+    pub const LAUNCH_DESKTOP: u8 = b'!';
+
+    /// The words a LAUNCH_DESKTOP may carry.
+    pub const DESKTOP_COMMANDS: [&str; 4] = ["poweroff", "reboot", "suspend", "wallpaper"];
+
+    /// The word a LAUNCH message carries for the desktop (after
+    /// LAUNCH_DESKTOP, one of DESKTOP_COMMANDS); None if it is not one.
+    pub fn desktop_asked(message: &[u8]) -> Option<&'static str> {
+        let word = message.strip_prefix(LAUNCH)?.strip_prefix(&[LAUNCH_DESKTOP])?;
+        DESKTOP_COMMANDS.into_iter().find(|command| command.as_bytes() == word)
+    }
+
+    /// A LAUNCH whose name is an absolute path (desktop-basics-1): a
+    /// menu entry or desktop icon that opens a folder or a file - the
+    /// samples' folder - which the shell opens as a path Ctrl+clicked
+    /// in the terminal is (OPEN: its program chosen by what the path is,
+    /// the path an argument of its own, never a command line). The
+    /// path keeps OPEN's rule, and fits the terminal's 64-byte LAUNCH:
+    /// at most LAUNCH_PATH_MAX bytes.
+    pub const LAUNCH_PATH_MAX: usize = 56;
+
+    /// The path a LAUNCH message names (its name, when it starts with
+    /// '/'); None if it is not one.
+    pub fn launched_path(message: &[u8]) -> Option<&str> {
+        let path = message.strip_prefix(LAUNCH)?;
+        if path.len() > LAUNCH_PATH_MAX {
+            return None;
+        }
+        let ok = path.len() > 1 && path[0] == b'/' && path.iter().all(|&b| b.is_ascii_graphic() && b != b'\'' && b != b'"' && b != b'\\');
+        ok.then(|| core::str::from_utf8(path).ok()).flatten()
+    }
+
     /// The program a LAUNCH message names; None if it is not one.
     pub fn launched(message: &[u8]) -> Option<&str> {
         let name = message.strip_prefix(LAUNCH)?;
@@ -6655,6 +6694,13 @@ pub mod power {
     /// (protocols::power::ThermalZones), a count of 0 where there are
     /// none (or no ACPI). For `sysinfo`.
     pub const THERMAL: u8 = 15;
+    /// To power, number 18 (desktop-basics-1): "can this machine
+    /// suspend?" - CAN_SUSPEND alone, with one handle, the channel the
+    /// answer goes on (power closes it after). Sent on "power.watch",
+    /// passed on by init as THERMAL is. The answer: one byte, 1 if S3 is
+    /// there (the DSDT's \_S3 and the kernel's FACS), else 0 - 0 too
+    /// where power has no firmware (no ACPI). For the menu's Sleep.
+    pub const CAN_SUSPEND: u8 = 18;
     /// To power, number 16 (m7-power-1, K247): "what does each power
     /// item save?" - SAVINGS alone, with one handle, the channel the
     /// answer goes on (power closes it after). Sent on "power.watch",
@@ -10699,6 +10745,39 @@ mod tests {
         assert_eq!(super::stream::launched_in_terminal(b"\0launch\0+sc; rm"), None, "one word");
         let long = [super::stream::LAUNCH, b"+", &[b'a'; super::stream::LAUNCH_NAME_MAX + 1][..]].concat();
         assert_eq!(super::stream::launched_in_terminal(&long), None);
+    }
+
+    #[test]
+    fn a_desktop_launch_names_one_of_its_words() {
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0!poweroff"), Some("poweroff"));
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0!reboot"), Some("reboot"));
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0!suspend"), Some("suspend"));
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0!wallpaper"), Some("wallpaper"));
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0!ls"), None, "no other command");
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0!poweroff "), None);
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0!wallpaper /x.png"), None, "no argument");
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0poweroff"), None, "a plain launch");
+        assert_eq!(super::stream::desktop_asked(b"!poweroff\n"), None, "typed");
+        // Neither a plain launch, nor one in a terminal, nor a path.
+        assert_eq!(super::stream::launched(b"\0launch\0!poweroff"), None);
+        assert_eq!(super::stream::launched_in_terminal(b"\0launch\0!poweroff"), None);
+        assert_eq!(super::stream::launched_path(b"\0launch\0!poweroff"), None);
+    }
+
+    #[test]
+    fn a_path_launch_is_an_absolute_path_that_fits_the_terminals_message() {
+        assert_eq!(super::stream::launched_path(b"\0launch\0/Samples"), Some("/Samples"));
+        assert_eq!(super::stream::launched_path(b"\0launch\0/Samples/Pictures/lake.png"), Some("/Samples/Pictures/lake.png"));
+        assert_eq!(super::stream::launched_path(b"\0launch\0/"), None, "the root alone");
+        assert_eq!(super::stream::launched_path(b"\0launch\0Samples"), None, "a program's name");
+        assert_eq!(super::stream::launched_path(b"\0launch\0/a b"), None, "a blank");
+        assert_eq!(super::stream::launched_path(b"\0launch\0/a'b"), None, "a quote");
+        assert_eq!(super::stream::launched_path(b"\0open\0/Samples"), None, "an OPEN, not a LAUNCH");
+        assert_eq!(super::stream::launched(b"\0launch\0/Samples"), None, "not a program");
+        let fits = [super::stream::LAUNCH, b"/", &[b'a'; super::stream::LAUNCH_PATH_MAX - 1][..]].concat();
+        assert!(super::stream::launched_path(&fits).is_some() && fits.len() <= 64);
+        let long = [super::stream::LAUNCH, b"/", &[b'a'; super::stream::LAUNCH_PATH_MAX][..]].concat();
+        assert_eq!(super::stream::launched_path(&long), None);
     }
 
     #[test]

@@ -779,7 +779,9 @@ else
 fi
 shell_said "\\[shell\\] the menu.s optional programs: $INSTALLED \\(told\\)" "the shell did not tell the display the optional programs in /bin (ui-polish-1)"
 said "\\[display\\] installed programs \\(from the shell\\): $INSTALLED[[:space:]]*\$" "the display did not take the installed programs from desktop.installed (ui-polish-1)"
-said "\\[display\\] menu search \"\": Terminal, Counter, Calculator, Files, Settings, $OPTIONAL_ROWS(, Notes, Package counter)? - chosen Counter" "Down did not choose the next program in the menu (K233), or the optional and packages' entries were not after the system's (K275, ui-polish-1)"
+# Then the power group at the foot of the rows shown (desktop-basics-1):
+# Lock, Sleep where the machine can suspend, Restart, Shut down.
+said "\\[display\\] menu search \"\": Terminal, Counter, Calculator, Files, Settings, $OPTIONAL_ROWS(, Notes, Package counter)?, Lock(, Sleep)?, Restart, Shut down - chosen Counter" "Down did not choose the next program in the menu (K233), or the optional and packages' entries were not after the system's (K275, ui-polish-1), or the power group not at the foot (desktop-basics-1)"
 said '\[display\] menu: start calc, asked of the terminal' "Enter in the menu's search did not start the program it found (K233)"
 said '\[calc\] window [0-9]+ open' "calc's window did not open after Enter in the menu's search (K233)"
 # A package's program from the menu (j99-system-1): its entry read from
