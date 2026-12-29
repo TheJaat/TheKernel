@@ -2207,7 +2207,9 @@ impl PageTables {
     /// that does not set A itself): the bit set, so that the instruction
     /// can run again. True if it was clear, on a present 4 KiB leaf of
     /// the program's; false for anything else - then the fault is some
-    /// other kind, for the usual path. Needs no TLB flush: no CPU keeps
+    /// other kind, for the usual path. Also for a page a fault has just
+    /// mapped, on every format with the bit (`paged_fault`: on the PC a
+    /// new entry's bit is clear until the CPU touches the page). Needs no TLB flush: no CPU keeps
     /// a translation whose accessed bit was clear (neither architecture
     /// caches one that faults for it), and the caller makes the write
     /// seen before the instruction runs again (`mmu::user_page_added`).

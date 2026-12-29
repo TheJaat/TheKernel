@@ -2270,6 +2270,20 @@ fn paged_fault(process: &Arc<Process>, address: u64, write: bool) -> Option<Faul
             if !done {
                 return Some(Fault::NoMemory); // no frame for a page table
             }
+            // A page just mapped counts as just used (reclaim-recency-1's
+            // `Young::used`): on the PC a new entry's accessed bit is
+            // clear until the CPU's own touch sets it - AArch64's and
+            // RISC-V's entries are made with it set - and a page brought
+            // in for a system call's copy (`user_pages`) is touched by no
+            // CPU first, so reclaim's next look found it unused and was
+            // free to take it back before the call's own look at it
+            // (stack-night-5's hibernate64-uefi-test; `user_pages` now
+            // also tries a read again, which is what makes the call
+            // safe - this keeps the tries few). No flush: a CPU that
+            // caches the entry sets the bit itself.
+            if !matches!(touch, Touch::Done | Touch::Later) {
+                tables.mark_accessed(VirtAddr::new(page));
+            }
             if matches!(touch, Touch::Map(_) | Touch::MapZero | Touch::MapClean(_)) {
                 // A page where there was none: on RISC-V only this hart
                 // is fenced; another that remembered it missing takes
@@ -5264,13 +5278,20 @@ impl From<Error> for Refused {
 fn user_pages<R>(pointer: u64, length: u64, write: bool, pager: bool, work: impl FnOnce(&[(u64, usize)]) -> R) -> Result<R, Refused> {
     // A write to a FILE object's page its pager took back after the fault
     // below marked it (j79-shared-1): `user_page` says Paged, and the
-    // fault runs again - `work` only runs once, on success.
+    // fault runs again - `work` only runs once, on success. A read the
+    // same: a paged object's page brought in by `user_pages_once`'s
+    // first pass may be taken back by reclaim before its look under the
+    // locks - bringing in the buffer's next page can itself run reclaim
+    // (stack-night-5's hibernate64-uefi-test: MEMORY_WRITE from
+    // hibernate's 65 KiB buffer on its paged heap, under memory
+    // pressure, failed BadAddress in two boots of three once
+    // reclaim-recency-1 chose by recency; reads were never tried again).
     let mut work = Some(work);
     let mut tries = 0;
     loop {
         let result = user_pages_once(pointer, length, write, pager, &mut work);
         match result {
-            Err(Refused::Paged) if pager && write && tries < FILE_PAGE_TRIES => {
+            Err(Refused::Paged) if pager && tries < FILE_PAGE_TRIES => {
                 tries += 1;
                 crate::threads::yield_now();
             }
@@ -5333,9 +5354,10 @@ fn user_pages_once<R>(pointer: u64, length: u64, write: bool, pager: bool, work:
     result.and_then(|done| done.ok_or(Refused::Error(Error::BadAddress)))
 }
 
-/// How many times `user_pages` brings a FILE object's pages in again
-/// when its pager took one back between the fault and the look
-/// (j79-shared-1): each time needs the pager to have run in between, so
+/// How many times `user_pages` brings a paged object's pages in again
+/// when one was taken back between the fault and the look (a FILE
+/// object's by its pager, j79-shared-1; any by reclaim, stack-night-5):
+/// each time needs the pager or reclaim to have run in between, so
 /// a few are plenty; past them the call fails (BadAddress), as before.
 const FILE_PAGE_TRIES: u32 = 64;
 
