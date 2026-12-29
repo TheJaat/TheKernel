@@ -151,6 +151,17 @@ struct Thread {
     /// process or futex - not only "blocked (waiting)". Written only by
     /// the thread itself (`note_wait`), read by the dump with no lock.
     note: kernel64::waitnote::Slot,
+    /// Pipe writes left that wake their reader plain (ipc-direct-1,
+    /// `stream_hold_allowed`): set when a reader it woke onto its CPU was
+    /// still waiting there at the release - a writer that goes on working
+    /// rather than reading (`stream_released`) - and counted down by each
+    /// write that wakes a reader.
+    stream_backoff: u8,
+    /// How many such misses came one soon after another: the backoff is
+    /// 2^this - 1 writes (1, 3, 7 ... 255).
+    stream_level: u8,
+    /// When the last miss was (`now_ns`).
+    stream_missed_at: u64,
 }
 
 impl Thread {
@@ -158,7 +169,7 @@ impl Thread {
         let stack_top = stack.as_ref().map(KernelStack::top);
         // A program's thread uses the vector registers: its block (x86_64).
         let fp = context::FpArea::new(process.is_some());
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, #[cfg(target_arch = "x86_64")] user_gs: 0, signal_stack: (0, 0), fp, refuses_signals: false, in_signal_entry: false, call: None, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false, note: kernel64::waitnote::Slot::new() })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, #[cfg(target_arch = "x86_64")] user_gs: 0, signal_stack: (0, 0), fp, refuses_signals: false, in_signal_entry: false, call: None, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false, note: kernel64::waitnote::Slot::new(), stream_backoff: 0, stream_level: 0, stream_missed_at: 0 })
     }
 
     /// Whether the switch saves and loads its vector registers: a
@@ -270,6 +281,11 @@ struct Hot {
     sync_woken: AtomicU8,
     /// When a RELEASE_HELD wake-up was made on each CPU (`now_ns`).
     sync_held_since: AtomicU64,
+    /// The sync wake-up kept is a pipe's reader's (ipc-direct-1,
+    /// `Placement::Stream`): the handle of the writer that made it, else
+    /// 0. Its release finding the reader still queued, with that writer
+    /// still running here, is counted against it (`stream_released`).
+    sync_stream: AtomicUsize,
 }
 
 impl Hot {
@@ -282,6 +298,7 @@ impl Hot {
             asked: AtomicBool::new(false),
             sync_woken: AtomicU8::new(0),
             sync_held_since: AtomicU64::new(0),
+            sync_stream: AtomicUsize::new(0),
         }
     }
 }
@@ -998,8 +1015,73 @@ const SYNC_HOLD_NS: u64 = 10_000;
 /// released - its waker kept running a whole slice.
 fn sync_release_at_tick(policy: &Scheduler, cpu: usize) {
     if HOT[cpu].sync_woken.swap(0, Ordering::Relaxed) != 0 {
-        policy.sync_release(cpu);
+        let queued = policy.sync_release(cpu);
+        stream_released(cpu, queued, true);
     }
+}
+
+/// The most pipe writes a writer's misses turn plain in a row: 2^8 - 1.
+/// A writer that goes on working after a write holds its reader to its
+/// next system call made 10 us later, or to the tick - up to a slice,
+/// another CPU idling - and after such a miss it holds none for a while;
+/// one in up to this many writes tries again, so that a writer that turns
+/// to reading after all (a ping-pong, a pipeline that settles) gets the
+/// hold back. Linux keeps the same kind of count of how a thread's
+/// wake-ups go (`wakee_flips`).
+const STREAM_LEVEL_MAX: u8 = 8;
+
+/// Misses further apart than this start the count over (`stream_level`
+/// 1): a ping-pong's rare miss - a tick or an interrupt between its write
+/// and its read - costs it one plain write, not the hold for a while.
+const STREAM_MISS_APART_NS: u64 = 100_000_000;
+
+/// A sync wake-up kept on `cpu` was just released, its thread `queued`
+/// still (`Scheduler::sync_release`). If it was a pipe's reader, and its
+/// writer still runs here - it made the wake-up and went on working, to
+/// its next system call 10 us later or to the tick (`timed`) - and the
+/// reader still waited: a miss, and the writer backs off (`stream_level`).
+/// Not a release made by the next sync wake-up (`release_previous_sync`):
+/// a writer that writes again soon is no sign of one that goes on
+/// working. A writer no longer running here left the CPU, and the reader
+/// had it: its record is not touched (it may be gone). Interrupts are
+/// off.
+fn stream_released(cpu: usize, queued: bool, timed: bool) {
+    let by = HOT[cpu].sync_stream.swap(0, Ordering::Relaxed);
+    let me = HOT[cpu].current.load(Ordering::Relaxed);
+    if by == 0 || !queued || !timed || by != me {
+        return;
+    }
+    let now = now_ns();
+    // SAFETY: the running thread's own record, its CPU's interrupts off
+    // (`at`'s rule).
+    unsafe {
+        let thread = at(me);
+        let level = if now.saturating_sub((*thread).stream_missed_at) > STREAM_MISS_APART_NS {
+            1
+        } else {
+            ((*thread).stream_level + 1).min(STREAM_LEVEL_MAX)
+        };
+        (*thread).stream_level = level;
+        (*thread).stream_backoff = ((1u16 << level) - 1) as u8;
+        (*thread).stream_missed_at = now;
+    }
+}
+
+/// Whether the running thread's pipe write may hold the reader it wakes
+/// on this CPU (ipc-direct-1, `WaitQueue::wake_all_placed`): not while
+/// its backoff counts down (`stream_released`); each write that wakes a
+/// reader counts one.
+fn stream_hold_allowed() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: the running thread's own record, interrupts off.
+    let allowed = unsafe {
+        let thread = here();
+        let left = (*thread).stream_backoff;
+        (*thread).stream_backoff = left.saturating_sub(1);
+        left == 0
+    };
+    arch::restore_interrupts(were_enabled);
+    allowed
 }
 
 /// A sync wake-up's release (RELEASE_NOW or RELEASE_HELD) set on `cpu`,
@@ -1009,6 +1091,23 @@ fn mark_sync(cpu: usize, release: u8) {
         HOT[cpu].sync_held_since.store(now_ns(), Ordering::Relaxed);
     }
     HOT[cpu].sync_woken.store(release, Ordering::Relaxed);
+}
+
+/// The sync wake-up made before on `cpu` and not yet released, released
+/// now (ipc-direct-1), before another is made: offered to another CPU if
+/// its thread still waits in this CPU's queue (`Scheduler::sync_release`),
+/// nothing if it has run - most often, as a pipe's reader that took its
+/// byte. The policy keeps one sync wake-up a CPU (`sync_woken`), and each
+/// new one replaced the last: with sync wake-ups from pipes and ports as
+/// well as calls, a thread so replaced was left in this CPU's queue,
+/// offered to none of the idle others, until this CPU came to it.
+/// Released by the policy's record, not only by `HOT`'s hint, which
+/// `preempt_if_asked` clears a moment before its own release. Interrupts
+/// are off.
+fn release_previous_sync(policy: &Scheduler, cpu: usize) {
+    HOT[cpu].sync_woken.store(0, Ordering::Relaxed);
+    let queued = policy.sync_release(cpu);
+    stream_released(cpu, queued, false);
 }
 
 /// A thread held for the running one (K251) and not switched to: queued
@@ -1087,7 +1186,10 @@ pub fn preempt_if_asked() {
     };
     arch::restore_interrupts(were_enabled);
     if release {
-        with(|policy, cpu| policy.sync_release(cpu));
+        with(|policy, cpu| {
+            let queued = policy.sync_release(cpu);
+            stream_released(cpu, queued, true);
+        });
     }
     let were_enabled = arch::disable_interrupts();
     // Read first, and swapped only when set: no locked write at the end
@@ -1801,6 +1903,21 @@ pub fn count() -> usize {
 /// (A fair thread does not keep it for an earlier deadline here, as it
 /// would at a tick: `Scheduler::pick_next_yielding`.)
 pub fn yield_now() {
+    // Nothing a choice could change (ipc-direct-1, `yield_keeps_cpu`):
+    // nobody waits anywhere and nothing asked this CPU - no lock, no
+    // clock, no count; the thread goes on, as Linux's yield with nothing
+    // else runnable. Its time is counted at its next tick or switch.
+    // Threads that exited are reaped as after any choice (`schedule_as`):
+    // the self-tests count frames after a yield, waiting for that.
+    let were_enabled = arch::disable_interrupts();
+    let keeps = try_policy().is_some_and(|policy| policy.yield_keeps_cpu(arch::cpu()));
+    if keeps {
+        reap();
+    }
+    arch::restore_interrupts(were_enabled);
+    if keeps {
+        return;
+    }
     schedule_as(true, None);
 }
 
@@ -2380,6 +2497,23 @@ pub extern "C" fn thread_entry() -> ! {
 /// not its number, so that `wake_all` needs no look-up in the
 /// scheduler's directory, a lock every CPU's wake-ups used to share
 /// (K194, journal entry 249).
+/// Where a wake-up puts the first thread it wakes (ipc-direct-1,
+/// `WaitQueue::wake_all_placed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// Wherever the scheduler puts any wake-up: another CPU if one idles.
+    Plain,
+    /// On this CPU, which its waker leaves within this system call (a
+    /// call's request: the caller waits for the answer).
+    WakerWaits,
+    /// On this CPU, held a few microseconds for a waker that most likely
+    /// waits soon (an answer).
+    WakerWaitsSoon,
+    /// As WakerWaitsSoon, for a pipe's reader: a release that finds it
+    /// still waiting is counted against its writer (`stream_released`).
+    Stream,
+}
+
 pub struct WaitQueue {
     waiters: IrqLock<VecDeque<Waker>>,
 }
@@ -2440,16 +2574,19 @@ impl WaitQueue {
     ///
     /// The queue's lock is held while waking, so that a waiter cannot
     /// leave and come back between being read here and being woken.
-    pub fn wake_all(&self) {
+    /// True if anybody waited (ipc.rs: whether a send's wake-up at the
+    /// channel found its reader, before the ports).
+    pub fn wake_all(&self) -> bool {
         let waiters = self.waiters.lock();
         if waiters.is_empty() {
-            return;
+            return false;
         }
         with(|policy, cpu| {
             for waker in waiters.iter() {
                 policy.wake_by(waker, cpu);
             }
         });
+        true
     }
 
     /// `wake_all`, each waiter first lent `priority` (K65): a call's
@@ -2459,13 +2596,14 @@ impl WaitQueue {
     /// the request, and could not be lent anything when it took it.
     /// A waiter that finds the message gone - another thread of a pool
     /// took it - gives the loan back when it waits again (ipc.rs).
-    pub fn wake_all_lending(&self, priority: Option<i8>) {
+    pub fn wake_all_lending(&self, priority: Option<i8>) -> bool {
         let Some(priority) = priority else { return self.wake_all() };
         let waiters = self.waiters.lock();
         if waiters.is_empty() {
-            return;
+            return false;
         }
         with(|policy, cpu| {
+            release_previous_sync(policy, cpu);
             // The first waiter is woken onto this CPU (K192): the caller
             // waits for the answer next, and this CPU then runs it. The
             // others - a pool's other threads, which will find the
@@ -2480,6 +2618,7 @@ impl WaitQueue {
                 }
             }
         });
+        true
     }
 
     /// `wake_all` for an answer (K199): sent by a thread serving a call
@@ -2487,12 +2626,13 @@ impl WaitQueue {
     /// in `channel_call` for exactly this. The first waiter is woken
     /// onto this CPU, which runs it when the server waits for its next
     /// request; released later if it does not (`RELEASE_HELD`).
-    pub fn wake_all_answering(&self) {
+    pub fn wake_all_answering(&self) -> bool {
         let waiters = self.waiters.lock();
         if waiters.is_empty() {
-            return;
+            return false;
         }
         with(|policy, cpu| {
+            release_previous_sync(policy, cpu);
             for (n, waker) in waiters.iter().enumerate() {
                 if n == 0 && policy.wake_by_sync(waker, cpu) {
                     HOT[cpu].sync_held_since.store(now_ns(), Ordering::Relaxed);
@@ -2502,6 +2642,83 @@ impl WaitQueue {
                 }
             }
         });
+        true
+    }
+
+    /// `wake_all`, the first waiter woken onto this CPU as `placement`
+    /// says (ipc-direct-1), lending nothing:
+    /// - `Placement::Plain`: as `wake_all`;
+    /// - `Placement::WakerWaits`: released at the end of this system call
+    ///   (RELEASE_NOW), as a call's request's server - the waker waits
+    ///   for the answer within this call, and this CPU then runs it;
+    /// - `Placement::WakerWaitsSoon`: held up to SYNC_HOLD_NS
+    ///   (RELEASE_HELD), as an answer's caller: Linux's sync wake-up of a
+    ///   pipe's reader (WF_SYNC), the writer most likely reading next.
+    ///
+    /// One sync wake-up is kept on a CPU at a time: one made before and
+    /// not yet released is released first (`release_previous_sync`), as
+    /// every sync wake-up does now.
+    ///
+    /// True if anybody waited.
+    pub fn wake_all_placed(&self, placement: Placement) -> bool {
+        let release = match placement {
+            Placement::Plain => return self.wake_all(),
+            Placement::WakerWaits => RELEASE_NOW,
+            Placement::WakerWaitsSoon | Placement::Stream => RELEASE_HELD,
+        };
+        let waiters = self.waiters.lock();
+        if waiters.is_empty() {
+            return false;
+        }
+        // A pipe's second write to the reader already held here for it
+        // (write, write, read): kept as it is - released and held again,
+        // it would be offered to another CPU in between.
+        if placement == Placement::Stream {
+            let kept = with(|policy, cpu| {
+                // Only the writer that made the hold keeps it: a cheap
+                // look first, before the policy's two locks.
+                let mine = HOT[cpu].sync_stream.load(Ordering::Relaxed) == HOT[cpu].current.load(Ordering::Relaxed);
+                if !mine || !policy.sync_keeps(&waiters[0], cpu) {
+                    return false;
+                }
+                for waker in waiters.iter().skip(1) {
+                    policy.wake_by(waker, cpu);
+                }
+                true
+            });
+            if kept {
+                return true;
+            }
+        }
+        // A pipe's writer in its backoff (`stream_hold_allowed`, counted
+        // by writes that find a reader waiting): plain.
+        if placement == Placement::Stream && !stream_hold_allowed() {
+            with(|policy, cpu| {
+                for waker in waiters.iter() {
+                    policy.wake_by(waker, cpu);
+                }
+            });
+            return true;
+        }
+        with(|policy, cpu| {
+            release_previous_sync(policy, cpu);
+            for (n, waker) in waiters.iter().enumerate() {
+                // Lending nothing, the waiter may wait here only behind
+                // threads no more important than itself (`sync_fits`): a
+                // more important one than the waker is woken plain - it
+                // asks for a CPU now, this one or an idle one.
+                let strict = placement == Placement::WakerWaits;
+                if n == 0 && policy.sync_fits(waker, cpu, strict) && policy.wake_by_sync(waker, cpu) {
+                    mark_sync(cpu, release);
+                    if placement == Placement::Stream {
+                        HOT[cpu].sync_stream.store(HOT[cpu].current.load(Ordering::Relaxed), Ordering::Relaxed);
+                    }
+                } else {
+                    policy.wake_by(waker, cpu);
+                }
+            }
+        });
+        true
     }
 
     /// `wake_all_lending` (lending `lend`) or `wake_all_answering` - the
@@ -2515,6 +2732,7 @@ impl WaitQueue {
             return None;
         }
         with(|policy, cpu| {
+            release_previous_sync(policy, cpu);
             let mut held = None;
             for (n, waker) in waiters.iter().enumerate() {
                 // Lent before it is held: it runs at the loan, chosen or

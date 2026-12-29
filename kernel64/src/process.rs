@@ -1171,6 +1171,9 @@ fn unmap_memory_of(process: &Arc<Process>, start: u64) -> Result<u64, Error> {
             // An `mprotect` or `MADV_DONTNEED` of it under way: after it.
             Some((_, Mapping::Reserved(protections))) if protections.is_walked() => {
                 drop(mappings);
+                // A pause first: a yield with nobody else to run returns at
+                // once (ipc-direct-1), and the lock is the other CPU's to take.
+                core::hint::spin_loop();
                 crate::threads::yield_now();
             }
             // A late image stays (shlib-8): dlclose unloads nothing, and
@@ -1688,6 +1691,9 @@ fn begin_walk(process: &Process, start: u64, length: u64) -> Result<IrqLockGuard
             return Ok(mappings);
         }
         drop(mappings);
+        // A pause first: a yield with nobody else to run returns at once
+        // (ipc-direct-1), and the lock is the walker's to take.
+        core::hint::spin_loop();
         crate::threads::yield_now();
     }
 }
