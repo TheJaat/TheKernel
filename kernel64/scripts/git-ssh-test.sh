@@ -251,7 +251,11 @@ $CHECK show main:README.txt | cmp -s - "$WORK/README.want" || fail "README.txt a
 
 # Part 2: this host's git and ssh, TheTaaJ's sshd and git.
 [ -f "$WORK/done" ] || fail "this host's git did not finish its four connections"
-said '^sshd: listening on port 2222; host key SHA256:' "the machine's sshd did not start"
+# sshd's lines from their start, or after the shell's prompt
+# (stack-batch-1): sshd runs in the background, and on AArch64 the
+# serial line is the terminal too - aarch64-sshd-test failed "sshd did
+# not start" at `taaj:/> sshd: listening on port 2222; ...`.
+said '(^|> )sshd: listening on port 2222; host key SHA256:' "the machine's sshd did not start"
 code push "git push to TheTaaJ's sshd failed"
 said "^sshd: 10\\.0\\.2\\.2: running \"git receive-pack '/srv.git'\"" "sshd did not run git-receive-pack as git receive-pack"
 code clone "git clone from TheTaaJ's sshd failed"
@@ -265,8 +269,8 @@ grep -q "^$(git -C "$WORK/push" rev-parse main)	refs/heads/main\$" "$WORK/lsremo
 code archive "git archive --remote at TheTaaJ's sshd failed"
 said "^sshd: 10\\.0\\.2\\.2: running \"git upload-archive '/srv.git'\"" "sshd did not run git-upload-archive as git upload-archive"
 tar -xOf "$WORK/archive.out" README.txt | cmp -s - "$WORK/push/README.txt" || fail "git archive --remote did not give README.txt as pushed"
-said '^sshd: 10\.0\.2\.2: done, status 0' "sshd did not log a command ending with status 0"
-said '^sshd: 4 connections served' "the machine's sshd did not end after four connections"
+said '(^|> )sshd: 10\.0\.2\.2: done, status 0' "sshd did not log a command ending with status 0"
+said '(^|> )sshd: 4 connections served' "the machine's sshd did not end after four connections"
 said '^== end ==' "the steps did not all run"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 echo "git-ssh: on $ARCH - TheTaaJ's git and ssh cloned, pushed and fetched at this host's OpenSSH sshd; this host's git pushed 300 KB, cloned, listed and archived at TheTaaJ's sshd and git; both repositories fsck --strict clean"
