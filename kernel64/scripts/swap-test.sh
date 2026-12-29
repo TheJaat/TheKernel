@@ -43,7 +43,12 @@ keys() {
 # stack-night-3) - on AArch64 under TCG, on a quiet host, one swapcheck
 # 160 took 338 s (33804 ticks), and the second, across fs's restart,
 # was still going when four waits (360 s) had run out. Eight: 720 s.
-SWAP_WAITS=8
+# Twenty-four (36 minutes, only ever spent on a failure) since
+# stack-night-5: on the same quiet host the first swapcheck took from
+# 236 s to 1089 s (23630 to 74062 ticks) in four boots of the same
+# kernel and disk, more under test64's load; past the waits the next
+# command was typed into a shell still running it (below).
+SWAP_WAITS=24
 waits() { # waits KEY: KEY, SWAP_WAITS times
     n=0
     while [ $n -lt $SWAP_WAITS ]; do
@@ -60,7 +65,22 @@ KEYS="$(keys 'pagecheck') ret see~~:read,whole,while,memory,was,short $(keys 'sw
 # second swapcheck, in the background; once the kernel says pages went to
 # their pagers again, fs is killed (init starts it again). swapd keeps
 # what it could not write and tries again: every page comes back.
-KEYS="$KEYS $(keys 'swapcheck 160 &') ret next~~:sent,to,their,pagers $(keys 'service kill fs') ret ~"
+#
+# Each step waits for what it needs, never for the clock alone
+# (stack-night-5: the test failed in every loaded test64 since round 4,
+# and passed on a quiet host). The second swapcheck's start (init's
+# line) and its first pages sent to their pagers are waited for before
+# fs is killed - each wait bounded - so fs restarts while its pages go
+# to swap, as the step means: once the first swapcheck had outrun its
+# waits, `service kill fs` sat typed ahead in the shell and ran before
+# the second had started - and the second's end, waited for as text
+# after the last key (next~~), was met by the first's late line, so the
+# boot ended with the second still running. With these waits the
+# first's line is in the log before `service kill fs` is typed, and
+# next~~ can only be met by the second's. (Not see~~: on the PC,
+# qemu-boot.sh's see~~ takes the text anywhere in the log - the first's
+# line - and swap64-test ended at once.)
+KEYS="$KEYS $(keys 'swapcheck 160 &') ret next~~:started,swapcheck $(waits next~~:sent,to,their,pagers) $(keys 'service kill fs') ret ~"
 KEYS="$KEYS $(waits next~~:swapcheck:,160,MiB) $(keys 'echo == end ==') ret ~"
 
 echo "Booting $ARCH with 192 MiB of memory: a pager's pages given back and asked for again, then 160 MiB of swap (log: $LOG)..."
