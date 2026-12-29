@@ -54,6 +54,21 @@ for arch in x86_64 aarch64; do
     first=$(echo "$counts" | sed -n 2p)
     second=$(echo "$counts" | sed -n 3p)
     [ -n "$first" ] && [ -n "$second" ] || fail "$arch: ps did not count channels three times (log: $log)"
-    [ "$first" = "$second" ] || fail "$arch: $second channels after a second closed watch on a quiet directory, $first after the first: the service kept its end"
-    echo "change notification ($arch): $line; a closed watch let go at once ($first channels before and after)"
+    # The file service's own handles (both fs processes' HANDLES in `ps`)
+    # at the same two `ps`: an end it kept shows there. Where the totals
+    # differ, the service's handles decide: another program still
+    # starting meanwhile changes the total and nothing of the watch's
+    # (stack-night-5's full test64: net, still answering its router at
+    # the second `ps`, held one channel more than at the third - 257
+    # then 256, fs's 32 and 10 the same at both).
+    fs_handles() { tr -d '\r' < "$log" | awk -v want="$1" '/^ *PID +NAME +STATE/ {n++} n == want && $2 == "fs" {s = s " " $NF} END {print s}'; }
+    if [ "$first" = "$second" ]; then
+        echo "change notification ($arch): $line; a closed watch let go at once ($first channels before and after)"
+    else
+        fs_first=$(fs_handles 2)
+        fs_second=$(fs_handles 3)
+        [ -n "$fs_first" ] && [ "$fs_first" = "$fs_second" ] \
+            || fail "$arch: $second channels after a second closed watch on a quiet directory, $first after the first, the file service's handles$fs_first then$fs_second: the service kept its end"
+        echo "change notification ($arch): $line; a closed watch let go at once (the file service's handles$fs_first before and after; $first then $second channels in all - another program's)"
+    fi
 done
