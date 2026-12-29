@@ -7506,8 +7506,27 @@ pub mod nic {
     /// A doorbell, from a client on the driver's channel: frames to
     /// send are in its ring. Sent only when the driver said it sleeps.
     pub const RING_SEND: u8 = 13;
-    /// Each ring's data: 256 KiB, a little over 170 whole frames.
+    /// Each ring's data, unless the client asks for RING_CAPACITY_LARGE:
+    /// 256 KiB, some 170 whole frames or 3 segments the card joined.
     pub const RING_CAPACITY: usize = 256 * 1024;
+    /// Each ring's data when the client asks for it (net-fast-2): 1 MiB,
+    /// some 690 whole frames or 15 segments. With the program's stream
+    /// rings grown, 256 KiB became what held the network service's
+    /// receiving back on a tap (TCP in about 2.0 against 2.7 GB/s,
+    /// net-fast-2's journal). Asked by RING_CAPACITY_LARGE in the u32 at
+    /// RING_CAPACITY_AT, written before the driver has the memory (0, or
+    /// nothing written, asks RING_CAPACITY); the memory then laid out by
+    /// `ring_out(capacity)` and the functions after it. A driver that
+    /// laid its rings out so sets RING_TAKEN_LARGE in place of
+    /// RING_TAKEN; one that did not (an older driver: RING_TAKEN, at
+    /// RING_CAPACITY) is not to be used with that memory - the client
+    /// closes it and listens again at RING_CAPACITY (frames that driver
+    /// took in meanwhile are lost, as at any listen). Any other value
+    /// there: the driver closes the memory and the channel, as a memory
+    /// too small. The network service asks for it; a test's listener
+    /// need not - a set is RING_MEMORY_LARGE plus a further ring of
+    /// each kind a shard, some 4 MiB a card with one shard.
+    pub const RING_CAPACITY_LARGE: usize = 1024 * 1024;
 
     /// Payload: card addresses of groups, ADDRESS bytes each (K36):
     /// frames to these are taken from now on, as well as the card's own
@@ -7528,10 +7547,36 @@ pub mod nic {
     /// Where the driver says it took the rings: RING_TAKEN, a u32.
     pub const RING_TAKEN_AT: usize = 0;
     pub const RING_TAKEN: u32 = 0x4B35_3421;
+    /// RING_TAKEN's place, when the rings were laid out at
+    /// RING_CAPACITY_LARGE.
+    pub const RING_TAKEN_LARGE: u32 = 0x4B35_3422;
+    /// Where the client asks for RING_CAPACITY_LARGE: a u32.
+    pub const RING_CAPACITY_AT: usize = 60;
     /// The ring of frames received, then the ring of frames to send.
     pub const RING_IN: usize = 64;
-    pub const RING_OUT: usize = RING_IN + RING_HEADER + RING_CAPACITY;
-    pub const RING_MEMORY: usize = RING_OUT + RING_HEADER + RING_CAPACITY;
+    pub const RING_OUT: usize = ring_out(RING_CAPACITY);
+    pub const RING_MEMORY: usize = ring_memory(RING_CAPACITY);
+    pub const RING_MEMORY_LARGE: usize = ring_memory(RING_CAPACITY_LARGE);
+    /// RING_OUT, for rings of `capacity` bytes of data.
+    pub const fn ring_out(capacity: usize) -> usize {
+        RING_IN + RING_HEADER + capacity
+    }
+    /// RING_MEMORY, for rings of `capacity` bytes of data.
+    pub const fn ring_memory(capacity: usize) -> usize {
+        ring_out(capacity) + RING_HEADER + capacity
+    }
+    /// RING_SEND_SIZE, for rings of `capacity` bytes of data.
+    pub const fn ring_size(capacity: usize) -> usize {
+        RING_HEADER + capacity
+    }
+    /// `ring_send_at`, for rings of `capacity` bytes of data.
+    pub const fn ring_send_at_of(capacity: usize, k: usize) -> usize {
+        ring_memory(capacity) + k * ring_size(capacity)
+    }
+    /// `ring_receive_at`, for rings of `capacity` bytes of data.
+    pub const fn ring_receive_at_of(capacity: usize, sends: usize, j: usize) -> usize {
+        ring_send_at_of(capacity, sends) + j * ring_size(capacity)
+    }
     /// Further rings of frames to send (K203 step 5), one for each of a
     /// client's threads that sends, so that they never share one: a
     /// LISTEN_RING memory of RING_MEMORY + k * RING_SEND_SIZE bytes
@@ -7545,10 +7590,10 @@ pub mod nic {
     /// RING_OUT alone.
     pub const RING_SENDS_AT: usize = 4;
     pub const RING_SENDS_MAX: usize = 4;
-    pub const RING_SEND_SIZE: usize = RING_HEADER + RING_CAPACITY;
+    pub const RING_SEND_SIZE: usize = ring_size(RING_CAPACITY);
     /// Where the `k`-th further ring of frames to send is (from 0).
     pub const fn ring_send_at(k: usize) -> usize {
-        RING_MEMORY + k * RING_SEND_SIZE
+        ring_send_at_of(RING_CAPACITY, k)
     }
     /// Further rings of frames received (K228, k228-rest-1), one for each
     /// of a client's threads that receives - net's shard threads, a
@@ -7572,7 +7617,7 @@ pub mod nic {
     /// Where the `j`-th further ring of frames received is (from 0), in
     /// a memory with `sends` further rings to send.
     pub const fn ring_receive_at(sends: usize, j: usize) -> usize {
-        ring_send_at(sends) + j * RING_SEND_SIZE
+        ring_receive_at_of(RING_CAPACITY, sends, j)
     }
     /// Steering (K228: RSS, virtio's VIRTIO_NET_F_RSS), asked by the
     /// client before it sends LISTEN_RING: over how many of its receive
@@ -8013,6 +8058,10 @@ pub mod nic {
             assert!(!is_tcp_segment(&arp));
             assert!(RING_STEERED_AT + 4 <= RING_IN && RING_RECEIVES_AT + 4 <= RING_STEER_AT && RING_STEER_AT + 4 <= RING_KEY_AT);
             assert_eq!(ring_receive_at(2, 1), RING_MEMORY + 3 * RING_SEND_SIZE);
+            assert!(RING_STEERED_AT + 4 <= RING_CAPACITY_AT && RING_CAPACITY_AT + 4 <= RING_IN && RING_CAPACITY_AT % 4 == 0);
+            assert_eq!(ring_receive_at_of(RING_CAPACITY_LARGE, 1, 1), RING_MEMORY_LARGE + 2 * (RING_HEADER + RING_CAPACITY_LARGE));
+            assert_eq!(ring_receive_at_of(RING_CAPACITY, 2, 1), ring_receive_at(2, 1));
+            assert!(RING_TAKEN_LARGE != RING_TAKEN && RING_MEMORY_LARGE % 64 == 0 && ring_size(RING_CAPACITY_LARGE) % 64 == 0);
         }
 
         #[test]
@@ -9209,12 +9258,32 @@ pub mod net {
     // program answers, nothing arrives for it; afterwards, if it took
     // the rings, every byte both ways and the end of each way go through
     // them, and the channel carries only the doorbells, STREAM_FAILED,
-    // and its closing.
+    // the grown rings, and its closing.
+    //
+    // Grown rings (net-fast-2): a connection whose program answered
+    // the rings with 2, and that has moved
+    // STREAM_GROW_AFTER bytes through its first rings is given bigger
+    // ones, as Linux grows a busy connection's buffers (its receive
+    // buffer's auto-tuning) - a connection that moves little keeps the
+    // small ones. The service sends `[STREAM_RINGS]` again, with memory
+    // of STREAM_GROWN_MEMORY bytes, zeroed; then writes a record tagged
+    // STREAM_RECORD_MOVED, with no bytes, as the last in the ring of
+    // what arrived, and writes what arrives next in the grown one. The
+    // program, reading MOVED, takes the grown rings (from the message
+    // before it, which is on the channel already), writes MOVED as the
+    // last record in the ring of what is to be sent, and writes on in
+    // the grown one; the service reads the old ring to its MOVED, then
+    // the grown. No answer: the program's MOVED says it. Each side
+    // checks the other: a MOVED without grown rings sent, a second
+    // grown memory, memory too small - the connection cut off.
 
     /// `[STREAM_RINGS]` with one handle, to a program, first on the
     /// channel: memory of STREAM_RING_MEMORY bytes, zeroed. `[STREAM_
     /// RINGS, taken]` from the program, its first message: 1, it mapped
-    /// them and uses them; 0, messages (STREAM_DATA, STREAM_END) instead.
+    /// them and uses them; 2, the same, and it follows grown rings
+    /// (net-fast-2: only such a program is given them - one built
+    /// before them would read on in the first ring for ever); 0,
+    /// messages (STREAM_DATA, STREAM_END) instead.
     pub const STREAM_RINGS: u8 = 4;
     /// `[STREAM_READY]`, both ways: records in the ring the receiver
     /// reads, sent only when it said it sleeps.
@@ -9231,11 +9300,28 @@ pub mod net {
     /// Where the ring of what is to be sent is: the program writes it.
     pub const STREAM_RING_OUT: usize = STREAM_RING_IN + STREAM_RING_HEADER + STREAM_RING_CAPACITY;
     pub const STREAM_RING_MEMORY: usize = STREAM_RING_OUT + STREAM_RING_HEADER + STREAM_RING_CAPACITY;
+    /// Bytes through a connection's first rings, both ways together,
+    /// after which the service grows them (net-fast-2).
+    pub const STREAM_GROW_AFTER: u64 = 1024 * 1024;
+    /// The grown rings' data: what arrived, and what is to be sent,
+    /// powers of two. Measured on a tap with offloads (net-fast-2's
+    /// journal): TCP in 1.9 GB/s with 128 KiB, 2.4 with 256, 3.4 with
+    /// 512 - the ring must hold what arrives while the program is being
+    /// woken; TCP out 2.0 GB/s with 256 KiB, 2.5 with 512.
+    pub const STREAM_GROWN_IN_CAPACITY: usize = 512 * 1024;
+    pub const STREAM_GROWN_OUT_CAPACITY: usize = 512 * 1024;
+    /// The grown rings' places in their memory, as the first ones'.
+    pub const STREAM_GROWN_IN: usize = 0;
+    pub const STREAM_GROWN_OUT: usize = STREAM_GROWN_IN + STREAM_RING_HEADER + STREAM_GROWN_IN_CAPACITY;
+    pub const STREAM_GROWN_MEMORY: usize = STREAM_GROWN_OUT + STREAM_RING_HEADER + STREAM_GROWN_OUT_CAPACITY;
     /// A record's tag: the next bytes of the stream, at most
     /// STREAM_RECORD_MAX of them.
     pub const STREAM_RECORD_DATA: u32 = 0;
     /// A record's tag, with no bytes: no more will come this way.
     pub const STREAM_RECORD_END: u32 = 1;
+    /// A record's tag, with no bytes: the last in this ring; what
+    /// follows is in the grown rings (net-fast-2, above).
+    pub const STREAM_RECORD_MOVED: u32 = 2;
     pub const STREAM_RECORD_MAX: usize = 32 * 1024;
 
     /// How long a program should be prepared to wait for the answer to
