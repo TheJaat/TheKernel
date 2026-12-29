@@ -2509,12 +2509,13 @@ pub fn wait(handles: u64, count: u64, code: u64) -> Result<u64, Error> {
     Ok(index as u64)
 }
 
-/// Whether `kernel_send` on `end` would be taken now: the channel's peer
-/// open and its queue not full (swap-stall-1: reclaim looks before it
-/// unmaps a page whose STORE the channel would refuse). A look only:
-/// the queue may fill before the send.
-pub fn kernel_can_send(end: &Object) -> bool {
-    end.channel().is_ok_and(|end| end.shared.state.lock().can_send(end.end).is_ok())
+/// How many more messages a channel end the kernel holds may send now
+/// (`Channel::room`): 0 for anything not a channel, or one whose peer is
+/// closed (swap-stall-1: reclaim looks before it unmaps a page whose
+/// STORE the channel would refuse; reclaim-recency-1: and leaves room for
+/// FILLs). A look only: the queue may fill before the send.
+pub fn kernel_room(end: &Object) -> usize {
+    end.channel().map_or(0, |end| end.shared.state.lock().room(end.end))
 }
 
 /// Whether the other end of a channel end the kernel holds is closed -

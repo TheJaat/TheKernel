@@ -71,9 +71,12 @@ pub mod platform;
 pub mod smp;
 pub mod spec;
 pub mod thermal;
-/// The hardware watchdog (K223): none yet, as on AArch64 - the same
-/// stubs (the PC's, x86_64's TCO and iTCO, are later).
-#[path = "../aarch64/watchdog.rs"]
+/// The hardware watchdog (K223): none yet - the stubs every port without
+/// one shares (the PC's, x86_64's TCO and iTCO, are later). Not
+/// aarch64/watchdog.rs, which these were when K175 began: k223-arm-1
+/// made that AArch64's real one (its timer, GIC and pseudo-NMIs) and
+/// moved the stubs to watchdog_none.rs.
+#[path = "../watchdog_none.rs"]
 pub mod watchdog;
 /// I/O ports: x86_64's `in` and `out`, which are the same instructions
 /// in 32-bit mode.
@@ -285,7 +288,8 @@ pub fn cpu_leaving(_cpu: usize) {}
 pub fn cpu_back(_cpu: usize) {}
 
 /// No CPU is switched off when offline here (K256), as on LoongArch.
-pub fn can_power_off() -> bool {
+/// `cpu` asked as x86_64's and AArch64's (k256-offline-1's signature).
+pub fn can_power_off(_cpu: usize) -> bool {
     false
 }
 

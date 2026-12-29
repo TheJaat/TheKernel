@@ -622,3 +622,63 @@ pub unsafe fn enable_pan() -> bool {
 pub fn pan_on() -> bool {
     PAN_ON.load(core::sync::atomic::Ordering::Relaxed)
 }
+
+/// Asks this CPU to set the access flag of the entries it uses
+/// (`TCR_EL1.HA`), if it can (FEAT_HAFDBS, `ID_AA64MMFR1_EL1`); whether
+/// it does now (reclaim-recency-1). Where it cannot, a use of a page
+/// whose flag reclaim cleared would be an access flag fault, so reclaim
+/// reads no flag there (`memory::clock::recency`).
+///
+/// # Safety
+/// On the boot CPU, before the others start: they take its `TCR_EL1`.
+pub unsafe fn hardware_access_flag_on() -> bool {
+    let features: u64;
+    // SAFETY: reading an ID register.
+    unsafe { asm!("mrs {}, id_aa64mmfr1_el1", out(reg) features, options(nomem, nostack, preserves_flags)) };
+    if !kernel64::aarch64::hardware_access_flag(features) {
+        return false;
+    }
+    // SAFETY: one more bit of TCR_EL1, which only lets the CPU set AF
+    // where it would have faulted; the tables stay valid either way.
+    unsafe {
+        asm!(
+            "mrs {t}, tcr_el1",
+            "orr {t}, {t}, {ha}",
+            "msr tcr_el1, {t}",
+            "isb",
+            t = out(reg) _,
+            ha = in(reg) kernel64::aarch64::TRANSLATION_HARDWARE_ACCESS,
+            options(nostack, preserves_flags),
+        );
+    }
+    true
+}
+
+/// Whether this CPU sets the access flag itself (FEAT_HAFDBS); where it
+/// cannot, `TCR_EL1.HA` - taken from the boot CPU - is cleared here, the
+/// bit being RES0 on it (reclaim-recency-1).
+///
+/// # Safety
+/// On this CPU, as it is set up, before it runs any thread.
+pub unsafe fn hardware_access_flag_here() -> bool {
+    let features: u64;
+    // SAFETY: reading an ID register.
+    unsafe { asm!("mrs {}, id_aa64mmfr1_el1", out(reg) features, options(nomem, nostack, preserves_flags)) };
+    if kernel64::aarch64::hardware_access_flag(features) {
+        return true;
+    }
+    // SAFETY: one bit of TCR_EL1 cleared, which only makes this CPU
+    // fault where it would have set AF; the tables stay valid.
+    unsafe {
+        asm!(
+            "mrs {t}, tcr_el1",
+            "bic {t}, {t}, {ha}",
+            "msr tcr_el1, {t}",
+            "isb",
+            t = out(reg) _,
+            ha = in(reg) kernel64::aarch64::TRANSLATION_HARDWARE_ACCESS,
+            options(nostack, preserves_flags),
+        );
+    }
+    false
+}

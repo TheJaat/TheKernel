@@ -155,6 +155,12 @@ pub enum GiveBack {
     Stale,
 }
 
+/// Places in a pager's channel that STOREs leave to FILLs (`can_store`):
+/// a toucher's page-in is never refused for a channel full of its
+/// program's pages on their way out - only past FILL_ROOM page-ins at
+/// once, which then wait a tick as before.
+pub const FILL_ROOM: usize = 4;
+
 impl Paged {
     pub fn pages(&self) -> u64 {
         self.size() / PAGE_SIZE
@@ -239,6 +245,23 @@ impl Paged {
     /// Page `n`'s state.
     pub fn page(&self, n: u64) -> Page {
         self.pages.lock().get(n as usize).copied().unwrap_or(Page::Missing)
+    }
+
+    /// The pages there from `from` on, before `to`, into `found` (its
+    /// room at most), under one hold of the pages' lock, which looks at
+    /// `scan` pages at most (reclaim-recency-1: reclaim's look took the
+    /// lock once per page). Returns the page the scan stopped before.
+    pub fn present(&self, from: u64, to: u64, scan: u64, found: &mut Vec<(u64, PhysAddr)>) -> u64 {
+        let pages = self.pages.lock();
+        let to = to.min(pages.len() as u64).min(from.saturating_add(scan));
+        let mut n = from;
+        while n < to && found.len() < found.capacity() {
+            if let Page::Present(frame) = pages[n as usize] {
+                found.push((n, frame));
+            }
+            n += 1;
+        }
+        n
     }
 
     /// `work` with the pages locked: what maps a page holds this, so an
@@ -961,9 +984,12 @@ impl Paged {
     }
 
     /// Whether the pager's channel would take a STORE now (swap-stall-1):
-    /// looked at before a page is taken out of its mappings for one.
+    /// looked at before a page is taken out of its mappings for one. With
+    /// FILL_ROOM places left over (reclaim-recency-1): STOREs never fill
+    /// the channel, so a toucher's FILL always finds a place, and is not
+    /// left sleeping a tick at a time behind its own program's STOREs.
     pub fn can_store(&self) -> bool {
-        crate::ipc::kernel_can_send(&self.pager.lock())
+        crate::ipc::kernel_room(&self.pager.lock()) > FILL_ROOM
     }
 
     /// Sends the pager page `n`'s bytes, read from `frame`, before it is

@@ -290,6 +290,9 @@ extern "C" fn kernel_main(boot_info_address: u64) -> ! {
         (false, false) => kprintln!("[cpu] FSGSBASE off (fsgsbase=off): FS's base by wrmsr"),
     }
 
+    // Reclaim's recency (reclaim-recency-1): x86 sets A itself.
+    kprintln!("{}", kernel64::memory::clock::set_recency(true));
+
     // The other CPUs: woken and checked. They wait until there are
     // threads for them to run.
     // SAFETY: once, on the boot CPU, after platform::init, before any
@@ -750,6 +753,12 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
                     }
                 }
             }
+            // Reclaim's recency (reclaim-recency-1): only if this CPU
+            // sets the access flag itself, asked to here - before the
+            // other CPUs start, which take this CPU's TCR_EL1.
+            // SAFETY: on the boot CPU, before the others start.
+            #[cfg(target_arch = "aarch64")]
+            kprintln!("{}", kernel64::memory::clock::set_recency(unsafe { arch::mmu::hardware_access_flag_on() }));
             // SAFETY: once, on the boot CPU, the controller and the
             // timer set up above, before any process exists.
             unsafe { arch::smp::start(&machine) };
@@ -880,6 +889,20 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
     arch::halt_forever()
 }
 
+/// Whether netcons kept the card at `registers` for debugging (K225,
+/// k225-rest-1) - never handed to init. Only AArch64 and RISC-V 64 build
+/// netcons among `start_init`'s CPUs; on the others (K175's ARMv7 and
+/// RV32, MIPS64, SPARC64) the kernel keeps no card. (k225-rest-1 called
+/// netcons from `start_init` itself, which those CPUs build too.)
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+fn netcons_kept(registers: u64) -> bool {
+    netcons::kept_place(registers)
+}
+#[cfg(any(target_arch = "riscv32", target_arch = "arm", target_arch = "mips64", target_arch = "sparc64"))]
+fn netcons_kept(_registers: u64) -> bool {
+    false
+}
+
 /// Starts `init`, the first process, on AArch64, with five startup
 /// handles:
 ///
@@ -949,7 +972,7 @@ pub(crate) fn start_init(
     let devices: alloc::vec::Vec<_> = devices
         .into_iter()
         .filter(|(info, _)| {
-            let kept = netcons::kept_place(info.registers);
+            let kept = netcons_kept(info.registers);
             if kept {
                 kprintln!("[virtio] {:#x}: kept by the kernel for debugging over the network, not handed to init", info.registers);
             }

@@ -139,7 +139,9 @@ CHECK
         ;;
     esac
     if [ "${name%-smp*}" = disk ]; then
-        for want in "[blkcheck] 390 checks, all passed: 6143 sectors, 257 written at 1400 and the last one" \
+        # 393: j115-commit-2 added three (WRITE_MANY_FUA), as aarch64-test.sh
+        # and riscv64-test.sh count them; this line was left at 390 (K175).
+        for want in "[blkcheck] 393 checks, all passed: 6143 sectors, 257 written at 1400 and the last one" \
             "[selftest] disk: blk and blkcheck, twice on one device - every check passed;"; do
             grep -qF "$want" "$log.text" || { echo "armv7-test: $name: missing: $want"; failed=1; return; }
         done

@@ -1905,15 +1905,7 @@ fn take_out_paged(process: &Arc<Process>, object: &Arc<MemoryObject>, start: u64
     let page = start.wrapping_add(n.wrapping_mul(PAGE_SIZE));
     let taken = {
         let mappings = process.mappings.lock();
-        let ours = match mappings.find(page) {
-            Some((range, Mapping::Object(mapping))) => range.start == start && Arc::ptr_eq(&mapping.object, object),
-            Some(_) => false,
-            // Not in the mapping area: one of the program's file pages
-            // (J29 part 2), if it was started from `object` and noted at
-            // `start` - its tables map the page as a mapping's do.
-            None => process.file_pages.which(object).is_some_and(|which| process.file_pages.ranges.holds(which, start, page)),
-        };
-        if !ours {
+        if !maps_paged_at(process, &mappings, object, start, page) {
             return;
         }
         let mut tables = process.tables.lock();
@@ -1930,6 +1922,157 @@ fn take_out_paged(process: &Arc<Process>, object: &Arc<MemoryObject>, start: u64
     if taken {
         crate::tlb::shootdown(process, page..page + PAGE_SIZE);
     }
+}
+
+/// Whether `page` of `process` is its mapping of `object` at `start`
+/// still (`take_out_paged`, `Young::used`), with its mappings' lock held.
+fn maps_paged_at(process: &Process, mappings: &Regions<Mapping>, object: &Arc<MemoryObject>, start: u64, page: u64) -> bool {
+    match mappings.find(page) {
+        Some((range, Mapping::Object(mapping))) => range.start == start && Arc::ptr_eq(&mapping.object, object),
+        Some(_) => false,
+        // Not in the mapping area: one of the program's file pages
+        // (J29 part 2), if it was started from `object` and noted at
+        // `start` - its tables map the page as a mapping's do.
+        None => process.file_pages.which(object).is_some_and(|which| process.file_pages.ranges.holds(which, start, page)),
+    }
+}
+
+/// Whether this CPU's page tables keep an accessed bit that `Young`
+/// reads (`paging::Format::accessed_bit`): not ARMv7's LPAE as the kernel
+/// uses it, nor the tables of the CPUs whose TLB the kernel fills.
+const ACCESSED_BIT: bool = !cfg!(any(
+    target_arch = "arm",
+    target_arch = "loongarch64",
+    target_arch = "mips64",
+    target_arch = "sparc64",
+    target_arch = "s390x",
+    target_arch = "powerpc64"
+));
+
+/// Reclaim's looks at the accessed bits of paged objects' pages
+/// (reclaim-recency-1, kernel64::memory::clock): each look clears the
+/// bits it reads, and every CPU must forget those entries before a
+/// later look relies on them - a CPU still holding a translation from
+/// before does not set the bit again. So the entries cleared are kept
+/// per process, and forgotten together when the hand passes the end of
+/// the list (`forget`, reclaim.rs): one shootdown per process and turn
+/// of the hand, not one per page or per reclaim (on AArch64 a single
+/// wait for the broadcasts, or the process's whole tag past
+/// FORGET_ONE_BY_ONE - `Forget`'s batching). Until then a page may look
+/// unused for a use made through a translation a CPU still held: only
+/// taken a turn early, never kept wrongly.
+pub struct Young {
+    /// Per process: the pages whose bit was cleared - for AArch64's
+    /// broadcasts - and the range they lie in, for the shootdown. Weak:
+    /// kept until the hand's next turn, it holds no process that ended
+    /// meanwhile (whose entries its end made every CPU forget).
+    cleared: Vec<(Weak<Process>, Forget, core::ops::Range<u64>)>,
+}
+
+impl Young {
+    pub const fn new() -> Young {
+        Young { cleared: Vec::new() }
+    }
+
+    /// Whether page `n` of `object`, in memory at `frame`, was used since
+    /// the last look in any of `mappings` (process, start) - a page
+    /// shared by several processes is used if any of them used it. Every
+    /// mapping's bit is read and cleared, so the next look sees only uses
+    /// after this one. A mapping that no longer maps it there (gone, or a
+    /// private copy, OWNED, the process's own) says nothing; where the
+    /// tables keep no accessed bit (`PageTables::take_accessed`), no page
+    /// was used, and reclaim takes pages in turn as it did before.
+    /// Takes each process's mappings' lock, then its tables' - the order
+    /// `unmap_paged` takes them in - and no other.
+    pub fn used(&mut self, mappings: &[(Arc<Process>, u64)], object: &Arc<MemoryObject>, n: u64, frame: PhysAddr) -> bool {
+        // No bit to read in these CPUs' tables (`paging::Format::
+        // accessed_bit`), or none the hardware sets for nothing
+        // (`clock::recency`): nothing taken, not a lock either. No bit
+        // is cleared then, so no access fault comes of reclaim.
+        if !ACCESSED_BIT || !kernel64::memory::clock::recency() {
+            return false;
+        }
+        let mut used = false;
+        for (process, start) in mappings {
+            let page = start.wrapping_add(n.wrapping_mul(PAGE_SIZE));
+            let cleared = {
+                let mappings = process.mappings.lock();
+                if !maps_paged_at(process, &mappings, object, *start, page) {
+                    continue;
+                }
+                let mut tables = process.tables.lock();
+                let Some(tables) = tables.as_mut() else { continue };
+                match tables.translate(VirtAddr::new(page)) {
+                    Some(translation) if translation.physical.align_down(PAGE_SIZE) == frame && !translation.flags.contains(Flags::OWNED) => {
+                        tables.take_accessed(VirtAddr::new(page)) == Some(true)
+                    }
+                    _ => false,
+                }
+            };
+            if cleared {
+                used = true;
+                self.note(process, page);
+            }
+        }
+        used
+    }
+
+    /// `page` of `process` had its bit cleared: to be forgotten.
+    fn note(&mut self, process: &Arc<Process>, page: u64) {
+        let i = match self.cleared.iter().position(|(held, _, _)| core::ptr::eq(held.as_ptr(), Arc::as_ptr(process))) {
+            Some(i) => i,
+            None => {
+                self.cleared.push((Arc::downgrade(process), Forget::batched(process), page..page));
+                self.cleared.len() - 1
+            }
+        };
+        let (_, forget, range) = &mut self.cleared[i];
+        forget.page(page);
+        *range = range.start.min(page)..range.end.max(page + PAGE_SIZE);
+    }
+
+    /// Every CPU forgets the entries whose bits were cleared since the
+    /// last `forget`; returns once they have. No lock may be held.
+    pub fn forget(&mut self) {
+        for (process, forget, range) in self.cleared.drain(..) {
+            // AArch64's broadcasts, waited for once (`Forget`'s drop);
+            // then the shootdown, which is the whole of it elsewhere.
+            drop(forget);
+            if let Some(process) = process.upgrade() {
+                crate::tlb::shootdown(&process, range);
+            }
+        }
+    }
+}
+
+impl Drop for Young {
+    fn drop(&mut self) {
+        self.forget();
+    }
+}
+
+/// A program's use of `address` faulted because the page's accessed bit
+/// was clear - reclaim's look cleared it (reclaim-recency-1): AArch64's
+/// access flag fault, or a RISC-V hart that does not set A itself. The
+/// bit set, and true: the instruction runs again. False if that was not
+/// the fault (no such page, the bit set already, a kernel page): the
+/// caller goes on as for any fault. Only the tables' lock, as
+/// `user_leaf` takes it. (x86's CPUs set the bit themselves, and the
+/// other ports' tables keep none: `paging::Format::accessed_bit`.)
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32"))]
+pub fn accessed_in(address: u64) -> bool {
+    let Some(process) = current() else { return false };
+    let page = address & !(PAGE_SIZE - 1);
+    let marked = {
+        let mut tables = process.tables.lock();
+        tables.as_mut().is_some_and(|tables| tables.mark_accessed(VirtAddr::new(page)))
+    };
+    if marked {
+        // Seen by this CPU's walk before the instruction runs again: a
+        // barrier on AArch64, this hart's fence on RISC-V.
+        mmu::user_page_added(page);
+    }
+    marked
 }
 
 /// MEMORY_SUPPLY's SUPPLY_TAKE_DIRTY (j79-shared-1): the first dirty page
@@ -2137,6 +2280,20 @@ fn paged_fault(process: &Arc<Process>, address: u64, write: bool) -> Option<Faul
             });
             if !done {
                 return Some(Fault::NoMemory); // no frame for a page table
+            }
+            // A page just mapped counts as just used (reclaim-recency-1's
+            // `Young::used`): on the PC a new entry's accessed bit is
+            // clear until the CPU's own touch sets it - AArch64's and
+            // RISC-V's entries are made with it set - and a page brought
+            // in for a system call's copy (`user_pages`) is touched by no
+            // CPU first, so reclaim's next look found it unused and was
+            // free to take it back before the call's own look at it
+            // (stack-night-5's hibernate64-uefi-test; `user_pages` now
+            // also tries a read again, which is what makes the call
+            // safe - this keeps the tries few). No flush: a CPU that
+            // caches the entry sets the bit itself.
+            if !matches!(touch, Touch::Done | Touch::Later) {
+                tables.mark_accessed(VirtAddr::new(page));
             }
             if matches!(touch, Touch::Map(_) | Touch::MapZero | Touch::MapClean(_)) {
                 // A page where there was none: on RISC-V only this hart
@@ -5129,13 +5286,20 @@ impl From<Error> for Refused {
 fn user_pages<R>(pointer: u64, length: u64, write: bool, pager: bool, work: impl FnOnce(&[(u64, usize)]) -> R) -> Result<R, Refused> {
     // A write to a FILE object's page its pager took back after the fault
     // below marked it (j79-shared-1): `user_page` says Paged, and the
-    // fault runs again - `work` only runs once, on success.
+    // fault runs again - `work` only runs once, on success. A read the
+    // same: a paged object's page brought in by `user_pages_once`'s
+    // first pass may be taken back by reclaim before its look under the
+    // locks - bringing in the buffer's next page can itself run reclaim
+    // (stack-night-5's hibernate64-uefi-test: MEMORY_WRITE from
+    // hibernate's 65 KiB buffer on its paged heap, under memory
+    // pressure, failed BadAddress in two boots of three once
+    // reclaim-recency-1 chose by recency; reads were never tried again).
     let mut work = Some(work);
     let mut tries = 0;
     loop {
         let result = user_pages_once(pointer, length, write, pager, &mut work);
         match result {
-            Err(Refused::Paged) if pager && write && tries < FILE_PAGE_TRIES => {
+            Err(Refused::Paged) if pager && tries < FILE_PAGE_TRIES => {
                 tries += 1;
                 crate::threads::yield_now();
             }
@@ -5198,9 +5362,10 @@ fn user_pages_once<R>(pointer: u64, length: u64, write: bool, pager: bool, work:
     result.and_then(|done| done.ok_or(Refused::Error(Error::BadAddress)))
 }
 
-/// How many times `user_pages` brings a FILE object's pages in again
-/// when its pager took one back between the fault and the look
-/// (j79-shared-1): each time needs the pager to have run in between, so
+/// How many times `user_pages` brings a paged object's pages in again
+/// when one was taken back between the fault and the look (a FILE
+/// object's by its pager, j79-shared-1; any by reclaim, stack-night-5):
+/// each time needs the pager or reclaim to have run in between, so
 /// a few are plenty; past them the call fails (BadAddress), as before.
 const FILE_PAGE_TRIES: u32 = 64;
 
@@ -5427,11 +5592,17 @@ pub fn copy_message_from_user(pointer: u64, length: u64) -> Result<kernel64::cha
     let mut bytes = kernel64::channel::Bytes::reserved(length).ok_or(Error::OutOfMemory)?;
     with_user_pages(pointer, length as u64, false, |pieces| {
         for &(physical, length) in pieces {
-            let source = phys_to_virt(PhysAddr::new(physical)).as_ptr::<u8>();
+            // Through mm::with_page, as copy_from_user, not phys_to_virt:
+            // on i686 a program's page may be high memory, which has no
+            // direct mapping (k175-8) - phys_to_virt panicked there, in
+            // the first message from such a page (i686-test's 3G and 8G
+            // boots, stack-night-5). Elsewhere with_page is the direct map.
             // SAFETY: the page is mapped (checked) and stays so while
-            // the locks are held; read through the direct map. Inside the
-            // room reserved: the pieces add up to `length`.
-            let pushed = bytes.push(unsafe { core::slice::from_raw_parts(source, length) });
+            // the locks are held; read through the direct map or a
+            // temporary mapping. Inside the room reserved (the pieces add
+            // up to `length`): `push` allocates nothing with the mapping
+            // held.
+            let pushed = mm::with_page(PhysAddr::new(physical), |source| bytes.push(unsafe { core::slice::from_raw_parts(source, length) }));
             debug_assert!(pushed);
         }
     })?;

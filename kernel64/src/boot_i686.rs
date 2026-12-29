@@ -127,6 +127,8 @@ pub extern "C" fn kernel_main(magic: u32, info: u32) -> ! {
     selftest::timer();
     arch::selftest_interrupts();
 
+    // Reclaim's recency (reclaim-recency-1): x86 sets A itself.
+    kprintln!("{}", kernel64::memory::clock::set_recency(true));
     // The other CPUs (k175-7), one after another.
     kprintln!();
     // SAFETY: once, on the boot CPU, after platform::init; no process yet.
@@ -225,7 +227,10 @@ fn start_init(command_line: &str, firmware: &Firmware, rsdp: u64) -> bool {
     // bus mastering. DMA memory is the frame allocator's low memory
     // (below 1.25 GiB; high memory is programs' pages only, k175-8), so
     // every device can reach it.
-    crate::devices::offer(&to_init);
+    // No boot screen's framebuffer to keep bus mastering on for
+    // (k221-rest-2's second argument): the multiboot-1 kernel asks for
+    // none, and i686 has no screen driver yet.
+    crate::devices::offer(&to_init, None);
     if crate::iommu::enable() {
         kprintln!("[iommu] translation on: each device reaches only the memory given to it");
     }

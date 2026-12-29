@@ -265,6 +265,10 @@ extern "C" fn kernel_main(device_tree: u64, hart: u64, loaded_at: u64) -> ! {
             arch::selftest_interrupts();
 
             kprintln!();
+            // Reclaim's recency (reclaim-recency-1): only where the hart
+            // sets A itself (Svadu); else A is a fault to take, and pages
+            // go in turn.
+            kprintln!("{}", kernel64::memory::clock::set_recency(kernel64::memory::clock::riscv_hardware_accessed(machine.riscv.svadu, machine.riscv.svade)));
             // SAFETY: once, on the boot hart, interrupts set up.
             unsafe { arch::smp::start(&machine) };
             arch::spec::init(None);

@@ -663,13 +663,24 @@ fn handle(vector: u64, frame: &mut Frame) {
         // A read or write that found no page: reserved memory not yet
         // touched, perhaps - filled, and the instruction runs again.
         if let Some(abort) = syndrome.abort() {
+            // A page whose access flag reclaim's clock cleared
+            // (reclaim-recency-1): set again, and the instruction runs
+            // again. If it is not that (the page went meanwhile, or
+            // another thread set the flag first), on as for a page not
+            // there: the fault path below sorts out which.
+            if let Cause::NotYetAccessed { .. } = abort.cause {
+                if crate::process::accessed_in(fault_address()) {
+                    crate::signals::on_return(frame);
+                    return;
+                }
+            }
             // Or a write a page there does not allow: a program's page
             // still shared with its file, copied now (K87).
             let copy = matches!(abort.cause, Cause::NotAllowed { .. }) && abort.access == Access::Write;
             // An instruction fetch that found no page: the program's code
             // not read from its file yet (J29 part 2, `fetch_in`).
             let fetch = abort.access == Access::Execute;
-            if matches!(abort.cause, Cause::NotMapped { .. }) || (copy && !fetch) {
+            if matches!(abort.cause, Cause::NotMapped { .. } | Cause::NotYetAccessed { .. }) || (copy && !fetch) {
                 let fault = if fetch { crate::process::fetch_in(fault_address()) } else { crate::process::fault_in(fault_address(), abort.access == Access::Write) };
                 match fault {
                     crate::process::Fault::Filled => {

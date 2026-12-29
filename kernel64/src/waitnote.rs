@@ -474,7 +474,15 @@ mod tests {
                 }
             })
         };
-        for round in 1..200_000usize {
+        // At least 200,000 rounds, and on until the reader has read one
+        // note (at most a minute more): on a loaded host the reader may
+        // not run at all in the first 200,000 - stack-night-5's full
+        // test64 ended them before it had, and the assert below failed
+        // ("the test proved nothing"). The rounds only add chances.
+        let started = std::time::Instant::now();
+        let mut round = 0usize;
+        while round < 200_000 || (reads.load(Ordering::Relaxed) == 0 && started.elapsed() < std::time::Duration::from_secs(60)) {
+            round += 1;
             alive.store(round, Ordering::SeqCst);
             let mut note = Note::new(Call::Receive);
             note.add(Item { kind: Kind::Channel, handle: 1, end: 0, object: round });
