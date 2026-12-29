@@ -30,8 +30,11 @@ pub mod smp;
 pub mod spec;
 pub mod thermal;
 pub mod timer;
-/// The hardware watchdog (K223): none, as on AArch64 - the same stubs.
-#[path = "../aarch64/watchdog.rs"]
+/// The hardware watchdog (K223): none - the stubs every port without one
+/// shares (`arch/watchdog_none.rs`). Not aarch64/watchdog.rs, which this
+/// port took when it began: k223-arm-1 made that AArch64's real one (SBSA's
+/// watchdog, pseudo-NMIs) and moved the stubs (gaps-1).
+#[path = "../watchdog_none.rs"]
 pub mod watchdog;
 mod traps;
 
