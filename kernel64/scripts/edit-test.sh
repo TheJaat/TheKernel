@@ -160,10 +160,17 @@ steps="$steps ctrl-s see:saved,utf8 ctrl-q see:window,5,closed"
 steps="$steps $(keys 'cat utf8') ret ~"
 # Opened at a place (edit-3): vi's +LINE:COLUMN, and a compiler's
 # NAME:LINE past the text's end - the last line.
-steps="$steps $(keys 'edit +2:3 utf8') ret see:opened,at,line,2 see:window,6,open ctrl-q see:[edit],quit"
+# Each editor's end waited for by the shell's "ran" line (`~`), after
+# which its window is gone and the terminal has the focus again: `see:`
+# finds text anywhere in the log, so the second editor's
+# `see:[edit],quit` was met by the first's, and the next command's first
+# keys went to the closing editor (stack-night-5's confirmation test64,
+# AArch64 under load: "splay contrast on" ran, so calc was never told
+# of high contrast).
+steps="$steps $(keys 'edit +2:3 utf8') ret see:opened,at,line,2 see:window,6,open ctrl-q see:[edit],quit ~"
 # edit-4: everything selected, Tab a stop in, Shift+Tab back out - then
 # quit without saving (asked twice: it was changed).
-steps="$steps $(keys 'edit utf8:9') ret see:opened,at,line,3 see:window,7,open ctrl-a tab see:[edit],indented shift-tab see:[edit],outdented ctrl-q see:unsaved,changes ctrl-q see:[edit],quit"
+steps="$steps $(keys 'edit utf8:9') ret see:opened,at,line,3 see:window,7,open ctrl-a tab see:[edit],indented shift-tab see:[edit],outdented ctrl-q see:unsaved,changes ctrl-q see:[edit],quit ~"
 # The applications (K121) and the pictures (K122): in pics/, a JPEG, a
 # PNG and a text, from the image crate's tests.
 "$TFSTOOL" mkdir "$DISK" pics > /dev/null || fail "cannot make pics on the disk"
