@@ -2591,6 +2591,12 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64, right: Han
     handle
 }
 
+/// A page read ahead (abi::pager::GIVE_BACK_AHEAD) is not taken unless
+/// its program keeps this much of its own limit free after it: a
+/// sixteenth, and at least AHEAD_ROOM_LEAST pages.
+const AHEAD_ROOM_PART: u64 = 16;
+const AHEAD_ROOM_LEAST: u64 = 64;
+
 /// MEMORY_SUPPLY (K88): the pager's answer, a page from its memory - or,
 /// with an op in the fourth word's top byte, a FILE object's pager's
 /// other work (j79-shared-1): `supply_write`, `supply_take_dirty`,
@@ -2618,9 +2624,28 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64, le
         return Ok(0);
     }
     let bytes = process::copy_from_user(page, size)?;
+    // A page read ahead (swap-readahead-1, abi::pager::GIVE_BACK_AHEAD):
+    // a guess, taken only into a spare frame - never room made for it.
+    let ahead = given_back & abi::pager::GIVE_BACK_AHEAD != 0;
+    let given_back = given_back & !abi::pager::GIVE_BACK_AHEAD;
+    if ahead && given_back == 0 {
+        return Err(Error::InvalidArgument);
+    }
+    // Nor into the last of its program's own memory (the review of
+    // swap-readahead-1): there it would leave the program's next touch
+    // refused, and the program ended, for pages nobody asked for.
+    let near_limit = |account: &Arc<Account>| {
+        let limit = account.limit();
+        account.used().saturating_add((limit / AHEAD_ROOM_PART).max(AHEAD_ROOM_LEAST)) > limit
+    };
+    if ahead && (crate::reclaim::short() || object.account().is_some_and(near_limit)) {
+        return Ok(abi::pager::NOT_NOW);
+    }
     // Room first, if memory is short: pages of other paged objects
     // given back (K89), so that this one has a frame.
-    crate::reclaim::make_room();
+    if !ahead {
+        crate::reclaim::make_room();
+    }
     // A page given back unasked (K288, abi::pager::give_back_word): the
     // fourth word is the pager's count of the page's STOREs, plus one.
     // 0 Taken, 1 Stale. A pager older than K288 passes 0: an answer.
@@ -2630,7 +2655,11 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64, le
             crate::memory_object::GiveBack::Taken => {
                 // The pager keeps nothing now: its pages are not sent to
                 // it for a second (`Paged::held_until`, swap-limits-1).
-                paged.hold(crate::interrupts::ticks() + abi::TICKS_PER_SECOND);
+                // Not for a page read ahead: a guess must not keep the
+                // object's other pages from reclaim.
+                if !ahead {
+                    paged.hold(crate::interrupts::ticks() + abi::TICKS_PER_SECOND);
+                }
                 Ok(0)
             }
             crate::memory_object::GiveBack::Stale => Ok(1),
