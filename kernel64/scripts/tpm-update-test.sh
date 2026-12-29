@@ -309,8 +309,10 @@ stopped "$LOG.hang"
 has "$LOG.hang" '^== end ==$' "the hang boot's steps did not all run"
 # The line's end only: on a loaded host OVMF's console wrote part of
 # the line twice (stack-night-3: "  trying kernel rying kernel B (it
-# boots this once unless marked good)").
-has "$LOG.hang" 'kernel B \(it boots this once' "hang: the loader did not try kernel B"
+# boots this once unless marked good)"). And within it (stack-batch-1's
+# test64: "trying kernel B (it bo boots this once unless marked good)"):
+# so only "kernel B (it", which both left whole - the try's own words.
+has "$LOG.hang" 'kernel B \(it' "hang: the loader did not try kernel B"
 has "$LOG.hang" 'command line   recovery slot=b' "hang: B was not started with recovery"
 has "$LOG.hang" '^\[init\] a recovery start' "hang: init did not see a recovery start"
 [ "$(pcr9 "$LOG.hang")" = "$B" ] || fail "hang: the loader's PCR 9 is \"$(pcr9 "$LOG.hang")\", not B's ($B)"
