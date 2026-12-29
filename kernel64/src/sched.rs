@@ -2213,6 +2213,24 @@ impl Scheduler {
         self.cpus[cpu].reschedule.load(SeqCst)
     }
 
+    /// Whether a yield on `cpu` would leave its thread running there with
+    /// nothing changed (ipc-direct-1): no thread waits in any CPU's queue
+    /// (`queued`), nothing has asked `cpu` to choose again (`reschedule`:
+    /// a wake-up meant for it, a new priority or affinity for its thread,
+    /// `change_rec`), nor to spread (`spread`), and `cpu` is online. Then
+    /// `pick_next_yielding` would choose nobody: the thread stays, with a
+    /// fresh slice nobody waits for. The caller may skip the choice, as
+    /// Linux's yield does when nothing else is runnable.
+    ///
+    /// Read without locks: anything that becomes ready meanwhile asks
+    /// whichever CPU it is for (`ask`, `offer`), and this one then
+    /// chooses on its way back to the program (`preempt_if_asked`) or at
+    /// its next interrupt - as after a yield made a moment earlier.
+    pub fn yield_keeps_cpu(&self, cpu: usize) -> bool {
+        let this = &self.cpus[cpu];
+        self.queued.get().is_empty() && !this.reschedule.load(SeqCst) && !this.spread.load(SeqCst) && !this.offline.load(SeqCst)
+    }
+
     /// Whether `cpu` should choose again; clears the request.
     pub fn take_reschedule(&self, cpu: usize) -> bool {
         self.cpus[cpu].reschedule.swap(false, SeqCst)
@@ -2543,8 +2561,12 @@ impl Scheduler {
     /// ran it - it is offered to an idling CPU, or to one running
     /// somebody less important, exactly as `enqueue` would have. A
     /// thread already run, or blocked again, needs nothing.
-    pub fn sync_release(&self, cpu: usize) {
-        let Some(rec) = self.cpus[cpu].sync_woken.lock().take() else { return };
+    ///
+    /// True if its thread still waited, and was offered: the waker did not
+    /// wait in time (ipc-direct-1 counts these for pipes, `threads.rs`'s
+    /// `stream_hold_allowed`).
+    pub fn sync_release(&self, cpu: usize) -> bool {
+        let Some(rec) = self.cpus[cpu].sync_woken.lock().take() else { return false };
         let settings = rec.settings.lock();
         // Still waiting: runnable, in the queue of the CPU `rq` names
         // (a queued thread's `rq` is that queue's CPU), and not that
@@ -2555,6 +2577,7 @@ impl Scheduler {
         if queued {
             self.offer_from(self.offer_key(&rec, settings.priority), settings.affinity, cpu, settings.last, true);
         }
+        queued
     }
 
     /// Where a thread waits when no CPU is offered it: the allowed CPU
@@ -2769,6 +2792,42 @@ impl Scheduler {
         self.wake_rec(&waker.0, cpu)
     }
 
+    /// Whether a sync wake-up of `waker`'s thread onto `cpu`, lending it
+    /// nothing (ipc-direct-1, `WaitQueue::wake_all_placed`: a port's
+    /// waiter, a pipe's reader), may wait in `cpu`'s queue for its waker
+    /// to wait: not if it is more important than the thread running there
+    /// - queued, a sync wake-up asks nobody to choose, where a plain one
+    /// asks for a CPU at once (Linux, too, checks a WF_SYNC wake-up for
+    /// preemption) - nor if a thread more important than it waits in
+    /// `cpu`'s queue already: when the waker waits, the CPU would run that
+    /// one, the woken thread left behind it, offered to no idle CPU until
+    /// its release. By level (realtime levels, fair, background), as `cpu`
+    /// publishes them, read without its lock: a stale read makes one
+    /// wake-up plain where sync would have done, or the other way, never
+    /// a thread lost.
+    ///
+    /// `strict`: for a call's request (released at the end of the call,
+    /// RELEASE_NOW) - nothing of its own level queued either: every fair
+    /// thread is one level, and the CPU may choose a queued fair thread
+    /// before it, its caller waiting the while. But it may be more
+    /// important than its waker: the caller waits within this very call,
+    /// a few microseconds, and then this CPU chooses it first - a
+    /// watched service (fs, at -3) called by a fair program. Refused
+    /// that, every request to such a server went across CPUs, and
+    /// small_stat stayed where it was (ipc-direct-1's second round). A
+    /// held wake-up (RELEASE_HELD) waits for a waker that goes on, up to
+    /// 10 us: an equal one ahead of it is let be, a more important one
+    /// is not held.
+    pub fn sync_fits(&self, waker: &Waker, cpu: usize, strict: bool) -> bool {
+        if cpu >= self.cpu_count() {
+            return false;
+        }
+        let mine = level(waker.0.settings.lock().priority);
+        let running = level(self.cpus[cpu].priority.load(SeqCst));
+        let head = self.cpus[cpu].head.load(SeqCst);
+        (strict || mine >= running) && (head == EMPTY || level_of_key(head) > mine || (!strict && level_of_key(head) == mine))
+    }
+
     /// `wake_by` for a waker that is about to wait (K192): a call's
     /// request, whose caller waits for the answer next. The woken thread
     /// is queued on the waker's own CPU, and no other CPU is interrupted
@@ -2778,6 +2837,23 @@ impl Scheduler {
     /// "wake-affine". A waker that does not wait after all - the answer
     /// was there already - hands it on at the end of its system call
     /// (`sync_release`), so the thread waits no slice behind it.
+    /// Whether `waker`'s thread is the sync wake-up `cpu` keeps, not yet
+    /// released, and still runnable - so that waking it would do nothing
+    /// (`wake_rec_with`, read under the same lock) - (ipc-direct-1: a
+    /// pipe's second write to a reader already held for it keeps the
+    /// hold, `WaitQueue::wake_all_placed`). The record stays kept after
+    /// its thread ran: one that has waited again since is not kept, and
+    /// is woken. No wake-up is lost to a thread that waits just after the
+    /// look (rule 2): it says it waits, under the same lock, before it
+    /// looks at what it waits for - which the waker changed before.
+    pub fn sync_keeps(&self, waker: &Waker, cpu: usize) -> bool {
+        if cpu >= self.cpu_count() || !self.cpus[cpu].sync_woken.lock().as_ref().is_some_and(|rec| Arc::ptr_eq(rec, &waker.0)) {
+            return false;
+        }
+        let _settings = waker.0.settings.lock();
+        !matches!(waker.0.kind.load(SeqCst), BLOCKED | SLEEPING)
+    }
+
     pub fn wake_by_sync(&self, waker: &Waker, cpu: usize) -> bool {
         self.wake_rec_with(&waker.0, cpu, true)
     }
@@ -4929,7 +5005,7 @@ mod tests {
         s.pick_next(0);
         assert_eq!(s.current(0), b);
         // Its release then finds it run: nothing more.
-        s.sync_release(0);
+        assert!(!s.sync_release(0), "a thread that ran said to wait still");
         assert_eq!(s.take_pokes().to_mask(), 0);
     }
 
@@ -4947,6 +5023,87 @@ mod tests {
         assert_eq!(s.current(1), b);
         assert_eq!(s.current(0), a);
         assert!(s.queued_on(0).is_empty());
+    }
+
+    /// ipc-direct-1: a sync wake-up that lends nothing (a port's waiter,
+    /// a pipe's reader) waits behind its waker only if it is no more
+    /// important than the thread running there, and nothing more
+    /// important than it waits in that CPU's queue: else it is woken
+    /// plain, which asks for a CPU at once.
+    #[test]
+    fn a_sync_wake_up_lending_nothing_fits_where_nothing_more_important_is_kept_waiting() {
+        let (s, a, b, waker) = sync_setup();
+        assert!(s.sync_fits(&waker, 0, true), "both fair, nobody queued: it may wait for its waker");
+        assert!(s.sync_fits(&waker, 0, false));
+        // More important than the waker: a held wake-up (not strict) is
+        // not kept behind it; a call's request (strict) is, below.
+        assert!(s.set_priority(b, -5, 1));
+        assert!(!s.sync_fits(&waker, 0, false), "a realtime reader held behind a fair writer");
+        assert!(s.set_priority(b, 0, 1));
+        // A more important thread queued on CPU 0 would run first.
+        s.add_with(7, 0, -5, 1 << 0);
+        assert!(!s.sync_fits(&waker, 0, false), "behind a realtime thread queued on CPU 0, offered to nobody");
+        // A less important one does not stand in its way.
+        let (s, _a, _b, waker) = sync_setup();
+        s.add_with(8, 0, LOWEST, 1 << 0);
+        assert!(s.sync_fits(&waker, 0, true), "a background thread queued does not keep it off");
+        assert!(!s.sync_fits(&waker, 9, false), "no CPU 9");
+        // More important than the waker, nothing queued: a call's request
+        // fits (its caller waits now), a held one does not.
+        let (s, _a, b, waker) = sync_setup();
+        assert!(s.set_priority(b, -3, 1));
+        assert!(s.sync_fits(&waker, 0, true), "a watched server called by a fair program sent across CPUs");
+        assert!(!s.sync_fits(&waker, 0, false));
+        // One of its own level queued: a held wake-up may wait behind it,
+        // a call's request (strict) may not - the CPU may choose that one
+        // first, its caller waiting.
+        let (s, _a, _b, waker) = sync_setup();
+        s.add_with(9, 0, 0, 1 << 0);
+        assert!(s.sync_fits(&waker, 0, false), "a held wake-up kept off by an equal one");
+        assert!(!s.sync_fits(&waker, 0, true), "a call's request queued behind an equal one");
+        let _ = a;
+    }
+
+    /// ipc-direct-1: a sync wake-up replaced by a second on the same CPU
+    /// is released first (threads.rs's `release_previous_sync`): its
+    /// thread, still queued there, is offered to the idling CPU - never
+    /// left in the waker's queue unoffered.
+    #[test]
+    fn a_sync_wake_up_released_before_the_next_is_offered_to_an_idle_cpu() {
+        let (s, a, b, waker) = sync_setup();
+        assert!(s.wake_by_sync(&waker, 0));
+        assert_eq!(s.queued_on(0), [b]);
+        assert!(s.sync_keeps(&waker, 0));
+        assert!(!s.sync_keeps(&waker, 1), "kept by the other CPU");
+        // A second sync wake-up on CPU 0 releases the first before it.
+        assert!(s.sync_release(0), "a thread still queued not said to be");
+        assert_eq!(s.take_pokes().to_mask(), 1 << 1, "the first thread was offered to nobody");
+        s.pick_next(1);
+        assert_eq!(s.current(1), b);
+        assert_eq!(s.current(0), a);
+        // With nothing kept, a release does nothing.
+        assert!(!s.sync_keeps(&waker, 0), "released, still said to be kept");
+        assert!(!s.sync_release(0));
+        assert_eq!(s.take_pokes().to_mask(), 0);
+    }
+
+    /// ipc-direct-1: a kept sync wake-up whose thread has run and waits
+    /// again is not "kept" any more - a pipe's next write must wake it,
+    /// though the CPU's record of it is not yet released.
+    #[test]
+    fn a_kept_sync_wake_up_that_ran_and_waits_again_is_not_kept() {
+        let (s, a, b, waker) = sync_setup();
+        assert!(s.wake_by_sync(&waker, 0));
+        assert!(s.sync_keeps(&waker, 0), "queued and kept");
+        // The waker waits; CPU 0 runs b, which then waits again.
+        assert_eq!(s.current(0), a);
+        s.suspend_current(0, State::Blocked);
+        s.pick_next(0);
+        assert_eq!(s.current(0), b);
+        assert!(s.sync_keeps(&waker, 0), "running, its wake-up would do nothing");
+        s.suspend_current(0, State::Blocked);
+        assert!(!s.sync_keeps(&waker, 0), "a waiting thread said kept: its wake-up would be lost");
+        assert!(s.wake_by_sync(&waker, 0), "and its wake-up wakes it");
     }
 
     #[test]
@@ -7582,6 +7739,56 @@ mod tests {
         assert_eq!(s.pick_next_yielding(0), None, "a thread alone left its CPU for the idle thread");
         s.add_with(3, 0, LOWEST, ANY_CPU);
         assert_eq!(s.pick_next_yielding(0), None, "a yield gave the CPU to a background thread");
+    }
+
+    /// ipc-direct-1: a yield is skipped only when choosing could change
+    /// nothing - every queue empty, nothing asked of the CPU - and never
+    /// when anyone waits anywhere, even a less important thread or one
+    /// queued on another CPU, nor once a change to the running thread
+    /// asked its CPU to choose again.
+    #[test]
+    fn a_yield_is_skipped_only_when_choosing_could_change_nothing() {
+        let s = Scheduler::new(IDLE);
+        s.add_with(1, 0, 0, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        assert!(s.yield_keeps_cpu(0), "alone, a yield has nothing to choose");
+        assert_eq!(s.pick_next_yielding(0), None, "and the choice it skips agrees");
+        // Anyone waiting, however unimportant: chosen as ever.
+        s.add_with(2, 0, LOWEST, ANY_CPU);
+        assert!(!s.yield_keeps_cpu(0), "a background thread waits: the yield chooses");
+        assert_eq!(s.pick_next_yielding(0), None, "(and keeps the CPU, as before)");
+        // A thread waiting on another CPU's queue: not skipped either.
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        s.add_with(1, 0, 0, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        s.add_with(3, 0, 0, 0b10);
+        assert!(!s.yield_keeps_cpu(0), "a thread queued on CPU 1");
+        // Asked to choose again: its thread may no longer run here.
+        let s = Scheduler::new(IDLE);
+        s.add_cpu(100);
+        s.add_with(1, 0, 0, ANY_CPU);
+        assert_eq!(next(&s), 1);
+        assert!(s.yield_keeps_cpu(0));
+        // A new priority with nobody waiting changes nothing: not asked.
+        s.set_priority(1, 2, 0);
+        assert!(s.yield_keeps_cpu(0), "a new priority, nobody waiting: nothing to choose");
+        s.set_affinity(1, 0b10, 0);
+        assert!(!s.yield_keeps_cpu(0), "its affinity left CPU 0: the yield must choose (and move it)");
+        assert!(s.pick_next_yielding(0).is_some(), "and the choice moves it");
+        // A spread wanted (smt-spread-1) or the CPU going offline: each
+        // comes with a request to choose, but is a reason of its own.
+        for flag in ["spread", "offline"] {
+            let s = Scheduler::new(IDLE);
+            s.add_cpu(100);
+            s.add_with(1, 0, 0, ANY_CPU);
+            assert_eq!(next(&s), 1);
+            assert!(s.yield_keeps_cpu(0));
+            let cpu = &s.cpus[0];
+            if flag == "spread" { cpu.spread.store(true, SeqCst) } else { cpu.offline.store(true, SeqCst) }
+            assert!(!cpu.reschedule.load(SeqCst));
+            assert!(!s.yield_keeps_cpu(0), "{flag}: the yield must choose");
+        }
     }
 
     /// churn-hang-1: a host that stops the machine while a fair thread

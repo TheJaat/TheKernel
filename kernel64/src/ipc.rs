@@ -41,7 +41,7 @@ use crate::interrupts::LineHold;
 use crate::memory_object::MemoryObject;
 use crate::irqlock::IrqLock;
 use crate::{arch, process};
-use crate::threads::WaitQueue;
+use crate::threads::{Placement, WaitQueue};
 
 /// Something a handle can refer to.
 #[derive(Clone)]
@@ -267,20 +267,58 @@ impl Shared {
 
     /// The wake-up a sent message makes, and the ports told.
     fn readable_after_send(&self, end: usize, priority: Option<i8>, answering: bool) {
-        self.wake_readers(end, priority, answering);
-        self.tell_ports(end, abi::wait::READY);
+        // A thread waiting at the end itself is the one the message is
+        // for, woken onto this CPU if any is; the ports' waiters are
+        // then woken plain, as before - one sync wake-up a call.
+        // Asked once a send: interrupts off and on to read it.
+        let program = priority.is_none() && !answering && crate::threads::sends_from_program();
+        let at_end = self.wake_readers(end, priority, answering, program);
+        let placement = if at_end { Placement::Plain } else { self.placement(priority, answering, program) };
+        self.tell_ports_placed(end, abi::wait::READY, placement);
+    }
+
+    /// Where a sent message's wake-up puts the thread it wakes
+    /// (ipc-direct-1): on this CPU for a call's request (`priority`, its
+    /// caller waits for the answer now) and for an answer (`answering`,
+    /// K199) - as `wake_readers` puts a thread waiting at the end, now a
+    /// port's waiter too (a server waiting on a port for many channels:
+    /// fs, every service of `serve`'s shape); and for a pipe's write
+    /// or any other plain send a program makes, as Linux wakes
+    /// a pipe's or a unix socket's reader (WF_SYNC: the writer most
+    /// likely reads next - a reply on another channel, ipcbench's round
+    /// trip - and this CPU then runs the reader, with no wake-up across
+    /// CPUs: 8-17 us each under KVM, fs-pages-1). A sender that goes on
+    /// working holds its reader HOLD_NS at most (`kernel64::synchold`),
+    /// and backs off (`WaitQueue::wake_all_placed`). Plain for a send
+    /// made by a kernel thread or an interrupt handler
+    /// (`threads::sends_from_program`).
+    fn placement(&self, priority: Option<i8>, answering: bool, program: bool) -> Placement {
+        if priority.is_some() {
+            Placement::WakerWaits
+        } else if answering {
+            Placement::WakerWaitsSoon
+        } else if program {
+            Placement::Stream
+        } else {
+            Placement::Plain
+        }
     }
 
     /// The wake-up a sent message makes of whoever waits to receive at
     /// `end`: lending for a call's request (`priority`); as an answer if
     /// the sender serves a call and lends nothing (K199) - most likely
     /// the answer its caller waits for, woken onto this CPU
-    /// (`WaitQueue::wake_all_answering`); else plain.
-    fn wake_readers(&self, end: usize, priority: Option<i8>, answering: bool) {
+    /// (`WaitQueue::wake_all_answering`); the reader of a program's plain
+    /// send - a pipe's write, a message - onto this CPU too, held as an
+    /// answer's caller (`placement`); else plain. True if anybody waited
+    /// there.
+    fn wake_readers(&self, end: usize, priority: Option<i8>, answering: bool, program: bool) -> bool {
         if priority.is_none() && answering {
-            self.readable[end].wake_all_answering();
+            self.readable[end].wake_all_answering()
+        } else if program {
+            self.readable[end].wake_all_placed(Placement::Stream)
         } else {
-            self.readable[end].wake_all_lending(priority);
+            self.readable[end].wake_all_lending(priority)
         }
     }
 
@@ -291,6 +329,12 @@ impl Shared {
     }
 
     fn tell_ports(&self, end: usize, what: u64) {
+        self.tell_ports_placed(end, what, Placement::Plain);
+    }
+
+    /// `tell_ports`, each port's first waiter woken as `placement` says
+    /// (ipc-direct-1).
+    fn tell_ports_placed(&self, end: usize, what: u64, placement: Placement) {
         // The ports to tell are gathered under `watches` and told after
         // it is let go (deadlock-1). A watch holds its port weakly, so
         // telling one takes a strong reference for the while; if the
@@ -321,7 +365,7 @@ impl Shared {
                 .collect()
         };
         for (port, key) in ports {
-            port.post(key);
+            port.post(key, placement);
         }
     }
 }
@@ -649,7 +693,8 @@ impl Deferred<'_> {
 impl Drop for Deferred<'_> {
     fn drop(&mut self) {
         if self.pending {
-            self.shared.wake_readers(self.end, self.priority, self.answering);
+            let program = self.priority.is_none() && !self.answering && crate::threads::sends_from_program();
+            self.shared.wake_readers(self.end, self.priority, self.answering, program);
             crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
         }
     }
@@ -1369,6 +1414,10 @@ fn receive_serving(
                 match state.waiting[end.end].as_ref() {
                     Some(w) if w.busy => {
                         drop(state);
+                        // A pause first: a yield with nobody else to run
+                        // returns at once (ipc-direct-1), and the lock is
+                        // the copier's to take.
+                        core::hint::spin_loop();
                         crate::threads::yield_now();
                     }
                     Some(w) if w.delivered.is_some() => {
@@ -4566,10 +4615,11 @@ struct Binding {
 }
 
 impl Port {
-    /// `key`'s channel is ready: queued, if armed and not queued yet.
-    fn post(&self, key: u64) {
+    /// `key`'s channel is ready: queued, if armed and not queued yet;
+    /// the port's first waiter woken as `placement` says (ipc-direct-1).
+    fn post(&self, key: u64, placement: Placement) {
         if self.state.lock().post(key) {
-            self.waiters.wake_all();
+            self.waiters.wake_all_placed(placement);
         }
     }
 
@@ -4624,7 +4674,7 @@ impl Port {
         }
         let ready = if what == abi::wait::WRITABLE { Waitable::Writable(end) } else { Waitable::Channel(end) }.ready();
         if ready {
-            self.post(key);
+            self.post(key, Placement::Plain);
         }
         Ok(())
     }
@@ -4664,7 +4714,7 @@ impl Port {
         };
         let ready = if what == abi::wait::WRITABLE { Waitable::Writable(end) } else { Waitable::Channel(end) }.ready();
         if ready {
-            self.post(key);
+            self.post(key, Placement::Plain);
         }
     }
 
@@ -4797,7 +4847,7 @@ pub fn port_bind(port: Handle, handle: Handle, key: u64, what: u64) -> Result<u6
     // Ready already: queued now, as a message arriving would.
     let ready = if what == abi::wait::WRITABLE { Waitable::Writable(Arc::clone(&end)) } else { Waitable::Channel(Arc::clone(&end)) }.ready();
     if ready {
-        port.post(key);
+        port.post(key, Placement::Plain);
     }
     Ok(0)
 }
