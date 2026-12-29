@@ -57,6 +57,10 @@ pub mod machine;
 /// The exec that keeps the pid, as libc does it (TheTaaJ J57): the order
 /// of its steps, which keeps the caller whole if any fails.
 pub mod exec;
+/// The kernel's clock, read by programs without a system call
+/// (TheTaaJ spawn-fast-1): the page's words and the rules to write and
+/// read them.
+pub mod timepage;
 
 pub mod call {
     /// exit(code) - ends the process. Never returns.
@@ -1148,8 +1152,9 @@ pub mod call {
     /// (MEMORY_SAME_ACCOUNT, 115, swap-limits-1: the highest; 109 is
     /// JOB_TERMINAL, 108 SCHED_GROUP_WEIGHT, 112 and 113 K251's register
     /// calls; 110, 111 and 114 free in this stack.)
-    /// (CPU_POWER, 116, k157-cpu-power-1: the highest now.)
-    pub const LAST: u64 = CPU_POWER;
+    /// (CPU_POWER, 116, k157-cpu-power-1.)
+    /// (TIME_PAGE, 117, spawn-fast-1: the highest now.)
+    pub const LAST: u64 = TIME_PAGE;
     /// cpu_power(handle, op, cpu, value, out) (K157, k157-cpu-power-1):
     /// the CPUs' power policy's levers - the longest idle-state exit
     /// latency an idle CPU may take, and each CPU's speed floor, ceiling
@@ -1161,6 +1166,12 @@ pub mod call {
     /// all of it. 116: 110, 111 and 114 are held on branches not yet
     /// merged.
     pub const CPU_POWER: u64 = 116;
+    /// time_page() -> handle (spawn-fast-1): a handle to the time page
+    /// (abi::timepage), READ only - mapped read-only, a program reads the
+    /// kernel's clock there without a system call. The same page for
+    /// every program, holding only what CLOCK tells anyone. NotFound if
+    /// the kernel has none (no memory for it at boot): CLOCK then. 117.
+    pub const TIME_PAGE: u64 = 117;
     /// job_terminal(handle, op, value) (K45, k45-k253-1, k45-2): a job's
     /// place at its terminal, which its shell keeps on the job's group of
     /// processes - `job_terminal`'s module says each op. SET and SIGNAL

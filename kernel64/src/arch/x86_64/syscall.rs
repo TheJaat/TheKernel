@@ -258,14 +258,22 @@ extern "C" fn syscall_handler(frame: &mut SyscallFrame) -> u32 {
         crate::signals::return_from(frame, context);
         crate::signals::on_return(frame);
         Exit::Iret
+    } else if let Some(answer) = crate::threads::quick_call(frame.rax) {
+        // PROCESS_ID and TICKS, nothing waiting on the way back: answered
+        // here, interrupts off throughout (spawn-fast-1's second round).
+        frame.rax = answer;
+        Exit::Sysret
     } else {
         let number = frame.rax;
         let mut args = [frame.rdi, frame.rsi, frame.rdx, frame.r10, frame.r8, frame.r9];
         // While in the call, its registers here for a debugger's stop
         // that finds it waiting (K262).
-        crate::debug::call_begins(&*frame);
+        // Interrupts are still off (FMASK), and `dispatch` goes back with
+        // them off: the frame set and cleared without a disable of its
+        // own (spawn-fast-1).
+        crate::debug::call_begins_off(&*frame);
         frame.rax = crate::syscall::dispatch_returning_args(number, &mut args);
-        crate::debug::call_ends();
+        crate::debug::call_ends_off();
         // A register message's answer (K251, abi::regs): back in the
         // registers its request came in - before a signal's entry is
         // made, so that the context it saves holds them.

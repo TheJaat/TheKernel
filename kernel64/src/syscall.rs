@@ -75,14 +75,16 @@ pub fn returns_args(number: u64) -> bool {
 }
 
 fn dispatch_inner(number: u64, args: &mut [u64; 6], returning_args: bool) -> u64 {
+    // A system call: a signal's entry, if the thread was in one, is
+    // over - the library blocks what the handler blocks before its
+    // first (sigqueue-2, signals.rs's `on_return`). Before interrupts
+    // are let in (spawn-fast-1): with them still off it costs no
+    // disable and enable of its own.
+    crate::threads::set_signal_entry(false);
     // The entry stub runs with interrupts off. A system call may take a
     // while (or sleep), so let the timer in - the thread is on its own
     // kernel stack and can be preempted like any other.
     arch::enable_interrupts();
-    // A system call: a signal's entry, if the thread was in one, is
-    // over - the library blocks what the handler blocks before its
-    // first (sigqueue-2, signals.rs's `on_return`).
-    crate::threads::set_signal_entry(false);
     crate::tracing::point(abi::trace::kind::SYSCALL, number);
     // The call number picks an entry of a jump table below (the match),
     // after a bounds check the CPU may guess past (K278, Spectre v1): a
@@ -116,7 +118,9 @@ fn dispatch_inner(number: u64, args: &mut [u64; 6], returning_args: bool) -> u64
                 }
             }
             call::SLEEP => Err(Error::InvalidArgument),
-            call::PROCESS_ID => Ok(process::current().map_or(0, |p| p.pid)),
+            // Looked at, not cloned (spawn-fast-1): no write to the
+            // count of the process's `Arc`, which all its threads share.
+            call::PROCESS_ID => Ok(threads::with_current_process(|process| process.map_or(0, |process| process.pid))),
             call::TICKS => Ok(interrupts::ticks()),
             call::CHANNEL_CREATE => ipc::create(args[0], args[1]),
             call::CHANNEL_SEND => ipc::send(args[0], args[1], args[2], args[3], args[4]),
@@ -171,6 +175,7 @@ fn dispatch_inner(number: u64, args: &mut [u64; 6], returning_args: bool) -> u64
             // the handle table is ipc's.
             call::CLOCK if args[0] == abi::clock::PROCESS_CPU_OF => ipc::process_cpu(args[1]),
             call::CLOCK => crate::clock::read(args[0]),
+            call::TIME_PAGE => crate::timepage::handle(),
             call::CLOCK_SET => ipc::clock_set(args[0], args[1], args[2]),
             call::SIGNAL_SETUP => process::signal_setup(args[0], args[1], args[2], args[3]),
             call::SIGNAL_SEND => ipc::signal(args[0], args[1]),
@@ -251,25 +256,35 @@ fn dispatch_inner(number: u64, args: &mut [u64; 6], returning_args: bool) -> u64
             _ => Err(Error::UnknownCall),
         }
     };
-    // The heap's free tail given back, if a free made one (K85): here,
-    // where waiting for the other CPUs is safe.
-    crate::mm::trim_heap();
-    // Memory short: pages of paged objects given back (K89, E5), here
-    // too, where waiting for the other CPUs is safe.
-    crate::reclaim::run();
-    // A call that woke a thread more important than this one, here on
-    // this CPU (a futex, a channel), has asked this CPU to choose again:
-    // it does so now, not at the next timer tick (journal entry 124).
-    threads::preempt_if_asked();
-    // A thread whose scheduling context's budget is spent waits here
-    // for its next period (K97).
-    threads::throttle_if_spent();
-    // The way back to user mode: where a process someone asked to end,
-    // ends. Every call comes through here - one that was waiting when
-    // the kill came has just returned Interrupted - with nothing of the
-    // kernel's left on the stack to lose.
-    process::stop_if_killed();
+    // The way back's work, looked at once with interrupts off and kept
+    // off to user mode (spawn-fast-1, as Linux's exit_to_user_mode looks
+    // at its work flags): nearly always there is none, and each of the
+    // steps below took interrupts off and on again to find that out.
+    // Anything asked after the look comes with an interrupt, and is
+    // taken on that interrupt's way back (`threads::way_back_work`).
     arch::disable_interrupts();
+    if crate::mm::trim_wanted() || crate::reclaim::due() || threads::way_back_work() {
+        arch::enable_interrupts();
+        // The heap's free tail given back, if a free made one (K85): here,
+        // where waiting for the other CPUs is safe.
+        crate::mm::trim_heap();
+        // Memory short: pages of paged objects given back (K89, E5), here
+        // too, where waiting for the other CPUs is safe.
+        crate::reclaim::run();
+        // A call that woke a thread more important than this one, here on
+        // this CPU (a futex, a channel), has asked this CPU to choose again:
+        // it does so now, not at the next timer tick (journal entry 124).
+        threads::preempt_if_asked();
+        // A thread whose scheduling context's budget is spent waits here
+        // for its next period (K97).
+        threads::throttle_if_spent();
+        // The way back to user mode: where a process someone asked to end,
+        // ends. Every call comes through here - one that was waiting when
+        // the kill came has just returned Interrupted - with nothing of the
+        // kernel's left on the stack to lose.
+        process::stop_if_killed();
+        arch::disable_interrupts();
+    }
     crate::tracing::point(abi::trace::kind::SYSCALL_END, number);
     abi::encode(result)
 }
@@ -343,6 +358,8 @@ fn allocates(number: u64) -> bool {
             | call::PROCESS_PREPARE
             | call::PROCESS_MAP_IMAGE
             | call::PROCESS_IMAGE
+            // A handle in the caller's table (spawn-fast-1).
+            | call::TIME_PAGE
             | call::THREAD_CREATE
             | call::MEMORY_CREATE
             // A paged object's lists and a composed object's frames are

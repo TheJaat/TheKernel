@@ -8,8 +8,10 @@
 //! Host-tested; the kernel's `clock` keeps the state.
 
 /// The most the clock is made fast or slow while slewing: 500 parts per
-/// million, as Linux's `adjtime` (half a millisecond a second).
-pub const RATE_PPM: u64 = 500;
+/// million, as Linux's `adjtime` (half a millisecond a second). The time
+/// page's (abi::timepage, spawn-fast-1), whose readers take a slew in as
+/// the kernel does.
+pub const RATE_PPM: u64 = abi::timepage::SLEW_RATE_PPM;
 
 /// The largest correction slewed; larger ones are stepped (ntpd's
 /// step threshold).
@@ -31,9 +33,10 @@ pub fn how(offset_ns: i64) -> How {
 /// sign. Never decreasing in `elapsed_ns`, so the clock it is added to
 /// (MONOTONIC, which goes up a nanosecond a nanosecond) goes up too:
 /// at worst 1 - 500e-6 of a nanosecond a nanosecond.
+/// The time page's sum (abi::timepage, spawn-fast-1): one for both, so
+/// a program's reading and the kernel's agree.
 pub fn taken(total_ns: i64, elapsed_ns: u64) -> i64 {
-    let most = (u128::from(elapsed_ns) * u128::from(RATE_PPM) / 1_000_000).min(u128::from(total_ns.unsigned_abs())) as i64;
-    if total_ns < 0 { -most } else { most }
+    abi::timepage::slew_taken(total_ns, elapsed_ns)
 }
 
 /// How long a slew of `total_ns` takes, in nanoseconds.

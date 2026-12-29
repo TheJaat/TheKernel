@@ -1315,11 +1315,23 @@ pub type CallFrame = (usize, unsafe fn(usize) -> abi::signal::Context);
 
 /// The running thread is in a system call whose frame is `frame`, or
 /// (None) no longer (debug::call_begins, call_ends).
+#[cfg(not(target_arch = "x86_64"))]
 pub fn set_call_frame(frame: Option<CallFrame>) {
     let were_enabled = arch::disable_interrupts();
     // SAFETY: as in `set_pointer`.
     unsafe { (*here()).call = frame };
     arch::restore_interrupts(were_enabled);
+}
+
+/// `set_call_frame` with interrupts off already (x86-64's way into and
+/// out of a system call, spawn-fast-1): no disable and restore of its
+/// own - about 20 of the CPU's cycles each way.
+/// The caller's word that interrupts are off: on another CPU's thread
+/// meanwhile (a switch), `here` would be that thread.
+#[cfg(target_arch = "x86_64")]
+pub fn set_call_frame_off(frame: Option<CallFrame>) {
+    // SAFETY: as in `set_pointer`; interrupts are off.
+    unsafe { (*here()).call = frame };
 }
 
 /// The running thread's system call frame, if it is in a call.
@@ -1432,6 +1444,86 @@ pub fn with_current_process<R>(f: impl FnOnce(Option<&Arc<Process>>) -> R) -> R 
     let result = f(unsafe { (*here()).process.as_ref() });
     arch::restore_interrupts(were_enabled);
     result
+}
+
+/// Whether a system call's way back to user mode has work to do on this
+/// CPU (spawn-fast-1): a wake-up or a request to choose again made here
+/// (`preempt_if_asked`'s two hints), a scheduling context whose budget
+/// may be spent (`throttle_if_spent`), or the process asked to stop - a
+/// kill, or an exec stopping its other threads (`process::stop_if_killed`).
+/// One look at each, as Linux's way back looks at its thread's work
+/// flags, where each of those functions took interrupts off and on again
+/// for its own: nearly always nothing is asked, and the call then goes
+/// back with none of them called (`syscall::dispatch_inner`).
+///
+/// With interrupts off, kept off by the caller until it is back in user
+/// mode: whatever an interrupt asks after this look is then taken on the
+/// interrupt's own way back (`signals::on_return`, the timer's
+/// `preempt_if_needed`), the moment the program runs again - as for
+/// anything asked after those functions' own looks, before.
+pub fn way_back_work() -> bool {
+    let hot = &HOT[arch::cpu()];
+    if hot.sync_woken.load(Ordering::Relaxed) != 0 || hot.asked.load(Ordering::Relaxed) {
+        return true;
+    }
+    // SAFETY: as in `charge`: the running thread's record lives while it
+    // runs, and with interrupts off it runs here until this returns.
+    let thread = unsafe { &*here() };
+    thread.context.is_some() || thread.process.as_ref().is_some_and(|process| process.must_stop())
+}
+
+/// A system call answered on the way in (spawn-fast-1's second round):
+/// `number` if it only reads the running thread's own, never waits and
+/// never allocates - PROCESS_ID, TICKS - and nothing is waiting for the
+/// way back; None otherwise, and the call takes the usual way
+/// (`syscall::dispatch`). x86-64's entry asks first, with interrupts
+/// still off as SYSCALL left them, and they stay off to user mode.
+///
+/// What the usual way would have done, and why none of it is needed:
+/// - the debugger's frame (K262, `debug::call_begins`): a call that
+///   never waits is never found waiting in it;
+/// - interrupts let in during the call: there is nothing to preempt; an
+///   interrupt that comes meanwhile is taken the moment the program runs
+///   again, with that interrupt's own way back (`signals::on_return`);
+/// - trace points: only with tracing off (else the usual way);
+/// - the way back's work (`way_back_work`, the heap's trim, reclaim) and
+///   a signal for this thread: looked at here, and any one of them sends
+///   the call the usual way, which does it;
+/// - a debugger's step (`debug::stepping`): the usual way too.
+/// The one write the usual way makes for every call - a signal's entry
+/// is over (`set_signal_entry(false)`) - is made here too.
+///
+/// Linux keeps no such door (its getpid goes the whole way, in about 40
+/// ns on bench-1's machine); TheTaaJ's whole way is longer, and these
+/// two are what programs ask most.
+pub fn quick_call(number: u64) -> Option<u64> {
+    if number != abi::call::PROCESS_ID && number != abi::call::TICKS {
+        return None;
+    }
+    if crate::tracing::on() || crate::debug::stepping() || crate::mm::trim_wanted() || crate::reclaim::due() || way_back_work() {
+        return None;
+    }
+    // SAFETY: as in `charge`: the running thread's record lives while it
+    // runs, and with interrupts off it runs here until this returns.
+    let thread = unsafe { &mut *here() };
+    let process = thread.process.as_ref()?;
+    if !thread.refuses_signals && process.has_signals_pending() {
+        return None;
+    }
+    thread.in_signal_entry = false;
+    Some(if number == abi::call::PROCESS_ID { process.pid } else { crate::interrupts::ticks() })
+}
+
+/// Whether a signal may be waiting for the running thread (spawn-fast-1):
+/// it takes signals (SIGNALS_REFUSE) and its process has one pending -
+/// `process::take_signal`'s first two looks, at once.
+pub fn signal_waiting() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `charge`.
+    let thread = unsafe { &*here() };
+    let waiting = !thread.refuses_signals && thread.process.as_ref().is_some_and(|process| process.has_signals_pending());
+    arch::restore_interrupts(were_enabled);
+    waiting
 }
 
 /// The process the running thread belongs to, if any.

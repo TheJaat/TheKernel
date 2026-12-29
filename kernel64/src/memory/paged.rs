@@ -1208,6 +1208,66 @@ mod in_place_tests {
     }
 }
 
+/// How many paged objects live (reclaim's `any_paged`, spawn-fast-1's
+/// second round). Counted up as each is made and down as each goes: the
+/// list of them it replaced as the count held its dead ones too, until
+/// the next was made - after a boot's first swapped heap, for ever.
+pub struct Live(core::sync::atomic::AtomicUsize);
+
+impl Live {
+    pub const fn new() -> Live {
+        Live(core::sync::atomic::AtomicUsize::new(0))
+    }
+
+    /// One more made.
+    pub fn made(&self) {
+        self.0.fetch_add(1, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// One gone, of those made: never below none (a `gone` without its
+    /// `made` would be the caller's bug, not a count that wraps to say
+    /// "many" for ever).
+    pub fn gone(&self) {
+        let _ = self.0.try_update(core::sync::atomic::Ordering::Relaxed, core::sync::atomic::Ordering::Relaxed, |n| n.checked_sub(1));
+    }
+
+    /// Whether any lives.
+    pub fn any(&self) -> bool {
+        self.0.load(core::sync::atomic::Ordering::Relaxed) > 0
+    }
+}
+
+#[cfg(test)]
+mod live_tests {
+    use super::Live;
+
+    #[test]
+    fn the_count_follows_each_object_made_and_gone() {
+        let live = Live::new();
+        assert!(!live.any());
+        live.made();
+        live.made();
+        assert!(live.any());
+        live.gone();
+        assert!(live.any(), "one is still there");
+        live.gone();
+        assert!(!live.any(), "both gone: none, as at the start");
+        live.made();
+        assert!(live.any(), "counted again after none");
+    }
+
+    #[test]
+    fn a_gone_without_its_made_never_wraps() {
+        let live = Live::new();
+        live.gone();
+        assert!(!live.any());
+        live.made();
+        assert!(live.any());
+        live.gone();
+        assert!(!live.any());
+    }
+}
+
 #[cfg(test)]
 mod tests {
     //! A model of one ZERO object, its mappings in several processes, the

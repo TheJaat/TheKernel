@@ -131,6 +131,14 @@ struct Step {
 static STEPPING: AtomicUsize = AtomicUsize::new(0);
 static ARMED: AtomicUsize = AtomicUsize::new(0);
 static LOADED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
+
+/// Whether a step is under way anywhere (STEPPING): with none, a system
+/// call's way back has nothing of a debugger's to do - `after_syscall` and
+/// `steps_from` read only STEPPING too - and `threads::quick_call` may
+/// answer it.
+pub fn stepping() -> bool {
+    STEPPING.load(Ordering::Acquire) != 0
+}
 /// LOADED's value that matches no key: reload at the next chance.
 const UNKNOWN: u64 = u64::MAX;
 
@@ -517,11 +525,27 @@ fn wake_threads(target: &Process) {
 /// A system call begins, its program's registers in `frame` (K262): kept
 /// for `park_in_call` until `call_ends`. Only x86_64 and AArch64 call it;
 /// elsewhere a thread waiting in a call stops when the call returns.
+/// (x86-64's: `call_begins_off`.)
+#[cfg(not(target_arch = "x86_64"))]
 pub fn call_begins<F: UserFrame>(frame: &F) {
     crate::threads::set_call_frame(Some((frame as *const F as usize, context_at::<F>)));
 }
 
+/// `call_begins` with interrupts off already (x86-64's entry).
+#[cfg(target_arch = "x86_64")]
+pub fn call_begins_off<F: UserFrame>(frame: &F) {
+    crate::threads::set_call_frame_off(Some((frame as *const F as usize, context_at::<F>)));
+}
+
+/// `call_ends` with interrupts off already: x86-64's, after
+/// `syscall::dispatch`, which goes back with them off.
+#[cfg(target_arch = "x86_64")]
+pub fn call_ends_off() {
+    crate::threads::set_call_frame_off(None);
+}
+
 /// The system call that `call_begins` began has returned.
+#[cfg(not(target_arch = "x86_64"))]
 pub fn call_ends() {
     crate::threads::set_call_frame(None);
 }

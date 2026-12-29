@@ -69,10 +69,20 @@ python3 -I "$TOOL" "$LOG.lid.aml" --lid-closes-after 10 || fail "the lid SSDT co
 python3 -I "$TOOL" "$LOG.power.aml" --device-power 1 || fail "the device power SSDT could not be made"
 S3="-global PIIX4_PM.disable_s3=0 -global ICH9-LPC.disable_s3=0"
 
+# After the wake init starts the display and the terminal again for the
+# screen (it asks the screen of the driver again): keys typed before the
+# terminal's new window is up are lost - "ptime" for "uptime"
+# (keyd-lock-1's sixth review). Every boot waits for both, then a second:
+# boot 1 too since spawn-fast-1, where it lost the "u" in two runs of
+# three on a busy host (the keys came while the terminal was being
+# started again; the boot's own lines came in the same order as in a
+# run that passed).
+SCREEN_BACK="next~~:the,display,and,the,terminal,start,again,on,it next~~:[term],console pause"
+
 echo "Booting, suspending from the shell (log: $LOG.1)..."
 STEPS="see~~:this,machine,is $(keys 'uptime') ret ~ $(keys 'echo before-sleep > before.txt') ret ~ $(keys 'powerwatch 3 hold 100 &') ret ~"
 STEPS="$STEPS $(keys 'suspend') ret asleep !system_wakeup see~~:suspend:,slept"
-STEPS="$STEPS $(keys 'uptime') ret ~ $(keys 'cat before.txt') ret ~ $(keys 'echo after-the-wake > after.txt') ret ~ $(keys 'cat after.txt') ret ~"
+STEPS="$STEPS $SCREEN_BACK $(keys 'uptime') ret ~ $(keys 'cat before.txt') ret ~ $(keys 'echo after-the-wake > after.txt') ret ~ $(keys 'cat after.txt') ret ~"
 STEPS="$STEPS $(keys 'ping 10.0.2.2 2') ret ~~ !screendump,$LOG.1.wake.ppm $(keys 'poweroff') ret ~~"
 DISK=$DISK SMP=1 KEYS="$STEPS" QEMU_ARGS="$S3 -acpitable file=$LOG.power.aml -netdev user,id=n0 -device virtio-net-pci,netdev=n0" \
     "$HERE/qemu-boot.sh" "$ISO" "$LOG.1" 240 > /dev/null 2> "$LOG.1.err"
@@ -163,11 +173,6 @@ text "$LOG.1" | grep -aoE '^up [0-9]+\.[0-9]+ s' | awk '{ print $2 }' > "$LOG.1.
 awk 'NR == 1 { a = $1 } NR == 2 { b = $1 } END { exit !(b >= a + 3) }' "$LOG.1.uptimes" \
     || fail "the clock did not go on across the sleep ($(tr '\n' ' ' < "$LOG.1.uptimes"))"
 
-# After the wake init starts the display and the terminal again for the
-# screen (it asks the screen of the driver again): keys typed before the
-# terminal's new window is up are lost - "ptime" for "uptime"
-# (keyd-lock-1's sixth review). Boots 2-4 wait for both, then a second.
-SCREEN_BACK="next~~:the,display,and,the,terminal,start,again,on,it next~~:[term],console pause"
 
 echo "Booting with a lid that closes, its setting suspend (log: $LOG.2)..."
 STEPS="see~~:LID0:,open asleep !system_wakeup see~~:suspend:,slept $SCREEN_BACK $(keys 'uptime') ret ~ $(keys 'poweroff') ret ~~"
