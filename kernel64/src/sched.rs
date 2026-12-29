@@ -2806,12 +2806,18 @@ impl Scheduler {
     /// wake-up plain where sync would have done, or the other way, never
     /// a thread lost.
     ///
-    /// `strict`: nothing of its own level queued either - for a call's
-    /// request (released at the end of the call, RELEASE_NOW): every fair
+    /// `strict`: for a call's request (released at the end of the call,
+    /// RELEASE_NOW) - nothing of its own level queued either: every fair
     /// thread is one level, and the CPU may choose a queued fair thread
-    /// before it, its caller waiting the while. A held wake-up
-    /// (RELEASE_HELD) is let go 10 us later at the waker's next system
-    /// call, so an equal one ahead of it is let be.
+    /// before it, its caller waiting the while. But it may be more
+    /// important than its waker: the caller waits within this very call,
+    /// a few microseconds, and then this CPU chooses it first - a
+    /// watched service (fs, at -3) called by a fair program. Refused
+    /// that, every request to such a server went across CPUs, and
+    /// small_stat stayed where it was (ipc-direct-1's second round). A
+    /// held wake-up (RELEASE_HELD) waits for a waker that goes on, up to
+    /// 10 us: an equal one ahead of it is let be, a more important one
+    /// is not held.
     pub fn sync_fits(&self, waker: &Waker, cpu: usize, strict: bool) -> bool {
         if cpu >= self.cpu_count() {
             return false;
@@ -2819,7 +2825,7 @@ impl Scheduler {
         let mine = level(waker.0.settings.lock().priority);
         let running = level(self.cpus[cpu].priority.load(SeqCst));
         let head = self.cpus[cpu].head.load(SeqCst);
-        mine >= running && (head == EMPTY || level_of_key(head) > mine || (!strict && level_of_key(head) == mine))
+        (strict || mine >= running) && (head == EMPTY || level_of_key(head) > mine || (!strict && level_of_key(head) == mine))
     }
 
     /// `wake_by` for a waker that is about to wait (K192): a call's
@@ -5025,11 +5031,12 @@ mod tests {
     /// important than it waits in that CPU's queue: else it is woken
     /// plain, which asks for a CPU at once.
     #[test]
-    fn a_sync_wake_up_lending_nothing_fits_only_behind_no_more_important_thread() {
+    fn a_sync_wake_up_lending_nothing_fits_where_nothing_more_important_is_kept_waiting() {
         let (s, a, b, waker) = sync_setup();
         assert!(s.sync_fits(&waker, 0, true), "both fair, nobody queued: it may wait for its waker");
         assert!(s.sync_fits(&waker, 0, false));
-        // More important than the waker: not behind it.
+        // More important than the waker: a held wake-up (not strict) is
+        // not kept behind it; a call's request (strict) is, below.
         assert!(s.set_priority(b, -5, 1));
         assert!(!s.sync_fits(&waker, 0, false), "a realtime reader held behind a fair writer");
         assert!(s.set_priority(b, 0, 1));
@@ -5041,6 +5048,12 @@ mod tests {
         s.add_with(8, 0, LOWEST, 1 << 0);
         assert!(s.sync_fits(&waker, 0, true), "a background thread queued does not keep it off");
         assert!(!s.sync_fits(&waker, 9, false), "no CPU 9");
+        // More important than the waker, nothing queued: a call's request
+        // fits (its caller waits now), a held one does not.
+        let (s, _a, b, waker) = sync_setup();
+        assert!(s.set_priority(b, -3, 1));
+        assert!(s.sync_fits(&waker, 0, true), "a watched server called by a fair program sent across CPUs");
+        assert!(!s.sync_fits(&waker, 0, false));
         // One of its own level queued: a held wake-up may wait behind it,
         // a call's request (strict) may not - the CPU may choose that one
         // first, its caller waiting.

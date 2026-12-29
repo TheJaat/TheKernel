@@ -131,6 +131,11 @@ pub fn handler_entered_for(source: kernel64::irqtime::Source) {
     IRQ_TIME[crate::arch::cpu()].enter_for(source, crate::clock::monotonic());
 }
 
+/// Whether this CPU is inside an interrupt handler. Interrupts are off.
+pub fn in_handler() -> bool {
+    IRQ_TIME[crate::arch::cpu()].inside()
+}
+
 /// A handler that serves several interrupts in one entry (AArch64's
 /// loop) has served one of `source`: the time since the last is its
 /// (irq-time-3). The other architectures know the kind at the entry.

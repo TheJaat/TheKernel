@@ -128,6 +128,12 @@ impl IrqClock {
         }
     }
 
+    /// Whether a handler is under way (ipc-direct-1: a message sent from
+    /// one is not held for its sender, `threads::sends_from_program`).
+    pub fn inside(&self) -> bool {
+        self.depth.load(Relaxed) != 0
+    }
+
     /// A handler begins, at `now` (`clock::monotonic`).
     pub fn enter(&self, now: u64) {
         self.enter_for(Source::Other, now);
@@ -313,6 +319,21 @@ mod tests {
 
     fn split(clock: &IrqClock) -> [u64; Source::COUNT] {
         Source::ALL.map(|s| clock.by_source(s))
+    }
+
+    #[test]
+    fn inside_from_the_outermost_entry_to_its_leaving() {
+        let clock = IrqClock::new();
+        assert!(!clock.inside());
+        clock.enter(10);
+        clock.enter(20);
+        assert!(clock.inside());
+        clock.leave(30);
+        assert!(clock.inside(), "the nested one left, the outer still under way");
+        clock.leave(40);
+        assert!(!clock.inside());
+        clock.leave(50);
+        assert!(!clock.inside(), "a leave with no entry");
     }
 
     #[test]

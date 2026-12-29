@@ -242,10 +242,6 @@ struct Shared {
     /// is held, and no port dropped: `Port::drop` takes it (deadlock-1,
     /// see `tell_ports`).
     watches: IrqLock<Vec<Watch>>,
-    /// A byte stream's channel (pipe-capacity-1): a pipe's. Its plain
-    /// sends wake their reader onto the writer's CPU (ipc-direct-1,
-    /// `placement`).
-    stream: bool,
 }
 
 /// A port's binding, as the channel keeps it.
@@ -274,8 +270,10 @@ impl Shared {
         // A thread waiting at the end itself is the one the message is
         // for, woken onto this CPU if any is; the ports' waiters are
         // then woken plain, as before - one sync wake-up a call.
-        let at_end = self.wake_readers(end, priority, answering);
-        let placement = if at_end { Placement::Plain } else { self.placement(priority, answering) };
+        // Asked once a send: interrupts off and on to read it.
+        let program = priority.is_none() && !answering && crate::threads::sends_from_program();
+        let at_end = self.wake_readers(end, priority, answering, program);
+        let placement = if at_end { Placement::Plain } else { self.placement(priority, answering, program) };
         self.tell_ports_placed(end, abi::wait::READY, placement);
     }
 
@@ -285,19 +283,21 @@ impl Shared {
     /// K199) - as `wake_readers` puts a thread waiting at the end, now a
     /// port's waiter too (a server waiting on a port for many channels:
     /// fs, every service of `serve`'s shape); and for a pipe's write
-    /// (`stream`), as Linux wakes a pipe's reader (WF_SYNC: the writer
-    /// most likely reads next, and this CPU then runs the reader, with
-    /// no wake-up across CPUs - 8-17 us each under KVM, fs-pages-1).
-    /// Plain for any other send: a driver's news, a notice - their
-    /// senders go on working.
-    /// A writer whose last held reader was still waiting at its release
-    /// holds none for a while (`WaitQueue::wake_all_placed`).
-    fn placement(&self, priority: Option<i8>, answering: bool) -> Placement {
+    /// or any other plain send a program makes, as Linux wakes
+    /// a pipe's or a unix socket's reader (WF_SYNC: the writer most
+    /// likely reads next - a reply on another channel, ipcbench's round
+    /// trip - and this CPU then runs the reader, with no wake-up across
+    /// CPUs: 8-17 us each under KVM, fs-pages-1). A sender that goes on
+    /// working holds its reader HOLD_NS at most (`kernel64::synchold`),
+    /// and backs off (`WaitQueue::wake_all_placed`). Plain for a send
+    /// made by a kernel thread or an interrupt handler
+    /// (`threads::sends_from_program`).
+    fn placement(&self, priority: Option<i8>, answering: bool, program: bool) -> Placement {
         if priority.is_some() {
             Placement::WakerWaits
         } else if answering {
             Placement::WakerWaitsSoon
-        } else if self.stream {
+        } else if program {
             Placement::Stream
         } else {
             Placement::Plain
@@ -308,13 +308,14 @@ impl Shared {
     /// `end`: lending for a call's request (`priority`); as an answer if
     /// the sender serves a call and lends nothing (K199) - most likely
     /// the answer its caller waits for, woken onto this CPU
-    /// (`WaitQueue::wake_all_answering`); a pipe's reader onto this CPU
-    /// too, held as an answer's caller (`placement`); else plain. True if
-    /// anybody waited there.
-    fn wake_readers(&self, end: usize, priority: Option<i8>, answering: bool) -> bool {
+    /// (`WaitQueue::wake_all_answering`); the reader of a program's plain
+    /// send - a pipe's write, a message - onto this CPU too, held as an
+    /// answer's caller (`placement`); else plain. True if anybody waited
+    /// there.
+    fn wake_readers(&self, end: usize, priority: Option<i8>, answering: bool, program: bool) -> bool {
         if priority.is_none() && answering {
             self.readable[end].wake_all_answering()
-        } else if priority.is_none() && self.stream {
+        } else if program {
             self.readable[end].wake_all_placed(Placement::Stream)
         } else {
             self.readable[end].wake_all_lending(priority)
@@ -424,7 +425,6 @@ fn channel_with(account: Option<Arc<Account>>, room: usize, stream: bool) -> (Ob
         carried: AtomicUsize::new(0),
         account,
         watches: IrqLock::new(Vec::new()),
-        stream,
     });
     let end = |n| Object::Channel(Arc::new(ChannelEnd { shared: Arc::clone(&shared), end: n }));
     (end(0), end(1))
@@ -693,7 +693,8 @@ impl Deferred<'_> {
 impl Drop for Deferred<'_> {
     fn drop(&mut self) {
         if self.pending {
-            self.shared.wake_readers(self.end, self.priority, self.answering);
+            let program = self.priority.is_none() && !self.answering && crate::threads::sends_from_program();
+            self.shared.wake_readers(self.end, self.priority, self.answering, program);
             crate::tracing::point(abi::trace::kind::IPC, abi::trace::ipc::WOKEN);
         }
     }
