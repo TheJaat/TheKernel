@@ -43,7 +43,11 @@ keys() {
 # stack-night-3) - on AArch64 under TCG, on a quiet host, one swapcheck
 # 160 took 338 s (33804 ticks), and the second, across fs's restart,
 # was still going when four waits (360 s) had run out. Eight: 720 s.
-SWAP_WAITS=8
+# Not enough on a loaded host (MaK's round 5, stack-night-5): the first
+# took 1089 s on a quiet one and 2074 s under twenty busy host loops,
+# and the second's steps were typed while it still ran. Twenty-four:
+# 2160 s.
+SWAP_WAITS=24
 waits() { # waits KEY: KEY, SWAP_WAITS times
     n=0
     while [ $n -lt $SWAP_WAITS ]; do
@@ -59,8 +63,15 @@ KEYS="$(keys 'pagecheck') ret see~~:read,whole,while,memory,was,short $(keys 'sw
 # The file service restarted while pages go to swap (swapd-keep-1): a
 # second swapcheck, in the background; once the kernel says pages went to
 # their pagers again, fs is killed (init starts it again). swapd keeps
-# what it could not write and tries again: every page comes back.
-KEYS="$KEYS $(keys 'swapcheck 160 &') ret next~~:sent,to,their,pagers $(keys 'service kill fs') ret ~"
+# what it could not write and tries again: every page comes back. The
+# kill waits for init to have started the second swapcheck and for the
+# kernel's line that pages went to their pagers, both after its Enter
+# (reclaim says that line at the first page sent and then each 4096: on
+# 64 KiB pages the wait may run out, and the kill still lands while the
+# second runs); the end waits for a result line after the kill (next~~,
+# not see~~: qemu-boot.sh's see~~ takes the first swapcheck's line too).
+# With the first still running, both were the first's (MaK's round 5).
+KEYS="$KEYS $(keys 'swapcheck 160 &') ret next~~:started,swapcheck next~~:sent,to,their,pagers $(keys 'service kill fs') ret ~"
 KEYS="$KEYS $(waits next~~:swapcheck:,160,MiB) $(keys 'echo == end ==') ret ~"
 
 echo "Booting $ARCH with 192 MiB of memory: a pager's pages given back and asked for again, then 160 MiB of swap (log: $LOG)..."
