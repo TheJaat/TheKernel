@@ -517,6 +517,20 @@ steps="$steps alt-tab next:focus:,window,6 alt-tab next:focus:,window,7,\"termin
 steps="$steps $(keys 'counter fullscreen') spc shift-7 ret see:[counter],full,screen,refused"
 steps="$steps meta_l-f see:covers,the,screen,(Super+F) see:[counter],covers,the,screen !screendump,$LOG.full.ppm"
 steps="$steps ctrl-alt-delete see:no,longer,covers,the,screen,(Ctrl+Alt+Delete) esc next:back,to,the,windows"
+# Files opens a picture in view and a text in edit (files-launch-1):
+# the disk has /0open (the root's first row) with a.png and b.txt
+# (put-open-files). Files from the menu; Enter goes into 0open (".."
+# and the two files); Down and Enter open a.png: Files asks the desk
+# (window request OpenPath), the desk the terminal's shell, which starts
+# view with view's own manifest's rights - its window opens and shows
+# the picture. Before, Files started it itself with no names at all,
+# and no window came. Files may ask because its manifest says `opens`.
+# q ends view; once the display has given the focus back to Files,
+# Down and Enter open b.txt in edit the same way (edit says the path
+# from the root without its '/': "opened 0open/b.txt").
+steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:Files,-,chosen,Files ret see:menu:,start,fileman next:[fileman],window"
+steps="$steps kp_enter next:[fileman],/0open:,3,entries down kp_enter next:[fileman],asked,the,desk,to,open,/0open/a.png,with,view next:[view],/0open/a.png:"
+steps="$steps q next:[view],closed next:focus:,window down kp_enter next:[fileman],asked,the,desk,to,open,/0open/b.txt,with,edit next:[edit],opened,0open/b.txt:"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -770,6 +784,14 @@ shell_said 'raw: 1b 5b 4d 43' "a move with no button held did not reach the prog
 said '\[term\] window [0-9]+: every move of the pointer no longer asked for' "the terminal did not give the pointer's moves back after 1003 was reset (term-8)"
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] menu search "fm": Files - chosen Files' "typing in the open menu did not search its programs by name or program (K233, ui-polish-1)"
+# Files' Open (files-launch-1): each program asked of the desk, started
+# by the shell with its own rights - its window open, its file read.
+said '\[display\] window [0-9]+ asked to open /0open/a\.png: asked of the terminal.s shell' "Files did not ask the desk to open the picture (files-launch-1)"
+shell_said '\[shell\] the panel asked to open /0open/a\.png' "the shell was not asked to open the picture Files opened (files-launch-1)"
+said '\[view\] /0open/a\.png: [0-9]+x[0-9]+, shown at [0-9]+x[0-9]+ in window [0-9]+' "view did not show the picture Files opened (files-launch-1)"
+said '\[edit\] opened /?0open/b\.txt: [0-9]+ lines, 23 bytes' "edit did not open the text Files opened (files-launch-1)"
+said '\[display\] program door [0-9]+: at most [0-9]+ windows, may cover the screen: no, may ask to open files' "Files' door was not given its manifest's opens (files-launch-1)"
+grep -aq 'asked to open .*refused' "$LOG" && fail "the desk refused Files' open: $(grep -a 'asked to open .*refused' "$LOG" | head -1) (files-launch-1)"
 said '\[display\] menu search "zz": nothing - chosen none' "a search that matches nothing did not say so (K233)"
 # Notes and Package counter, the notes package's entry (k275-capi-1)
 # and pcounter's (j99-system-1), after the system's five - if the menu
