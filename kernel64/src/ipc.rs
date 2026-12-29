@@ -3086,7 +3086,8 @@ fn in_range(object: Arc<MemoryObject>, offset: u64, length: u64) -> Result<Arc<M
 }
 
 /// MEMORY_READ through a pager (a marked mixed object; with a deadline,
-/// a clean object or an alias, loader-safe-1): page by page through
+/// a clean object or an alias, loader-safe-1, or a file's shared object,
+/// fs-pages-2): page by page through
 /// `read_paged_until` (a page not there asked of its pager and waited
 /// for, with no lock held, until `deadline` if there is one; a plain
 /// page from its frame) into a page of the kernel's, then to the caller
@@ -3123,7 +3124,7 @@ fn read_paged_to_user(object: &MemoryObject, offset: u64, pointer: u64, length: 
 pub fn memory_read(handle: Handle, offset: u64, pointer: u64, length: u64, deadline: u64) -> Result<u64, Error> {
     let deadline = (deadline != 0).then_some(deadline);
     let object = memory_object(handle, rights::READ)?;
-    let source = abi::memory_read::source(object.pager().is_some(), object.is_clean(), object.is_mixed(), object.linked(), deadline.is_some())?;
+    let source = abi::memory_read::source(object.pager().is_some(), object.is_clean(), object.is_file(), object.is_mixed(), object.linked(), deadline.is_some())?;
     let object = match source {
         abi::memory_read::Source::Mixed | abi::memory_read::Source::Clean => {
             let object = in_range(object, offset, length)?;

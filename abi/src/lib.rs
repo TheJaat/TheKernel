@@ -728,7 +728,8 @@ pub mod call {
     /// Its fifth word (loader-safe-1; 0 until then, and 0 is still all
     /// of the above): a deadline, in nanoseconds of the monotonic clock
     /// (CLOCK MONOTONIC). With one, a clean paged object or an alias of
-    /// one - a file service's (clean-pager-1) - is read too, and every
+    /// one - a file service's (clean-pager-1) - is read too, and a file's
+    /// shared object (`pager::FILE`, fs-pages-2: libc's read()), and every
     /// wait for a page a pager gives, a marked mixed object's as well,
     /// ends by the deadline: TimedOut if a page has not come by then;
     /// BadAddress if its pager says it cannot be had (K294: a bad
@@ -1969,8 +1970,9 @@ pub mod memory_read {
         /// Plain memory, frame by frame (memrw-1; a device's is still
         /// refused, by the kernel, as not RAM to copy).
         Plain,
-        /// A clean paged object or an alias of one, page by page through
-        /// its pager, with the caller's deadline.
+        /// A clean paged object or an alias of one, or a file's shared
+        /// object (fs-pages-2), page by page through its pager, with the
+        /// caller's deadline.
         Clean,
         /// A mixed object imaged composed and marked (k261-rest-1): its
         /// file pages through their pagers, its own from its frames.
@@ -1979,17 +1981,26 @@ pub mod memory_read {
 
     /// How MEMORY_READ reads an object that is `paged` (or an alias of a
     /// paged object), `clean` (its pager a clean object's: a file
-    /// service's), `mixed`, and marked `linked` by imaged - with a
-    /// deadline (`timed`) or not. A mixed object only if marked
-    /// (AccessDenied otherwise, `may_read_mixed`); a paged one only with
-    /// a deadline and only if clean (WrongType otherwise: without a
-    /// deadline, the caller maps it as before; another pager may be the
-    /// asker's own, and is never waited on).
-    pub fn source(paged: bool, clean: bool, mixed: bool, linked: bool, timed: bool) -> Result<Source, Error> {
+    /// service's), a file's shared object (`file`, `pager::FILE`),
+    /// `mixed`, and marked `linked` by imaged - with a deadline (`timed`)
+    /// or not. A mixed object only if marked (AccessDenied otherwise,
+    /// `may_read_mixed`); a paged one only with a deadline and only if
+    /// clean or a file's (WrongType otherwise: without a deadline, the
+    /// caller maps it as before; another pager - a swap object's - may be
+    /// the asker's own, and is never waited on).
+    ///
+    /// A file's shared object (fs-pages-2): libc's read() copies from
+    /// the one its file service handed it, as a touch of a mapping of it
+    /// would - but a page its pager cannot give, or not by the deadline,
+    /// is an error the caller answers by asking the service, never the
+    /// end of the caller. Its pager is the reader's file service, which a
+    /// read request waits on too; the deadline bounds the wait whoever
+    /// made the object.
+    pub fn source(paged: bool, clean: bool, file: bool, mixed: bool, linked: bool, timed: bool) -> Result<Source, Error> {
         if mixed {
             return if crate::may_read_mixed(linked) { Ok(Source::Mixed) } else { Err(Error::AccessDenied) };
         }
-        match (paged, clean && timed) {
+        match (paged, (clean || file) && timed) {
             (false, _) => Ok(Source::Plain),
             (true, true) => Ok(Source::Clean),
             (true, false) => Err(Error::WrongType),
@@ -9979,16 +9990,20 @@ mod tests {
         use super::memory_read::{source, Source};
         use super::Error;
         for timed in [false, true] {
-            assert_eq!(source(false, false, false, false, timed), Ok(Source::Plain), "plain memory");
-            assert_eq!(source(false, false, false, true, timed), Ok(Source::Plain), "a marked plain image");
-            assert_eq!(source(true, false, false, false, timed), Err(Error::WrongType), "a swap or file object: maybe the asker's pager");
-            assert_eq!(source(false, false, true, true, timed), Ok(Source::Mixed), "a mixed image imaged marked");
-            assert_eq!(source(false, false, true, false, timed), Err(Error::AccessDenied), "a mixed object nobody marked");
-            assert_eq!(source(true, true, true, false, timed), Err(Error::AccessDenied));
+            assert_eq!(source(false, false, false, false, false, timed), Ok(Source::Plain), "plain memory");
+            assert_eq!(source(false, false, false, false, true, timed), Ok(Source::Plain), "a marked plain image");
+            assert_eq!(source(true, false, false, false, false, timed), Err(Error::WrongType), "a swap or file object: maybe the asker's pager");
+            assert_eq!(source(false, false, false, true, true, timed), Ok(Source::Mixed), "a mixed image imaged marked");
+            assert_eq!(source(false, false, false, true, false, timed), Err(Error::AccessDenied), "a mixed object nobody marked");
+            assert_eq!(source(true, true, false, true, false, timed), Err(Error::AccessDenied));
         }
-        assert_eq!(source(true, true, false, false, true), Ok(Source::Clean), "a file service's clean object, with a deadline");
-        assert_eq!(source(true, true, false, false, false), Err(Error::WrongType), "without one, as before memrw-1's rule");
-        assert_eq!(source(true, true, false, true, true), Ok(Source::Clean));
+        assert_eq!(source(true, true, false, false, false, true), Ok(Source::Clean), "a file service's clean object, with a deadline");
+        assert_eq!(source(true, true, false, false, false, false), Err(Error::WrongType), "without one, as before memrw-1's rule");
+        assert_eq!(source(true, true, false, false, true, true), Ok(Source::Clean));
+        // fs-pages-2: a file's shared object, with a deadline only.
+        assert_eq!(source(true, false, true, false, false, true), Ok(Source::Clean), "a file's shared object, with a deadline");
+        assert_eq!(source(true, false, true, false, false, false), Err(Error::WrongType), "a file's shared object without one");
+        assert_eq!(source(true, false, true, true, false, true), Err(Error::AccessDenied), "mixed wins");
     }
 
     /// loader-safe-1's review: a page is asked for only with a tick or

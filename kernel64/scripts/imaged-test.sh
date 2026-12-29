@@ -250,7 +250,12 @@ put() {
 }
 
 rm -f "$DISK"
-"$TFSTOOL" mkfs "$DISK" 2048 > /dev/null && truncate -s 8M "$DISK" || fail "cannot make the disk"
+# 16 MiB (fs-pages-2): at 8 MiB what is put here took 1443 of 2048
+# blocks, and clib's file checks - a big file truncated to 1 MiB, then
+# mapped, and a private mapping over 4 MiB - had too little room left
+# (three of its 919 checks failed). A power of two, as QEMU wants an SD
+# card's size.
+"$TFSTOOL" mkfs "$DISK" 4096 > /dev/null && truncate -s 16M "$DISK" || fail "cannot make the disk"
 # sh in /bin, signed by the test's own key (K106): the shell grants a
 # program its manifest's names only if it is in /bin or /system and
 # /bin/signed lists it - "with programs sh" gave sh its names, but
