@@ -1503,6 +1503,13 @@ impl MemoryObject {
         self.pager().is_some_and(|paged| paged.clean)
     }
 
+    /// Whether it is a file's shared object, or an alias of one
+    /// (j79-shared-1, `abi::pager::FILE`): MEMORY_READ reads it with a
+    /// deadline (fs-pages-2).
+    pub fn is_file(&self) -> bool {
+        self.pager().is_some_and(|paged| paged.file)
+    }
+
     /// Copies `out.len()` bytes from `offset` of a paged object (or an
     /// alias) into `out`, asking its pager for each page not there and
     /// waiting (`Paged::read_page`). Never with a lock held.
