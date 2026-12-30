@@ -937,8 +937,10 @@ fn send_carrying(
         let waiting = state.waiting[to]
             .as_mut()
             .filter(|w| !w.busy && w.delivered.is_none() && length <= w.capacity && numbers.len() <= w.handle_capacity as usize)?;
-        // A thread of this same process: `copy_between` copies only
-        // between two, so queued at once.
+        // A thread of this same process: queued at once. Its bytes
+        // `copy_between` would copy (ipc-fast-2), but the handles would
+        // move within one table, which the two tables' locks below
+        // (the sender's, then the receiver's tried) cannot take twice.
         if Arc::ptr_eq(&waiting.process, &process) {
             return None;
         }

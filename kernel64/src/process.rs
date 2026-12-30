@@ -853,6 +853,12 @@ impl Process {
         self.signals_pending.load(Ordering::Acquire) != 0
     }
 
+    /// Whether job control has it stopped (K45): its threads are held at
+    /// their way back (`job_checkpoint`).
+    pub fn job_stopped(&self) -> bool {
+        self.job.stopped()
+    }
+
     /// Whether a thread of it (but the exec's own: threads.rs) is to stop:
     /// a kill, or an exec stopping the others (J57).
     pub fn must_stop(&self) -> bool {
@@ -1876,14 +1882,15 @@ fn fault_in_now(address: u64, write: bool) -> Fault {
         // itself. Asked here, under the lock taken anyway (mem-fast-2):
         // a fault of reserved memory - nearly every one - took the lock
         // and looked for its mapping once more for that alone.
-        let paged = matches!(mappings.find(address), Some((_, Mapping::Object(mapping))) if mapping.object.pager().is_some());
-        if paged {
+        let mut found_mapping = FoundMapping::at(&mappings, address);
+        if found_mapping == FoundMapping::Paged {
             drop(mappings);
             if let Some(fault) = paged_fault(&process, address, write) {
                 return fault;
             }
             // Unmapped meanwhile: on as for any other address.
             mappings = process.mappings.lock();
+            found_mapping = FoundMapping::at(&mappings, address);
         }
         // Its pages are being changed, a chunk at a time with the locks
         // let go between (K?-long-unmap): the instruction runs again
@@ -1893,13 +1900,29 @@ fn fault_in_now(address: u64, write: bool) -> Fault {
         // lock held), so that on one CPU the toucher does not spin its
         // whole time slice while the walker waits to run; a fault may
         // wait here, as a paged one already does (`paged_fault`).
-        if matches!(mappings.find(address), Some((_, Mapping::Reserved(protections))) if protections.walked(address)) {
+        if matches!(found_mapping, FoundMapping::Walked(_)) {
             drop(mappings);
             crate::threads::yield_now();
             return Fault::Filled;
         }
         let mut tables = process.tables.lock();
         let Some(tables) = tables.as_mut() else { return Fault::NotOurs };
+        // The commonest fault (ipc-fast-2): a read of memory never
+        // written, given the shared zero page (K92) as `fill` gives it -
+        // with one walk of the tables, mapping it where no entry is,
+        // where `translate` and then `map` walked them twice. The
+        // mapping looked for once, here, for the same reason. An entry
+        // there already (another thread's fault, or a page read before
+        // and mapped since) is the old way's: `translate`, below.
+        let mut seen = None;
+        if !write {
+            match zero_page_read(&process, tables, address, found_mapping) {
+                ZeroRead::Done(fault) => return fault,
+                // The entry its walk found: not walked again below.
+                ZeroRead::There(translation) => seen = Some(translation),
+                ZeroRead::NotTried => {}
+            }
+        }
         // Mapped since the fault (cow-race-1): a write's copy of a page
         // still its file's (K87, `own_copy`) takes the page's entry
         // away, flushes it and maps the copy - AArch64's break before
@@ -1915,20 +1938,102 @@ fn fault_in_now(address: u64, write: bool) -> Fault {
         // but never the program's; taken as Filled, it would fault for
         // ever. A write to a page mapped read-only goes on to `fill` as
         // before (the zero page's first write).
-        let found = tables.translate(VirtAddr::new(address & !(PAGE_SIZE - 1)));
+        let found = seen.or_else(|| tables.translate(VirtAddr::new(address & !(PAGE_SIZE - 1))));
         if let Some(translation) = found {
             let users = translation.flags.contains(Flags::USER);
             if users && (!write || translation.flags.contains(Flags::WRITABLE)) {
                 return Fault::Filled;
             }
         }
-        fill(&process, &mappings, tables, address, write, found, &mut shoot)
+        fill(&process, &mappings, tables, address, write, found, found_mapping, &mut shoot)
     };
     if shoot {
         let page = address & !(PAGE_SIZE - 1);
         crate::tlb::shootdown(&process, page..page + PAGE_SIZE);
     }
     fault
+}
+
+/// What a fault's address is in, among the process's mappings - looked
+/// for once a fault (ipc-fast-2), where it was looked for three times.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum FoundMapping {
+    /// A paged object's mapping (K88): `paged_fault`.
+    Paged,
+    /// Reserved memory whose pages a long walk is changing now: run
+    /// again once the walker has had the CPU (a fault). The access its
+    /// page allows, for `user_page`, which goes on.
+    Walked(Access),
+    /// Reserved memory, this the access its page allows.
+    Reserved(Access),
+    /// Anything else, or nothing.
+    Other,
+}
+
+impl FoundMapping {
+    fn at(mappings: &Regions<Mapping>, address: u64) -> FoundMapping {
+        match mappings.find(address) {
+            Some((_, Mapping::Object(mapping))) if mapping.object.pager().is_some() => FoundMapping::Paged,
+            Some((_, Mapping::Reserved(protections))) if protections.walked(address) => FoundMapping::Walked(protections.at(address)),
+            Some((_, Mapping::Reserved(protections))) => FoundMapping::Reserved(protections.at(address)),
+            _ => FoundMapping::Other,
+        }
+    }
+}
+
+/// The access a page fault's address allows, as `fill` reads it: a
+/// file page of the program's is its own business (None); .bss charged
+/// at load (`zero_fill`) and the stack are read-write; reserved memory
+/// as its protections say. Access::None for anything else: not the
+/// program's to touch.
+fn fill_access(process: &Process, address: u64, found_mapping: FoundMapping) -> Option<(Access, bool)> {
+    if process.file_pages.find(address).is_some() {
+        return None;
+    }
+    let prepaid = process.zero_fill.iter().any(|range| range.contains(&address));
+    let access = if prepaid || process.stack.contains(&address) {
+        Access::ReadWrite
+    } else {
+        match found_mapping {
+            FoundMapping::Reserved(access) | FoundMapping::Walked(access) => access,
+            _ => Access::None,
+        }
+    };
+    Some((access, prepaid))
+}
+
+/// What `zero_page_read` did.
+enum ZeroRead {
+    /// The fault's answer.
+    Done(Fault),
+    /// An entry was there already (another thread's fault, a page read
+    /// before): this, the page's translation - the usual way then.
+    There(Translation),
+    /// Not such a read - a file page, code, no access - or a map that
+    /// failed otherwise: the usual way, which answers as before.
+    NotTried,
+}
+
+/// `fault_in_now`'s read of memory never written (ipc-fast-2): the zero
+/// page mapped as `fill` maps it, in one walk (`PageTables::map_or_find`).
+fn zero_page_read(process: &Process, tables: &mut PageTables, address: u64, found_mapping: FoundMapping) -> ZeroRead {
+    let Some((access, _)) = fill_access(process, address, found_mapping) else { return ZeroRead::NotTried };
+    // Code takes a frame of its own (`fill`); no access is the usual
+    // way's NotOurs.
+    if access == Access::ReadExecute || !access.allows(false) {
+        return ZeroRead::NotTried;
+    }
+    let page = address & !(PAGE_SIZE - 1);
+    let zero = access.page_flags(mm::no_execute()).without(Flags::OWNED).without(Flags::WRITABLE);
+    match tables.map_or_find(VirtAddr::new(page), mm::zero_frame(), zero, &mut mm::LockedFrames) {
+        Ok(None) => {
+            mmu::user_page_added(page);
+            ZeroRead::Done(Fault::Filled)
+        }
+        Ok(Some(translation)) => ZeroRead::There(translation),
+        Err(kernel64::paging::MapError::OutOfFrames) => ZeroRead::Done(Fault::NoMemory), // no frame left for a page table
+        Err(_) => ZeroRead::NotTried,
+    }
 }
 
 /// A write to a page of the program's that is still its sealed file's
@@ -3051,12 +3156,12 @@ impl Drop for Forget {
 /// `found`: what the tables held at `address` when the caller looked,
 /// its locks held since - not looked up again (mem-fast-2).
 #[allow(clippy::too_many_arguments)]
-fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables, address: u64, write: bool, found: Option<Translation>, shoot: &mut bool) -> Fault {
+fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables, address: u64, write: bool, found: Option<Translation>, found_mapping: FoundMapping, shoot: &mut bool) -> Fault {
     // One of its file pages (J29 part 2): mapped if in memory; never
     // written. Not there, it is NotOurs here - `user_page` tells that
     // from a bad address (`Refused::Paged`), and the CPU's fault asks
     // the pager first (`file_fault`).
-    if process.file_pages.find(address).is_some() {
+    let Some((access, prepaid)) = fill_access(process, address, found_mapping) else {
         if write {
             return Fault::NotOurs;
         }
@@ -3065,15 +3170,6 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
             Some(FileTouch::NoTable) => Fault::NoMemory,
             _ => Fault::NotOurs,
         };
-    }
-    let prepaid = process.zero_fill.iter().any(|range| range.contains(&address));
-    let access = if prepaid || process.stack.contains(&address) {
-        Access::ReadWrite
-    } else {
-        match mappings.find(address) {
-            Some((_, Mapping::Reserved(protections))) => protections.at(address),
-            _ => return Fault::NotOurs,
-        }
     };
     // A page with no access is never filled: the touch is a fault, and
     // a system call's buffer there is refused.
@@ -5617,7 +5713,7 @@ fn user_page(process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut P
         // Written where the zero page is (K92): a frame of its own
         // first, as the program's own write would get.
         Some(translation) if !(write && !translation.flags.contains(Flags::WRITABLE) && translation.physical.align_down(PAGE_SIZE) == mm::zero_frame()) => translation,
-        _ => match fill(process, mappings, tables, address, write, found, shoot) {
+        _ => match fill(process, mappings, tables, address, write, found, FoundMapping::at(mappings, address), shoot) {
             Fault::Filled => tables.translate(VirtAddr::new(address)).ok_or(Error::BadAddress)?,
             // A paged object's page not in memory, when its pager was
             // not asked first (`writable_now`).
@@ -5681,12 +5777,14 @@ const BETWEEN_PAGES: usize = (abi::MESSAGE_MAX as usize).div_ceil(PAGE_SIZE as u
 /// that waits for it) - one copy, page to page through the direct map,
 /// with no buffer between. Both processes' pages are held while it is
 /// done, taken in the order of their numbers, so that two copying the
-/// other way cannot wait on each other. Err - and nothing copied - if
-/// either range is not its process's user memory, the two are the same
-/// process, or the message is longer than one.
+/// other way cannot wait on each other. Two threads of one process (a
+/// pipe between threads, ipc-fast-2): its locks taken once, both ranges
+/// in the same tables - the message was queued, copied twice, before.
+/// Err - and nothing copied - if either range is not its process's user
+/// memory, or the message is longer than one.
 pub fn copy_between(to: &Arc<Process>, into: u64, from: u64, length: u64) -> Result<(), Error> {
     let me = current().ok_or(Error::BadAddress)?;
-    if Arc::ptr_eq(&me, to) || length > abi::MESSAGE_MAX {
+    if length > abi::MESSAGE_MAX {
         return Err(Error::InvalidArgument);
     }
     let (from_end, into_end) = (from.checked_add(length).ok_or(Error::BadAddress)?, into.checked_add(length).ok_or(Error::BadAddress)?);
@@ -5702,36 +5800,54 @@ pub fn copy_between(to: &Arc<Process>, into: u64, from: u64, length: u64) -> Res
             }
         }
     }
-    let (first, second) = if me.pid < to.pid { (&me, to) } else { (to, &me) };
     let mut shoot = false;
+    // Each range's pieces, on the stack: nothing is allocated with the
+    // locks held.
+    let mut sources = [(0u64, 0usize); BETWEEN_PAGES];
+    let mut targets = [(0u64, 0usize); BETWEEN_PAGES];
+    let pieces = |process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut PageTables, start: u64, end: u64, write: bool, out: &mut [(u64, usize); BETWEEN_PAGES], shoot: &mut bool| -> Result<usize, Error> {
+        let (mut address, mut count) = (start, 0);
+        while address < end {
+            let physical = user_page(process, mappings, tables, address, write, shoot).map_err(Refused::error)?;
+            let chunk = (PAGE_SIZE - address % PAGE_SIZE).min(end - address);
+            *out.get_mut(count).ok_or(Error::InvalidArgument)? = (physical, chunk as usize);
+            count += 1;
+            address += chunk;
+        }
+        Ok(count)
+    };
     let copied = {
-        let (first_mappings, mut first_tables) = (first.mappings.lock(), first.tables.lock());
-        let (second_mappings, mut second_tables) = (second.mappings.lock(), second.tables.lock());
-        let (Some(first_tables), Some(second_tables)) = (first_tables.as_mut(), second_tables.as_mut()) else { return Err(Error::BadAddress) };
-        let ((my_mappings, my_tables), (to_mappings, to_tables)) = if Arc::ptr_eq(first, &me) {
-            ((&first_mappings, first_tables), (&second_mappings, second_tables))
-        } else {
-            ((&second_mappings, second_tables), (&first_mappings, first_tables))
-        };
-        // Each range's pieces, on the stack: nothing is allocated with
-        // the locks held.
-        let mut sources = [(0u64, 0usize); BETWEEN_PAGES];
-        let mut targets = [(0u64, 0usize); BETWEEN_PAGES];
-        let pieces = |process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut PageTables, start: u64, end: u64, write: bool, out: &mut [(u64, usize); BETWEEN_PAGES], shoot: &mut bool| -> Result<usize, Error> {
-            let (mut address, mut count) = (start, 0);
-            while address < end {
-                let physical = user_page(process, mappings, tables, address, write, shoot).map_err(Refused::error)?;
-                let chunk = (PAGE_SIZE - address % PAGE_SIZE).min(end - address);
-                *out.get_mut(count).ok_or(Error::InvalidArgument)? = (physical, chunk as usize);
-                count += 1;
-                address += chunk;
-            }
-            Ok(count)
-        };
         let mut no_shoot = false;
-        let sources_count = pieces(&me, my_mappings, my_tables, from, from_end, false, &mut sources, &mut no_shoot);
-        let targets_count = pieces(to, to_mappings, to_tables, into, into_end, true, &mut targets, &mut shoot);
-        match (sources_count, targets_count) {
+        // Both ranges' pages, every lock they need held until the copy
+        // below is done (`held`, `held_two`: dropped after it). Each is
+        // an IrqLock, which puts back the interrupts it found as it is
+        // let go: so let go in the reverse of the order taken - the
+        // tuples hold them so, and a tuple drops its first field first.
+        let mut held = None;
+        let mut held_two = None;
+        let (sources_count, targets_count) = if Arc::ptr_eq(&me, to) {
+            let (mappings, mut tables) = (me.mappings.lock(), me.tables.lock());
+            let Some(tables_now) = tables.as_mut() else { return Err(Error::BadAddress) };
+            let sources_count = pieces(&me, &mappings, tables_now, from, from_end, false, &mut sources, &mut no_shoot);
+            let targets_count = pieces(to, &mappings, tables_now, into, into_end, true, &mut targets, &mut shoot);
+            held = Some((tables, mappings));
+            (sources_count, targets_count)
+        } else {
+            let (first, second) = if me.pid < to.pid { (&me, to) } else { (to, &me) };
+            let (first_mappings, mut first_tables) = (first.mappings.lock(), first.tables.lock());
+            let (second_mappings, mut second_tables) = (second.mappings.lock(), second.tables.lock());
+            let (Some(first_now), Some(second_now)) = (first_tables.as_mut(), second_tables.as_mut()) else { return Err(Error::BadAddress) };
+            let ((my_mappings, my_tables), (to_mappings, to_tables)) = if Arc::ptr_eq(first, &me) {
+                ((&first_mappings, first_now), (&second_mappings, second_now))
+            } else {
+                ((&second_mappings, second_now), (&first_mappings, first_now))
+            };
+            let sources_count = pieces(&me, my_mappings, my_tables, from, from_end, false, &mut sources, &mut no_shoot);
+            let targets_count = pieces(to, to_mappings, to_tables, into, into_end, true, &mut targets, &mut shoot);
+            held_two = Some((second_tables, second_mappings, first_tables, first_mappings));
+            (sources_count, targets_count)
+        };
+        let copied = match (sources_count, targets_count) {
             (Ok(sources_count), Ok(targets_count)) => {
                 let (mut s, mut t, mut s_off, mut t_off) = (0, 0, 0, 0);
                 while s < sources_count && t < targets_count {
@@ -5746,13 +5862,16 @@ pub fn copy_between(to: &Arc<Process>, into: u64, from: u64, length: u64) -> Res
                         mm::with_page(PhysAddr::new(t_phys + t_off as u64), |target| {
                             // SAFETY: both pages are user memory of their
                             // processes (checked, never the kernel's),
-                            // mapped while both processes' locks are held;
-                            // read and written through the direct map or
-                            // temporary mappings (k175-8: two slots, two
-                            // pointers); different processes, so different
-                            // frames written than read unless they share
-                            // memory, which `copy` allows (one frame in two
-                            // slots is still one frame).
+                            // mapped while the processes' locks are held
+                            // (`held`, `held_two`); read and written through
+                            // the direct map or temporary mappings (k175-8:
+                            // two slots, two pointers). The same frame read
+                            // and written - shared memory, or one process's
+                            // two ranges overlapping - is what `copy`
+                            // allows (one frame in two slots is still one
+                            // frame); what overlapping ranges end up
+                            // holding is the program's own race, the
+                            // kernel's memory untouched either way.
                             unsafe { core::ptr::copy(source, target, n) }
                         })
                     });
@@ -5770,7 +5889,10 @@ pub fn copy_between(to: &Arc<Process>, into: u64, from: u64, length: u64) -> Res
                 Ok(())
             }
             (Err(error), _) | (_, Err(error)) => Err(error),
-        }
+        };
+        drop(held);
+        drop(held_two);
+        copied
     };
     // A zero page written (K92): every CPU forgets it, after the locks.
     if shoot {
