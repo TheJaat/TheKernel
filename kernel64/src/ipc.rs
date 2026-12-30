@@ -2659,6 +2659,14 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64, le
         abi::pager::SUPPLY_TAKE_DIRTY if paged.file => return supply_take_dirty(&object, offset, page),
         abi::pager::SUPPLY_EVICT if paged.file => return supply_evict(&object, offset),
         abi::pager::SUPPLY_GROW if paged.file => return paged.grow(offset.div_ceil(kernel64::memory::addr::PAGE_SIZE)).map(|()| 0),
+        abi::pager::SUPPLY_RUN => return supply_run(&object, offset, page, length),
+        abi::pager::SUPPLY_THERE => {
+            let size = kernel64::memory::addr::PAGE_SIZE;
+            if !offset.is_multiple_of(size) || offset / size >= paged.pages() {
+                return Err(Error::InvalidArgument);
+            }
+            return Ok(u64::from(paged.there(offset / size)));
+        }
         _ => return Err(Error::InvalidArgument),
     }
     let size = kernel64::memory::addr::PAGE_SIZE;
@@ -2721,6 +2729,30 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64, le
         true => Ok(0),
         false => Ok(abi::pager::NOT_PLACED),
     }
+}
+
+/// MEMORY_SUPPLY's SUPPLY_RUN (mem-fast-3): `length` bytes, whole pages
+/// and at most `abi::pager::RUN_PAGES_MAX` of them, from `buffer` given
+/// as the pages from `offset` on - one call and one `make_room` for a
+/// pager's whole read-ahead, where a page a call cost 5 to 7 us
+/// (fs-bulk-1). Answers `abi::pager::run_encode`. Copied in a page at a
+/// time, as a single answer is (the review): one copy of the whole run
+/// asked the kernel's heap for up to RUN_PAGES_MAX pages at once, and a
+/// refusal then - likeliest when memory is short, when pages are asked
+/// for - left the asked page Asked, its toucher waiting for an answer
+/// that would not come.
+fn supply_run(object: &Arc<MemoryObject>, offset: u64, buffer: u64, length: u64) -> Result<u64, Error> {
+    let paged = object.pager().ok_or(Error::InvalidArgument)?;
+    let size = kernel64::memory::addr::PAGE_SIZE;
+    if !offset.is_multiple_of(size) || length == 0 || !length.is_multiple_of(size) || length / size > abi::pager::RUN_PAGES_MAX {
+        return Err(Error::InvalidArgument);
+    }
+    crate::reclaim::make_room();
+    // `buffer + n * size` cannot overflow: the run stops at the first
+    // page whose copy fails, and page n - 1 copied ends at or below
+    // USER_END (`user_copy_length`).
+    let (handled, placed) = paged.supply_run(offset / size, length / size, |n| process::copy_from_user(buffer + n * size, size), object.account())?;
+    Ok(abi::pager::run_encode(handled, placed))
 }
 
 /// MEMORY_SUPPLY's SUPPLY_WRITE (j79-shared-1): the pager of a FILE

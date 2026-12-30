@@ -1193,6 +1193,17 @@ fn unmap_memory_of(process: &Arc<Process>, start: u64) -> Result<u64, Error> {
     if private {
         // Reads only: nothing told, nothing to forget.
         let _ = in_chunks(process, range.clone(), |tables, at, _| {
+            // A table's entries in one walk (mem-fast-3), as below.
+            let run_end = range.end.min(at.saturating_add(RUN * PAGE_SIZE));
+            let ran = tables.rewrite_leaves(VirtAddr::new(at), VirtAddr::new(run_end), |_, frame, flags| {
+                if flags.contains(Flags::OWNED) {
+                    taken.push(frame);
+                }
+                kernel64::paging::Leaf::Keep
+            });
+            if let Some(next) = ran {
+                return next.as_u64();
+            }
             match tables.translate(VirtAddr::new(at)) {
                 Some(translation) if translation.flags.contains(Flags::OWNED) => taken.push(translation.physical),
                 _ => {}
@@ -1464,6 +1475,33 @@ fn retag(process: &Arc<Process>, range: core::ops::Range<u64>, access: Access) {
     let mut nothing_lost = true;
     // `changed` is set with each page told, so it is what in_chunks says.
     let _ = in_chunks(process, range.clone(), |tables, at, forget| {
+        // The pages of one table of entries in one walk (mem-fast-3), at
+        // most RUN of them, so that a chunk is still CHUNK pages.
+        let run_end = range.end.min(at.saturating_add(RUN * PAGE_SIZE));
+        let mut changed_pages = Emptied::new();
+        let ran = tables.rewrite_leaves(VirtAddr::new(at), VirtAddr::new(run_end), |page, frame, old| {
+            changed_pages.note(page.as_u64());
+            // As below, page by page.
+            let flags = if frame == mm::zero_frame() {
+                flags.without(Flags::OWNED).without(Flags::WRITABLE) | mm::no_execute()
+            } else {
+                if access == Access::ReadExecute {
+                    code_page(frame);
+                }
+                flags
+            };
+            nothing_lost &= loses_nothing(old, flags);
+            changed = true;
+            kernel64::paging::Leaf::Flags(flags)
+        });
+        // Forgotten after the entries are written, as unmap_at's.
+        changed_pages.forget(forget);
+        if let Some(next) = ran {
+            mmu::commit_mappings();
+            return next.as_u64();
+        }
+        // A big page there (`split_big` splits those cut by the range
+        // first): as it was, page by page.
         let old = tables.translate(VirtAddr::new(at)).map(|translation| translation.flags);
         if let Some(frame) = tables.unmap(VirtAddr::new(at)) {
             // Forgotten when the chunk ends (AArch64, `Forget`) or by the
@@ -2550,8 +2588,8 @@ fn wait_for_page(object: &MemoryObject, paged: &crate::memory_object::Paged, n: 
 /// window Linux's fault-around maps (`fault_around_bytes`). Reading a
 /// file mapped (rustc's metadata, a program's code) took a fault a page
 /// even where the page was there: the file service's answer to a FILL
-/// brings 16 pages (READ_AHEAD), and each of the other 15 faulted on its
-/// own. Only pages already there: nothing is read, asked for or zeroed
+/// brings 16 pages (READ_AHEAD; 32 since mem-fast-3, in one call), and
+/// each of the others faulted on its own. Only pages already there: nothing is read, asked for or zeroed
 /// for a neighbour, and nothing is charged.
 const FAULT_AROUND: u64 = 16;
 
@@ -2824,15 +2862,60 @@ fn unmap_at(tables: &mut PageTables, page: u64, end: u64, taken: &mut Vec<PhysAd
             return page + BIG;
         }
     }
+    // The pages of one table of entries in one walk (mem-fast-3), at
+    // most RUN of them.
+    // Each page forgotten only once its entry is empty, after the run
+    // (the review: `Forget::at_once`, unmap_range's, flushes at once - a
+    // flush before the clear could leave a CPU a translation of a frame
+    // given back).
+    let run_end = end.min(page.saturating_add(RUN * PAGE_SIZE));
+    let mut emptied = Emptied::new();
+    let ran = tables.rewrite_leaves(VirtAddr::new(page), VirtAddr::new(run_end), |at, frame, _| {
+        emptied.note(at.as_u64());
+        // The zero page (K92) is nobody's to give back.
+        if frame != mm::zero_frame() {
+            taken.push(frame);
+        }
+        kernel64::paging::Leaf::Empty
+    });
+    emptied.forget(forget);
+    if let Some(next) = ran {
+        return next.as_u64();
+    }
     if let Some(frame) = tables.unmap(VirtAddr::new(page)) {
         forget.page(page);
-        // The zero page (K92) is nobody's to give back.
         if frame != mm::zero_frame() {
             taken.push(frame);
         }
     }
     page + PAGE_SIZE
 }
+
+/// The pages one run of `rewrite_leaves` changed (at most RUN), to be
+/// forgotten after it - when their entries are written.
+struct Emptied {
+    pages: [u64; RUN as usize],
+    count: usize,
+}
+
+impl Emptied {
+    fn new() -> Emptied {
+        Emptied { pages: [0; RUN as usize], count: 0 }
+    }
+    fn note(&mut self, page: u64) {
+        self.pages[self.count] = page;
+        self.count += 1;
+    }
+    fn forget(&self, forget: &mut Forget) {
+        self.pages[..self.count].iter().for_each(|&page| forget.page(page));
+    }
+}
+
+/// Pages a walk's step takes at most from one table of entries
+/// (`PageTables::rewrite_leaves`, mem-fast-3): a chunk (CHUNK pages)
+/// holds several steps, and the next look (`next_page`) skips what is
+/// absent past it.
+const RUN: u64 = 64;
 
 /// Pages a walk handles in one hold of the tables lock (K?-long-unmap):
 /// a few milliseconds under emulation, with interrupts off.
@@ -2862,11 +2945,18 @@ fn in_chunks(process: &Process, range: core::ops::Range<u64>, mut each: impl FnM
         // Declared after the lock: dropped - its pages forgotten - before
         // it, on every way out of this block.
         let mut forget = Forget::batched(process);
-        for _ in 0..CHUNK {
+        // CHUNK pages a hold, a step's pages counted as it went (a run of
+        // a table's entries, mem-fast-3, or a big page), at least one.
+        let mut left = CHUNK as u64;
+        while left > 0 {
             let Some(at) = next_page(tables, page, range.end) else {
                 return told || forget.count > 0;
             };
             page = each(tables, at, &mut forget);
+            // A step past RUN pages is a big page: one entry, counted
+            // one, as every step was before (else a chunk held one).
+            let pages = page.saturating_sub(at).div_ceil(PAGE_SIZE);
+            left = left.saturating_sub(if pages > RUN { 1 } else { pages.max(1) });
         }
         told |= forget.count > 0;
     }

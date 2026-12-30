@@ -1815,6 +1815,33 @@ pub mod pager {
     /// 0 is placed. A kernel before it answers 0 to both, so a pager that
     /// counts placed pages counts as before.
     pub const NOT_PLACED: u64 = 1;
+    /// MEMORY_SUPPLY's op (mem-fast-3): a run of pages given at once -
+    /// `length` (the fifth word) bytes from `buffer`, whole pages and at
+    /// most RUN_PAGES_MAX, as the pages from `offset` on, each placed as
+    /// an answer (op 0) would place it, their waiters woken once. Any
+    /// paged object's pager. Stops at the first page refused (no memory:
+    /// the rest when asked); answers `run_encode(handled, placed)` - the
+    /// pages handled before it, placed or there already, and how many of
+    /// them were placed - or the refusal itself if it was the first page.
+    /// A kernel before it answers InvalidArgument: the pager gives the
+    /// pages one at a time then.
+    pub const SUPPLY_RUN: u64 = 5;
+    /// SUPPLY_RUN's most pages in one call.
+    pub const RUN_PAGES_MAX: u64 = 64;
+    /// MEMORY_SUPPLY's op (mem-fast-3): whether the page at `offset` has a
+    /// frame - there, or on its way in or out: answers 1, or 0. A pager
+    /// asked for a page it gave in a run a moment ago (the toucher reached
+    /// it while the run was being read) need not read it again; one that
+    /// is not there (dropped since) is read as any.
+    pub const SUPPLY_THERE: u64 = 6;
+    /// SUPPLY_RUN's answer: pages handled in the low 32 bits, placed above.
+    pub fn run_encode(handled: u64, placed: u64) -> u64 {
+        (handled & 0xFFFF_FFFF) | ((placed & 0x7FFF_FFFF) << 32)
+    }
+    /// SUPPLY_RUN's answer read back: (handled, placed).
+    pub fn run_decode(answer: u64) -> (u64, u64) {
+        (answer & 0xFFFF_FFFF, (answer >> 32) & 0x7FFF_FFFF)
+    }
     /// MEMORY_SUPPLY's word for op `op`.
     pub fn supply_word(op: u64) -> u64 {
         op << SUPPLY_OP_SHIFT
@@ -1864,6 +1891,23 @@ pub mod pager {
             }
             // The count wraps at 2^31 on both sides.
             assert_eq!(take_decode(take_encode(TAKEN, 3, TAKE_SENT_MASK.wrapping_add(1))).2, 0);
+        }
+    }
+
+    #[cfg(test)]
+    mod run_tests {
+        use super::*;
+
+        /// mem-fast-3: SUPPLY_RUN's answer, (handled, placed), never an
+        /// error, whatever the counts.
+        #[test]
+        fn a_run_answer_round_trips_and_is_never_an_error() {
+            for (handled, placed) in [(0, 0), (1, 1), (RUN_PAGES_MAX, 3), (RUN_PAGES_MAX, RUN_PAGES_MAX), (u64::from(u32::MAX), 0x7FFF_FFFF)] {
+                let answer = run_encode(handled, placed);
+                assert!((answer as i64) >= 0, "{answer:#x} would read as an error");
+                assert_eq!(crate::decode(answer), Ok(answer));
+                assert_eq!(run_decode(answer), (handled, placed));
+            }
         }
     }
     /// A message's bytes before a STORE's page.

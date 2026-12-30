@@ -45,6 +45,7 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering
 
 use kernel64::memory::addr::{PhysAddr, PAGE_SIZE};
 use kernel64::memory::clock::{self, Found, Ring};
+use kernel64::memory::workingset::{self, Shadows};
 
 use crate::irqlock::IrqLock;
 use kernel64::sync::SpinLock;
@@ -80,6 +81,45 @@ pub static STORED: AtomicU64 = AtomicU64::new(0);
 static SAID: AtomicU64 = AtomicU64::new(0);
 /// Whether a page sent to a pager has been said yet.
 static STORED_SAID: AtomicBool = AtomicBool::new(false);
+
+/// The pages reclaim took, as shadows, and those asked for again soon
+/// after, made active (mem-fast-3, kernel64::memory::workingset): an
+/// active page is not taken until a 64th of memory more was taken
+/// elsewhere. Never under a paged object's pages lock (`refaulted` is
+/// called after it). Interrupts off while held (`IrqLock`, as PAGED's):
+/// reclaim's look on one CPU and pagers' answers on others take it, and
+/// a holder switched away at an interrupt would leave them spinning.
+static SHADOWS: IrqLock<Shadows> = IrqLock::new(Shadows::new());
+
+/// Pages asked for again soon after reclaim took them, in all, and how
+/// many of those the log has said (`refaulted`).
+static BACK_SOON: AtomicU64 = AtomicU64::new(0);
+static BACK_SOON_SAID: AtomicU64 = AtomicU64::new(0);
+
+/// The tick of the last reclaim that took nothing while nothing held it
+/// up (no pager's channel full), u64::MAX before any: reclaim runs again
+/// only on a later tick (mem-fast-3). Every page there was in use - an
+/// active page among them, or the clock's second chance - and looking
+/// at all of them again after every system call, as it did, freed
+/// nothing and cost every program its CPU: memory short is said by
+/// the toucher's wait (`stalled`, then memd), not by a CPU spinning.
+static EMPTY_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+/// Page `n` of `paged` asked for by a toucher and given again (its FILL
+/// answered, `Paged::supply`): active if reclaim took it soon before
+/// (`workingset`). Said on the log at the first such page and each
+/// 4096 after.
+pub fn refaulted(paged: &Paged, n: u64) {
+    let key = workingset::key(paged as *const Paged as usize, n);
+    if !SHADOWS.lock().refault(key, total_frames()) {
+        return;
+    }
+    let soon = BACK_SOON.fetch_add(1, Ordering::Relaxed) + 1;
+    let said = BACK_SOON_SAID.load(Ordering::Relaxed);
+    if (said == 0 || soon >= said + 4096) && BACK_SOON_SAID.compare_exchange(said, soon, Ordering::Relaxed, Ordering::Relaxed).is_ok() {
+        kprintln!("[memory] reclaim: {soon} pages asked for again soon after they were taken - in use: each kept a while (mem-fast-3)");
+    }
+}
 
 /// Pages taken at most in one go: a system call's return is not held up
 /// for long. 256 KiB, in the kernel's pages (64 of 4 KiB, 16 of 16 KiB,
@@ -165,7 +205,7 @@ pub fn run() {
         return;
     }
     let want = wanted();
-    if want > 0 {
+    if want > 0 && EMPTY_AT.load(Ordering::Relaxed) != crate::interrupts::ticks() {
         reclaim(want.min(BATCH));
     }
 }
@@ -261,6 +301,8 @@ fn reclaim(want: usize) {
     let (held_up, since) = clock::held_up(HELD_UP.load(Ordering::Relaxed), ROUNDS_SINCE_FULL.load(Ordering::Relaxed), full, given >= want, rounds);
     HELD_UP.store(held_up, Ordering::Relaxed);
     ROUNDS_SINCE_FULL.store(since, Ordering::Relaxed);
+    // Nothing to take, and nothing holding it up: not again this tick.
+    EMPTY_AT.store(if given == 0 && !full { now } else { u64::MAX }, Ordering::Relaxed);
     // Let go here, not under the lock: a last hold may free an object.
     objects.clear();
     *OBJECTS.lock() = objects;
@@ -546,6 +588,12 @@ impl Ring for Hand<'_> {
         // Used since the hand last came by, in any mapping: kept, the
         // bits cleared - its second chance. Not for a program holding
         // most of memory: its pages go in turn (`clock::in_turn`).
+        // An active page is not taken yet, used since or not (mem-fast-3:
+        // asked for again soon after it was taken - `workingset`).
+        let key = workingset::key(paged as *const Paged as usize, n);
+        if SHADOWS.lock().active(key) {
+            return Found::Used;
+        }
         if !self.in_turn(i) && self.young.used(mappings_of(&mut self.mappings, paged, i), object, n, frame) {
             return Found::Used;
         }
@@ -569,6 +617,10 @@ impl Ring for Hand<'_> {
             self.full.push(i);
             return Found::Full;
         }
+        // Its shadow before the page is Missing (the review): a toucher
+        // asking for it at once, and a quick pager, could else place it
+        // before the shadow was there - a refault missed.
+        SHADOWS.lock().taken(key);
         paged.end_eviction(n, false);
         free(object, frame);
         if paged.swap {

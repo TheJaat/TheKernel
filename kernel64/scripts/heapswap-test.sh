@@ -31,6 +31,9 @@
 #   with programs heapswap two     the same object shared with a second
 #                                  process: each one's count exact
 #                                  (K92, k92-two-1)
+#   heapswap thrash                a 1 MiB block touched over and over
+#                                  while memory is held at the swap level:
+#                                  its pages kept (mem-fast-3)
 #   heapswap pressure 160          160 MiB of heap - more than the machine
 #                                  has free - written and read back: the
 #                                  kernel sends heap pages to swapd, which
@@ -103,6 +106,10 @@ KEYS="$KEYS $(keys 'heapswap limit &') ret see~~:killed:,out,of,memory"
 # and the heap's next piece comes from a new session.
 KEYS="$KEYS $(keys 'heapswap survive 8 &') ret see:heapswap:,survive:,the,first $(keys 'service kill swapd') ret ~"
 KEYS="$KEYS see~~:heapswap:,survive:,a,second"
+# hibernate's livelock (mem-fast-3): a 1 MiB block touched over and over
+# while memory nobody can take holds the machine at the swap level. Its
+# pages taken and asked for again at once must stay.
+KEYS="$KEYS $(keys 'heapswap thrash') ret see~~:heapswap:,thrash:"
 KEYS="$KEYS $(keys 'heapswap pressure 160') ret $WAIT $(keys 'echo == end ==') ret ~"
 
 echo "Booting $ARCH with 192 MiB of memory: heaps made of swap, measured, then 160 MiB of heap pushed out to swap and read back (log: $LOG)..."
@@ -175,6 +182,10 @@ has '(^|> )heapswap: limit: [0-9]+ KiB, [0-9]+ KiB used; touching 256 pages of a
 has '"heapswap" killed: out of memory - [0-9]+ MiB used, its limit is [0-9]+ MiB' \
     "a swap object's page touched past the limit did not end its toucher (supply-limit-1; 1136's hang)"
 grep -aqE '(^|> )heapswap: limit: WRONG' "$LOG.text" && fail "a swap object's pages were touched past the limit"
+has '^heapswap: thrash: [0-9]+ MiB held, memory short in [0-9]+ of [0-9]+ rounds; [0-9]+ pages a round, .*: its pages kept$' \
+    "a heap block touched over and over was taken and asked for again round after round while memory was short (the hibernate livelock, mem-fast-3)"
+has '\[memory\] reclaim: [0-9]+ pages asked for again soon after they were taken' \
+    "reclaim saw no page asked for again soon after it was taken (heapswap thrash, mem-fast-3)"
 has "^heapswap: pressure: 160 MiB of heap: $PRESSURE_PAGES pages written and read back in [0-9]+ ticks; [1-9][0-9]* swap pieces, [01] reserved regions; every page as written\$" \
     "160 MiB of heap was not read back as written from swap pieces"
 has '\[memory\] memory short: [0-9]+ clean pages of paged objects given back, [1-9][0-9]* sent to their pagers first' \

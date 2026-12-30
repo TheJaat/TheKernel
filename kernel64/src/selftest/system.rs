@@ -284,15 +284,26 @@ fn offline_and_back(cpus: usize) {
     let ran = after.get();
     assert!(!ran.contains(last), "CPU {last} ran a thread while offline: {ran:?}");
     assert!(threads::cpu_online(last), "the last CPU not brought back");
+    // Up to BACK_WAIT ticks for it to run one (mem-fast-3): 200 (2 s)
+    // ran out once on a loaded host at 20 CPUs (the crypto lane), most
+    // likely a vCPU the host did not run for that long - 25 runs here
+    // never failed (15 emulated, under 8 and 20 busy host loops; 10
+    // under KVM with 8), and the scheduler's side holds: the CPU coming
+    // back is asked to choose at once when work waits (`bring_online`),
+    // and each spinner's slice end offers its thread to an idle CPU.
+    // The wait ends as soon as it runs one, so a longer one costs a
+    // passing run nothing; a failure now says how long it waited.
+    const BACK_WAIT: u64 = 1000;
     let start = crate::interrupts::ticks();
-    while !after.get().contains(last) && crate::interrupts::ticks() < start + 200 {
+    while !after.get().contains(last) && crate::interrupts::ticks() < start + BACK_WAIT {
         threads::sleep(1);
     }
+    let waited = crate::interrupts::ticks() - start;
     stop.store(true, Ordering::Relaxed);
     for id in spinners.into_iter().chain(watchers) {
         threads::join(id);
     }
-    assert!(after.get().contains(last), "CPU {last} ran nothing after it came back");
+    assert!(after.get().contains(last), "CPU {last} ran nothing after it came back ({waited} ticks; online: {}; ran: {:?})", threads::online_cpus().contains(last), after.get());
     kprintln!("[selftest] CPU {last} taken offline and back (K256): {how}; none of {} spinning threads ran on it for 50 ticks, and it ran one again after; CPU 0 and a pinned thread refused", 2 * cpus);
 }
 
