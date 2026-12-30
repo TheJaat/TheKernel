@@ -220,6 +220,13 @@ fn reclaim(want: usize) {
     let (held_up, since) = clock::held_up(HELD_UP.load(Ordering::Relaxed), ROUNDS_SINCE_FULL.load(Ordering::Relaxed), full, given >= want, rounds);
     HELD_UP.store(held_up, Ordering::Relaxed);
     ROUNDS_SINCE_FULL.store(since, Ordering::Relaxed);
+    // The built-in programs' unpacked copies (boot-fast-2), when the
+    // pages given back were short of what was wanted: a cache, which the
+    // next start of each makes again - let go only when the paged
+    // objects could not make the room, not at every batch.
+    if given < want {
+        crate::programs::forget_unpacked();
+    }
     // Let go here, not under the lock: a last hold may free an object.
     objects.clear();
     *OBJECTS.lock() = objects;

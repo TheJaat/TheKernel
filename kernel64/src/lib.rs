@@ -51,6 +51,7 @@ pub mod hypervisor;
 pub mod ioports;
 pub mod logmerge;
 pub mod logring;
+pub mod lz4;
 pub mod memory;
 pub mod muldiv;
 pub mod nospec;

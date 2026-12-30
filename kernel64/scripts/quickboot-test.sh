@@ -31,6 +31,10 @@ python3 "$ROOT/tools/boot-timeline.py" "$ISO" --disk "$DISK" --uefi --boot-from 
 grep -aq '\[shell\] ready' "$LOG" || fail "the quick boot did not reach the shell"
 grep -aq 'self-tests: the quick ones only (selftest=quick' "$LOG" || fail "the kernel was not given selftest=quick"
 grep -aq '\[selftest\] timer: 10 interrupts in ' "$LOG" || fail "the quick timer check did not pass"
+# The timer's other checks are the kernel's wiring, left to the tests'
+# boots (boot-fast-2): the tick count after late interrupts, the
+# handlers' time. And the screens' budget, 72 MiB taken and freed.
+grep -aq '\[selftest\] late interrupts\|\[selftest\] interrupt time\|its screens. memory' "$LOG" && fail "a quick boot ran the timer's wiring checks or the screens' budget check"
 grep -aq 'panic\|PANIC' "$LOG" && fail "the kernel panicked"
 line=$(grep -a '\[irq\] APIC timer at' "$LOG" | head -1)
 [ -n "$line" ] || fail "no timer line"

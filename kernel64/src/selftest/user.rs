@@ -324,9 +324,12 @@ pub fn files() {
         let (service_end, client_end) = ipc::channel();
         // The second channel: requests on it may only read.
         let (service_look, client_look) = ipc::channel();
-        let (service, service_thread) =
-            process::spawn("fs", programs::FS, alloc::vec![(service_end, Rights::ALL), (service_look, Rights::ALL)])
-                .expect("loading fs");
+        // As a launcher gets it: packed on the PC (boot-fast-2), and its
+        // unpacked copy kept from the first run on - before the count of
+        // frames below, so the second run's count is the same.
+        let fs = programs::Program::of(programs::FS).and_then(|fs| fs.load("fs", None)).expect("loading fs");
+        let service_thread = process::start(&fs, alloc::vec![(service_end, Rights::ALL), (service_look, Rights::ALL)], 0);
+        let service = Arc::clone(&*fs);
         let (client, client_thread) =
             process::spawn("fscheck", programs::FSCHECK, alloc::vec![(client_end, Rights::ALL), (client_look, Rights::ALL)])
                 .expect("loading fscheck");

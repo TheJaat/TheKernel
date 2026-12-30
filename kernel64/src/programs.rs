@@ -11,10 +11,42 @@
 //! exist for one CPU only - those that drive a PC's devices through
 //! I/O ports, or test something only one CPU has.
 
-#[cfg(target_arch = "x86_64")]
+/// The PC's programs are packed (boot-fast-2), with the feature
+/// `packed-programs`: the loader reads the whole kernel before it
+/// starts, and from a CD a byte costs time - about 18 MB a second.
+/// tools/lz4pack.c packs each into build/packed64 (the Makefile's user64,
+/// before the kernel), and `Program::of` unpacks one at its first start
+/// (`kernel64::lz4`). Half the bytes.
+#[cfg(all(target_arch = "x86_64", feature = "packed-programs"))]
+macro_rules! program {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/packed64/", $name))
+    };
+}
+
+/// Without the feature, as built.
+#[cfg(all(target_arch = "x86_64", not(feature = "packed-programs")))]
 macro_rules! program {
     ($name:literal) => {
         include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/x86_64-unknown-none-hardfloat/release/", $name))
+    };
+}
+
+/// Never packed: the programs the kernel loads by their static here
+/// (the user check, keeper, the self-tests' own), which `find` does not
+/// see. Small, all of them.
+#[cfg(target_arch = "x86_64")]
+macro_rules! raw_program {
+    ($name:literal) => {
+        include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../user/target/x86_64-unknown-none-hardfloat/release/", $name))
+    };
+}
+
+/// Elsewhere every program is as it was built.
+#[cfg(not(target_arch = "x86_64"))]
+macro_rules! raw_program {
+    ($name:literal) => {
+        program!($name)
     };
 }
 
@@ -165,12 +197,12 @@ macro_rules! program {
     };
 }
 
-pub static HELLO: &[u8] = program!("hello");
-pub static PEEK: &[u8] = program!("peek");
-pub static CLI: &[u8] = program!("cli");
-pub static SPIN: &[u8] = program!("spin");
-pub static ECHOD: &[u8] = program!("echod");
-pub static ECHOC: &[u8] = program!("echoc");
+pub static HELLO: &[u8] = raw_program!("hello");
+pub static PEEK: &[u8] = raw_program!("peek");
+pub static CLI: &[u8] = raw_program!("cli");
+pub static SPIN: &[u8] = raw_program!("spin");
+pub static ECHOD: &[u8] = raw_program!("echod");
+pub static ECHOC: &[u8] = raw_program!("echoc");
 pub static FS: &[u8] = program!("fs");
 /// /dev's devices (J65).
 pub static DEV: &[u8] = program!("dev");
@@ -178,21 +210,21 @@ pub static DEV: &[u8] = program!("dev");
 pub static PROC: &[u8] = program!("proc");
 /// /mnt (J67): the FAT volume on another disk.
 pub static MNT: &[u8] = program!("mnt");
-pub static FSCHECK: &[u8] = program!("fscheck");
-pub static MEMRO: &[u8] = program!("memro");
-pub static HEAPCHECK: &[u8] = program!("heapcheck");
+pub static FSCHECK: &[u8] = raw_program!("fscheck");
+pub static MEMRO: &[u8] = raw_program!("memro");
+pub static HEAPCHECK: &[u8] = raw_program!("heapcheck");
 /// High memory's check (K175, k175-8): run by i686's, (k175-9) ARMv7's
 /// and (k175-rv32-2) RV32's boot with `hmem`.
 #[cfg(any(target_arch = "x86", target_arch = "arm", target_arch = "riscv32"))]
 pub static HMEMCHECK: &[u8] = program!("hmemcheck");
 /// The debugger's CPU-level checks (K262): `stepcheck` debugs `stepee`,
 /// which it starts by the launcher - so `stepee` is in `PROGRAMS`.
-pub static STEPCHECK: &[u8] = program!("stepcheck");
+pub static STEPCHECK: &[u8] = raw_program!("stepcheck");
 pub static STEPEE: &[u8] = program!("stepee");
 /// CVE-2018-8897's check (K262): `mov ss` with the trap flag, before a
 /// `syscall` and an `int3`.
-pub static HELDBACK: &[u8] = program!("heldback");
-pub static FOREVER: &[u8] = program!("forever");
+pub static HELDBACK: &[u8] = raw_program!("heldback");
+pub static FOREVER: &[u8] = raw_program!("forever");
 /// The disk driver: the same program for a disk on a PCI bus and one
 /// at a place in memory.
 pub static BLK: &[u8] = program!("blk");
@@ -217,7 +249,7 @@ pub static CHOOSER: &[u8] = program!("chooser");
 pub static INIT: &[u8] = program!("init");
 /// The first process (K147): it keeps what init must find again, and
 /// starts init again when it ends.
-pub static KEEPER: &[u8] = program!("keeper");
+pub static KEEPER: &[u8] = raw_program!("keeper");
 /// The machine's settings (K150).
 pub static SETTINGSD: &[u8] = program!("settingsd");
 /// /system (J99, packagefs): the packages in use, read-only.
@@ -269,8 +301,8 @@ pub static KERNELS: &[u8] = program!("kernels");
 /// keyboard controller.
 #[cfg(target_arch = "x86_64")]
 mod pc {
-    pub static GS: &[u8] = program!("gs");
-    pub static PORT: &[u8] = program!("port");
+    pub static GS: &[u8] = raw_program!("gs");
+    pub static PORT: &[u8] = raw_program!("port");
     pub static KBD: &[u8] = program!("kbd");
 }
 
@@ -711,6 +743,119 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("stepee", STEPEE),
 ];
 
+/// A program by name, as the kernel carries it: packed, on the PC
+/// (`Program::of` unpacks it).
 pub fn find(name: &str) -> Option<(&'static str, &'static [u8])> {
     PROGRAMS.iter().find(|(n, _)| *n == name).copied()
 }
+
+/// A built-in program, ready to load: where the kernel carries it, or
+/// unpacked into a sealed memory object.
+pub enum Program {
+    Carried(&'static [u8]),
+    /// Unpacked once a boot and kept (`UNPACKED`): every later start
+    /// loads from the same object, and shares its read-only pages - code,
+    /// constants - as a program from the disk shares its file's (J29).
+    Unpacked(Arc<MemoryObject>),
+}
+
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use crate::irqlock::IrqLock;
+use crate::memory_object::MemoryObject;
+use crate::process::LoadError;
+use kernel64::memory::addr::{phys_to_virt, PAGE_SIZE};
+
+/// The packed programs unpacked so far, by where their packed bytes are:
+/// a page cache's copy of each, so that only a program's first start
+/// pays for unpacking it. Let go when memory runs short (`forget_unpacked`,
+/// when reclaim falls short, and when a call first waits for memory,
+/// `pressure::retry_for_memory`): a program running keeps its object as
+/// long as it runs. Its frames are charged to no account, as the
+/// programs carried in the kernel's image were not.
+static UNPACKED: IrqLock<Vec<(usize, Arc<MemoryObject>)>> = IrqLock::new(Vec::new());
+
+impl Program {
+    /// `bytes` (from `find`) ready to load: unpacked the first time, if
+    /// packed. Out of memory if there was no room; not an ELF file if
+    /// the block was damaged (it is the kernel's own, signed with it:
+    /// never, but said).
+    pub fn of(bytes: &'static [u8]) -> Result<Program, LoadError> {
+        if !kernel64::lz4::is_packed(bytes) {
+            return Ok(Program::Carried(bytes));
+        }
+        let key = bytes.as_ptr() as usize;
+        if let Some((_, object)) = UNPACKED.lock().iter().find(|(at, _)| *at == key) {
+            return Ok(Program::Unpacked(Arc::clone(object)));
+        }
+        // In the heap only until copied into the object's frames.
+        let unpacked = kernel64::lz4::unpack(bytes).map_err(|refused| match refused {
+            kernel64::lz4::Refused::NoRoom => LoadError::OutOfMemory,
+            kernel64::lz4::Refused::Damaged => LoadError::Elf(kernel64::elf::ElfError::NotElf),
+        })?;
+        let size = unpacked.len();
+        if size == 0 {
+            return Err(LoadError::Elf(kernel64::elf::ElfError::TooShort));
+        }
+        let Some(object) = MemoryObject::new((size as u64).div_ceil(PAGE_SIZE)) else {
+            // The others' copies let go for the retry (`retry_for_memory`).
+            forget_unpacked();
+            return Err(LoadError::OutOfMemory);
+        };
+        for (frame, chunk) in object.frames().iter().zip(unpacked.chunks(PAGE_SIZE as usize)) {
+            // SAFETY: a fresh frame of this object's, through the direct
+            // map; nobody else can see the object yet.
+            unsafe { phys_to_virt(*frame).as_mut_ptr::<u8>().copy_from_nonoverlapping(chunk.as_ptr(), chunk.len()) };
+        }
+        drop(unpacked);
+        object.seal().map_err(|_| LoadError::OutOfMemory)?;
+        let object = Arc::new(object);
+        let mut kept = UNPACKED.lock();
+        // Another start of it may have unpacked it meanwhile: one kept.
+        if let Some((_, first)) = kept.iter().find(|(at, _)| *at == key) {
+            return Ok(Program::Unpacked(Arc::clone(first)));
+        }
+        if kept.try_reserve(1).is_ok() {
+            kept.push((key, Arc::clone(&object)));
+        }
+        Ok(Program::Unpacked(object))
+    }
+
+    /// Loaded as a new process (`process::load`), or as `requester`'s
+    /// next self (`process::load_limited_as`, an exec).
+    pub fn load(&self, name: &str, requester: Option<&Arc<crate::process::Process>>) -> Result<crate::process::Loaded, LoadError> {
+        match (self, requester) {
+            (Program::Carried(bytes), None) => crate::process::load(name, *bytes),
+            (Program::Carried(bytes), Some(requester)) => crate::process::load_limited_as(name, *bytes, None, requester),
+            (Program::Unpacked(object), None) => crate::process::load_sealed(name, object, None),
+            (Program::Unpacked(object), Some(requester)) => crate::process::load_sealed_as(name, object, None, requester),
+        }
+    }
+}
+
+/// Memory is short: the unpacked copies nothing else holds let go,
+/// which gives their frames back. Those of programs that run stay
+/// cached and shared - letting them go would free nothing, and the next
+/// start would unpack a second copy beside them.
+pub fn forget_unpacked() {
+    let mut gone = Vec::new();
+    {
+        let mut kept = UNPACKED.lock();
+        let mut k = 0;
+        while k < kept.len() {
+            if Arc::strong_count(&kept[k].1) == 1 {
+                // (Room for it, or it stays: never an allocation that
+                // fails with memory short.)
+                if gone.try_reserve(1).is_err() {
+                    break;
+                }
+                gone.push(kept.swap_remove(k));
+            } else {
+                k += 1;
+            }
+        }
+    }
+    // Dropped after the lock: a last hold frees frames.
+    drop(gone);
+}
+

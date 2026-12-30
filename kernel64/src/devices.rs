@@ -280,7 +280,9 @@ pub fn offer(to_init: &Object, framebuffer: Option<u64>) {
         }
         // A display controller's screens' budget comes back when their
         // memory is freed (K232): checked here, before its driver asks.
-        if d.class == 3 {
+        // A quick boot leaves it out (boot-fast-2): it checks the kernel's
+        // count of the budget, 72 MiB taken and freed, not this machine.
+        if d.class == 3 && crate::selftest::full() {
             match device.screens_selftest() {
                 Ok(times) => kprintln!(
                     "[selftest] {}: its screens' memory, a quarter of the budget {times} times, each given back when freed; an ask with a run's mapping refused given nothing",

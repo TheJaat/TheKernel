@@ -221,6 +221,10 @@ pub fn retry_for_memory<T, E>(mut attempt: impl FnMut() -> Result<T, E>, no_fram
     if !matches!(&last, Err(error) if no_frame(error)) {
         return last;
     }
+    // The built-in programs' unpacked copies let go (boot-fast-2): a
+    // cache, and on a machine with no paged objects reclaim never runs
+    // to let it go.
+    crate::programs::forget_unpacked();
     let Some(waiting) = Waiting::begin() else { return last };
     loop {
         match waiting.a_tick() {

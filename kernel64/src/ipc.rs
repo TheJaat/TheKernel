@@ -1817,10 +1817,12 @@ fn spawn_from(
     };
     let loaded = crate::pressure::retry_for_memory(
         || match (&image, built_in) {
-            (None, Some((program, file))) => match &exec_for {
-                Some(requester) => process::load_limited_as(program, file, None, requester),
-                None => process::load(program, file),
-            },
+            (None, Some((program, file))) => {
+                // Packed on the PC (boot-fast-2): unpacked at its first
+                // start, here in the retry as the room is memory too, and
+                // kept for the next.
+                crate::programs::Program::of(file)?.load(program, exec_for.as_ref())
+            }
             (Some((object, program, limit)), _) => {
                 let (program, limit) = (*program, *limit);
                 // Sealed, nobody can change it (J58), and its read-only

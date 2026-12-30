@@ -109,6 +109,16 @@ separate-tables = []
 # Never in a normal build; `make big64-test` builds and boots it.
 big-image = []
 
+# The PC's programs carried packed (boot-fast-2): included from
+# build/packed64, which tools/lz4pack writes (the Makefile's user64), and
+# unpacked at a program's first start (src/lz4.rs, programs.rs). The
+# Makefile's kernel64 builds with it - the kernel the images boot - and
+# TheTaaJ's own build of it (tools/selfbuild-driver.py). Off, the
+# programs are included as built: the other builds of the kernel (the
+# kernel-build test, the fault, big-image, gdb and crash kernels) need
+# no packing step.
+packed-programs = []
+
 # The profiles are in .cargo/config.toml (repro-1): this crate is a
 # member of the workspace at the tree's top (../../Cargo.toml says why),
 # and a member's own [profile] would be ignored.

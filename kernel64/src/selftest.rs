@@ -38,9 +38,11 @@ pub use user::{debugger, files, ipc, kill, user};
 pub use user::disk;
 
 /// `selftest=quick` on the kernel's command line (K259): a boot for use,
-/// not for testing. The memory checks (`run`) and the timer's still run
-/// - they are quick, and a machine whose memory or tick is wrong should
-/// stop before anything else starts - but the checks that start threads,
+/// not for testing. The memory checks (`run`) and the timer's rate still
+/// run - they are quick, and a machine whose memory or tick is wrong
+/// should stop before anything else starts (since boot-fast-2 not the
+/// timer's wiring checks after it, nor a display's screens' budget) -
+/// but the checks that start threads,
 /// programs and services of their own (threads, CPUs, wake-ups, memory
 /// pressure, the serial interrupt, programs, IPC, files, kill, the first
 /// disk) are left out: they check the kernel's wiring, which the tests
@@ -663,6 +665,15 @@ pub fn timer() {
         "[selftest] timer: 10 interrupts in {ms} ms (expected {expected}); the clock says {} ms since it started, {ticks} ticks",
         monotonic / 1_000_000
     );
+    // A quick boot (boot-fast-2) stops here: the timer interrupts, at its
+    // rate, and the clock keeps to the counter - this machine's tick.
+    // What follows checks the kernel's own code with it (the tick count
+    // after late interrupts, the handlers' time and its split): wiring,
+    // as threads and IPC are, which every test's boot checks. About
+    // 100 ms of ticks.
+    if !full() {
+        return;
+    }
 
     // Late interrupts (J53, journal entry 128). A virtual machine whose
     // host is busy delivers timer interrupts late, two or three at once
