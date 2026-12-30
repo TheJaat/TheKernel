@@ -1887,6 +1887,22 @@ pub mod pager {
     pub fn give_back_word(stores: u16) -> u64 {
         u64::from(stores) + 1
     }
+    /// `give_back_word`'s flag for a page read ahead (swap-readahead-1):
+    /// a neighbour of a page asked for, read with it in one go, nobody
+    /// waiting for it yet. Taken as a give-back is - only if no later
+    /// STORE was sent and the page is not there - but only into a frame
+    /// spare: while memory is short (under the swap level) it is not
+    /// taken and the answer is `NOT_NOW`, so that a guess never has a
+    /// page of anyone sent out to make room for it - nor while its
+    /// program is near its own limit, where it would leave the
+    /// program's next touch refused. Nor are the object's
+    /// pages kept from reclaim for a second after it, as after a page
+    /// given back because the pager could not keep it. A kernel before
+    /// it answers InvalidArgument: the pager reads no more ahead.
+    pub const GIVE_BACK_AHEAD: u64 = 1 << 32;
+    /// A give-back's answer with `GIVE_BACK_AHEAD`: memory short, not
+    /// taken; nothing changed.
+    pub const NOT_NOW: u64 = 2;
 
     /// (kind, key, offset) of a message, if it is one.
     pub fn decode(message: &[u8]) -> Option<(u8, u64, u64)> {

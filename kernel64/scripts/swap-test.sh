@@ -79,7 +79,10 @@ KEYS="$(keys 'pagecheck') ret see~~:read,whole,while,memory,was,short $(keys 'sw
 # first's line is in the log before `service kill fs` is typed, and
 # next~~ can only be met by the second's. (Not see~~: on the PC,
 # qemu-boot.sh's see~~ takes the text anywhere in the log - the first's
-# line - and swap64-test ended at once.)
+# line - and swap64-test ended at once.) The kernel says pages went to
+# their pagers at the first one and then each 4096 (reclaim.rs, `say`):
+# on 64 KiB pages that is 256 MiB, more than the second swapcheck sends,
+# so there the waits for it may all run out (swap-margin-1).
 KEYS="$KEYS $(keys 'swapcheck 160 &') ret next~~:started,swapcheck $(waits next~~:sent,to,their,pagers) $(keys 'service kill fs') ret ~"
 KEYS="$KEYS $(waits next~~:swapcheck:,160,MiB) $(keys 'echo == end ==') ret ~"
 
