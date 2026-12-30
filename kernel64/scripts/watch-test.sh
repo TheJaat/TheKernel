@@ -67,16 +67,32 @@ for arch in x86_64 aarch64; do
     # change with other programs (stack-night-5's full test64: net,
     # still answering its router at the second `ps`, held one channel
     # more than at the third - 257 then 256, fs's 32 and 10 the same at
-    # both), and another's channel let go could hide one fs kept. Each
-    # `ps` is read from its header to its totals line, and both are
-    # counted: a header broken by a line of the log would shift them.
-    counts=$(tr -d '\r' < "$log" | grep -aoE "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" | head -7 | sed 's/.* \([0-9]*\) channels/\1/')
-    [ "$(echo "$counts" | grep -c .)" = 7 ] || fail "$arch: ps did not count channels seven times (log: $log)"
-    [ "$(tr -d '\r' < "$log" | grep -acE '^ *PID +NAME +STATE')" = 7 ] || fail "$arch: ps did not list the processes seven times (log: $log)"
-    fs_handles() { tr -d '\r' < "$log" | awk -v want="$1" '/^ *PID +NAME +STATE/ {n++; inside = 1; next} /^[0-9]+ processes, / {inside = 0} inside && n == want && $2 == "fs" {s = s " " $NF} END {print s}'; }
+    # both), and another's channel let go could hide one fs kept.
+    #
+    # Which `ps` a row is in is told by the row itself: the k-th row of
+    # an fs process is from the k-th `ps`, and each fs process must have
+    # a row in all seven. Not by counting headers or totals lines: on
+    # AArch64 the log's lines share the serial terminal with ps, and one
+    # breaks a line of ps's now and then (stack-batch-1, the boot of
+    # 06:03Z on 2026-12-30, under eight host busy loops: seven totals
+    # lines, but a header broken - "did not list the processes seven
+    # times"; the passing run of 07:09 has "taaj:/> with[serial] 8
+    # interrupts taken: ..." in the middle of a typed line). A header or
+    # totals line broken now costs nothing; a broken fs row still fails,
+    # saying so, as it is the very thing measured.
+    rows=$(tr -d '\r' < "$log" | grep -aE '^ +[0-9]+ +fs +[a-z]+( \(-?[0-9]+\))? +[0-9]+\.[0-9]+ s +[0-9]+$' | awk '{print $1, $NF}')
+    pids=$(echo "$rows" | awk 'NF && !seen[$1]++ {print $1}')
+    [ -n "$pids" ] || fail "$arch: ps showed no file service (log: $log)"
+    for pid in $pids; do
+        n=$(echo "$rows" | awk -v p="$pid" '$1 == p' | grep -c .)
+        [ "$n" = 7 ] || fail "$arch: the file service's process $pid has $n rows in the seven ps, not 7 - a ps did not run, or a line of the log broke a row (log: $log)"
+    done
+    fs_handles() { for pid in $pids; do printf ' %s' "$(echo "$rows" | awk -v p="$pid" '$1 == p {k++} $1 == p && k == '"$1"' {print $2}')"; done; }
+    # The totals only for the message, when all seven are whole.
+    counts=$(tr -d '\r' < "$log" | grep -aoE "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" | sed 's/.* \([0-9]*\) channels/\1/')
+    [ "$(echo "$counts" | grep -c .)" = 7 ] || counts=$(printf '?\n?\n?\n?\n?\n?\n?')
     first=$(echo "$counts" | sed -n 4p)
     fs_first=$(fs_handles 4)
-    [ -n "$fs_first" ] || fail "$arch: ps showed no file service (log: $log)"
     settled=""
     seen=""
     for n in 5 6 7; do
