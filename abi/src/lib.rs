@@ -4053,9 +4053,10 @@ pub mod init {
     /// order - nothing started, nothing kept. The asker may ask again.
     pub const BUSY: &[u8] = b"error: busy";
 
-    /// A start channel bound to a group (login-screen-1): asked on init's
-    /// own channel - never on a bound one, nor on carried.build-code's -
-    /// with two handles, a group of processes (startup::GROUP's kind) and
+    /// A start channel bound to a group (login-screen-1): asked on
+    /// "init.bind", the log-in's alone (so that no other holder of "init"
+    /// takes the BOUND_MAX there are) - never on a bound channel - with
+    /// two handles, a group of processes (startup::GROUP's kind) and
     /// a channel for the answer. Answered there: BOUND with two handles,
     /// the bound start channel and its control channel, or an "error: "
     /// line (BOUND_MAX are bound already, or the group is not one).
