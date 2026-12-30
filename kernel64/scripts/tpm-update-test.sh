@@ -232,6 +232,28 @@ pcr9() { # the PCR 9 the loader said it measured: the first whole value -
     grep -aoE 'PCR ([^ ]* )*is +[0-9a-f]{64}' "$1.text" | head -1 | grep -oE '[0-9a-f]{64}$'
 }
 
+# tried FILE SLOT RECOVERY WHY: the loader started kernel SLOT as its
+# try - told by the kernel's own "command line ... slot=" line, not by
+# the loader's "trying kernel B (it boots this once unless marked
+# good)". OVMF writes that line to both of its consoles, COM1 and the
+# virtio console (qemu-boot.sh, K280), and both chardevs append to the
+# one log, so the two copies interleave and any part of either can be
+# cut: "trying kernel rying kernel B (it" (stack-night-3), "kernel B (it
+# bo boots" (stack-batch-1's first test64), and in its second test64
+# "trying kernel rnel B (it boots ..." with "...sig): bB (it boots ..."
+# two lines on (no "kernel B (it" left whole; the back boot, on a quiet
+# host) - matching a smaller piece each time only waits for the next
+# cut. The kernel's line comes after ExitBootServices, on COM1 alone
+# (vconsole takes the log later, never both at once), so it is whole;
+# the loader puts slot= there for the kernel it boots, and with boot.state
+# naming SLOT as the try (each boot's state is set and checked) that
+# kernel is the try. Its coming up is checked by each boot's "[kernels]
+# kernel B came up" (the hang boot's B never does: hangback checks
+# "was tried and did not come up").
+tried() {
+    has "$1" '^  command line   '"$3"'slot='"$2"'$' "$4: $(grep -a 'command line' "$1.text" | head -1)"
+}
+
 A=$(sha "$KERNEL")
 B=$(sha "$WORK/kernel2.elf")
 K3=$(sha "$WORK/kernel3.elf")
@@ -307,13 +329,7 @@ boot "$LOG.hang" "see:[shell],ready see~~:[keyd],unlocked,by,the,TPM $SETTLED $S
 $(keys 'keyring state') ret ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.hang"
 has "$LOG.hang" '^== end ==$' "the hang boot's steps did not all run"
-# The line's end only: on a loaded host OVMF's console wrote part of
-# the line twice (stack-night-3: "  trying kernel rying kernel B (it
-# boots this once unless marked good)"). And within it (stack-batch-1's
-# test64: "trying kernel B (it bo boots this once unless marked good)"):
-# so only "kernel B (it", which both left whole - the try's own words.
-has "$LOG.hang" 'kernel B \(it' "hang: the loader did not try kernel B"
-has "$LOG.hang" 'command line   recovery slot=b' "hang: B was not started with recovery"
+tried "$LOG.hang" b "recovery " "hang: the loader did not try kernel B in a recovery start"
 has "$LOG.hang" '^\[init\] a recovery start' "hang: init did not see a recovery start"
 [ "$(pcr9 "$LOG.hang")" = "$B" ] || fail "hang: the loader's PCR 9 is \"$(pcr9 "$LOG.hang")\", not B's ($B)"
 has "$LOG.hang" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(the copy sealed for this start: PCRs as predicted\)$' \
@@ -352,7 +368,7 @@ boot "$LOG.next" "see:[shell],ready see~~:[kernels],kernel,B,came,up \
 $(keys 'keyring state') ret ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.next"
 has "$LOG.next" '^== end ==$' "the second boot's steps did not all run"
-has "$LOG.next" 'trying kernel B ' "next: the loader did not try kernel B"
+tried "$LOG.next" b "" "next: the loader did not try kernel B"
 [ "$(pcr9 "$LOG.next")" = "$B" ] || fail "next: the loader's PCR 9 is \"$(pcr9 "$LOG.next")\", not the one predicted ($B)"
 has "$LOG.next" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(the copy sealed for this start: PCRs as predicted\)$' \
     "keyd did not unlock the ring at the update's first start: $(grep -a '\[keyd\]' "$LOG.next.text" | grep -a TPM | head -2 | tr '\n' ' ')"
@@ -397,7 +413,7 @@ $(keys 'echo == back ==') ret ~ $(keys 'kernels back') ret see~~:kernels: ~ \
 $(keys 'echo == try ==') ret ~ $(keys 'kernels try boot/kernel.elf') ret see~~:the,next,start,tries ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.back"
 has "$LOG.back" '^== end ==$' "the fourth boot's steps did not all run"
-has "$LOG.back" 'trying kernel B ' "back: the loader did not try kernel B"
+tried "$LOG.back" b "" "back: the loader did not try kernel B"
 [ "$(pcr9 "$LOG.back")" = "$B" ] || fail "back: the loader's PCR 9 is \"$(pcr9 "$LOG.back")\", not B's ($B)"
 has "$LOG.back" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(the copy sealed for this start: PCRs as predicted\)$' \
     "back: keyd did not unlock the ring at kernel B's start: $(grep -a '\[keyd\]' "$LOG.back.text" | grep -a TPM | head -2 | tr '\n' ' ')"
@@ -416,15 +432,20 @@ rm -f "$LOG.cut"
 cutting=$!
 ticks=0
 # Up to 15 minutes: QEMU may first wait for a boot slot (boot-slots.sh)
-# on a loaded host, and the log is made only when it starts.
-until grep -aq 'trying kernel A ' "$LOG.cut" 2>/dev/null || ! kill -0 $cutting 2>/dev/null || [ $ticks -ge 9000 ]; do
+# on a loaded host, and the log is made only when it starts. Cut at the
+# loader's try line or the line after it ("  Secure Boot: "), whichever
+# shows whole first in either of OVMF's two interleaved copies (see
+# tried): the cut needs only the loader past its try. The try itself is
+# proved by boot.state below (left=0: the loader takes the try off
+# before it prints the line).
+until grep -aqE 'trying kernel A |Secure Boot: ' "$LOG.cut" 2>/dev/null || ! kill -0 $cutting 2>/dev/null || [ $ticks -ge 9000 ]; do
     sleep 0.1
     ticks=$((ticks + 1))
 done
 echo quit | nc -U -N "$LOG.cut.monitor" > /dev/null 2>&1
 wait $cutting
 tr -d '\r' < "$LOG.cut" > "$LOG.cut.text"
-has "$LOG.cut" 'trying kernel A ' "cut: the loader did not try kernel A"
+has "$LOG.cut" 'trying kernel A |Secure Boot: ' "cut: the loader did not get to its try of kernel A"
 lacks "$LOG.cut" '\[kernels\]' "cut: the boot was not cut off before init said it came up"
 [ "$(state)" = "good=b try=a left=0" ] || fail "cut: boot.state is \"$(state)\", not good=b try=a left=0"
 echo "  kernel A's start cut off: it never came up"
@@ -677,7 +698,7 @@ boot "$LOG.upgrade" "see:[shell],ready see~~:[kernels],kernel,B,came,up \
 $(keys 'keyring state') ret ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.upgrade"
 has "$LOG.upgrade" '^== end ==$' "the upgrade boot's steps did not all run"
-has "$LOG.upgrade" 'trying kernel B ' "upgrade: the loader did not try kernel B"
+tried "$LOG.upgrade" b "" "upgrade: the loader did not try kernel B"
 [ "$(pcr9 "$LOG.upgrade")" = "$B" ] || fail "upgrade: the loader's PCR 9 is \"$(pcr9 "$LOG.upgrade")\", not B's ($B)"
 has "$LOG.upgrade" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(the copy sealed for this start: PCRs as predicted\)$' \
     "upgrade: keyd did not unlock by the older keyd's next copy: $(grep -a '\[keyd\]' "$LOG.upgrade.text" | grep -a TPM | head -2 | tr '\n' ' ')"

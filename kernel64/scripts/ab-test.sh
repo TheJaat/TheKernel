@@ -114,8 +114,17 @@ tr -d '\r' < "$LOG.good" > "$LOG.good.text"
 L=$LOG.good.text
 grep -aq '^== end ==$' "$L" || fail "good: the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$L" && fail "good: the kernel stopped"
-grep -aq '^  trying kernel B (it boots this once unless marked good)$' "$L" || fail "good: the loader did not try kernel B"
-grep -aq '^  command line   slot=b$' "$L" || fail "good: the kernel was not given slot=b"
+# That the loader tried B is told by the kernel's own line: slot=b on
+# its command line, with boot.state naming B as the try (try=b left=1,
+# set above), and "[kernels] kernel B came up" below. Not by the
+# loader's "  trying kernel B (it boots this once unless marked good)":
+# OVMF writes it to both its consoles, COM1 and the virtio console
+# (qemu-boot.sh, K280), both appending to the one log, and the copies
+# interleave - stack-batch-1's second test64 had "  trying kerot (UEFI)",
+# "  trying kernel nel B (it boots ...", "B (it boots ..." and no whole
+# copy. The kernel's line comes on COM1 alone, after the firmware.
+# (The BIOS boots below have one console: stage2's lines are matched.)
+grep -aq '^  command line   slot=b$' "$L" || fail "good: the loader did not try kernel B (the kernel was not given slot=b: $(grep -a 'command line' "$L" | head -1))"
 grep -aq '^\[kernels\] kernel B came up: it is the good one now$' "$L" || fail "good: kernel B was not marked good"
 grep -aEq '^\[init\] started: .* net( |;)' "$L" || fail "good: net did not start (the recovery start's comparison)"
 part "$L" show | grep -aEq '^kernel A: \\kernel\\kernel\.elf \([0-9]+ KiB\)$' || fail "good: kernels did not list kernel A"
