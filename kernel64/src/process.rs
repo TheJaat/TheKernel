@@ -4214,6 +4214,15 @@ pub fn exec(prepared: Arc<Prepared>, blocked: u64, kept: u64) -> Error {
     if !prepared.is_for(&old.now()) || !Arc::ptr_eq(&old.now(), &old) {
         return Error::AccessDenied;
     }
+    // Into a sealed group (abi::job_terminal::SEAL, login-screen-1): no.
+    // The next self is in no list the seal's kill reads until the swap;
+    // the old one is, and is in the group. Read after a fence: a seal
+    // before it is seen here, and one after it kills the old record,
+    // whose kill the swap carries over to the new (`replace`).
+    core::sync::atomic::fence(Ordering::SeqCst);
+    if prepared.process().sched_group().sealed_around() {
+        return Error::AccessDenied;
+    }
     if old.link.life.begin_exec().is_err() {
         // Ending, or another exec: this one is given up (Track A: the
         // check at prepare may have gone stale).
