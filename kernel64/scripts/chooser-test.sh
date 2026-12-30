@@ -232,8 +232,8 @@ logged '\[display\] session 1 ended' "the hold closed did not end the session"
 logged '\[display\] window [0-9]+: its session ended: the choice cancelled' "the display did not cancel the ended session's choice"
 logged '\[choosecheck\] its session ended: the open choice cancelled' "the window was not told Cancelled at its session's end"
 logged '\[choosecheck\] the session.s chooser was told: abandoned' "the session's chooser was not told the choice was abandoned"
-logged '\[display\] window [0-9]+ asks for a file: refused, its session ended' "a choice after the session's end was not refused"
-logged '\[choosecheck\] after its session ended: refused' "the window was not told its choice was refused"
+logged '\[display\] session 1 ended: 1 window closed, the clipboard emptied' "the session's window was not closed at its end"
+logged '\[choosecheck\] after its session ended: its window closed with it' "the session's window outlived its session"
 logged '\[display\] session 2: its file chooser ended' "the display did not see the second session's chooser end"
 logged '\[choosecheck\] its chooser ended: the open choice cancelled' "the open choice was not cancelled when its chooser ended"
 logged '\[display\] window [0-9]+ asks for a file: refused, its session.s file chooser ended' "a choice after the chooser's end was not refused"
@@ -286,11 +286,12 @@ PY
 #     mine.txt, his own, opens. Both start in /home/bob: the log-in
 #     names his home to his chooser.
 #   - Ctrl+O a third time, and with that choice open, Alt+Tab to the
-#     terminal and `exit`: his session ends - the open choice is
-#     answered Cancelled, his chooser told ABANDONED, and it exits.
-#   - ann (an administrator) logs in. bob's `edit` is still open: Alt+Tab
-#     to it, Ctrl+O - refused, its session ended; never ann's whole disk
-#     (bob's session's chooser is gone, and the machine's is not asked).
+#     terminal and `exit`: he logs off (login-screen-1) - his `edit` is
+#     asked to close and does, his chooser ends with every other process
+#     of his session, and his session's door is gone.
+#   - ann (an administrator) logs in: nothing of bob's is left on the
+#     screen (before login-screen-1 his `edit` was, and its choices were
+#     refused), and never ann's whole disk reached through his chooser.
 #   - ann's own session (k279-chooser-1): since then an administrator's
 #     session has its own door and chooser too - the whole disk, from her
 #     home - registered as the display's session 2. In her terminal she
@@ -326,8 +327,7 @@ steps="$steps ctrl-o see:[chooser],choice,2,for,window $(keys 'mine.txt') ret se
 steps="$steps ctrl-o see:[chooser],choice,3,for,window alt-tab next:focus:,window,1, $(keys 'exit') ret"
 steps="$steps see:[display],session,1,ended $ASK"
 steps="$steps $(keys 'ann') ret $(pw [login],asking,for,the,password $ANN) next~~:ready,in,another,terminal"
-steps="$steps alt-tab next:focus:,window ctrl-o next:[edit],the,chooser:,refused"
-steps="$steps alt-tab next:focus:,window,1, $(keys 'ln -s /docs to-docs') ret ~ $(keys 'ln -s /nothing dead') ret ~"
+steps="$steps $(keys 'ln -s /docs to-docs') ret ~ $(keys 'ln -s /nothing dead') ret ~"
 steps="$steps $(keys 'edit &') ret next:[edit],window ctrl-o next:[chooser],choice,1,for,window"
 steps="$steps $(keys 'dead') ret next:[chooser],choice,1:,could,not,open up ret next:[chooser],choice,1:,in,/home/ann/to-docs"
 steps="$steps $(keys 'readme') ret next:[edit],opened,readme ctrl-q next:[edit],quit"
@@ -387,13 +387,12 @@ user_logged '\[edit\] opened mine\.txt through the chooser: [0-9]+ lines, 10 byt
 user_logged '\[chooser\] choice 3 for window [0-9]+: open' "the third choice was not passed to bob's chooser"
 # His session ended with that choice open.
 user_logged "^\[login\] user 1001's session ended" "bob's session did not end"
-user_logged '\[display\] window [0-9]+: its session ended: the choice cancelled' "the open choice was not cancelled at the session's end"
-user_logged '\[edit\] the chooser: cancelled' "edit was not told its open choice was cancelled"
-user_logged '\[chooser\] its requests ended: done' "bob's chooser did not end with his session"
-# ann's session: bob's edit's Ctrl+O refused, never her whole disk.
+user_logged '\[display\] session 1: logging off - its 1 window asked to close' "bob's edit was not asked to close at his log off"
+user_logged '\[edit\] closed by its close box' "bob's edit did not close at his log off"
+user_logged "^\[login\] user 1001's session: every process of it ended$" "bob's session's processes did not all end"
+grep -aEq '^\[process\] [0-9]+ "chooser" (ended by signal|exited)' "$LOG.user.bob" || fail "bob's chooser did not end with his session ($LOG.user)"
+# ann's session: nothing of bob's left.
 user_logged '^\[login\] user 1000 logged in' "ann did not log in"
-user_logged '\[display\] window [0-9]+ asks for a file: refused, its session ended' "bob's edit's choice after his session's end was not refused"
-user_logged '\[edit\] the chooser: refused' "edit was not told its choice was refused"
 # ann's own session (k279-chooser-1): its own door and chooser, the
 # whole disk, from her home - never the machine's chooser.
 user_logged "^\[login\] user 1000's session is the display's session 2, with its own file chooser$" "ann's session was not registered with the display (k279-chooser-1)"
