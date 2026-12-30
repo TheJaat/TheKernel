@@ -517,6 +517,18 @@ steps="$steps alt-tab next:focus:,window,6 alt-tab next:focus:,window,7,\"termin
 steps="$steps $(keys 'counter fullscreen') spc shift-7 ret see:[counter],full,screen,refused"
 steps="$steps meta_l-f see:covers,the,screen,(Super+F) see:[counter],covers,the,screen !screendump,$LOG.full.ppm"
 steps="$steps ctrl-alt-delete see:no,longer,covers,the,screen,(Ctrl+Alt+Delete) esc next:back,to,the,windows"
+# Files opens a file with a package's program (gaps-1): put-menu-package
+# gives pcounter's package bin/video too (a copy of counter) and the disk
+# /0films/clip.avi; no gui test disk has the system's video. Files from
+# the menu, at the root, its first row 0films/ chosen: Enter goes in
+# (".." and clip.avi), Down and Enter open clip.avi with `video` - which
+# taaj::start finds only in /system/bin, checks against its package's
+# signed hash, and gives "windows" by its package's manifest (Files has
+# it): its window opens. Before gaps-1 it looked in / and /bin only, and
+# Files said "video did not start: no such program on the disk". Last:
+# two more windows, and the focus is the new counter's.
+steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:Files,-,chosen,Files ret see:menu:,start,fileman next:[fileman],window"
+steps="$steps kp_enter next:[fileman],/0films:,2,entries down kp_enter next:[fileman],opened,/0films/clip.avi,with,video next:[counter],window"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -781,10 +793,14 @@ said '\[display\] menu search "zz": nothing - chosen none' "a search that matche
 # clock and calendar), told by the first shell through
 # desktop.installed - by group, then name - then the packages' (both in
 # no group). The shell's own line is in the PC's log only.
+# And Video player (gaps-1): pcounter's package carries bin/video too
+# (put-menu-package), so /system/bin lists it - an optional entry shown
+# for a package's program (ui-polish-1) - from the same read as the
+# packages' entries: with them, or neither. Counted in the menu's line.
 if [ "$ARCH" = aarch64 ]; then
-    INSTALLED='edit, view, mail'; OPTIONAL_ROWS='Editor, Pictures, Mail'; MENU_ENTRIES=10; OPTIONAL_COUNT=3
+    INSTALLED='edit, view, mail'; OPTIONAL_ROWS='Editor, Pictures(, Video player)?, Mail'; MENU_ENTRIES=11; OPTIONAL_COUNT=4
 else
-    INSTALLED='edit, view, clock, calendar, mail'; OPTIONAL_ROWS='Calendar, Clock, Editor, Pictures, Mail'; MENU_ENTRIES=12; OPTIONAL_COUNT=5
+    INSTALLED='edit, view, clock, calendar, mail'; OPTIONAL_ROWS='Calendar, Clock, Editor, Pictures(, Video player)?, Mail'; MENU_ENTRIES=13; OPTIONAL_COUNT=6
 fi
 shell_said "\\[shell\\] the menu.s optional programs: $INSTALLED \\(told\\)" "the shell did not tell the display the optional programs in /bin (ui-polish-1)"
 said "\\[display\\] installed programs \\(from the shell\\): $INSTALLED[[:space:]]*\$" "the display did not take the installed programs from desktop.installed (ui-polish-1)"
