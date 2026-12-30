@@ -2120,6 +2120,19 @@ impl PageTables {
         Ok(())
     }
 
+    /// `map` of a 4 KiB page where no entry is (ipc-fast-2: a fault's
+    /// zero page, in one walk where `translate` and `map` made two):
+    /// Ok(None) if it mapped it; Ok(Some) - what is there - if an entry
+    /// was there already, a page's or a big page's (nothing changed); the
+    /// error of a map that cannot be made otherwise.
+    pub fn map_or_find(&mut self, virt: VirtAddr, phys: PhysAddr, flags: Flags, frames: &mut impl FrameSource) -> Result<Option<Translation>, MapError> {
+        match self.map(virt, phys, PageSize::Size4K, flags, frames) {
+            Ok(()) => Ok(None),
+            Err(MapError::AlreadyMapped | MapError::HugePageInTheWay) => self.translate(virt).map(Some).ok_or(MapError::AlreadyMapped),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The physical address of the table of 4 KiB entries that holds
     /// `virt`'s entry, made - with the tables above it - if it is not
     /// there (k175-8): for a window whose entries the kernel writes
