@@ -414,6 +414,33 @@ pub fn ask_for_halt_poll(on: bool) {
     HALT_POLL_ASKED.store(if on { 1 } else { 2 }, Ordering::Relaxed);
 }
 
+/// The longest poll before a halt, in ns (`kernel64::idle::POLL_MAX_NS`
+/// unless `idlepoll=US` gave another, wake-fast-1).
+static POLL_CAP_NS: AtomicU64 = AtomicU64::new(kernel64::idle::POLL_MAX_NS);
+
+/// `idlepoll=US` on the kernel's command line (wake-fast-1): polling on,
+/// each poll at most `us` microseconds, at most 1000 (0: off).
+pub fn ask_for_halt_poll_capped(us: u64) {
+    if us == 0 {
+        ask_for_halt_poll(false);
+        return;
+    }
+    // At most 1 ms: a longer poll per idle is a busy CPU, not a wait.
+    POLL_CAP_NS.store(us.min(1000) * 1000, Ordering::Relaxed);
+    ask_for_halt_poll(true);
+}
+
+/// Whether the power profile lets idle CPUs poll (wake-fast-1): not
+/// under the saver, nor on battery - a poll spends power to save
+/// microseconds (`energies.rs`, at every change of either).
+static POLL_POWER_OK: AtomicBool = AtomicBool::new(true);
+
+/// Said by `energies.rs` whenever the profile in force or the power
+/// source changes.
+pub fn set_poll_power(allowed: bool) {
+    POLL_POWER_OK.store(allowed, Ordering::Relaxed);
+}
+
 /// Whether idle CPUs poll before halting (K252, k252-wake-1), decided
 /// once on the boot CPU before the others idle, and said in the log.
 /// x86 only: AArch64's, RISC-V's and LoongArch's idle loops halt as
@@ -438,7 +465,7 @@ pub fn decide_halt_poll() {
         if on {
             kprintln!(
                 "[sched] idle CPUs poll up to {} us before halting ({why}): one woken in the poll needs no interrupt (K252)",
-                kernel64::idle::POLL_MAX_NS / 1000
+                POLL_CAP_NS.load(Ordering::Relaxed) / 1000
             );
         } else if kvm || asked.is_some() {
             kprintln!("[sched] idle CPUs halt without polling ({why})");
@@ -512,6 +539,13 @@ impl kernel64::sched::IdleCpu for IdleHere {
         if !HALT_POLL.load(Ordering::Relaxed) || policy().cpu_count() < 2 {
             return 0;
         }
+        // Not on battery nor under the saver profile: the window is
+        // still learnt (below), so that polling resumes sized when the
+        // power allows it again.
+        if !POLL_POWER_OK.load(Ordering::Relaxed) {
+            self.idle_start = now_ns();
+            return 0;
+        }
         self.idle_start = now_ns();
         POLL_LIMIT_NS[arch::cpu()].load(Ordering::Relaxed)
     }
@@ -539,7 +573,7 @@ impl IdleHere {
         let idle = now_ns().saturating_sub(self.idle_start);
         self.idle_start = 0;
         let limit = &POLL_LIMIT_NS[arch::cpu()];
-        limit.store(kernel64::idle::next_poll_limit(limit.load(Ordering::Relaxed), idle), Ordering::Relaxed);
+        limit.store(kernel64::idle::next_poll_limit_capped(limit.load(Ordering::Relaxed), idle, POLL_CAP_NS.load(Ordering::Relaxed)), Ordering::Relaxed);
     }
 
     /// The sleep itself: the deepest state that pays (idle-loop-1), or a

@@ -246,6 +246,9 @@ pub fn set_profile(n: u64) -> bool {
         _ => return false,
     }
     let now = energy::effective(s.chosen, s.auto, s.on_battery, s.slowed);
+    // Idle CPUs poll before halting only where power is not short
+    // (wake-fast-1): not under the saver, not on battery.
+    crate::threads::set_poll_power(!energy::packs(now) && s.on_battery != Some(true));
     if now != PROFILE.load(Ordering::Relaxed) {
         PROFILE.store(now, Ordering::Relaxed);
         SET.fetch_add(1, Ordering::Release);

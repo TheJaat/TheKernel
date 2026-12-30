@@ -318,10 +318,18 @@ pub fn halt_poll_wanted(asked: Option<bool>, kvm: bool, dedicated: bool) -> bool
 /// So at most `POLL_MAX_NS` of spinning per idle, and a CPU that idles
 /// for long stops polling within a few idles.
 pub fn next_poll_limit(limit: u64, idle_ns: u64) -> u64 {
-    if idle_ns > POLL_MAX_NS {
+    next_poll_limit_capped(limit, idle_ns, POLL_MAX_NS)
+}
+
+/// `next_poll_limit` with a cap of `max` ns rather than `POLL_MAX_NS`
+/// (wake-fast-1: `idlepoll=US`): an idle longer than the cap is long.
+/// The first window is the cap where the cap is under
+/// `POLL_GROW_START_NS`.
+pub fn next_poll_limit_capped(limit: u64, idle_ns: u64, max: u64) -> u64 {
+    if idle_ns > max {
         limit / 2
     } else if idle_ns > limit {
-        limit.saturating_mul(2).max(POLL_GROW_START_NS).min(POLL_MAX_NS)
+        limit.saturating_mul(2).max(POLL_GROW_START_NS.min(max)).min(max)
     } else {
         limit
     }
@@ -450,6 +458,20 @@ mod tests {
         assert_eq!(limit, 0, "a CPU whose idles are all long stops polling");
         // And stays at nothing while they are long.
         assert_eq!(next_poll_limit(0, u64::MAX), 0);
+    }
+
+    /// wake-fast-1: `idlepoll=US` caps the window as `POLL_MAX_NS` does,
+    /// its first window no bigger than the cap.
+    #[test]
+    fn a_smaller_cap_bounds_the_window_and_what_counts_as_short() {
+        let cap = 30_000;
+        assert_eq!(next_poll_limit_capped(0, 20_000, cap), cap, "the first window, capped");
+        assert_eq!(next_poll_limit_capped(cap, 25_000, cap), cap, "covered");
+        assert_eq!(next_poll_limit_capped(cap, cap + 1, cap), cap / 2, "longer than the cap: long");
+        assert_eq!(next_poll_limit_capped(10_000, 20_000, cap), cap, "doubled, then capped");
+        for (limit, idle) in [(0, 30_000), (50_000, 60_000), (150_000, 180_000), (POLL_MAX_NS, POLL_MAX_NS + 1)] {
+            assert_eq!(next_poll_limit_capped(limit, idle, POLL_MAX_NS), next_poll_limit(limit, idle));
+        }
     }
 
     fn bytes(entries: &[Entry]) -> std::vec::Vec<u8> {

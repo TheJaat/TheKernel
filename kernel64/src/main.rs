@@ -1541,6 +1541,12 @@ fn options(line: &str) {
             // Idle CPUs' poll before the halt (K252, k252-wake-1).
             "idlepoll=on" => threads::ask_for_halt_poll(true),
             "idlepoll=off" => threads::ask_for_halt_poll(false),
+            // On, with a cap of so many us (wake-fast-1).
+            word if word.starts_with("idlepoll=") => {
+                if let Ok(us) = word["idlepoll=".len()..].parse::<u64>() {
+                    threads::ask_for_halt_poll_capped(us);
+                }
+            }
             // The switch's FS and GS bases by FSGSBASE (K252, k252-rest-1).
             "fsgsbase=off" => arch::context::ask_for_fsgsbase(false),
             "fsgsbase=on" => arch::context::ask_for_fsgsbase(true),

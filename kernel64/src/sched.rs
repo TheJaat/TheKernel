@@ -2342,16 +2342,38 @@ impl Scheduler {
     /// the request would wait for the next tick. Every way off the idle
     /// thread during the spin is an interrupt, so clearing at the entry
     /// covers them all.
+    ///
+    /// Only while another CPU runs something (wake-fast-1): a request to
+    /// choose comes from a CPU at work - a thread's wake-up, its own
+    /// interrupt's - or from an interrupt here, which ends the poll
+    /// anyway. With every other CPU idle the poll could only wait for
+    /// one of them to be woken first, by an interrupt that costs the same
+    /// either way: so it does not start, and it ends when the last other
+    /// one goes idle. An idle machine never polls.
     fn poll_before_halt(&self, cpu: usize, here: &mut impl IdleCpu) -> bool {
         let window = here.poll_window_ns();
-        if window == 0 {
+        if window == 0 || !self.another_cpu_works(cpu) {
             return false;
         }
         let c = &self.cpus[cpu];
         c.polling.store(true, SeqCst);
-        here.spin(window, &|| c.reschedule.load(SeqCst) || !c.polling.load(SeqCst));
+        here.spin(window, &|| c.reschedule.load(SeqCst) || !c.polling.load(SeqCst) || !self.another_cpu_works(cpu));
         c.polling.store(false, SeqCst);
         self.reschedule_pending(cpu)
+    }
+
+    /// Whether a CPU other than `cpu` is online and not idling: running a
+    /// thread, or asked to choose one and about to (wake-fast-1,
+    /// `poll_before_halt`) - a CPU just asked still says it idles until
+    /// its choice is made, and in a ping-pong it is the one that answers.
+    /// Read without locks: a stale answer starts or ends one poll a
+    /// moment early or late - never a lost wake-up, which `polling` alone
+    /// guards.
+    fn another_cpu_works(&self, cpu: usize) -> bool {
+        (0..self.cpu_count()).any(|c| {
+            let other = &self.cpus[c];
+            c != cpu && !other.offline.load(SeqCst) && (!other.idling.load(SeqCst) || other.reschedule.load(SeqCst))
+        })
     }
 
     /// An interrupt entered on `cpu` (K252, k252-wake-1): a poll before
@@ -6106,6 +6128,34 @@ mod tests {
         // No window (no KVM, AArch64): no spin at all.
         let m = halt_poll_round(0, DuringPoll::Asked);
         assert!(!m.spun && m.halted && m.sent.is_none());
+    }
+
+    /// wake-fast-1: with every other CPU idle, nothing but an interrupt
+    /// could ask this one, so it halts without polling - an idle machine
+    /// never polls; and a poll ends when the last other CPU goes idle.
+    #[test]
+    fn a_poll_waits_only_while_another_cpu_works() {
+        let s: &'static Scheduler = Box::leak(Box::new(one_busy_one_idle()));
+        s.take_pokes();
+        s.cpus[0].idling.store(true, SeqCst);
+        let mut m = HaltPollModel { s, window: 50_000, during: DuringPoll::Asked, enabled: true, masked: false, spun: false, sent: None, halted: false, preempted: false };
+        s.idle_round(1, &mut m);
+        assert!(!m.spun && m.halted, "no poll with nobody else at work");
+        assert!(!s.cpus[1].polling.load(SeqCst));
+        // Another at work: the poll starts; it ends once that one idles.
+        s.cpus[0].idling.store(false, SeqCst);
+        assert!(s.another_cpu_works(1));
+        s.cpus[0].idling.store(true, SeqCst);
+        assert!(!s.another_cpu_works(1));
+        // Asked to choose, still idling: at work - it answers next.
+        s.cpus[0].reschedule.store(true, SeqCst);
+        assert!(s.another_cpu_works(1));
+        s.cpus[0].reschedule.store(false, SeqCst);
+        // An offline CPU is not at work.
+        s.cpus[0].idling.store(false, SeqCst);
+        s.cpus[0].offline.store(true, SeqCst);
+        assert!(!s.another_cpu_works(1));
+        s.cpus[0].offline.store(false, SeqCst);
     }
 
     /// The end of a poll by an interrupt is only a clear of this CPU's
