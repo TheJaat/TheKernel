@@ -449,22 +449,98 @@ impl Paged {
     /// Whether the page was placed: a pager that counts the pages it has
     /// there (the file service's room, j79-shared-1) counts only those.
     pub fn supply(&self, n: u64, bytes: &[u8], account: Option<&Arc<Account>>) -> Result<bool, abi::Error> {
-        if n >= self.pages() || bytes.len() != PAGE_SIZE as usize {
+        let (answer, wake) = self.place(n, bytes, account);
+        if wake {
+            self.changed.wake_all();
+        }
+        answer
+    }
+
+    /// The pager's answer for a run of pages (MEMORY_SUPPLY's
+    /// SUPPLY_RUN, mem-fast-3): the `count` pages from `first`, page `n`
+    /// of the run's bytes from `bytes_of(n)` (copied in from the pager a
+    /// page at a time: no allocation of the whole run), each placed as
+    /// `supply` would place it - the waiters woken once, at the end, not
+    /// once a page. Stops at the first page that cannot be copied or
+    /// placed (no memory): the number handled before it, placed or
+    /// there already, and how many of those were placed. That page's
+    /// refusal itself if it was the first.
+    pub fn supply_run(&self, first: u64, count: u64, mut bytes_of: impl FnMut(u64) -> Result<Vec<u8>, abi::Error>, account: Option<&Arc<Account>>) -> Result<(u64, u64), abi::Error> {
+        if count == 0 || first.checked_add(count).is_none_or(|end| end > self.pages()) {
             return Err(abi::Error::InvalidArgument);
+        }
+        let mut handled = 0;
+        let mut placed = 0;
+        let mut woken = false;
+        let mut failed = None;
+        for i in 0..count {
+            let page = match bytes_of(i) {
+                Ok(page) => page,
+                Err(error) => {
+                    // No room in the kernel's heap for the copy: the page
+                    // Missing again if it was asked for, its toucher woken
+                    // to ask once more - not left waiting for an answer
+                    // that will not come (the second review; as a frame
+                    // not had in `place`).
+                    if error == abi::Error::OutOfMemory {
+                        let mut pages = self.pages.lock();
+                        if pages.get((first + i) as usize) == Some(&Page::Asked) {
+                            pages[(first + i) as usize] = Page::Missing;
+                            woken = true;
+                        }
+                    }
+                    failed = Some(error);
+                    break;
+                }
+            };
+            let (answer, wake) = self.place(first + i, &page, account);
+            woken |= wake;
+            match answer {
+                Ok(was_placed) => {
+                    handled += 1;
+                    placed += u64::from(was_placed);
+                }
+                Err(error) => {
+                    failed = Some(error);
+                    break;
+                }
+            }
+        }
+        if woken {
+            self.changed.wake_all();
+        }
+        match failed {
+            Some(error) if handled == 0 => Err(error),
+            _ => Ok((handled, placed)),
+        }
+    }
+
+    /// Whether page `n` has a frame: there, or on its way in or out
+    /// (MEMORY_SUPPLY's SUPPLY_THERE, mem-fast-3) - a pager asked for a
+    /// page it gave in a run just now need not read it again.
+    pub fn there(&self, n: u64) -> bool {
+        self.page(n).frame().is_some()
+    }
+
+    /// `supply`'s work, without the wake: the answer, and whether the
+    /// page's waiters are to be woken.
+    fn place(&self, n: u64, bytes: &[u8], account: Option<&Arc<Account>>) -> (Result<bool, abi::Error>, bool) {
+        if n >= self.pages() || bytes.len() != PAGE_SIZE as usize {
+            return (Err(abi::Error::InvalidArgument), false);
         }
         // An answer to a FILL sent before a discard made the page Fresh
         // (K291): stale, whatever the page is now - Missing or Asked
         // again, after a write and a new STORE, it would bring back old
         // bytes (`Pages::stale_answer`).
         if self.pages.lock().stale_answer(n) {
-            return Ok(false);
+            return (Ok(false), false);
         }
         // There already (or on its way in or out: a frame of its own);
         // or Fresh in a ZERO object - never asked for, so an answer to it
         // is stale: one asked for before a discard made it Fresh (K291),
         // whose old bytes must not come back.
         if self.page(n).frame().is_some() || (self.zero && self.page(n) == Page::Fresh) {
-            return Ok(false);
+            return (Ok(false), false);
         }
         if account.is_some_and(|account| !account.charge(1)) {
             // Its toucher told, not left waiting for an answer that will
@@ -478,10 +554,7 @@ impl Paged {
                 }
                 asked
             };
-            if refused {
-                self.changed.wake_all();
-            }
-            return Err(abi::Error::OutOfMemory);
+            return (Err(abi::Error::OutOfMemory), refused);
         }
         let Some(frame) = mm::with_frames(|frames| frames.allocate_for_program()) else {
             if let Some(account) = account {
@@ -499,13 +572,11 @@ impl Paged {
                 }
                 asked
             };
-            if given_back {
-                self.changed.wake_all();
-            }
-            return Err(abi::Error::OutOfMemory);
+            return (Err(abi::Error::OutOfMemory), given_back);
         };
         // SAFETY: a fresh frame, through the direct map.
         unsafe { phys_to_virt(frame).as_mut_ptr::<u8>().copy_from_nonoverlapping(bytes.as_ptr(), PAGE_SIZE as usize) };
+        let mut asked = false;
         let taken = {
             let mut pages = self.pages.lock();
             let slot = &mut pages[n as usize];
@@ -514,6 +585,7 @@ impl Paged {
                 // `ask`): a ZERO object's Fresh page is passed over, as
                 // above, should a discard have come meanwhile.
                 Page::Missing | Page::Asked | Page::Refused | Page::Lost => {
+                    asked = *slot == Page::Asked;
                     *slot = Page::Present(frame);
                     true
                 }
@@ -530,8 +602,12 @@ impl Paged {
                 account.uncharge(1);
             }
         }
-        self.changed.wake_all();
-        Ok(taken)
+        // A toucher's page back (mem-fast-3): soon after reclaim took it,
+        // it is in use (`reclaim::refaulted`). After the pages' lock.
+        if asked {
+            crate::reclaim::refaulted(self, n);
+        }
+        (Ok(taken), true)
     }
 
     /// The pager gives page `n` back unasked (K288: swapd, which cannot

@@ -12,6 +12,7 @@ pub mod ram;
 pub mod reclaim_level;
 pub mod user_layout;
 pub mod windows;
+pub mod workingset;
 pub mod share;
 
 /// How many bytes a copy from a program's memory takes, once the range
