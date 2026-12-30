@@ -9023,6 +9023,26 @@ pub mod net {
     pub const TCP_LISTEN: u8 = 5;
     /// On a listener's channel, from the program: "one more".
     pub const LISTENER_ACCEPT: u8 = 1;
+    /// On a listener's channel, from the program (net-fast-5):
+    /// `[LISTENER_SHARE]` with one handle, one end of a new channel -
+    /// another listener of the same port, of the same kind (deferred if
+    /// it is: LISTENER_DEFER), as
+    /// SO_REUSEPORT's: the port's new connections are shared among
+    /// them, each to one that has said it will take one, in turn. Only
+    /// a holder of one of the port's listeners can add one. The new
+    /// channel's first message is the answer: `[OK]`, or NO_ROOM.
+    /// The port is listened on until the last of them is closed.
+    pub const LISTENER_SHARE: u8 = 2;
+    /// On a ringed listener's channel, from the program (net-fast-5):
+    /// `[LISTENER_DEFER]` - from now on a connection is handed over
+    /// once its first bytes (or its end) have come, or DEFER_MS after
+    /// it was made, as Linux's TCP_DEFER_ACCEPT: the accept and the
+    /// first read are one wake. For protocols whose client speaks
+    /// first.
+    pub const LISTENER_DEFER: u8 = 3;
+    /// How long a deferred listener's connection waits for its first
+    /// bytes before it is handed over without them (ms).
+    pub const DEFER_MS: u64 = 1000;
     /// `[FILTER_SET, rules...]` (K56), each rule FilterRule::SIZE bytes:
     /// the packet filter's rules from now on, in place of the old. Only
     /// on "net.admin"'s channel. Answer: `[OK]`, NOT_ALLOWED, or
@@ -9403,6 +9423,18 @@ pub mod net {
     pub const TCP_CONNECTOR: u8 = 28;
     /// The most connections a ringed listener is asked for at once.
     pub const ACCEPT_AHEAD_MAX: u8 = 16;
+    /// `[TCP_CONNECT_FIRST, then a TCP_CONNECT_RINGED or
+    /// TCP_CONNECT6_RINGED request, then the first bytes to send]`
+    /// (net-fast-5), on a connector, with the same handles: as that
+    /// request, and the bytes (1 to FIRST_MAX) sent as soon as the
+    /// connection is made, before it is answered - a client's first
+    /// write with no wake of the program and none of the service in
+    /// between. TCP Fast Open's aim without its cookie: the bytes go
+    /// after the handshake, not in the SYN, so nothing changes on the
+    /// wire. Refused BAD_REQUEST by a service from before.
+    pub const TCP_CONNECT_FIRST: u8 = 29;
+    /// The most first bytes TCP_CONNECT_FIRST carries.
+    pub const FIRST_MAX: usize = 4096;
 
     /// TCP_CONNECT_RINGED's request, or TCP_CONNECT6_RINGED's for an
     /// address of 16 bytes: the request and its length.
