@@ -30,12 +30,23 @@ disk() { # disk FILE PROGRAM: 2048 blocks of 4 KiB, the program in /bin
 }
 # First (watch-sweep-1, MaK-WSL's finding): a watch on a quiet
 # directory made and closed with nothing changed after it, twice, `ps`
-# after each - the same number of channels: the file service let its
-# end of each watch go when it was closed, not at a change that never
-# comes. (The first `ps`, before any program from the disk, is not
+# after each - the file service's handles the same after both: it let
+# its end of each watch go when it was closed, not at a change that
+# never comes. (The first `ps`, before any program from the disk, is not
 # compared: the first such program costs a channel, once - on the PC,
 # 99 then 100 then 100.)
-KEYS="$(keys 'ps') ret ~ $(keys 'with files watchcheck quiet') ret ~~ $(keys 'ps') ret ~ $(keys 'with files watchcheck quiet') ret ~~ $(keys 'ps') ret ~ $(keys 'with files watchcheck') ret ~~ $(keys 'echo == end ==') ret ~"
+#
+# The service hears of a closed end as an event of its own, after the
+# program has ended - and `ps` may come first: under load on AArch64
+# (TCG), fs still held the second watch's end at the `ps` straight
+# after it, 1 run in 3 to 6, and had let it go a moment later
+# (batch1-watch-fix; MaK-WSL's "watch64 on aarch64: a channel released
+# late", 2026-12-27). So three `ps` after each watch: the service's
+# handles after the first are the last of its three (settled), and the
+# second watch let go if any of its three shows the same handles. An end kept for good shows in
+# all three.
+PS3="$(keys 'ps') ret ~ $(keys 'ps') ret ~ $(keys 'ps') ret ~"
+KEYS="$(keys 'ps') ret ~ $(keys 'with files watchcheck quiet') ret ~~ $PS3 $(keys 'with files watchcheck quiet') ret ~~ $PS3 $(keys 'with files watchcheck') ret ~~ $(keys 'echo == end ==') ret ~"
 
 echo "Booting x86_64 and AArch64 to check change notification (logs: $LOG.*)..."
 disk "$DISK.x86_64" "$5"
@@ -50,25 +61,34 @@ for arch in x86_64 aarch64; do
     line=$(grep -aoE "watchcheck: [0-9]+ checks passed" "$log" | head -1)
     [ -n "$line" ] || fail "$arch: no 'watchcheck: N checks passed' (log: $log)"
     grep -aq "watchcheck: a watch on wquiet made and closed" "$log" || fail "$arch: the quiet watch was not made and closed (log: $log)"
-    counts=$(tr -d '\r' < "$log" | grep -aoE "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" | head -3 | sed 's/.* \([0-9]*\) channels/\1/')
-    first=$(echo "$counts" | sed -n 2p)
-    second=$(echo "$counts" | sed -n 3p)
-    [ -n "$first" ] && [ -n "$second" ] || fail "$arch: ps did not count channels three times (log: $log)"
-    # The file service's own handles (both fs processes' HANDLES in `ps`)
-    # at the same two `ps`: an end it kept shows there. Where the totals
-    # differ, the service's handles decide: another program still
-    # starting meanwhile changes the total and nothing of the watch's
-    # (stack-night-5's full test64: net, still answering its router at
-    # the second `ps`, held one channel more than at the third - 257
-    # then 256, fs's 32 and 10 the same at both).
-    fs_handles() { tr -d '\r' < "$log" | awk -v want="$1" '/^ *PID +NAME +STATE/ {n++} n == want && $2 == "fs" {s = s " " $NF} END {print s}'; }
-    if [ "$first" = "$second" ]; then
-        echo "change notification ($arch): $line; a closed watch let go at once ($first channels before and after)"
-    else
-        fs_first=$(fs_handles 2)
-        fs_second=$(fs_handles 3)
-        [ -n "$fs_first" ] && [ "$fs_first" = "$fs_second" ] \
-            || fail "$arch: $second channels after a second closed watch on a quiet directory, $first after the first, the file service's handles$fs_first then$fs_second: the service kept its end"
-        echo "change notification ($arch): $line; a closed watch let go at once (the file service's handles$fs_first before and after; $first then $second channels in all - another program's)"
-    fi
+    # The file service's own handles (both fs processes' HANDLES) at
+    # each of the seven `ps` (the first before any program from the
+    # disk): an end it kept shows there. They alone decide: the totals
+    # change with other programs (stack-night-5's full test64: net,
+    # still answering its router at the second `ps`, held one channel
+    # more than at the third - 257 then 256, fs's 32 and 10 the same at
+    # both), and another's channel let go could hide one fs kept. Each
+    # `ps` is read from its header to its totals line, and both are
+    # counted: a header broken by a line of the log would shift them.
+    counts=$(tr -d '\r' < "$log" | grep -aoE "^[0-9]+ processes, [0-9]+ threads, [0-9]+ channels" | head -7 | sed 's/.* \([0-9]*\) channels/\1/')
+    [ "$(echo "$counts" | grep -c .)" = 7 ] || fail "$arch: ps did not count channels seven times (log: $log)"
+    [ "$(tr -d '\r' < "$log" | grep -acE '^ *PID +NAME +STATE')" = 7 ] || fail "$arch: ps did not list the processes seven times (log: $log)"
+    fs_handles() { tr -d '\r' < "$log" | awk -v want="$1" '/^ *PID +NAME +STATE/ {n++; inside = 1; next} /^[0-9]+ processes, / {inside = 0} inside && n == want && $2 == "fs" {s = s " " $NF} END {print s}'; }
+    first=$(echo "$counts" | sed -n 4p)
+    fs_first=$(fs_handles 4)
+    [ -n "$fs_first" ] || fail "$arch: ps showed no file service (log: $log)"
+    settled=""
+    seen=""
+    for n in 5 6 7; do
+        total=$(echo "$counts" | sed -n ${n}p)
+        fs_now=$(fs_handles $n)
+        seen="$seen; $total channels, fs's$fs_now"
+        if [ "$fs_now" = "$fs_first" ]; then
+            settled="(the file service's handles$fs_first before and after, at the $n. ps; $first then $total channels in all)"
+            break
+        fi
+    done
+    [ -n "$settled" ] \
+        || fail "$arch: after a second closed watch on a quiet directory, at three ps$seen - after the first, $first channels, fs's$fs_first: the service kept its end"
+    echo "change notification ($arch): $line; a closed watch let go $settled"
 done
