@@ -9449,6 +9449,84 @@ pub mod net {
     pub const GATEWAY_SET: u8 = 22;
     /// GATEWAY_SET's gateway for "the lease's again".
     pub const GATEWAY_FROM_DHCP: [u8; 4] = [255; 4];
+
+    // Connections with fewer hops (net-fast-4). A connection used to
+    // cost the program a request to the service's control thread, which
+    // ordered the shard's thread to make it; then the rings, sent on the
+    // connection's channel, and the program's answer to them - each a
+    // message, and on one CPU a switch. Now, as Linux makes a connect a
+    // single call and SO_REUSEPORT gives each listening thread its own
+    // queue: the program asks a shard's thread straight (TCP_CONNECTOR),
+    // the rings come in the answer, taken for granted as a STREAM_RINGS
+    // answered 2 would; an accepted connection's rings come with it, and
+    // a listener is asked for several connections at once. A service
+    // before these answers BAD_REQUEST to TCP_CONNECTOR, and a program
+    // keeps to the requests above; one before them is served as it was.
+
+    /// `[TCP_CONNECT_RINGED, address (4), port (2)]`: as TCP_CONNECT,
+    /// answered `[OK, port here (2)]` with one handle - the connection's
+    /// rings, memory of STREAM_RING_MEMORY bytes, zeroed, which the
+    /// program maps and uses, and follows grown rings from (as having
+    /// answered `[STREAM_RINGS, 2]`); nothing is sent for them on the
+    /// channel, and no answer to them is waited for. With no handle (no
+    /// memory for rings), the stream is in messages, as one that
+    /// answered 0.
+    pub const TCP_CONNECT_RINGED: u8 = 24;
+    /// `[TCP_CONNECT6_RINGED, address (16), port (2)]`: as
+    /// TCP_CONNECT_RINGED, to an address of either kind.
+    pub const TCP_CONNECT6_RINGED: u8 = 25;
+    /// `[TCP_LISTEN_RINGED, port (2)]`: as TCP_LISTEN, but on its
+    /// channel the program says `[LISTENER_ACCEPT, count]` for `count`
+    /// more connections at once (1 to ACCEPT_AHEAD_MAX; the service
+    /// holds at most ACCEPT_AHEAD_MAX asked for), and each comes with two
+    /// handles: its channel, then its rings (as TCP_CONNECT_RINGED's
+    /// answer) - or one, the channel, in messages.
+    pub const TCP_LISTEN_RINGED: u8 = 26;
+    /// `[TCP_LISTEN6_RINGED, port (2)]`: as TCP_LISTEN_RINGED, the
+    /// connections as TCP_LISTEN6's.
+    pub const TCP_LISTEN6_RINGED: u8 = 27;
+    /// `[TCP_CONNECTOR]`: answered `[OK]` with one handle - a channel to
+    /// one of the service's shards' threads, on which TCP_CONNECT_RINGED
+    /// and TCP_CONNECT6_RINGED go straight to it (with the same handles,
+    /// answered the same way), the control thread not in between. The
+    /// program keeps it for every connection it makes.
+    pub const TCP_CONNECTOR: u8 = 28;
+    /// The most connections a ringed listener is asked for at once.
+    pub const ACCEPT_AHEAD_MAX: u8 = 16;
+
+    /// TCP_CONNECT_RINGED's request, or TCP_CONNECT6_RINGED's for an
+    /// address of 16 bytes: the request and its length.
+    pub fn connect_ringed_encode(to: &[u8], port: u16) -> Option<([u8; 19], usize)> {
+        let mut request = [0u8; 19];
+        let [low, high] = port.to_le_bytes();
+        let op = match to.len() {
+            4 => TCP_CONNECT_RINGED,
+            16 => TCP_CONNECT6_RINGED,
+            _ => return None,
+        };
+        request[0] = op;
+        request[1..1 + to.len()].copy_from_slice(to);
+        request[1 + to.len()..3 + to.len()].copy_from_slice(&[low, high]);
+        Some((request, 3 + to.len()))
+    }
+
+    /// The address (4 or 16 bytes, in a 16 with its length) and port of
+    /// a TCP_CONNECT_RINGED or TCP_CONNECT6_RINGED; None for anything
+    /// else, or port 0.
+    pub fn connect_ringed_decode(request: &[u8]) -> Option<([u8; 16], usize, u16)> {
+        let length = match request.first() {
+            Some(&TCP_CONNECT_RINGED) => 4,
+            Some(&TCP_CONNECT6_RINGED) => 16,
+            _ => return None,
+        };
+        if request.len() != 3 + length {
+            return None;
+        }
+        let port = u16::from_le_bytes([request[1 + length], request[2 + length]]);
+        let mut to = [0u8; 16];
+        to[..length].copy_from_slice(&request[1..1 + length]);
+        (port != 0).then_some((to, length, port))
+    }
     /// Where a route came from, in ROUTES' answer (K209): an interface's
     /// own network, a lease's router, or an admin's (kept over leases).
     pub const ORIGIN_LINK: u8 = 0;
@@ -9884,6 +9962,18 @@ pub mod net {
             assert_eq!(connect_decode(&request), Some(([10, 0, 2, 2], 8080)));
             assert_eq!(connect_decode(&request[..6]), None);
             assert_eq!(connect_decode(&[TCP_CONNECT, 10, 0, 2, 2, 0x90, 0x1F, 0]), None);
+            // net-fast-4's: both kinds of address, port 0 and wrong lengths refused.
+            let (request, length) = connect_ringed_encode(&[10, 0, 2, 2], 8080).unwrap();
+            assert_eq!(&request[..length], &[TCP_CONNECT_RINGED, 10, 0, 2, 2, 0x90, 0x1F]);
+            assert_eq!(connect_ringed_decode(&request[..length]), Some(([10, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4, 8080)));
+            let six = [0xFEu8, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+            let (request, length) = connect_ringed_encode(&six, 22).unwrap();
+            assert_eq!((request[0], length), (TCP_CONNECT6_RINGED, 19));
+            assert_eq!(connect_ringed_decode(&request[..length]), Some((six, 16, 22)));
+            assert_eq!(connect_ringed_decode(&request[..length - 1]), None);
+            assert_eq!(connect_ringed_decode(&[TCP_CONNECT_RINGED, 10, 0, 2, 2, 0, 0]), None);
+            assert_eq!(connect_ringed_decode(&[TCP_CONNECT, 10, 0, 2, 2, 0x90, 0x1F]), None);
+            assert_eq!(connect_ringed_encode(&[1, 2, 3], 1), None);
             assert_eq!(connect_decode(&[TCP_LISTEN, 10, 0, 2, 2, 0x90, 0x1F]), None);
             assert_eq!(connect_decode(&connect_encode([10, 0, 2, 2], 0)), None, "there is no port 0");
             // A stream's message is a whole message: one byte of kind,
