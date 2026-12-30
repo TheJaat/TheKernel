@@ -38,7 +38,7 @@ use kernel64::ioports::PortBitmap;
 use kernel64::protections::{Access, Protections};
 use kernel64::regions::Regions;
 use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE};
-use kernel64::paging::{Flags, PageSize, PageTables};
+use kernel64::paging::{Flags, PageSize, PageTables, Translation};
 use kernel64::sched::ThreadId;
 
 use crate::arch::{mmu, syscall};
@@ -1831,12 +1831,22 @@ fn fault_in_now(address: u64, write: bool) -> Fault {
     if let Some(fault) = file_fault(&process, address, write) {
         return fault;
     }
-    if let Some(fault) = paged_fault(&process, address, write) {
-        return fault;
-    }
     let mut shoot = false;
     let fault = {
-        let mappings = process.mappings.lock();
+        let mut mappings = process.mappings.lock();
+        // A paged object's page: `paged_fault`, which takes the locks
+        // itself. Asked here, under the lock taken anyway (mem-fast-2):
+        // a fault of reserved memory - nearly every one - took the lock
+        // and looked for its mapping once more for that alone.
+        let paged = matches!(mappings.find(address), Some((_, Mapping::Object(mapping))) if mapping.object.pager().is_some());
+        if paged {
+            drop(mappings);
+            if let Some(fault) = paged_fault(&process, address, write) {
+                return fault;
+            }
+            // Unmapped meanwhile: on as for any other address.
+            mappings = process.mappings.lock();
+        }
         // Its pages are being changed, a chunk at a time with the locks
         // let go between (K?-long-unmap): the instruction runs again
         // once the walker has had the CPU - by then this page is
@@ -1867,13 +1877,14 @@ fn fault_in_now(address: u64, write: bool) -> Fault {
         // but never the program's; taken as Filled, it would fault for
         // ever. A write to a page mapped read-only goes on to `fill` as
         // before (the zero page's first write).
-        if let Some(translation) = tables.translate(VirtAddr::new(address & !(PAGE_SIZE - 1))) {
+        let found = tables.translate(VirtAddr::new(address & !(PAGE_SIZE - 1)));
+        if let Some(translation) = found {
             let users = translation.flags.contains(Flags::USER);
             if users && (!write || translation.flags.contains(Flags::WRITABLE)) {
                 return Fault::Filled;
             }
         }
-        fill(&process, &mappings, tables, address, write, &mut shoot)
+        fill(&process, &mappings, tables, address, write, found, &mut shoot)
     };
     if shoot {
         let page = address & !(PAGE_SIZE - 1);
@@ -2947,7 +2958,10 @@ impl Drop for Forget {
 /// Sets `shoot` when a page that was mapped now maps another frame
 /// (K92: the zero page, written): every CPU must forget the old one,
 /// once the caller has let the locks go (tlb.rs).
-fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables, address: u64, write: bool, shoot: &mut bool) -> Fault {
+/// `found`: what the tables held at `address` when the caller looked,
+/// its locks held since - not looked up again (mem-fast-2).
+#[allow(clippy::too_many_arguments)]
+fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables, address: u64, write: bool, found: Option<Translation>, shoot: &mut bool) -> Fault {
     // One of its file pages (J29 part 2): mapped if in memory; never
     // written. Not there, it is NotOurs here - `user_page` tells that
     // from a bad address (`Refused::Paged`), and the CPU's fault asks
@@ -2987,7 +3001,7 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
     let flags = access.page_flags(mm::no_execute());
     // Two threads may touch the same new page at once: both fault, and
     // the second to get here finds it filled.
-    if let Some(translation) = tables.translate(VirtAddr::new(page)) {
+    if let Some(translation) = found {
         // A write where the page is mapped read-only though the memory
         // is writable: the zero page, or a debugger's copy of it.
         if write && writable && !translation.flags.contains(Flags::WRITABLE) {
@@ -5508,11 +5522,12 @@ fn user_page(process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut P
     if write {
         needed |= Flags::WRITABLE;
     }
-    let translation = match tables.translate(VirtAddr::new(address)) {
+    let found = tables.translate(VirtAddr::new(address));
+    let translation = match found {
         // Written where the zero page is (K92): a frame of its own
         // first, as the program's own write would get.
         Some(translation) if !(write && !translation.flags.contains(Flags::WRITABLE) && translation.physical.align_down(PAGE_SIZE) == mm::zero_frame()) => translation,
-        _ => match fill(process, mappings, tables, address, write, shoot) {
+        _ => match fill(process, mappings, tables, address, write, found, shoot) {
             Fault::Filled => tables.translate(VirtAddr::new(address)).ok_or(Error::BadAddress)?,
             // A paged object's page not in memory, when its pager was
             // not asked first (`writable_now`).

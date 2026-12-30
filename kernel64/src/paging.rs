@@ -2322,15 +2322,26 @@ impl PageTables {
         'look: while at < end.as_u64() {
             let mut table = self.table_at(self.root, top);
             for level in (1..=top).rev() {
-                let entry = table.get(self.index(VirtAddr::new(at), level));
-                if !self.format.is_present(entry) {
-                    // Nothing below this entry: on to the next one.
+                let mut entry = table.get(self.index(VirtAddr::new(at), level));
+                while !self.format.is_present(entry) {
+                    // Nothing below this entry: on to the next one - in
+                    // the same table while there is one (mem-fast-2). A
+                    // walk from the root for each absent entry made an
+                    // untouched 1 MiB mapping's unmap, in a 2 MiB whose
+                    // table a neighbour had made, 256 walks of four
+                    // levels: most of an mmap and munmap's cost.
                     let span = self.format.covers(level);
                     match (at & !(span - 1)).checked_add(span) {
                         Some(next) => at = next,
                         None => return None,
                     }
-                    continue 'look;
+                    let i = self.index(VirtAddr::new(at), level);
+                    if at >= end.as_u64() || i == 0 {
+                        // Done, or past this table's last entry: the
+                        // next is found from the root.
+                        continue 'look;
+                    }
+                    entry = table.get(i);
                 }
                 // A page (4 KiB, or a big one), or the table of the
                 // level below.
@@ -3424,6 +3435,71 @@ mod tests {
             let (memory, tables) = setup_in(64, format);
             skipping_finds_what_page_by_page_finds(memory, tables);
         }
+    }
+
+    /// mem-fast-2: absent entries are skipped inside their table, not
+    /// each from the root. Random pages, a few big ones, in a handful of
+    /// tables, and random ranges over them - some starting or ending in
+    /// a table's middle, some crossing tables: `next_present` finds what
+    /// the page-by-page walk finds, in every shape.
+    #[test]
+    fn skipping_inside_a_table_finds_what_page_by_page_finds() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for format in [Format::X86_64, Format::AArch64, Format::X86_64La57, Format::Sv39, Format::Sv48, Format::Sv57, Format::X86Pae, Format::LoongArch, Format::S390x, Format::Radix] {
+            for round in 0..4 {
+                let (mut memory, mut tables) = setup_in(64, format);
+                // 16 MiB at 1 GiB - 4 MiB: eight 2 MiB tables, across
+                // a 1 GiB line (a level-2 table's end).
+                let window = (1u64 << 30) - (4 << 20)..(1u64 << 30) + (12 << 20);
+                let pages = (window.end - window.start) / PAGE_SIZE;
+                for n in 0..(20 + 40 * round) {
+                    let page = window.start + next(pages) * PAGE_SIZE;
+                    let _ = tables.map(VirtAddr::new(page), PhysAddr::new((n + 1) * PAGE_SIZE), PageSize::Size4K, RW, &mut memory);
+                }
+                if round % 2 == 1 {
+                    let big = window.start + next((window.end - window.start) / BIG) * BIG;
+                    let _ = tables.map(VirtAddr::new(big), PhysAddr::new(1 << 30), PageSize::Size2M, RW, &mut memory);
+                }
+                for _ in 0..40 {
+                    let a = window.start + next(pages) * PAGE_SIZE;
+                    let b = window.start + next(pages + 1) * PAGE_SIZE;
+                    let range = a.min(b)..a.max(b);
+                    let (found, _) = mapped_skipping(&tables, range.clone());
+                    assert_eq!(found, mapped_page_by_page(&tables, range.clone()), "{format:?} {range:#x?}");
+                    // And each answer the first mapped page at or after where it starts.
+                    let first = mapped_page_by_page(&tables, range.clone()).first().copied();
+                    let got = tables.next_present(VirtAddr::new(range.start), VirtAddr::new(range.end)).map(|v| v.as_u64());
+                    match (first, got) {
+                        (None, Some(at)) => assert!(tables.translate(VirtAddr::new(at)).is_none(), "{format:?}"),
+                        (Some(f), Some(at)) => assert!(at <= f, "{format:?}: {at:#x} past {f:#x}"),
+                        (Some(f), None) => panic!("{format:?}: {f:#x} missed"),
+                        (None, None) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// An untouched mapping's unmap in a 2 MiB whose table exists: no
+    /// page mapped there, one answer (mem-fast-2's mmap and munmap).
+    #[test]
+    fn an_empty_stretch_of_a_present_table_is_one_answer() {
+        let (mut memory, mut tables) = setup(16);
+        tables.map(VirtAddr::new(0x40_0000), PhysAddr::new(PAGE_SIZE), PageSize::Size4K, RW, &mut memory).unwrap();
+        assert_eq!(mapped_skipping(&tables, 0x40_1000..0x50_0000), (Vec::new(), 1));
+        // To the lower half's end (an end past 48 bits wraps round to
+        // the root's first entry, as it always did: callers give a
+        // region's end).
+        assert_eq!(tables.next_present(VirtAddr::new(0x40_1000), VirtAddr::new(1 << 47)), None);
+        tables.map(VirtAddr::new(0x5F_F000), PhysAddr::new(2 * PAGE_SIZE), PageSize::Size4K, RW, &mut memory).unwrap();
+        assert_eq!(tables.next_present(VirtAddr::new(0x40_1000), VirtAddr::new(0x5F_F000)), None);
+        assert_eq!(tables.next_present(VirtAddr::new(0x40_1000), VirtAddr::new(0x60_0000)), Some(VirtAddr::new(0x5F_F000)));
     }
 
     #[test]
