@@ -4252,58 +4252,50 @@ mod tests {
         // login-screen-1: the start's side (ipc.rs's spawn) sets the new
         // process's group, fences, then reads the seal; the seal's side
         // (job_terminal SEAL) sets the seal, fences, then reads every
-        // process's group and kills those inside. Each start here is a
-        // slot that gets its group and then either runs or is refused;
-        // whatever the interleaving, no start runs inside the sealed
-        // group unseen by the sweep.
-        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
-        use std::sync::{Arc as StdArc, Mutex};
-        for round in 0..200 {
+        // process's group and kills those inside. Modelled with the real
+        // `seal` and `sealed_around` and plain Relaxed flags for "the
+        // process is listed in the group" - only the two fences order
+        // them (a store-buffering pair: each side stores, fences, then
+        // loads the other's). Taking a fence out makes a failure possible
+        // (x86 reorders a store after a later load), but the window is a
+        // few cycles and a run seldom hits it: the fences are the proof,
+        // this test checks the logic around them - however the start and
+        // the seal interleave, no start runs unseen by the seal's sweep.
+        use std::sync::atomic::{fence, AtomicBool, AtomicU8, Ordering::{Relaxed, SeqCst}};
+        use std::sync::Arc as StdArc;
+        const STARTS: usize = 64;
+        for round in 0..2000 {
             let session = Group::new();
-            let all: StdArc<Mutex<Vec<StdArc<Mutex<Option<Arc<Group>>>>>>> = StdArc::new(Mutex::new(Vec::new()));
-            let started: StdArc<Mutex<Vec<(StdArc<Mutex<Option<Arc<Group>>>>, StdArc<AtomicBool>)>>> = StdArc::new(Mutex::new(Vec::new()));
-            let starters: Vec<_> = (0..4)
-                .map(|_| {
-                    let (session, all, started) = (session.clone(), all.clone(), started.clone());
-                    std::thread::spawn(move || {
-                        for _ in 0..8 {
-                            // Listed first (process.rs: ALL at the load),
-                            // its group set after (`set_sched_group`).
-                            let slot = StdArc::new(Mutex::new(None));
-                            all.lock().unwrap().push(slot.clone());
-                            let group = Group::within(&session);
-                            *slot.lock().unwrap() = Some(group.clone());
-                            core::sync::atomic::fence(SeqCst);
-                            if group.sealed_around() {
-                                continue; // refused
-                            }
-                            started.lock().unwrap().push((slot, StdArc::new(AtomicBool::new(false))));
-                        }
-                    })
+            // Per start: in the group (the process table's word), and
+            // what came of it (1 ran, 2 refused).
+            let joined: StdArc<Vec<AtomicBool>> = StdArc::new((0..STARTS).map(|_| AtomicBool::new(false)).collect());
+            let outcome: StdArc<Vec<AtomicU8>> = StdArc::new((0..STARTS).map(|_| AtomicU8::new(0)).collect());
+            let go = StdArc::new(AtomicBool::new(false));
+            let starter = {
+                let (session, joined, outcome, go) = (session.clone(), joined.clone(), outcome.clone(), go.clone());
+                std::thread::spawn(move || {
+                    while !go.load(Relaxed) {
+                        core::hint::spin_loop();
+                    }
+                    for i in 0..STARTS {
+                        joined[i].store(true, Relaxed);
+                        fence(SeqCst);
+                        let refused = session.sealed_around();
+                        outcome[i].store(if refused { 2 } else { 1 }, Relaxed);
+                    }
                 })
-                .collect();
-            if round % 2 == 0 {
-                std::thread::yield_now();
+            };
+            go.store(true, Relaxed);
+            for _ in 0..(round % 50) {
+                core::hint::spin_loop();
             }
-            session.seal();
-            // The sweep: every listed process whose group is inside.
-            let swept: Vec<*const Group> = all
-                .lock()
-                .unwrap()
-                .iter()
-                .filter_map(|slot| slot.lock().unwrap().clone())
-                .filter(|group| group.is_in(&session))
-                .map(|group| Arc::as_ptr(&group))
-                .collect();
-            for starter in starters {
-                starter.join().unwrap();
-            }
-            // Every start that ran was either seen by the sweep, or ... none
-            // other: a start that set its group after the sweep read it
-            // would have seen the seal and been refused.
-            for (slot, _) in started.lock().unwrap().iter() {
-                let group = slot.lock().unwrap().clone().unwrap();
-                assert!(swept.contains(&Arc::as_ptr(&group)), "round {round}: a start ran unseen by the seal's sweep");
+            session.seal(); // the store, then a SeqCst fence
+            let swept: Vec<bool> = joined.iter().map(|flag| flag.load(Relaxed)).collect();
+            starter.join().unwrap();
+            for i in 0..STARTS {
+                if outcome[i].load(Relaxed) == 1 {
+                    assert!(swept[i], "round {round}: start {i} ran unseen by the seal's sweep");
+                }
             }
         }
     }
