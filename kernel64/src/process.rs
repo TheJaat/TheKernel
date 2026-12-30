@@ -3941,6 +3941,9 @@ pub fn start(loaded: &Loaded, handles: Vec<(Object, Rights)>, argument: u64) -> 
         // Started stopped (abi::SPAWN_STOPPED): it waits here for its
         // debugger, who may move where it starts.
         let (entry, stack, count, argument, step) = crate::debug::entry(entry, stack, count, argument);
+        // Killed before its first instruction (a group's SEAL, its
+        // starter's kill, login-screen-1): it ends here, never running.
+        stop_if_killed();
         // SAFETY: this thread runs in `process`'s address space (the
         // switch loaded its CR3 and kernel stack), which maps both -
         // or, moved by a debugger, the program faults in user mode, and
@@ -4942,6 +4945,13 @@ pub fn signal_group(group: &kernel64::sched::Group, info: abi::signal::Info) -> 
 /// (`Group::job_signal_reaches_apart`): what the kernel's job-wide
 /// SIGTTOU stopped there must be continued by the job's `fg` and ended
 /// by its `kill`. Counted the same way.
+/// JOB_TERMINAL's SEAL (login-screen-1), after `group.seal()`: SIGKILL
+/// to every process in the group and in every group inside it, apart
+/// ones too; how many had not ended.
+pub fn seal_kill(group: &kernel64::sched::Group, sender: u64) -> u64 {
+    signal_group_reaching(group, abi::signal::Info::user(abi::signal::SIGKILL, sender), true)
+}
+
 pub fn signal_job(group: &kernel64::sched::Group, info: abi::signal::Info) -> u64 {
     signal_group_reaching(group, info, kernel64::sched::Group::job_signal_reaches_apart(u64::from(info.signal)))
 }

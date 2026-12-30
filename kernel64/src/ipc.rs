@@ -1920,7 +1920,18 @@ fn spawn_from(
     // The child holds its count in its starter's account until it ends.
     // (An exec's next self takes the requester's at the exec, j57-4.)
     *loaded.started_by.lock() = started;
-    loaded.set_sched_group(group);
+    loaded.set_sched_group(Arc::clone(&group));
+    // Into a sealed group (abi::job_terminal::SEAL, login-screen-1): no.
+    // Read after the group is set and a fence, against the seal's store
+    // and fence before its kill reads each process's group (`Group::seal`):
+    // a start either is seen by that kill, or sees the seal here.
+    // An exec's next self goes beside its asker (`process::prepare`):
+    // that group's seal is the one that counts.
+    core::sync::atomic::fence(Ordering::SeqCst);
+    let joined = exec_for.as_ref().map_or(group, |requester| requester.sched_group());
+    if joined.sealed_around() {
+        return Err(Error::AccessDenied);
+    }
     if system {
         loaded.mark_system();
     }
@@ -2119,7 +2130,7 @@ pub fn sched_set(target: u64, id: u64, what: u64, value: u64) -> Result<u64, Err
 /// together), or on a group (its own). CHECK on SELF: SIGTTOU sent as
 /// `kernel64::job::terminal_check` says, and its answer.
 pub fn job_terminal(handle: u64, op: u64, value: u64) -> Result<u64, Error> {
-    use abi::job_terminal::{APART, CHECK, GET, SET, SIGNAL};
+    use abi::job_terminal::{APART, CHECK, GET, SEAL, SET, SIGNAL, WITHIN};
     let me = me()?;
     let own = handle == abi::signal::SELF;
     let group = |handle: u64, wanted: u32| -> Result<Arc<kernel64::sched::Group>, Error> {
@@ -2136,6 +2147,20 @@ pub fn job_terminal(handle: u64, op: u64, value: u64) -> Result<u64, Error> {
         // How many it reached (k45-tty-1's review); signal 0 counts only.
         // Not into a group made apart inside it (APART), but SIGCONT, SIGKILL.
         SIGNAL if !own && value <= abi::signal::MAX => Ok(process::signal_job(&*group(handle, rights::KILL)?, abi::signal::Info::user(value, me.pid))),
+        // Sealed, and every process in it and in the groups inside it -
+        // apart ones too - killed (login-screen-1): its maker's, KILL.
+        // How many had not ended; again until none.
+        SEAL if !own && value == 0 => {
+            let group = group(handle, rights::KILL)?;
+            group.seal();
+            Ok(process::seal_kill(&group, me.pid))
+        }
+        // Whether one group is inside another (login-screen-1).
+        WITHIN if !own => {
+            let inner = group(handle, 0)?;
+            let outer = group(value, 0)?;
+            Ok(u64::from(inner.is_in(&outer)))
+        }
         // A process group of its own (round2-fixes-1): its maker's, KILL.
         APART if !own && value == 0 => {
             group(handle, rights::KILL)?.set_apart();
@@ -2256,6 +2281,12 @@ pub fn sched_group_create(parent: Handle) -> Result<u64, Error> {
             _ => return Err(Error::WrongType),
         }
     };
+    // Not inside a sealed group (login-screen-1): a start in it would be
+    // refused anyway; the group itself is refused, so the caller hears it
+    // at once.
+    if group.sealed_around() {
+        return Err(Error::AccessDenied);
+    }
     // KILL (k45-2): its maker's authority over the group's processes -
     // JOB_TERMINAL's SET and SIGNAL, the shell's for its jobs. The copy
     // a program is started in is made without it (the shell's, as each

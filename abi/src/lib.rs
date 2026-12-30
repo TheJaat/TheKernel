@@ -1236,6 +1236,23 @@ pub mod job_terminal {
     /// its kill. Signal 0's count does not count them. `value` 0; once
     /// apart, for good.
     pub const APART: u64 = 4;
+    /// SEAL (login-screen-1): the group, held with KILL, is sealed - for
+    /// good: no process is started in it or in any group inside it from
+    /// now on (the start is refused, AccessDenied), nor a group made
+    /// inside it - and every process in it and in the groups inside it,
+    /// apart ones too, is sent SIGKILL. The answer: how many had not
+    /// ended (each sent it). Asked again until it answers 0, it ends a
+    /// whole session: a start racing the seal either landed in the group
+    /// before it, and is killed with the rest, or is refused - and a
+    /// process killed before its first instruction never runs one.
+    /// `value` 0.
+    pub const SEAL: u64 = 5;
+    /// WITHIN (login-screen-1): whether the group `handle` is the group
+    /// whose handle is `value`, or inside it - 1 or 0. No right needed on
+    /// either: it says nothing a holder could not find by starting a
+    /// program. init asks it of a group a start on a bound channel names
+    /// (abi::init::BIND): only one inside the bound group is taken.
+    pub const WITHIN: u64 = 6;
     /// The word's bits.
     pub const BACKGROUND: u64 = 1;
     pub const TOSTOP: u64 = 2;
@@ -1290,8 +1307,8 @@ pub mod job_terminal {
         #[test]
         fn the_answers_are_apart() {
             let answers = [GO, STOPPED, CAUGHT, ORPHANED];
-            let ops = [SET, GET, CHECK, SIGNAL];
-            for list in [answers, ops] {
+            let ops = [SET, GET, CHECK, SIGNAL, APART, SEAL, WITHIN];
+            for list in [&answers[..], &ops[..]] {
                 for (i, a) in list.iter().enumerate() {
                     assert!(list[i + 1..].iter().all(|b| b != a), "{list:?}: two the same");
                 }
@@ -4035,6 +4052,33 @@ pub mod init {
     /// with the request's handles, all but that channel, back in their
     /// order - nothing started, nothing kept. The asker may ask again.
     pub const BUSY: &[u8] = b"error: busy";
+
+    /// A start channel bound to a group (login-screen-1): asked on init's
+    /// own channel - never on a bound one, nor on carried.build-code's -
+    /// with two handles, a group of processes (startup::GROUP's kind) and
+    /// a channel for the answer. Answered there: BOUND with two handles,
+    /// the bound start channel and its control channel, or an "error: "
+    /// line (BOUND_MAX are bound already, or the group is not one).
+    ///
+    /// A start on the bound channel is a Run as on init's own, with a
+    /// reply channel of its own (REPLY) - anything else is let go of,
+    /// unanswered: the channel is shared by everyone it is given to. It
+    /// goes in the bound group (a group of its own made inside it, as a
+    /// start with GROUP does), or in the group it names if that one is
+    /// inside the bound group (job_terminal::WITHIN); never anywhere else.
+    /// An exec's next self goes beside its asker, as ever.
+    ///
+    /// SEAL on the control channel: init lets go of every start still
+    /// waiting on the bound channel, unanswered, closes it, and answers
+    /// SEALED; it serves no more. The control channel closed does the
+    /// same, unanswered: a log-in that crashed leaves nothing bound open.
+    pub const BIND: &[u8] = b"bind";
+    pub const BOUND: &[u8] = b"bound";
+    pub const SEAL: &[u8] = b"seal";
+    pub const SEALED: &[u8] = b"sealed";
+    /// The most channels bound at once (each is served on a thread of
+    /// init's own).
+    pub const BOUND_MAX: usize = 8;
 
     /// `arguments` and `environment` as one Run's `arguments`, for a
     /// `kind` with ENVIRONMENT: the arguments' length in two bytes
