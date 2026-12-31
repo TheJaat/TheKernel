@@ -1704,6 +1704,14 @@ impl MemoryObject {
         self.owned
     }
 
+    /// What it is, for MEMORY_INFO (webkit-1): `abi::memory_info`'s
+    /// kinds. Only PLAIN can never make a touch wait on a pager.
+    /// `pager()`, not `paged`: an alias of a clean object has no pages of
+    /// its own, is owned and sealable, and still waits on that pager.
+    pub fn kind(&self) -> u64 {
+        abi::memory_info::kind_of(self.pager().is_some(), self.is_mixed(), self.owned, self.sealable)
+    }
+
     /// A new object holding a copy of this one's bytes - for the kernel
     /// to read what a process prepared (a program file) without anyone
     /// changing it meanwhile, when someone else could. In fresh frames,

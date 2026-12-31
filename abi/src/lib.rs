@@ -1153,8 +1153,9 @@ pub mod call {
     /// JOB_TERMINAL, 108 SCHED_GROUP_WEIGHT, 112 and 113 K251's register
     /// calls; 110, 111 and 114 free in this stack.)
     /// (CPU_POWER, 116, k157-cpu-power-1.)
-    /// (TIME_PAGE, 117, spawn-fast-1: the highest now.)
-    pub const LAST: u64 = TIME_PAGE;
+    /// (TIME_PAGE, 117, spawn-fast-1.)
+    /// (MEMORY_INFO, 118, webkit-1: the highest now.)
+    pub const LAST: u64 = MEMORY_INFO;
     /// cpu_power(handle, op, cpu, value, out) (K157, k157-cpu-power-1):
     /// the CPUs' power policy's levers - the longest idle-state exit
     /// latency an idle CPU may take, and each CPU's speed floor, ceiling
@@ -1172,6 +1173,20 @@ pub mod call {
     /// every program, holding only what CLOCK tells anyone. NotFound if
     /// the kernel has none (no memory for it at boot): CLOCK then. 117.
     pub const TIME_PAGE: u64 = 117;
+    /// memory_info(handle) -> word (webkit-1): what a memory object is,
+    /// and its size - for a program handed someone else's object, before
+    /// it maps and touches it. A touch of a paged object's page waits on
+    /// its pager, which may be the very program that handed it over, and
+    /// may never answer or answer "lost" (MEMORY_SUPPLY's page 0, which
+    /// ends the toucher). Only `memory_info::PLAIN` memory can never make
+    /// a touch wait on another program. The word is the size in bytes
+    /// with the kind in its low bits (`memory_info::kind`,
+    /// `memory_info::size`): every object is whole pages, and no page is
+    /// smaller than PAGE_SIZE_MIN. Needs no right, as MEMORY_SIZE does
+    /// not; a pager's own handle to its object is answered too (PeerClosed
+    /// once the object is gone). WrongType for a handle to anything else.
+    /// MEMORY_SIZE stays as it is. 118.
+    pub const MEMORY_INFO: u64 = 118;
     /// job_terminal(handle, op, value) (K45, k45-k253-1, k45-2): a job's
     /// place at its terminal, which its shell keeps on the job's group of
     /// processes - `job_terminal`'s module says each op. SET and SIGNAL
@@ -1968,6 +1983,115 @@ pub mod memory_map {
     /// a mixed one.
     pub fn trusted_pager_refused(paged: bool, clean: bool, mixed: bool) -> bool {
         mixed || (paged && !clean)
+    }
+}
+
+/// MEMORY_INFO's answer (webkit-1): an object's kind and size in one
+/// word.
+pub mod memory_info {
+    /// Plain memory: RAM frames, made by MEMORY_CREATE (or composed of
+    /// sealed plain memory, whose frames are its parts'). A touch never
+    /// waits on another program. The only kind a program may map from
+    /// someone it does not trust. Not sealed for that: the sender may
+    /// still write it while the receiver reads, so a receiver copies
+    /// before it checks.
+    pub const PLAIN: u64 = 1;
+    /// A paged object (MEMORY_PAGED), or an alias of a clean one: its
+    /// pages come from a pager, which may be any program.
+    pub const PAGED: u64 = 2;
+    /// A mixed object (imaged's images): some pages a clean pager's.
+    pub const MIXED: u64 = 3;
+    /// A device's memory: not RAM, and not the kernel's to free.
+    pub const DEVICE: u64 = 4;
+    /// DMA memory: RAM a device may write whatever the mappings say, so
+    /// it cannot be sealed. Also the GPU's screens and the kernel's own
+    /// contiguous pages (the time page).
+    pub const DMA: u64 = 5;
+
+    /// The bits of the word that hold the kind: below the smallest page,
+    /// which every size is a multiple of.
+    pub const KIND_MASK: u64 = crate::PAGE_SIZE_MIN - 1;
+
+    /// The kind of an object that is `paged` (or an alias of a paged
+    /// object), `mixed`, whose frames are its own (`owned`, not a
+    /// device's), and `sealable` (plain memory: the kernel seals nothing
+    /// else). A pager comes first: an alias is owned and sealable, and
+    /// still waits on its pager.
+    pub fn kind_of(paged: bool, mixed: bool, owned: bool, sealable: bool) -> u64 {
+        if mixed {
+            MIXED
+        } else if paged {
+            PAGED
+        } else if !owned {
+            DEVICE
+        } else if !sealable {
+            DMA
+        } else {
+            PLAIN
+        }
+    }
+
+    /// MEMORY_INFO's word for an object of `kind` and `size` bytes. None
+    /// for a size that is not whole small pages, or a kind that does not
+    /// fit: never sent.
+    pub fn word(kind: u64, size: u64) -> Option<u64> {
+        (size & KIND_MASK == 0 && kind != 0 && kind <= KIND_MASK).then_some(size | kind)
+    }
+
+    /// The kind in MEMORY_INFO's word.
+    pub fn kind(word: u64) -> u64 {
+        word & KIND_MASK
+    }
+
+    /// The size, in bytes, in MEMORY_INFO's word.
+    pub fn size(word: u64) -> u64 {
+        word & !KIND_MASK
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn kinds() {
+            // MEMORY_CREATE's object, and a composed one.
+            assert_eq!(kind_of(false, false, true, true), PLAIN);
+            // MEMORY_PAGED's, and an alias of a clean one (owned and
+            // sealable, but its pages are a pager's).
+            assert_eq!(kind_of(true, false, true, false), PAGED);
+            assert_eq!(kind_of(true, false, true, true), PAGED);
+            assert_eq!(kind_of(true, false, false, false), PAGED);
+            // A mixed object is never PAGED or PLAIN.
+            assert_eq!(kind_of(false, true, true, true), MIXED);
+            assert_eq!(kind_of(true, true, true, false), MIXED);
+            assert_eq!(kind_of(false, false, false, false), DEVICE);
+            assert_eq!(kind_of(false, false, false, true), DEVICE);
+            assert_eq!(kind_of(false, false, true, false), DMA);
+            // PLAIN only when nothing else holds.
+            for bits in 0..16u8 {
+                let (p, m, o, s) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+                assert_eq!(kind_of(p, m, o, s) == PLAIN, !p && !m && o && s, "{bits:04b}");
+            }
+        }
+
+        #[test]
+        fn words() {
+            for kind in [PLAIN, PAGED, MIXED, DEVICE, DMA] {
+                for size in [4096u64, 8192, 64 << 10, 4 << 30] {
+                    let w = word(kind, size).unwrap();
+                    assert_eq!((super::kind(w), super::size(w)), (kind, size));
+                }
+            }
+            // Every kind fits the mask, and differs.
+            let all = [PLAIN, PAGED, MIXED, DEVICE, DMA];
+            assert!(all.iter().all(|&k| k != 0 && k <= KIND_MASK));
+            assert!(all.iter().enumerate().all(|(i, a)| all[i + 1..].iter().all(|b| a != b)));
+            assert_eq!(word(PLAIN, 4097), None);
+            assert_eq!(word(PLAIN, 100), None);
+            assert_eq!(word(0, 4096), None);
+            assert_eq!(word(KIND_MASK + 1, 4096), None);
+            assert_eq!(KIND_MASK, 0xFFF);
+        }
     }
 }
 

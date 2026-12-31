@@ -151,6 +151,7 @@ fn dispatch_inner(number: u64, args: &mut [u64; 6], returning_args: bool) -> u64
             call::PROCESS_KILL => ipc::kill(args[0]),
             call::PROCESS_DEBUG => crate::debug::call(args[0], args[1], args[2], args[3], args[4]),
             call::MEMORY_SIZE => ipc::memory_size(args[0]),
+            call::MEMORY_INFO => ipc::memory_info(args[0]),
             call::MEMORY_SAME_ACCOUNT => ipc::memory_same_account(args[0], args[1]),
             call::OBJECT_WAIT_UNTIL => ipc::object_wait_until(args[0], args[1], Some(args[2])),
             call::POWER => crate::power::system_power(args[0], args[1]),
