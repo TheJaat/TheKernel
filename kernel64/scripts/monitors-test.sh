@@ -77,6 +77,20 @@ said() {
     grep -aEq "$1" "$LOG" || fail "$2"
 }
 
+# A layout line, whole. The display says "[display] N monitor(s):" in
+# pieces (print! for the count, one for each monitor, println! for the
+# desktop), and another program's line can land between two of them on
+# the serial log: "[display] 2 monitor(s): 2560x1440 at 0 (scale 2),
+# 1024x768 at 2560 (scale 2),[wm] the screen is 1792x720", then
+# " one desktop 1792x720" on a line of its own (stack-batch-2's proofs:
+# two of three monitors64 boots; TheJat-WSL's hot-plug wait too). So a
+# line another program began in the middle of one is taken out, up to its
+# newline, and the two halves joined again before the pattern is looked
+# for. Only for these lines: elsewhere a cut line is a finding.
+layout_said() {
+    sed -zE ':a; s/([^\n])\[[a-z0-9_-]+\] [^\n]*\n/\1/; ta' "$LOG" | grep -aEq "$1" || fail "$2"
+}
+
 keys() {
     python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
 }
@@ -133,8 +147,13 @@ STEPS="$STEPS $(moves 5 -100 42) $(focus_click 1) $(keys 'display scale 2 1') re
 # watcher below once the shell has run "echo hotplug". The waits name
 # the new size: "the GPU's outputs changed" alone is said at the start
 # too, when D-Bus gives output 0 its mm, and "1 monitor(s)" at the
-# first layout - `see:` takes text anywhere in the log.
-STEPS="$STEPS $(keys 'echo hotplug') ret ~ see~~:outputs,changed:,0,1920x1080 see:1,monitor(s):,1920x1080"
+# first layout - `see:` takes text anywhere in the log. The layout's
+# wait is for its last piece, "one desktop 1920x1080" (said once, by
+# one println!): "1 monitor(s): 1920x1080" spans two of the display's
+# prints, and another program's line between them made the wait miss
+# (TheJat-WSL, batch2-files-fix-1: "[display] 1 monitor(s):[wm] the
+# screen is 1920x1080"); see layout_said below.
+STEPS="$STEPS $(keys 'echo hotplug') ret ~ see~~:outputs,changed:,0,1920x1080 see:one,desktop,1920x1080"
 
 # The watcher: QEMU's VNC server on a socket of its own, asked for the
 # new size once the line has run.
@@ -238,7 +257,7 @@ assert row == [blue, white, blue, white, blue, white], row
 PY
 echo "  sharp at scale 2: its stripes one screen pixel wide"
 
-said '\[display\] 2 monitor\(s\): 2560x1440 at 0 \(scale 2\), 1024x768 at 2560 \(scale 1\), one desktop 2304x768' "the second monitor did not come on"
+layout_said '\[display\] 2 monitor\(s\): 2560x1440 at 0 \(scale 2\), 1024x768 at 2560 \(scale 1\), one desktop 2304x768' "the second monitor did not come on"
 # Dragged onto the second: scale 1, the same size on the desktop.
 said '\[display\] window [0-9]+ on output 1: its scale 2 -> 1' "sharp, dragged onto the second monitor, was not given its scale"
 said '\[sharp\] scale 1' "sharp was not told scale 1"
@@ -264,7 +283,7 @@ said '\[display\] window [0-9]+ takes no dropped files: the drag.s text pasted, 
 
 # The second monitor doubled by hand: sharp on it, told scale 2.
 said '\[display\] output 1: scale 2' "display scale 2 1 was not taken"
-said '\[display\] 2 monitor\(s\): 2560x1440 at 0 \(scale 2\), 1024x768 at 2560 \(scale 2\), one desktop 1792x720' "the second monitor was not doubled"
+layout_said '\[display\] 2 monitor\(s\): 2560x1440 at 0 \(scale 2\), 1024x768 at 2560 \(scale 2\), one desktop 1792x720' "the second monitor was not doubled"
 said '\[display\] window [0-9]+ on output 1: its scale 1 -> 2' "sharp was not given the second monitor's new scale"
 [ -s "$LOG.two.ppm" ] || fail "no picture of the second monitor"
 # sharp's own last move (calc's title bar, clicked, is logged as a move too).
@@ -293,7 +312,7 @@ echo "  sharp at scale 2 on the second monitor, chosen by hand: sharp"
 grep -aq 'vnc-resize: asked for 1920x1080' "$LOG.resize" || fail "the host's monitor was not resized through VNC: $(cat "$LOG.resize" 2>/dev/null)"
 said "\\[gpu\\] the display's configuration changed: output 0 1920x1080 output 1 none" "the GPU's driver did not see the host's monitors change"
 said "\\[display\\] the GPU's outputs changed: 0 1920x1080 1 none" "the display was not told the GPU's outputs"
-said '\[display\] 1 monitor\(s\): 1920x1080 at 0 \(scale 1\), one desktop 1920x1080' "the desktop was not laid out on the one monitor left"
+layout_said '\[display\] 1 monitor\(s\): 1920x1080 at 0 \(scale 1\), one desktop 1920x1080' "the desktop was not laid out on the one monitor left"
 said "\\[display\\] window $sharp moved to output 0 at \\([0-9]+, [0-9]+\\), still 240x80" "sharp was not moved off the monitor taken away"
 said "\\[display\\] window $sharp on output 0: its scale 2 -> 1" "sharp was not given the scale of the monitor it was moved to"
 # The new monitor's EDID read again: VNC gives QEMU no mm, so 100 dpi.
