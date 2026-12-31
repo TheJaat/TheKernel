@@ -2079,7 +2079,10 @@ pub mod wait {
     /// that wakes for anything else, finds keys queued already, or ends
     /// at its deadline. For a server that need not run at once to let go
     /// of what a client closed (fs: a file opened only to read), so a
-    /// client's close is no switch to it and back. object_wait refuses
+    /// client's close is no switch to it and back. (A close made while
+    /// the key is handed out - its waiter serving it - is found by the
+    /// waiter's next bind, which queues the key at once, as READY's.)
+    /// object_wait refuses
     /// it (InvalidArgument), as a kernel from before refuses it to
     /// port_bind: then READY.
     pub const QUIET_END: u64 = 4;
