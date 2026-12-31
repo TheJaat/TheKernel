@@ -5484,6 +5484,24 @@ pub mod display {
     /// settings window or the shell (`display mousekeys speed N`).
     pub const MOUSE_KEYS_SPEED: u8 = 34;
 
+    /// Nothing follows, and one handle comes with it: the sending end of
+    /// a channel for the answer (login-screen-1). To the terminal, on its
+    /// first pane only (the log-in's), at a log off: everything it keeps
+    /// for a crash of the session just ended is forgotten before the next
+    /// user is let in - every other pane closed (their shells are the
+    /// session's), the first pane's screen, history and half-typed line
+    /// cleared, the shells left with init that no pane names let go of,
+    /// and what is kept in init's memory written down again at once.
+    /// Answered FORGET and then 1 once it is all written, 0 if it could
+    /// not be (the log-in asks again, and lets no one in meanwhile). A
+    /// terminal that has nothing kept answers 1 too; on any other pane
+    /// it is refused (0).
+    pub const FORGET: u8 = 35;
+    /// The answer to FORGET: done or not.
+    pub fn forget_answer(done: bool) -> [u8; 2] {
+        [FORGET, u8::from(done)]
+    }
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
