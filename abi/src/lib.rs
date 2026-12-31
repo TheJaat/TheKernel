@@ -3377,6 +3377,33 @@ pub mod startup {
 ///   [descriptor] [WRITE]      + one handle: a stream to write to
 ///   [0]          [MOUNT] [path] + one handle: a directory, mounted
 ///   [0]          [MASK] [mask, 2 bytes]   no handle: the file mode mask
+///   [descriptor] [PAIR] [flags]          + one handle: a socket pair's end
+///   [descriptor] [SHM] [0] [mode, 4 bytes] + one handle: a memory object
+///   [0]          [BATCH] [count] [length, 2 bytes, each] [entries]
+///                             + one handle for each entry, in order
+///
+/// A PAIR is one end of a socket pair (webkit-1, design webkit.md §10):
+/// its channel, with SEND, RECEIVE, DUPLICATE and TRANSFER; `flags` are
+/// PAIR_*'s. An SHM is a shared memory object (shm_open(SHM_ANON),
+/// memfd_create, or a named one, received as one with no name): the
+/// object, with READ, DUPLICATE and TRANSFER, and WRITE only if the
+/// descriptor writes; `mode` is what fstat says of it, 0o7777 at most.
+/// A receiver refuses a PAIR or SHM handle without DUPLICATE (libc's
+/// passing.rs keeps a copy with exactly the rights listed above). Its
+/// size, id and whether it writes are not said: a receiver asks the
+/// object (memory_info, a duplicate with WRITE), since a sender's word
+/// for any of them could not be trusted. The byte after SHM is flags,
+/// none yet: 0.
+///
+/// A BATCH carries up to SET_MAX entries in one message, each bringing
+/// one handle - for a parent that hands down more descriptors than the
+/// channel's queue holds messages (CHANNEL_QUEUE_MAX). Its entries are
+/// any kind but MASK (no handle) and BATCH; they are laid out as
+/// stream::RIGHTS lays out a message's (`Set`). A library from before it
+/// cannot receive one (its room is for one handle) and stops there.
+///
+/// Decoding is strict: a flag bit not defined, a mode past 0o7777, a
+/// length that is not the kind's, and the entry is none.
 ///
 /// A MASK is not a descriptor either: the parent's umask (J122), which
 /// a child starts with as POSIX says - sent only when it is not 022,
@@ -3401,6 +3428,30 @@ pub mod descriptors {
     pub const WRITE: u8 = 3;
     pub const MOUNT: u8 = 4;
     pub const MASK: u8 = 5;
+    pub const PAIR: u8 = 6;
+    pub const SHM: u8 = 7;
+    pub const BATCH: u8 = 8;
+
+    /// A PAIR's flags: its records are SOCK_SEQPACKET's (else it is a
+    /// SOCK_STREAM pair's end) ...
+    pub const PAIR_SEQPACKET: u8 = 1;
+    /// ... it does not wait (O_NONBLOCK, a snapshot: from then on each
+    /// program's own) ...
+    pub const PAIR_NONBLOCK: u8 = 2;
+    /// ... and it was shut for writing (shutdown(SHUT_WR)) where it
+    /// came from: it sends nothing more.
+    pub const PAIR_SHUT_WRITE: u8 = 4;
+    /// Every flag a PAIR may carry; any other bit makes the entry bad.
+    pub const PAIR_FLAGS: u8 = PAIR_SEQPACKET | PAIR_NONBLOCK | PAIR_SHUT_WRITE;
+
+    /// The largest mode an SHM carries: the permission bits with
+    /// set-user-ID, set-group-ID and sticky.
+    pub const SHM_MODE_MAX: u32 = 0o7777;
+
+    /// The most entries one message carries (a BATCH, a stream::RIGHTS
+    /// record): one handle each, and a message has at most
+    /// MESSAGE_HANDLES_MAX.
+    pub const SET_MAX: usize = super::MESSAGE_HANDLES_MAX as usize;
 
     /// One descriptor, as a message says it.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3418,6 +3469,12 @@ pub mod descriptors {
         /// The parent's file mode mask (umask, J122): the permission
         /// bits, 0o777 at most. No handle comes with it.
         Mask { mask: u16 },
+        /// A socket pair's end; its channel travels with the message.
+        /// `flags` are PAIR_*'s, none other.
+        Pair { descriptor: u8, flags: u8 },
+        /// A shared memory object with no name; the object travels with
+        /// the message. `mode` is SHM_MODE_MAX at most.
+        Shm { descriptor: u8, mode: u32 },
     }
 
     impl<'a> Entry<'a> {
@@ -3464,6 +3521,48 @@ pub mod descriptors {
                     out[1] = if matches!(self, Entry::Read { .. }) { READ } else { WRITE };
                     Some(2)
                 }
+                // Nothing that would not decode is made: no flag but
+                // PAIR_FLAGS', no mode past SHM_MODE_MAX.
+                Entry::Pair { descriptor, flags } => {
+                    if out.len() < 3 || flags & !PAIR_FLAGS != 0 {
+                        return None;
+                    }
+                    out[..3].copy_from_slice(&[descriptor, PAIR, flags]);
+                    Some(3)
+                }
+                Entry::Shm { descriptor, mode } => {
+                    if out.len() < 7 || mode > SHM_MODE_MAX {
+                        return None;
+                    }
+                    out[..3].copy_from_slice(&[descriptor, SHM, 0]);
+                    out[3..7].copy_from_slice(&mode.to_le_bytes());
+                    Some(7)
+                }
+            }
+        }
+
+        /// The same entry for descriptor `descriptor` (MOUNT and MASK,
+        /// for none, stay as they are).
+        pub fn with_descriptor(self, descriptor: u8) -> Entry<'a> {
+            match self {
+                Entry::File { flags, offset, path, .. } => Entry::File { descriptor, flags, offset, path },
+                Entry::Read { .. } => Entry::Read { descriptor },
+                Entry::Write { .. } => Entry::Write { descriptor },
+                Entry::Pair { flags, .. } => Entry::Pair { descriptor, flags },
+                Entry::Shm { mode, .. } => Entry::Shm { descriptor, mode },
+                other @ (Entry::Mount { .. } | Entry::Mask { .. }) => other,
+            }
+        }
+
+        /// How many bytes `encode` makes of it.
+        pub fn encoded_len(&self) -> usize {
+            match *self {
+                Entry::File { path, .. } => 2 + 4 + 8 + path.len(),
+                Entry::Mount { path } => 2 + path.len(),
+                Entry::Mask { .. } => 4,
+                Entry::Read { .. } | Entry::Write { .. } => 2,
+                Entry::Pair { .. } => 3,
+                Entry::Shm { .. } => 7,
             }
         }
 
@@ -3488,14 +3587,32 @@ pub mod descriptors {
                     let mask = u16::from_le_bytes(*<&[u8; 2]>::try_from(rest).ok()?);
                     (mask <= 0o777).then_some(Entry::Mask { mask })
                 }
+                PAIR => match *rest {
+                    [flags] if flags & !PAIR_FLAGS == 0 => Some(Entry::Pair { descriptor, flags }),
+                    _ => None,
+                },
+                SHM => match *rest {
+                    [0, a, b, c, d] => {
+                        let mode = u32::from_le_bytes([a, b, c, d]);
+                        (mode <= SHM_MODE_MAX).then_some(Entry::Shm { descriptor, mode })
+                    }
+                    _ => None,
+                },
                 _ => None,
             }
         }
 
         pub fn descriptor(&self) -> u8 {
             match *self {
-                Entry::File { descriptor, .. } | Entry::Read { descriptor } | Entry::Write { descriptor } => descriptor,
-                // Not a descriptor: 0, which no entry is ever for.
+                Entry::File { descriptor, .. }
+                | Entry::Read { descriptor }
+                | Entry::Write { descriptor }
+                | Entry::Pair { descriptor, .. }
+                | Entry::Shm { descriptor, .. } => descriptor,
+                // Not a descriptor: 0, which no entry handed down is ever
+                // for. (In a stream::RIGHTS record the byte means
+                // nothing: 0 when sent, and ignored - read as 0 - when
+                // received.)
                 Entry::Mount { .. } | Entry::Mask { .. } => 0,
             }
         }
@@ -3504,6 +3621,167 @@ pub mod descriptors {
         /// (a file its channel, since J60; a mount its directory's).
         pub fn has_handle(&self) -> bool {
             !matches!(self, Entry::Mask { .. })
+        }
+    }
+
+    /// Entries that come in one message, each with one handle, the
+    /// handles in the entries' order - after a head of the message's
+    /// own (BATCH's two bytes, stream::RIGHTS's one):
+    ///
+    ///   [count] [length, 2 bytes, each] [entries] [rest]
+    ///
+    /// `count` is 1 to SET_MAX and is the number of handles the message
+    /// brought; the lengths (little-endian) add up to no more than the
+    /// message has. Whatever follows the entries is the rest: a RIGHTS
+    /// record's data (a BATCH has none). That is all `decode` checks:
+    /// each entry is read on its own (`entries`, each through
+    /// `Entry::decode`), so that one that is bad can be dropped and the
+    /// others kept.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Set<'a> {
+        count: usize,
+        lengths: &'a [[u8; 2]],
+        entries: &'a [u8],
+        rest: &'a [u8],
+    }
+
+    impl<'a> Set<'a> {
+        /// The set in `body` (the message after its head), which brought
+        /// `handles` handles; None if the count or the lengths are not
+        /// sound - then there is no telling where an entry, or the rest,
+        /// starts.
+        pub fn decode(body: &'a [u8], handles: usize) -> Option<Set<'a>> {
+            let (&count, body) = body.split_first()?;
+            let count = usize::from(count);
+            if count == 0 || count > SET_MAX || count != handles {
+                return None;
+            }
+            let (lengths, body) = body.split_at_checked(2 * count)?;
+            let lengths = lengths.as_chunks::<2>().0;
+            let total = lengths.iter().map(|&length| usize::from(u16::from_le_bytes(length))).sum::<usize>();
+            let (entries, rest) = body.split_at_checked(total)?;
+            Some(Set { count, lengths, entries, rest })
+        }
+
+        /// How many entries (and handles) it has: 1 to SET_MAX.
+        pub fn len(&self) -> usize {
+            self.count
+        }
+
+        /// Never: a set has one entry at least.
+        pub fn is_empty(&self) -> bool {
+            self.count == 0
+        }
+
+        /// The bytes of each entry, in order: `len()` of them.
+        pub fn entries(&self) -> impl Iterator<Item = &'a [u8]> + 'a {
+            let mut entries = self.entries;
+            self.lengths.iter().map(move |&length| {
+                // `decode` checked that the lengths fit.
+                let (entry, after) = entries.split_at(usize::from(u16::from_le_bytes(length)));
+                entries = after;
+                entry
+            })
+        }
+
+        /// What follows the entries.
+        pub fn rest(&self) -> &'a [u8] {
+            self.rest
+        }
+
+        /// How many bytes a set of `entries` with `rest` bytes after it
+        /// takes, head not counted.
+        pub fn length(entries: &[Entry<'_>], rest: usize) -> usize {
+            1 + 2 * entries.len() + entries.iter().map(Entry::encoded_len).sum::<usize>() + rest
+        }
+
+        /// `head`, then the set of `entries`, then `rest`, in `out`: the
+        /// message's length. None if it does not fit `out` or a message
+        /// (MESSAGE_MAX), if there are none
+        /// or more than SET_MAX entries, or if one is not `allowed` or
+        /// would not decode as itself. A caller that must tell "too
+        /// long" from the rest (EMSGSIZE, a batch planned by bytes)
+        /// checks `length` against MESSAGE_MAX first; after that None is
+        /// its own mistake.
+        pub fn encode(head: &[u8], entries: &[Entry<'_>], allowed: fn(&Entry<'_>) -> bool, rest: &[u8], out: &mut [u8]) -> Option<usize> {
+            let count = entries.len();
+            // A length field is 2 bytes: an entry longer is not made.
+            if count == 0 || count > SET_MAX || !entries.iter().all(|entry| allowed(entry) && entry.encoded_len() <= usize::from(u16::MAX)) {
+                return None;
+            }
+            let length = head.len() + Self::length(entries, rest.len());
+            if length > super::MESSAGE_MAX as usize {
+                return None;
+            }
+            let out = out.get_mut(..length)?;
+            out[..head.len()].copy_from_slice(head);
+            out[head.len()] = count as u8;
+            let mut at = head.len() + 1 + 2 * count;
+            for (i, entry) in entries.iter().enumerate() {
+                let n = entry.encode(&mut out[at..])?;
+                // Only what reads back as itself: a FILE or MOUNT path
+                // not from the root would arrive as a bad entry.
+                if Entry::decode(&out[at..at + n]).as_ref() != Some(entry) {
+                    return None;
+                }
+                let field = head.len() + 1 + 2 * i;
+                out[field..field + 2].copy_from_slice(&(n as u16).to_le_bytes());
+                at += n;
+            }
+            out[at..].copy_from_slice(rest);
+            Some(length)
+        }
+    }
+
+    /// A BATCH message: `[0] [BATCH]`, then a `Set` with nothing after
+    /// it. Its sender is the trusted parent, so every kind with a handle
+    /// may come in it - MOUNT too.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Batch<'a>(Set<'a>);
+
+    impl<'a> Batch<'a> {
+        /// The head of a BATCH message.
+        pub const HEAD: [u8; 2] = [0, BATCH];
+
+        /// Whether an entry may come in a batch: any with a handle.
+        pub fn allows(entry: &Entry<'_>) -> bool {
+            entry.has_handle()
+        }
+
+        /// The batch `message` is, having brought `handles` handles; None
+        /// if it is not one, or its set is not sound, or bytes follow
+        /// the entries.
+        pub fn decode(message: &'a [u8], handles: usize) -> Option<Batch<'a>> {
+            let set = Set::decode(message.strip_prefix(&Self::HEAD)?, handles)?;
+            set.rest().is_empty().then_some(Batch(set))
+        }
+
+        /// The batch of `entries`, in `out`: its length. None if it does
+        /// not fit, or `Set::encode` refuses it (a caller planning by
+        /// bytes checks `length` first).
+        pub fn encode(entries: &[Entry<'_>], out: &mut [u8]) -> Option<usize> {
+            Set::encode(&Self::HEAD, entries, Self::allows, &[], out)
+        }
+
+        /// How many bytes a batch of `entries` takes.
+        pub fn length(entries: &[Entry<'_>]) -> usize {
+            Self::HEAD.len() + Set::length(entries, 0)
+        }
+
+        /// How many entries (and handles) it has.
+        pub fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        /// Never: a batch has one entry at least.
+        pub fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+
+        /// Each entry, in order with its handle: None for one that does
+        /// not decode or may not come in a batch.
+        pub fn entries(&self) -> impl Iterator<Item = Option<Entry<'a>>> + 'a {
+            self.0.entries().map(|bytes| Entry::decode(bytes).filter(Self::allows))
         }
     }
 }
@@ -3520,6 +3798,9 @@ pub mod descriptors {
 /// part of the stream: the display, which takes text as a stream, has
 /// other messages of its own.
 ///
+/// A SOCK_SEQPACKET socket pair's end carries RIGHTS records too:
+/// data with descriptors (`RIGHTS`, `Rights`).
+///
 /// One message goes the other way, from the reader to the sender, and
 /// only when the sender is a keyboard (`startup::KEYBOARD`):
 ///
@@ -3531,6 +3812,81 @@ pub mod descriptors {
 pub mod stream {
     /// The same byte as display::TEXT: text for the screen is a stream.
     pub const DATA: u8 = super::display::TEXT;
+
+    /// On a SOCK_SEQPACKET pair's end (webkit-1, design webkit.md §10):
+    /// a record with descriptors, as sendmsg's SCM_RIGHTS sends them:
+    ///
+    ///   [RIGHTS] [count] [length, 2 bytes, each] [entries] [data]
+    ///
+    /// That is a `descriptors::Set` of 1 to SET_MAX entries, each bringing
+    /// one handle in order, then the record's data. Only kinds that bring
+    /// one handle and are a descriptor come in one: FILE, READ, WRITE,
+    /// PAIR, SHM (never MOUNT, MASK or BATCH). A FILE decodes here, but
+    /// that is no permission: libc refuses one from a peer (its channel
+    /// and path are the sender's word, §10).
+    /// An entry's descriptor byte means nothing here. Not the same byte
+    /// as DATA, as libc's pair shutdown (0x53), as WANT, UNWANT,
+    /// UNWANTED or GIVE_BACK.
+    pub const RIGHTS: u8 = 0x52;
+
+    /// A RIGHTS record, its head checked (`descriptors::Set::decode`);
+    /// each entry read on its own.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Rights<'a>(super::descriptors::Set<'a>);
+
+    impl<'a> Rights<'a> {
+        /// Whether an entry may come in a RIGHTS record.
+        pub fn allows(entry: &super::descriptors::Entry<'_>) -> bool {
+            use super::descriptors::Entry;
+            matches!(entry, Entry::File { .. } | Entry::Read { .. } | Entry::Write { .. } | Entry::Pair { .. } | Entry::Shm { .. })
+        }
+
+        /// The record `message` is, having brought `handles` handles;
+        /// None if it is not one or its head is not sound (count,
+        /// lengths) - then where its data starts is not known.
+        pub fn decode(message: &'a [u8], handles: usize) -> Option<Rights<'a>> {
+            let (&RIGHTS, body) = message.split_first()? else { return None };
+            super::descriptors::Set::decode(body, handles).map(Rights)
+        }
+
+        /// The record of `entries` and `data`, in `out`: its length.
+        /// None if it does not fit, there are none or more than SET_MAX
+        /// entries, or one may not come (`allows`) - or says a descriptor
+        /// number other than 0: the sender's numbers are its own, not
+        /// the peer's to learn. As `Set::encode`, a caller checks
+        /// `length` against MESSAGE_MAX first.
+        pub fn encode(entries: &[super::descriptors::Entry<'_>], data: &[u8], out: &mut [u8]) -> Option<usize> {
+            super::descriptors::Set::encode(&[RIGHTS], entries, |entry| Self::allows(entry) && entry.descriptor() == 0, data, out)
+        }
+
+        /// How many bytes a record of `entries` and `data` bytes takes.
+        pub fn length(entries: &[super::descriptors::Entry<'_>], data: usize) -> usize {
+            1 + super::descriptors::Set::length(entries, data)
+        }
+
+        /// How many entries (and handles) it has.
+        pub fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        /// Never: a record has one entry at least.
+        pub fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+
+        /// Each entry, in order with its handle: None for one that does
+        /// not decode or may not come (`allows`). Its descriptor byte,
+        /// the peer's to write, is ignored: every entry says 0.
+        pub fn entries(&self) -> impl Iterator<Item = Option<super::descriptors::Entry<'a>>> + 'a {
+            self.0.entries().map(|bytes| super::descriptors::Entry::decode(bytes).filter(Self::allows).map(|entry| entry.with_descriptor(0)))
+        }
+
+        /// The record's data.
+        pub fn data(&self) -> &'a [u8] {
+            self.0.rest()
+        }
+    }
+
     /// Most bytes in one message.
     pub const DATA_MAX: usize = super::MESSAGE_MAX as usize - 1;
     /// The bytes of data a stream channel (channel_flags::STREAM: a
@@ -10400,6 +10756,306 @@ mod tests {
         let root = Entry::Mount { path: "/" };
         let n = root.encode(&mut out).unwrap();
         assert_eq!(Entry::decode(&out[..n]), Some(root), "the root itself can be mounted over");
+    }
+
+    /// webkit-1 (design webkit.md §10): a socket pair's end and a shared
+    /// memory object travel, each decoded strictly.
+    #[test]
+    fn a_pair_end_and_a_memory_object_travel() {
+        use super::descriptors::*;
+        let mut out = [0u8; 16];
+        for flags in 0..=PAIR_FLAGS {
+            let pair = Entry::Pair { descriptor: 4, flags };
+            let n = pair.encode(&mut out).unwrap();
+            assert_eq!(&out[..n], &[4, PAIR, flags]);
+            assert_eq!(n, pair.encoded_len());
+            assert_eq!(Entry::decode(&out[..n]), Some(pair.clone()));
+            assert!(pair.has_handle());
+            assert_eq!(pair.descriptor(), 4);
+        }
+        assert_eq!(PAIR_FLAGS, 7);
+        for bad in [8u8, 0x10, 0x80, 0xff] {
+            assert_eq!(Entry::decode(&[4, PAIR, bad]), None, "flag bits not defined: {bad:#x}");
+            assert_eq!(Entry::Pair { descriptor: 4, flags: bad }.encode(&mut out), None, "nor made");
+        }
+        assert_eq!(Entry::decode(&[4, PAIR]), None, "no flags");
+        assert_eq!(Entry::decode(&[4, PAIR, 1, 0]), None, "too long");
+        assert_eq!(Entry::Pair { descriptor: 4, flags: 1 }.encode(&mut [0u8; 2]), None);
+
+        let shm = Entry::Shm { descriptor: 9, mode: 0o600 };
+        let n = shm.encode(&mut out).unwrap();
+        assert_eq!(&out[..n], &[9, SHM, 0, 0x80, 0x01, 0, 0]);
+        assert_eq!(n, shm.encoded_len());
+        assert_eq!(Entry::decode(&out[..n]), Some(shm.clone()));
+        assert!(shm.has_handle());
+        assert_eq!(shm.descriptor(), 9);
+        let top = Entry::Shm { descriptor: 9, mode: SHM_MODE_MAX };
+        let n = top.encode(&mut out).unwrap();
+        assert_eq!(Entry::decode(&out[..n]), Some(top));
+        assert_eq!(Entry::decode(&[9, SHM, 0, 0x00, 0x10, 0, 0]), None, "a mode past 0o7777");
+        assert_eq!(Entry::decode(&[9, SHM, 0, 0, 0, 0, 0x80]), None, "a mode's high byte");
+        assert_eq!(Entry::Shm { descriptor: 9, mode: 0o10000 }.encode(&mut out), None, "nor made");
+        assert_eq!(Entry::decode(&[9, SHM, 1, 0x80, 0x01, 0, 0]), None, "a flag, none defined");
+        assert_eq!(Entry::decode(&[9, SHM, 0x80, 0x80, 0x01, 0, 0]), None);
+        assert_eq!(Entry::decode(&[9, SHM, 0, 0x80, 0x01, 0]), None, "cut short");
+        assert_eq!(Entry::decode(&[9, SHM, 0, 0x80, 0x01, 0, 0, 0]), None, "too long");
+        assert_eq!(shm.encode(&mut [0u8; 6]), None);
+        // The kinds' numbers are the ABI.
+        assert_eq!((FILE, READ, WRITE, MOUNT, MASK, PAIR, SHM, BATCH), (1, 2, 3, 4, 5, 6, 7, 8));
+        // A batch is never an entry of its own.
+        assert_eq!(Entry::decode(&[0, BATCH, 1, 2, 0, 3, READ]), None);
+        // encoded_len agrees with encode for the kinds before.
+        let mut big = [0u8; 64];
+        for entry in [
+            Entry::File { descriptor: 3, flags: 2, offset: 5, path: "/a/b" },
+            Entry::Read { descriptor: 3 },
+            Entry::Write { descriptor: 3 },
+            Entry::Mount { path: "/m" },
+            Entry::Mask { mask: 0o22 },
+        ] {
+            assert_eq!(entry.encode(&mut big), Some(entry.encoded_len()), "{entry:?}");
+        }
+    }
+
+    /// webkit-1: more descriptors than the channel's queue holds go down
+    /// in batches of up to 8, any kind with a handle - MOUNT too, from
+    /// the trusted parent - each decoded on its own.
+    #[test]
+    fn a_batch_carries_up_to_eight_entries() {
+        extern crate std;
+        use std::vec::Vec;
+        use super::descriptors::*;
+        let entries = [
+            Entry::Mount { path: "/data" },
+            Entry::File { descriptor: 3, flags: 0o2, offset: 7, path: "/x" },
+            Entry::Read { descriptor: 4 },
+            Entry::Write { descriptor: 5 },
+            Entry::Pair { descriptor: 6, flags: PAIR_SEQPACKET },
+            Entry::Shm { descriptor: 7, mode: 0o644 },
+        ];
+        let mut out = [0u8; 256];
+        let n = Batch::encode(&entries, &mut out).unwrap();
+        assert_eq!(n, Batch::length(&entries));
+        assert_eq!(&out[..3], &[0, BATCH, 6]);
+        assert_eq!(&out[3..5], &7u16.to_le_bytes(), "the mount's length first");
+        let batch = Batch::decode(&out[..n], 6).unwrap();
+        assert_eq!(batch.len(), 6);
+        assert!(!batch.is_empty());
+        let back: Vec<Option<Entry>> = batch.entries().collect();
+        assert_eq!(back.as_slice(), entries.iter().cloned().map(Some).collect::<Vec<Option<Entry>>>().as_slice());
+        // The count must be the handles that came.
+        assert_eq!(Batch::decode(&out[..n], 5), None);
+        assert_eq!(Batch::decode(&out[..n], 7), None);
+        // Bytes after the entries, a batch has none.
+        let mut longer = out;
+        assert_eq!(Batch::decode(&longer[..n + 1], 6), None);
+        // A length past the message.
+        longer[3] = 8;
+        assert_eq!(Batch::decode(&longer[..n], 6), None);
+        // Not a batch: for a descriptor, or another kind.
+        let mut other = out;
+        other[0] = 3;
+        assert_eq!(Batch::decode(&other[..n], 6), None);
+        other[0] = 0;
+        other[1] = READ;
+        assert_eq!(Batch::decode(&other[..n], 6), None);
+        // A MASK brings no handle: never in a batch.
+        assert_eq!(Batch::encode(&[Entry::Mask { mask: 0o77 }], &mut out), None);
+        // Up to 8, and one at least.
+        let reads: [Entry; 9] = core::array::from_fn(|i| Entry::Read { descriptor: 3 + i as u8 });
+        let n = Batch::encode(&reads[..8], &mut out).unwrap();
+        assert_eq!(Batch::decode(&out[..n], 8).map(|batch| batch.len()), Some(8));
+        assert_eq!(Batch::encode(&reads, &mut out), None, "9");
+        assert_eq!(Batch::encode(&[], &mut out), None, "none");
+        assert_eq!(Batch::decode(&[0, BATCH, 0], 0), None, "a count of 0");
+        assert_eq!(Batch::decode(&[0, BATCH, 9], 9), None, "a count past 8");
+        // Too small to hold it.
+        assert_eq!(Batch::encode(&reads[..2], &mut out[..10]), None);
+        assert_eq!(Batch::encode(&reads[..2], &mut out[..11]), Some(11));
+        // A sound set whose one entry is bad: that entry alone is none.
+        let mut bad = [0u8; 16];
+        let n = Batch::encode(&reads[..2], &mut bad).unwrap();
+        bad[n - 1] = 0x7f; // the second's kind
+        let batch = Batch::decode(&bad[..n], 2).unwrap();
+        let back: Vec<Option<Entry>> = batch.entries().collect();
+        assert_eq!(back.as_slice(), &[Some(Entry::Read { descriptor: 3 }), None]);
+        // A MOUNT not from the root is not made; nor an entry longer than
+        // a length field holds.
+        assert_eq!(Batch::encode(&[Entry::Mount { path: "rel" }], &mut out), None);
+        let long = [b'/'; 70_000];
+        let path = core::str::from_utf8(&long).unwrap();
+        let mut huge = std::vec![0u8; 80_000];
+        assert_eq!(Batch::encode(&[Entry::Mount { path }], &mut huge), None);
+        assert_eq!(Batch::encode(&[Entry::Mount { path: &path[..60_000] }], &mut huge), None, "past a message");
+        // A message's worth exactly, and one byte more.
+        let fits = crate::MESSAGE_MAX as usize - Batch::length(&[Entry::Mount { path: "" }]);
+        let at_most = Entry::Mount { path: &path[..fits] };
+        assert_eq!(Batch::encode(&[at_most], &mut huge), Some(crate::MESSAGE_MAX as usize));
+        assert_eq!(Batch::encode(&[Entry::Mount { path: &path[..fits + 1] }], &mut huge), None);
+        // A MASK placed in a batch by hand is dropped too.
+        let crafted = [0, BATCH, 2, 2, 0, 4, 0, 3, READ, 0, MASK, 0x3f, 0];
+        let batch = Batch::decode(&crafted, 2).unwrap();
+        let back: Vec<Option<Entry>> = batch.entries().collect();
+        assert_eq!(back.as_slice(), &[Some(Entry::Read { descriptor: 3 }), None]);
+    }
+
+    /// webkit-1: what a peer sends is any bytes - no decode panics, and
+    /// whatever decodes encodes back to the same bytes.
+    #[test]
+    fn any_bytes_decode_without_panic_and_round_trip() {
+        extern crate std;
+        use std::vec::Vec;
+        use super::descriptors::*;
+        use super::stream::{Rights, RIGHTS};
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut message = [0u8; 64];
+        let mut out = [0u8; 128];
+        for round in 0..200_000 {
+            let length = (next() % 48) as usize;
+            for byte in &mut message[..length] {
+                // Small numbers mostly: counts, lengths and kinds that mean something.
+                *byte = if next() % 4 == 0 { next() as u8 } else { (next() % 10) as u8 };
+            }
+            if length > 0 && round % 3 == 0 {
+                message[0] = RIGHTS;
+            }
+            if length > 1 && round % 3 == 1 {
+                message[..2].copy_from_slice(&Batch::HEAD);
+            }
+            let bytes = &message[..length];
+            if let Some(entry) = Entry::decode(bytes) {
+                assert_eq!(entry.encode(&mut out), Some(length), "{bytes:?}");
+                assert_eq!(&out[..length], bytes);
+            }
+            let handles = (next() % 10) as usize;
+            if let Some(batch) = Batch::decode(bytes, handles) {
+                let entries: Vec<Option<Entry>> = batch.entries().collect();
+                assert_eq!(entries.len(), handles);
+                if let Some(all) = entries.into_iter().collect::<Option<Vec<Entry>>>() {
+                    assert_eq!(Batch::encode(&all, &mut out), Some(length), "{bytes:?}");
+                    assert_eq!(&out[..length], bytes);
+                }
+            }
+            if let Some(record) = Rights::decode(bytes, handles) {
+                let entries: Vec<Option<Entry>> = record.entries().collect();
+                assert_eq!(entries.len(), handles);
+                assert!(entries.iter().flatten().all(|entry| entry.descriptor() == 0));
+                if let Some(all) = entries.into_iter().collect::<Option<Vec<Entry>>>() {
+                    let n = Rights::encode(&all, record.data(), &mut out).unwrap();
+                    let again = Rights::decode(&out[..n], handles).unwrap();
+                    assert_eq!(again.data(), record.data());
+                    assert_eq!(again.entries().collect::<Option<Vec<Entry>>>().as_deref(), Some(all.as_slice()));
+                }
+            }
+        }
+    }
+
+    /// webkit-1: SCM_RIGHTS on a SOCK_SEQPACKET pair - one record, its
+    /// descriptors and its data; the head checked as a whole, each entry
+    /// on its own; never MOUNT, MASK or a batch from a peer.
+    #[test]
+    fn a_rights_record_carries_descriptors_and_data() {
+        extern crate std;
+        use std::vec::Vec;
+        use super::descriptors::*;
+        use super::stream::{Rights, DATA, GIVE_BACK, RIGHTS, UNWANT, UNWANTED, WANT};
+        assert!(![DATA, WANT, UNWANT, UNWANTED, GIVE_BACK, 0x53].contains(&RIGHTS));
+        let entries = [Entry::Pair { descriptor: 0, flags: PAIR_SEQPACKET | PAIR_NONBLOCK }, Entry::Shm { descriptor: 0, mode: 0o600 }];
+        let mut out = [0u8; 64];
+        let n = Rights::encode(&entries, b"hello", &mut out).unwrap();
+        assert_eq!(n, Rights::length(&entries, 5));
+        assert_eq!(&out[..6], &[RIGHTS, 2, 3, 0, 7, 0]);
+        assert_eq!(&out[n - 5..n], b"hello");
+        let record = Rights::decode(&out[..n], 2).unwrap();
+        assert_eq!(record.len(), 2);
+        assert_eq!(record.data(), b"hello");
+        let back: Vec<Option<Entry>> = record.entries().collect();
+        assert_eq!(back.as_slice(), &[Some(entries[0].clone()), Some(entries[1].clone())]);
+        // No data at all is a record too.
+        let n0 = Rights::encode(&entries[..1], b"", &mut out).unwrap();
+        assert_eq!(Rights::decode(&out[..n0], 1).map(|r| r.data().len()), Some(0));
+        // The head: count against the handles, lengths against the message.
+        let n = Rights::encode(&entries, b"hello", &mut out).unwrap();
+        assert_eq!(Rights::decode(&out[..n], 1), None);
+        assert_eq!(Rights::decode(&out[..n], 3), None);
+        assert_eq!(Rights::decode(&out[..n], 0), None);
+        let mut overrun = out;
+        overrun[4] = 0xff;
+        overrun[5] = 0xff;
+        assert_eq!(Rights::decode(&overrun[..n], 2), None, "a length past the message");
+        assert_eq!(Rights::decode(&out[..4], 2), None, "lengths cut short");
+        assert_eq!(Rights::decode(&[RIGHTS], 0), None, "no count");
+        assert_eq!(Rights::decode(&[RIGHTS, 0], 0), None, "a count of 0");
+        assert_eq!(Rights::decode(&[RIGHTS, 9], 9), None);
+        // Nine whole entries, the handles to match: still too many.
+        let mut nine_read = std::vec![RIGHTS, 9];
+        nine_read.extend([2, 0].repeat(9));
+        nine_read.extend([3, READ].repeat(9));
+        assert_eq!(Rights::decode(&nine_read, 9), None, "9 entries");
+        nine_read[1] = 8;
+        nine_read.drain(18..20);
+        assert_eq!(Rights::decode(&nine_read, 8).map(|r| (r.len(), r.data().len())), Some((8, 2)), "8 of them, and data");
+        assert_eq!(Rights::decode(&[DATA, 1, 2, 0, 3, READ], 1), None, "not a RIGHTS record");
+        assert_eq!(Rights::decode(&[], 0), None);
+        // The lengths may take the whole message: no data.
+        assert_eq!(Rights::decode(&[RIGHTS, 1, 2, 0, 3, READ], 1).map(|r| r.data().len()), Some(0));
+        // Kinds a peer may send: FILE, READ, WRITE, PAIR, SHM.
+        let ok = [
+            Entry::File { descriptor: 0, flags: 0, offset: 0, path: "/f" },
+            Entry::Read { descriptor: 0 },
+            Entry::Write { descriptor: 0 },
+            Entry::Pair { descriptor: 0, flags: 0 },
+            Entry::Shm { descriptor: 0, mode: 0 },
+        ];
+        let n = Rights::encode(&ok, b"", &mut out).unwrap();
+        let back: Vec<Option<Entry>> = Rights::decode(&out[..n], 5).unwrap().entries().collect();
+        assert!(back.iter().all(Option::is_some));
+        // Never a MOUNT or a MASK: refused to make, and dropped (that
+        // entry alone) when crafted.
+        assert_eq!(Rights::encode(&[Entry::Mount { path: "/" }], b"", &mut out), None);
+        assert_eq!(Rights::encode(&[Entry::Mask { mask: 0 }], b"", &mut out), None);
+        assert_eq!(Rights::encode(&[], b"x", &mut out), None);
+        let nine: [Entry; 9] = core::array::from_fn(|_| Entry::Read { descriptor: 0 });
+        assert_eq!(Rights::encode(&nine, b"", &mut out), None);
+        let crafted = [RIGHTS, 3, 3, 0, 2, 0, 4, 0, 0, MOUNT, b'/', 3, READ, 0, MASK, 0, 0, b'z'];
+        let record = Rights::decode(&crafted, 3).unwrap();
+        let back: Vec<Option<Entry>> = record.entries().collect();
+        assert_eq!(back.as_slice(), &[None, Some(Entry::Read { descriptor: 0 }), None], "the peer's descriptor byte ignored");
+        assert_eq!(record.data(), b"z");
+        // A length of 0: an empty entry, which is bad; the rest is data.
+        let back: Vec<Option<Entry>> = Rights::decode(&[RIGHTS, 1, 0, 0, 9, 9], 1).unwrap().entries().collect();
+        assert_eq!(back.as_slice(), &[None]);
+        assert_eq!(Rights::decode(&[RIGHTS, 1, 0, 0, 9, 9], 1).unwrap().data(), &[9, 9]);
+        // What would not decode as itself is not made: a flag not
+        // defined, a path not from the root.
+        assert_eq!(Rights::encode(&[Entry::Pair { descriptor: 0, flags: 8 }], b"", &mut out), None);
+        assert_eq!(Rights::encode(&[Entry::File { descriptor: 0, flags: 0, offset: 0, path: "" }], b"", &mut out), None);
+        assert_eq!(Rights::encode(&[Entry::File { descriptor: 0, flags: 0, offset: 0, path: "rel" }], b"", &mut out), None);
+        // The sender's descriptor numbers are not sent.
+        assert_eq!(Rights::encode(&[Entry::Read { descriptor: 3 }], b"", &mut out), None);
+        // with_descriptor: every kind keeps the rest of itself.
+        for entry in ok.iter().cloned() {
+            let moved = entry.clone().with_descriptor(5);
+            assert_eq!(moved.descriptor(), 5);
+            assert_eq!(moved.with_descriptor(0), entry);
+        }
+        assert_eq!(Entry::Mount { path: "/" }.with_descriptor(5), Entry::Mount { path: "/" });
+        assert_eq!(Entry::Mask { mask: 1 }.with_descriptor(5), Entry::Mask { mask: 1 });
+        // A batch inside a record is not an entry.
+        let crafted = [RIGHTS, 1, 7, 0, 0, BATCH, 1, 2, 0, 3, READ];
+        let back: Vec<Option<Entry>> = Rights::decode(&crafted, 1).unwrap().entries().collect();
+        assert_eq!(back.as_slice(), &[None]);
+        // An entry longer than a length field holds is not made.
+        let long = [b'/'; 70_000];
+        let path = core::str::from_utf8(&long).unwrap();
+        let mut huge = std::vec![0u8; 80_000];
+        assert_eq!(Rights::encode(&[Entry::File { descriptor: 0, flags: 0, offset: 0, path }], b"", &mut huge), None);
     }
 
     /// K100: a run request may carry a group of processes - still an
