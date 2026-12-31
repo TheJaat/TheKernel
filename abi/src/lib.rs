@@ -5499,6 +5499,17 @@ pub mod display {
     /// settings window or the shell (`display mousekeys speed N`).
     pub const MOUSE_KEYS_SPEED: u8 = 34;
 
+    /// Three bytes follow, red, green and blue (look-1): the accent colour
+    /// - the focused window's title bar and edge, the start button, and
+    /// every window's focus ring and selection, its program told
+    /// (`gui::protocol::Event::Accent`); kept by settingsd as
+    /// `desktop.accent` (`gui::accent`). Any colour: the display works out
+    /// text that reads on it. High contrast, when on, wins. From the
+    /// settings window's Appearance page, `search` or the shell (`display
+    /// accent blue|#rrggbb`). 36: 35 is login-screen-1's FORGET
+    /// (provisional, checked at merge).
+    pub const ACCENT: u8 = 36;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {

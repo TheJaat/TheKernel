@@ -322,6 +322,12 @@ steps="$steps $(keys 'display theme dark') ret next:window,1:,light,theme,off"
 # told (the terminal says it), then grey again.
 steps="$steps $(keys 'display text bgr') ret next:window,1:,subpixel,text,bgr"
 steps="$steps $(keys 'display text grey') ret next:window,1:,subpixel,text,grey"
+# The accent colour (look-1): blue - the start button, the focused
+# title bar - in a picture (taken again, 0.2 s apart, as the light
+# theme's: the last is looked at), then the amber again.
+steps="$steps $(keys 'display accent blue') ret see:[display],accent,#2b6cb0"
+for _ in 1 2 3 4 5 6; do steps="$steps !screendump,$LOG.accent.ppm"; done
+steps="$steps $(keys 'display accent amber') ret see:[display],accent,#e8a838"
 # Sticky keys' latches (K127, m8-small-1): shown in the panel and said -
 # Shift let go alone latched, again locked, a third time let go; then
 # off again. Mouse keys' speed set to the fastest and back to X's.
@@ -769,6 +775,20 @@ pale=$(light_cells "$LOG.light.ppm"); before=$(light_cells "$LOG.contrast-off.pp
 echo "the terminal's light theme (term-4): $pale pale pixels, $before before"
 [ "$pale" -ge 100000 ] || fail "the light theme did not draw the terminal pale (term-4): $pale pixels"
 [ "$before" -lt 1000 ] || fail "the dark theme's picture has the light theme's background (term-4): $before pixels"
+accent_cells() {
+    python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+print(sum(1 for i in range(0, len(pixels) - 2, 3) if pixels[i:i + 3] == bytes.fromhex(sys.argv[2])))
+' "$1" "$2"
+}
+said '\[display\] accent #2b6cb0 \(blue\), told to [1-9][0-9]* windows' "display accent blue did not reach the display (look-1)"
+said '\[display\] accent #e8a838 \(amber\), told to [1-9][0-9]* windows' "display accent amber did not bring the amber back (look-1)"
+blue=$(accent_cells "$LOG.accent.ppm" 2b6cb0); blue_before=$(accent_cells "$LOG.contrast-off.ppm" 2b6cb0)
+echo "the accent (look-1): $blue blue pixels, $blue_before before"
+[ "$blue" -ge 300 ] || fail "display accent blue did not draw the start button and the focused title bar blue (look-1): $blue pixels"
+[ "$blue_before" -lt 50 ] || fail "the amber picture already had the blue accent's colour (look-1): $blue_before pixels"
 said '\[term\] window 1: pane 1 closed' "Ctrl+Shift+W did not close the tab's pane (K271)"
 said "\\[term\\] a mouse report for the program: press of button 0 at column [0-9]+, row [0-9]+, xterm's form" "a click did not come to the program as xterm's mouse report (K273)"
 said "\\[term\\] a mouse report for the program: release of button 0 .*xterm's form" "a release did not come to the program as xterm's mouse report (K273)"
