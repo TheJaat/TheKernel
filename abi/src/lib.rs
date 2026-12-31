@@ -2051,7 +2051,8 @@ pub fn may_read_mixed(linked: bool) -> bool {
 
 pub mod port {
     /// `what`: forget the key. Shares its numbers with `wait`'s kinds
-    /// (READY 0, WRITABLE 1, JOB 3): a new kind must not be 2.
+    /// (READY 0, WRITABLE 1, JOB 3, QUIET_END 4): a new kind must not
+    /// be 2.
     pub const UNBIND: u64 = 2;
     /// Keys one port may have.
     pub const BINDINGS_MAX: usize = 4096;
@@ -2072,6 +2073,16 @@ pub mod wait {
     /// takes its `what` from these kinds, and 2 there is
     /// `port::UNBIND`.
     pub const JOB: u64 = 3;
+    /// port_bind only (speed-read-1): a channel, as READY - its key queued
+    /// for a message there or its peer's close - but the close queues it
+    /// without waking the port's waiters: taken at the waiter's next wait
+    /// that wakes for anything else, finds keys queued already, or ends
+    /// at its deadline. For a server that need not run at once to let go
+    /// of what a client closed (fs: a file opened only to read), so a
+    /// client's close is no switch to it and back. object_wait refuses
+    /// it (InvalidArgument), as a kernel from before refuses it to
+    /// port_bind: then READY.
+    pub const QUIET_END: u64 = 4;
     /// No deadline.
     pub const FOREVER: u64 = u64::MAX;
 }
