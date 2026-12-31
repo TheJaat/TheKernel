@@ -1537,6 +1537,7 @@ static CODE_CACHE_STEPS: AtomicU64 = AtomicU64::new(0);
         target_arch = "x86",
         target_arch = "arm",
         target_arch = "riscv32",
+        target_arch = "loongarch64",
         target_arch = "powerpc64",
         target_arch = "s390x",
         target_arch = "mips64",

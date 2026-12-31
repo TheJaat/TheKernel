@@ -137,13 +137,26 @@ macro_rules! program {
     };
 }
 
-/// LoongArch64 (K170): no program is built for it yet (the port
-/// contract's step 6), so each is empty - not an ELF file, which the
-/// loader refuses - and nothing is started (boot_loongarch64.rs).
+/// LoongArch64 (K170, k170-loong-1): every program, from the LoongArch
+/// build's own target directory (the Makefile's LA64_CARGO), built by
+/// `kernel-loongarch64` before the kernel for Rust's
+/// loongarch64-unknown-none. But `debug` and `stepee`, which are not
+/// built for LoongArch (their breakpoint and registers are per CPU, and
+/// the kernel's debugger has no LoongArch half yet): empty.
 #[cfg(target_arch = "loongarch64")]
 macro_rules! program {
-    ($name:literal) => {
+    ("debug") => {
         &[]
+    };
+    ("stepee") => {
+        &[]
+    };
+    ($name:literal) => {
+        include_bytes!(concat!(
+            env!("CARGO_MANIFEST_DIR"),
+            "/../../user/target/loongarch64-cc/loongarch64-unknown-none/release/",
+            $name
+        ))
     };
 }
 
@@ -362,6 +375,7 @@ pub static GS: &[u8] = program!("gs");
     target_arch = "x86",
     target_arch = "arm",
     target_arch = "riscv32",
+    target_arch = "loongarch64",
     target_arch = "powerpc64",
     target_arch = "s390x",
     target_arch = "mips64",
@@ -375,6 +389,7 @@ pub static JITRUN: &[u8] = program!("jitrun");
     target_arch = "x86",
     target_arch = "arm",
     target_arch = "riscv32",
+    target_arch = "loongarch64",
     target_arch = "powerpc64",
     target_arch = "s390x",
     target_arch = "mips64",
@@ -390,6 +405,12 @@ pub static REGS: &[u8] = program!("regs");
 /// Makefile's `kernel-riscv64` into build/c-riscv64.
 #[cfg(target_arch = "riscv64")]
 pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-riscv64/ctls"));
+/// LoongArch64's first C program (K170, k170-loong-1): the same check,
+/// its tp read and checked as RISC-V's. Built by the Makefile's
+/// `cprogs-loongarch64` (which `kernel-loongarch64` runs first) into
+/// build/c-loongarch64.
+#[cfg(target_arch = "loongarch64")]
+pub static CTLS: &[u8] = include_bytes!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../build/c-loongarch64/ctls"));
 /// i686's first C program (k175-5b-2): the same check, of the
 /// thread-locals through GS. Built by the Makefile's `ctls-i686` into
 /// build/c-i686.
@@ -423,7 +444,7 @@ pub static HID: &[u8] = program!("hid");
 /// served as `audio` serves it. Not on the PC. Built in on every other
 /// CPU since night-b17's merge: AArch64's, RISC-V's and LoongArch's
 /// programs share one list (K169, K170), and RISC-V's `virt` has the
-/// same device; LoongArch's programs are empty for now.
+/// same device.
 #[cfg(not(target_arch = "x86_64"))]
 pub static VSOUND: &[u8] = program!("vsound");
 
@@ -452,9 +473,22 @@ pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
     ("regs", REGS, 0),
 ];
 
-/// LoongArch64 (K170): none yet.
+/// LoongArch64's first programs (K170, k170-loong-1): RISC-V's checks
+/// - with `regs`, written for LoongArch - and, as the 64-bit ports',
+/// regscheck (K251's register messages in a1-a5); ctls, the first C
+/// program.
 #[cfg(target_arch = "loongarch64")]
-pub static USER_CHECK: &[(&str, &[u8], i64)] = &[];
+pub static USER_CHECK: &[(&str, &[u8], i64)] = &[
+    ("hello", HELLO, 42),
+    ("peek", PEEK, abi::KILLED),
+    ("cli", CLI, abi::KILLED),
+    ("memro", MEMRO, abi::KILLED),
+    ("spin", SPIN, 0),
+    ("heapcheck", HEAPCHECK, 0),
+    ("regs", REGS, 0),
+    ("ctls", CTLS, 0),
+    ("regscheck", REGSCHECK, 0),
+];
 
 /// SPARC64's first programs (K173, k173-5): MIPS64's checks (with
 /// regscheck, ports-64-jit-1: K251's register messages in %o1-%o5).

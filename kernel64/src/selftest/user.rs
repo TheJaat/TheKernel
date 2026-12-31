@@ -96,6 +96,7 @@ pub fn user() {
         target_arch = "x86",
         target_arch = "arm",
         target_arch = "riscv32",
+        target_arch = "loongarch64",
         target_arch = "powerpc64",
         target_arch = "s390x",
         target_arch = "mips64",
@@ -114,10 +115,11 @@ pub fn user() {
 /// without it, every READ_EXECUTE is refused. The instruction caches
 /// are made right on the way to code (`process::code_cache_steps`):
 /// once per page on ARMv7 (DCCMVAU, then ICIALLUIS and BPIALLIS), once
-/// per call on RV32 (`fence.i` here and the SBI's on the other harts)
-/// and on i686 (nothing to do: the PC's fetches follow writes). The
-/// 64-bit ports (ports-64-jit-1), whose boots run no jitcheck either:
-/// once per page on PowerPC64 (dcbst, sync, icbi, isync), MIPS64
+/// per call on RV32 (`fence.i` here and the SBI's on the other harts),
+/// on LoongArch64 (`ibar 0`: one CPU, k170-loong-1) and on i686
+/// (nothing to do: the PC's fetches follow writes). The 64-bit ports
+/// (ports-64-jit-1), whose boots run no jitcheck either: once per page
+/// on PowerPC64 (dcbst, sync, icbi, isync), MIPS64
 /// (synci and a hazard barrier; then each other CPU drops its
 /// instruction cache on an IPI, once a call) and SPARC64 (flush every
 /// 8 bytes), once per call on s390x (a
@@ -127,6 +129,7 @@ pub fn user() {
     target_arch = "x86",
     target_arch = "arm",
     target_arch = "riscv32",
+    target_arch = "loongarch64",
     target_arch = "powerpc64",
     target_arch = "s390x",
     target_arch = "mips64",
@@ -205,6 +208,8 @@ fn jit() {
         "each page's data cache cleaned (DCCMVAU) and the instruction caches dropped (ICIALLUIS)"
     } else if cfg!(target_arch = "riscv32") {
         "fence.i here and on the other harts (the SBI's)"
+    } else if cfg!(target_arch = "loongarch64") {
+        "ibar only (the hardware keeps the instruction cache coherent)"
     } else if cfg!(target_arch = "powerpc64") {
         "each page's data cache lines stored (dcbst) and instruction cache lines dropped on every CPU (icbi), then isync"
     } else if cfg!(target_arch = "sparc64") {
