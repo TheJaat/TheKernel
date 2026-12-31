@@ -2082,9 +2082,8 @@ pub mod wait {
     /// client's close is no switch to it and back. (A close made while
     /// the key is handed out - its waiter serving it - is found by the
     /// waiter's next bind, which queues the key at once, as READY's.)
-    /// object_wait refuses
-    /// it (InvalidArgument), as a kernel from before refuses it to
-    /// port_bind: then READY.
+    /// object_wait refuses it (InvalidArgument), as a kernel from before
+    /// refuses it to port_bind: then READY.
     pub const QUIET_END: u64 = 4;
     /// No deadline.
     pub const FOREVER: u64 = u64::MAX;
