@@ -23,6 +23,16 @@
 #           the terminal kept and closed its screen, so there is nothing
 #           left to forget (a log-in waiting for an answer that cannot
 #           come would keep everyone out).
+#   fourth  (login-followups-1) the log-in screen's Restart, reached by
+#           Tab - Enter held (its repeats answer nothing), Escape, then
+#           its question answered with Enter: the machine starts
+#           again (QEMU resets it) and the log-in screen asks again; then
+#           its Shut down, the question cancelled with Escape once and
+#           asked again: the machine switches off.
+#   fifth   bob's session, edit with unsaved work: Shut down from the
+#           panel's menu - its question counts the unsaved window; the
+#           log-off's grace (edit asks about its work), then every
+#           process ended, then the machine switches off.
 
 set -u
 ISO=$1
@@ -49,8 +59,8 @@ line() { echo "$(keys "$1") ret ~"; }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
 "$TFSTOOL" put "$DISK" bin/cstay "$CSTAY" > /dev/null || fail "cannot put cstay"
-echo "Booting three times on one disk for the log-in screen and Log off (logs: $LOG.first, .second, .third)..."
-boot() { DISK=$DISK KEYS="$3" SMP=2 "$HERE/qemu-boot.sh" "$ISO" "$1" "$2" > /dev/null 2> "$1.err"; }
+echo "Booting five times on one disk for the log-in screen, Log off, Restart and Shut down (logs: $LOG.first to .fifth)..."
+boot() { DISK=$DISK KEYS="$3" SMP=2 QEMU_ARGS="${4:-}" "$HERE/qemu-boot.sh" "$ISO" "$1" "$2" > /dev/null 2> "$1.err"; }
 ANN=sesame-ann-7
 BOB=sesame-bob-4
 pw() { echo "next~~:$1 $(keys "$2") ret"; }
@@ -95,7 +105,10 @@ echo "$BOBS" | grep -aEq '^\[display\] Log off: the log-in told$' || fail "$L: C
 echo "$BOBS" | grep -aEq "^\[login\] user 1001's session: logging off \(asked at the display\)$" || fail "$L: the log-in did not take bob's Log off"
 echo "$BOBS" | grep -aEq '^\[display\] session [0-9]+: logging off - its [1-9][0-9]* windows? asked to close$' || fail "$L: bob's windows were not asked to close"
 echo "$BOBS" | grep -aEq '^\[display\] the log-in screen: busy$' || fail "$L: the screen was not covered while bob's session ended"
-echo "$BOBS" | grep -aEq "^\[login\] user 1001's key ring locked: logging off$" || fail "$L: bob's key ring was not locked at his Log off"
+# Let go of (login-followups-1: keyd's Leave), and locked by keyd: no
+# other session of his holds it.
+echo "$BOBS" | grep -aEq "^\[login\] user 1001's key ring let go of: logging off \(locked unless another session of theirs holds it\)$" || fail "$L: bob's key ring was not let go of at his Log off"
+echo "$BOBS" | grep -aEq '^\[keyd\] a session of user 1001 left their ring$' || fail "$L: keyd did not take bob's session's Leave"
 echo "$BOBS" | grep -aEq "^\[login\] user 1001's session: every process of it ended$" || fail "$L: bob's session's processes did not all end"
 echo "$BOBS" | grep -aEq '^\[display\] session [0-9]+ ended: [0-9]+ windows? closed, the clipboard emptied$' || fail "$L: the display did not end bob's session"
 echo "$BOBS" | grep -aEq 'still counted after they were killed' && fail "$L: a process of bob's outlived its kill"
@@ -153,4 +166,58 @@ text "$L" | sed -n "/^\[login\] user 1001's session: every process of it ended$/
     || fail "$L: the log-in did not go on past a terminal given up on"
 text "$L" | sed -n "/^\[login\] the terminal was given up on/,\$p" | grep -aq '^\[login\] ready - asking for a name$' \
     || fail "$L: the log-in screen did not ask again after a log off with the terminal given up on"
-echo "login-test: the log-in screen, a wrong password, three sessions and three Log offs, one with the terminal given up on"
+
+# The fourth boot (login-followups-1): the log-in screen's power
+# buttons, by the keyboard. Name, password, Restart, Shut down: Tab
+# twice from the name is Restart. Enter asks the log-in, which has the
+# question put; Enter again restarts ("/": the machine's second start).
+# Then Shut down: Escape cancels its question (the button keeps the
+# focus), Enter asks it again, Enter switches the machine off.
+# Restart's button first with Enter held 1.5 s (its repeats - the
+# display's own - must not answer the question it asks), then Escape,
+# then asked again and answered. The repeats are not logged, so this
+# check counts on the display repeating a held key as it does in every
+# window; the greeter's host tests and the display's filter (repeats
+# only type into a field) are the rest of it.
+STEPS="$SHOWN $ASK tab tab !sendkey,ret,1500 next:the,question,-,Restart,the,computer? pause esc pause \
+ret next:the,question,-,Restart,the,computer? pause ret next~~:restarting:,init,asked \
+/ $SHOWN $ASK tab tab tab ret next:the,question,-,Shut,down,the,computer? pause esc pause \
+ret next:the,question,-,Shut,down,the,computer? pause ret"
+boot "$LOG.fourth" 300 "$STEPS" "-action reboot=reset"
+L=$LOG.fourth
+has "$L" '^\[display\] the log-in screen: Restart - the question asked of the log-in$' "the log-in screen's Restart did not ask the log-in"
+has "$L" '^\[login\] the log-in screen: Restart chosen - asked first$' "the log-in did not have Restart's question put"
+has "$L" '^\[display\] the log-in screen: Restart chosen - told the log-in$' "Restart's question did not go to the log-in when answered"
+BEFORE=$(text "$L" | sed -n '1,/^\[login\] restarting: init asked$/p')
+[ "$(echo "$BEFORE" | grep -ac '^\[display\] the log-in screen: the question - Restart the computer?$')" -eq 2 ] || fail "$L: Restart's question was not put twice (a held Enter, Escape, asked again)"
+[ "$(echo "$BEFORE" | grep -ac '^\[display\] the log-in screen: Restart chosen - told the log-in$')" -eq 1 ] || fail "$L: a held Enter answered Restart's question"
+has "$L" '^\[login\] restarting: init asked$' "the log-in did not ask init to restart"
+has "$L" '^\[init\] resetting: stopping the services$' "init did not reset the machine"
+[ "$(text "$L" | grep -ac '^\[display\] the log-in screen: asking for the name$')" -ge 2 ] || fail "$L: the log-in screen did not ask again after the restart"
+AFTER=$(text "$L" | sed -n '/^\[login\] restarting: init asked$/,$p')
+[ "$(echo "$AFTER" | grep -ac '^\[display\] the log-in screen: the question - Shut down the computer?$')" -eq 2 ] || fail "$L: Shut down's question was not put twice (asked, cancelled, asked again)"
+echo "$AFTER" | grep -aEq '^\[display\] the log-in screen: Shut down chosen - told the log-in$' || fail "$L: Shut down's question did not go to the log-in when answered"
+echo "$AFTER" | grep -aEq '^\[login\] shutting down: init asked$' || fail "$L: the log-in did not ask init to shut down"
+echo "$AFTER" | grep -aEq '^\[init\] switching off: stopping the services$' || fail "$L: init did not switch the machine off"
+[ "$(echo "$AFTER" | grep -ac '^\[display\] the log-in screen: Shut down chosen - told the log-in$')" -eq 1 ] || fail "$L: the cancelled question shut down"
+hasnt "$L" 'refused - ' "init refused the log-in screen's Restart or Shut down"
+
+# The fifth boot: Shut down from bob's session with unsaved work - the
+# question says so, the log-off's grace lets edit ask, then everything
+# of the session ended before init is asked.
+STEPS="$SHOWN $ASK \
+$(keys 'bob') ret $(pw [login],asking,for,the,password $BOB) next~~:ready,in,another,terminal \
+$(keys 'edit &') ret next~~:[edit],window pause $(keys 'work') pause \
+ctrl-esc next:menu,opened $(keys 'shut') next:chosen,Shut,down ret next:the,question:,Shut,down pause ret"
+boot "$LOG.fifth" 300 "$STEPS"
+L=$LOG.fifth
+has "$L" '^\[display\] the question: Shut down the computer\? \([0-9]+ windows? open, 1 with unsaved work, 0 sessions over SSH\)$' "the menu's Shut down did not count the unsaved window and the sessions over SSH"
+has "$L" '^\[display\] menu: Shut down - the log-in told$' "the menu's Shut down did not go to the log-in"
+has "$L" "^\[login\] user 1001's session: logging off \(Shut down asked at the display\)$" "the log-in did not log bob off for the Shut down"
+has "$L" '^\[edit\] the close box: unsaved changes, asked again$' "edit was not asked to close (its unsaved work)"
+OFF=$(text "$L" | sed -n "/logging off (Shut down asked at the display)/,\$p")
+echo "$OFF" | sed -n "/^\[login\] user 1001's session: every process of it ended$/,\$p" | grep -aq '^\[login\] shutting down: init asked$' \
+    || fail "$L: init was asked to shut down before bob's session had ended"
+echo "$OFF" | grep -aEq '^\[init\] switching off: stopping the services$' || fail "$L: init did not switch the machine off"
+hasnt "$L" "$BOB" "a password is in the log"
+echo "login-test: the log-in screen, a wrong password, three sessions and three Log offs, one with the terminal given up on; Restart and Shut down from the log-in screen, by the keyboard; Shut down from a session with unsaved work, after its log-off"
