@@ -806,6 +806,12 @@ said '\[view\] /0open/a\.png: [0-9]+x[0-9]+, shown at [0-9]+x[0-9]+ in window [0
 said '\[edit\] opened /?0open/b\.txt: [0-9]+ lines, 23 bytes' "edit did not open the text Files opened (files-launch-1)"
 said '\[display\] program door [0-9]+: at most [0-9]+ windows, may cover the screen: no, may ask to open files' "Files' door was not given its manifest's opens (files-launch-1)"
 grep -aq 'asked to open .*refused' "$LOG" && fail "the desk refused Files' open: $(grep -a 'asked to open .*refused' "$LOG" | head -1) (files-launch-1)"
+# stack-batch-2: the shell starts the program Files named (one table,
+# gui::launcher::opener) - a film in video, not edit - and adds each
+# such program to its jobs without panicking (the list was borrowed).
+shell_said '\[shell\] the terminal asked to open /0films/clip\.avi: video started' "the shell did not open the film Files opened in video (stack-batch-2)"
+shell_said '\[shell\] the terminal asked to open /0open/b\.txt: edit started' "the shell did not open the text Files opened in edit (stack-batch-2)"
+grep -aq 'panicked at user/src/bin/shell.rs' "$LOG" && fail "the shell panicked: $(grep -a 'panicked at user/src/bin/shell.rs' "$LOG" | head -1) (stack-batch-2)"
 said '\[display\] menu search "zz": nothing - chosen none' "a search that matches nothing did not say so (K233)"
 # Notes and Package counter, the notes package's entry (k275-capi-1)
 # and pcounter's (j99-system-1), after the system's five - if the menu

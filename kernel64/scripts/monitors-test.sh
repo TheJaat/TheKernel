@@ -251,6 +251,10 @@ said '\[display\] dropped the file "note.txt" \(read-only\) from window [0-9]+ o
 said '\[sharp\] dropped note.txt \(read-only\): 23 bytes, starting "Dropped as a file, K233"' "sharp did not read the dropped file through its handle"
 said '\[sharp\] note.txt: writing it refused' "sharp could write a file dropped read-only"
 grep -aq 'the drop gave more than it said' "$LOG" && fail "a read-only drop let the file be written"
+# A drag is not a click (stack-batch-2): note.txt, selected by the
+# click before, was dragged - twice - and never opened. fileman opens a
+# click on the selected row at its release, not at the press.
+grep -aq '\[fileman\] asked the desk to open /k232/note.txt' "$LOG" && fail "dragging the selected row opened it in fileman"
 
 # Placed on the pointer's monitor; a window that takes no files.
 said '\[display\] window [0-9]+ opened on output 1, the pointer.s' "calc did not open on the pointer's monitor"
