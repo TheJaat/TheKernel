@@ -5510,6 +5510,16 @@ pub mod display {
     /// (provisional, checked at merge).
     pub const ACCENT: u8 = 36;
 
+    /// One byte follows, 1 on or 0 off (look-1): transparency - the
+    /// panel and the start menu frosted glass (what lies under them
+    /// blurred, their colour over it at the least opacity that keeps
+    /// their text AA), and windows' own opacity (`OPACITY`) shown; off,
+    /// all of them solid. High contrast turns it off whatever it says.
+    /// Kept by settingsd as `desktop.transparency` (`gui::blur`). From
+    /// Settings' Appearance page or the shell (`display transparency
+    /// on|off`). 37 is look-1's SHAPE (theme packs), provisional.
+    pub const TRANSPARENCY: u8 = 38;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {

@@ -328,6 +328,11 @@ steps="$steps $(keys 'display text grey') ret next:window,1:,subpixel,text,grey"
 steps="$steps $(keys 'display accent blue') ret see:[display],accent,#2b6cb0"
 for _ in 1 2 3 4 5 6; do steps="$steps !screendump,$LOG.accent.ppm"; done
 steps="$steps $(keys 'display accent amber') ret see:[display],accent,#e8a838"
+# Transparency (look-1): off - the panel solid - in a picture, then on
+# again. The accent's picture above is the frosted one.
+steps="$steps $(keys 'display transparency off') ret see:[display],transparency,off"
+for _ in 1 2 3 4 5 6; do steps="$steps !screendump,$LOG.solid.ppm"; done
+steps="$steps $(keys 'display transparency on') ret see:[display],transparency,on"
 # Sticky keys' latches (K127, m8-small-1): shown in the panel and said -
 # Shift let go alone latched, again locked, a third time let go; then
 # off again. Mouse keys' speed set to the fastest and back to X's.
@@ -796,6 +801,26 @@ echo "the accent (look-1): $blue blue pixels, $blue_before before"
 # (look-1's shadows and corners): its shadow the lighter one, its top
 # corners rounded and anti-aliased (look-check.py says what it found).
 python3 -I "$HERE/look-check.py" "$LOG.accent.ppm" || fail "the window without the focus is not drawn as look-1 draws it (look-check.py, $LOG.accent.ppm)"
+# The panel frosted (look-1): made once, the band's colour over the
+# blurred wallpaper - few of its pixels the solid band's exact colour
+# (0e1528, the dark theme's), where transparency off draws many.
+said '\[display\] the panel frosted: [0-9]+x[0-9]+, its colour at [0-9]+ of 255' "the panel was not frosted (look-1)"
+said '\[display\] transparency off' "display transparency off did not reach the display (look-1)"
+said '\[display\] transparency on' "display transparency on did not reach the display (look-1)"
+band_cells() {
+    python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+width, height = map(int, size.split())
+rows = min(height // 12, 40) - 1
+print(sum(1 for y in range(rows) for x in range(width) if pixels[3 * (y * width + x):3 * (y * width + x) + 3] == bytes.fromhex("0e1528")))
+' "$1"
+}
+frosted=$(band_cells "$LOG.accent.ppm"); solid=$(band_cells "$LOG.solid.ppm")
+echo "the panel (look-1): $frosted pixels of the solid band's colour frosted, $solid with transparency off"
+[ "$solid" -ge 10000 ] || fail "transparency off did not draw the panel solid (look-1): $solid pixels of its colour"
+[ "$frosted" -lt $((solid / 4)) ] || fail "the panel was not frosted (look-1): $frosted pixels of the solid colour, $solid solid"
 said '\[term\] window 1: pane 1 closed' "Ctrl+Shift+W did not close the tab's pane (K271)"
 said "\\[term\\] a mouse report for the program: press of button 0 at column [0-9]+, row [0-9]+, xterm's form" "a click did not come to the program as xterm's mouse report (K273)"
 said "\\[term\\] a mouse report for the program: release of button 0 .*xterm's form" "a release did not come to the program as xterm's mouse report (K273)"
