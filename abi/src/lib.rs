@@ -3554,6 +3554,20 @@ pub mod descriptors {
             }
         }
 
+        /// Whether it would decode as itself once encoded: a FILE's or
+        /// MOUNT's path from the root, no PAIR flag but PAIR_FLAGS', no SHM
+        /// mode past SHM_MODE_MAX, no MASK past 0o777. A sender drops one
+        /// that is not - the receiver would - before planning its messages.
+        pub fn is_sound(&self) -> bool {
+            match *self {
+                Entry::File { path, .. } | Entry::Mount { path } => path.starts_with('/'),
+                Entry::Mask { mask } => mask <= 0o777,
+                Entry::Pair { flags, .. } => flags & !PAIR_FLAGS == 0,
+                Entry::Shm { mode, .. } => mode <= SHM_MODE_MAX,
+                Entry::Read { .. } | Entry::Write { .. } => true,
+            }
+        }
+
         /// How many bytes `encode` makes of it.
         pub fn encoded_len(&self) -> usize {
             match *self {
@@ -3730,6 +3744,65 @@ pub mod descriptors {
             }
             out[at..].copy_from_slice(rest);
             Some(length)
+        }
+    }
+
+    /// How entries go down a descriptor channel that holds `room`
+    /// messages before its reader starts (CHANNEL_QUEUE_MAX, less any
+    /// sent first - a MASK): the first `singles` one message each, as a
+    /// library from before BATCH reads them, then the rest in batches, in
+    /// order (a mount over an earlier one depends on it). Singles go first
+    /// and batches only for what does not fit, so an old child loses only
+    /// the overflow. Each batch holds up to SET_MAX entries and fits a
+    /// message.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Plan {
+        /// How many entries go alone, from the first.
+        pub singles: usize,
+        /// Where each batch ends (exclusive), in order; `batches` of them.
+        ends: [usize; super::CHANNEL_QUEUE_MAX],
+        batches: usize,
+    }
+
+    impl Plan {
+        /// The plan for `entries` in `room` messages; None if they cannot
+        /// fit, or one that must go in a batch may not (`Batch::allows`).
+        pub fn new(entries: &[Entry<'_>], room: usize) -> Option<Plan> {
+            let room = room.min(super::CHANNEL_QUEUE_MAX);
+            // The most singles that leave room for the rest in batches,
+            // each batch packed as full as it goes (for runs in order,
+            // the fewest batches).
+            (0..=entries.len().min(room)).rev().find_map(|singles| {
+                let mut plan = Plan { singles, ends: [0; super::CHANNEL_QUEUE_MAX], batches: 0 };
+                let mut start = singles;
+                while start < entries.len() {
+                    if singles + plan.batches >= room {
+                        return None;
+                    }
+                    let mut end = start;
+                    while end < entries.len() && end - start < SET_MAX && Batch::length(&entries[start..=end]) <= super::MESSAGE_MAX as usize {
+                        end += 1;
+                    }
+                    if end == start || !entries[start..end].iter().all(Batch::allows) {
+                        return None;
+                    }
+                    plan.ends[plan.batches] = end;
+                    plan.batches += 1;
+                    start = end;
+                }
+                Some(plan)
+            })
+        }
+
+        /// The entries of each batch, in order, as ranges of the list.
+        pub fn batches(&self) -> impl Iterator<Item = core::ops::Range<usize>> + '_ {
+            let starts = core::iter::once(self.singles).chain(self.ends[..self.batches].iter().copied());
+            starts.zip(self.ends[..self.batches].iter().copied()).map(|(start, end)| start..end)
+        }
+
+        /// How many messages it takes.
+        pub fn messages(&self) -> usize {
+            self.singles + self.batches
         }
     }
 
@@ -10956,6 +11029,88 @@ mod tests {
         }
     }
 
+    /// webkit-1: a parent's descriptors planned into the channel's 32
+    /// messages - alone while they fit, the overflow in batches, in order.
+    #[test]
+    fn descriptors_are_planned_alone_first_then_in_batches() {
+        extern crate std;
+        use std::vec::Vec;
+        use super::descriptors::*;
+        let reads: Vec<Entry> = (0..=255u8).map(|d| Entry::Read { descriptor: d }).collect();
+        // All alone when they fit.
+        let plan = Plan::new(&reads[..32], 32).unwrap();
+        assert_eq!((plan.singles, plan.batches().count(), plan.messages()), (32, 0, 32));
+        let plan = Plan::new(&reads[..5], 31).unwrap();
+        assert_eq!((plan.singles, plan.messages()), (5, 5));
+        assert_eq!(Plan::new(&[], 32).map(|plan| plan.messages()), Some(0));
+        // 33: 31 alone, the last two in a batch.
+        let plan = Plan::new(&reads[..33], 32).unwrap();
+        assert_eq!(plan.singles, 31);
+        assert_eq!(plan.batches().collect::<Vec<_>>(), [31..33]);
+        // 40: 31 - 1 = 30 alone, then 8 and 2.
+        let plan = Plan::new(&reads[..40], 32).unwrap();
+        assert_eq!(plan.singles, 30);
+        assert_eq!(plan.batches().collect::<Vec<_>>(), [30..38, 38..40]);
+        assert_eq!(plan.messages(), 32);
+        // 256, OPEN_MAX: every message a full batch.
+        let plan = Plan::new(&reads, 32).unwrap();
+        assert_eq!(plan.singles, 0);
+        assert_eq!(plan.batches().count(), 32);
+        assert!(plan.batches().all(|batch| batch.len() == 8));
+        assert_eq!(plan.batches().last(), Some(248..256));
+        // One more cannot fit; nor 256 with a MASK sent first.
+        let more: Vec<Entry> = reads.iter().cloned().chain([Entry::Write { descriptor: 0 }]).collect();
+        assert_eq!(Plan::new(&more, 32), None);
+        assert_eq!(Plan::new(&reads, 31), None);
+        // Never more messages than a channel holds, whatever room is said.
+        assert_eq!(Plan::new(&reads, 100), Plan::new(&reads, 32));
+        assert_eq!(Plan::new(&reads[..40], 100).map(|plan| plan.messages()), Some(32));
+        assert_eq!(Plan::new(&reads[..248], 31).map(|plan| plan.messages()), Some(31));
+        // The batches cover every entry once, in order, whatever the count.
+        for n in 0..=256 {
+            for room in [1usize, 2, 31, 32] {
+                if let Some(plan) = Plan::new(&reads[..n], room) {
+                    assert!(plan.messages() <= room);
+                    let mut next = plan.singles;
+                    for batch in plan.batches() {
+                        assert_eq!(batch.start, next);
+                        assert!(!batch.is_empty() && batch.len() <= SET_MAX);
+                        next = batch.end;
+                    }
+                    assert_eq!(next, n);
+                    // As many alone as can be.
+                    if plan.singles < n.min(room) {
+                        let one_more = plan.singles + 1;
+                        let rest = n - one_more;
+                        assert!(one_more + rest.div_ceil(SET_MAX) > room, "n {n} room {room}");
+                    }
+                } else {
+                    assert!(n > room * SET_MAX || room == 0, "n {n} room {room}");
+                }
+            }
+        }
+        // Batches by bytes too: long paths fill a message before 8.
+        let long = [b'/'; 5000];
+        let path = core::str::from_utf8(&long).unwrap();
+        let files: Vec<Entry> = (0..40u8).map(|d| Entry::File { descriptor: d, flags: 0, offset: 0, path }).collect();
+        let plan = Plan::new(&files, 32).unwrap();
+        for batch in plan.batches() {
+            assert!(Batch::length(&files[batch.clone()]) <= crate::MESSAGE_MAX as usize);
+            assert!(batch.len() <= 3, "three of 5 KB fit 16 KiB, four do not");
+            let mut out = std::vec![0u8; crate::MESSAGE_MAX as usize];
+            assert!(Batch::encode(&files[batch], &mut out).is_some());
+        }
+        // Mounts may be batched, a MASK never.
+        let mut mixed: Vec<Entry> = reads[..40].to_vec();
+        mixed[35] = Entry::Mount { path: "/m" };
+        assert!(Plan::new(&mixed, 32).is_some());
+        mixed[35] = Entry::Mask { mask: 0 };
+        assert_eq!(Plan::new(&mixed, 32), None);
+        mixed[0] = Entry::Mask { mask: 0 };
+        mixed[35] = Entry::Read { descriptor: 1 };
+        assert_eq!(Plan::new(&mixed, 32).map(|plan| plan.singles), Some(30), "alone, it goes as it is");
+    }
+
     /// webkit-1: SCM_RIGHTS on a SOCK_SEQPACKET pair - one record, its
     /// descriptors and its data; the head checked as a whole, each entry
     /// on its own; never MOUNT, MASK or a batch from a peer.
@@ -11039,6 +11194,25 @@ mod tests {
         assert_eq!(Rights::encode(&[Entry::File { descriptor: 0, flags: 0, offset: 0, path: "rel" }], b"", &mut out), None);
         // The sender's descriptor numbers are not sent.
         assert_eq!(Rights::encode(&[Entry::Read { descriptor: 3 }], b"", &mut out), None);
+        // is_sound says what decodes as itself.
+        for (entry, sound) in [
+            (Entry::File { descriptor: 3, flags: 0, offset: 0, path: "/f" }, true),
+            (Entry::File { descriptor: 3, flags: 0, offset: 0, path: "chooser:f" }, false),
+            (Entry::Mount { path: "/m" }, true),
+            (Entry::Mount { path: "m" }, false),
+            (Entry::Mask { mask: 0o777 }, true),
+            (Entry::Mask { mask: 0o1000 }, false),
+            (Entry::Pair { descriptor: 3, flags: PAIR_FLAGS }, true),
+            (Entry::Pair { descriptor: 3, flags: 8 }, false),
+            (Entry::Shm { descriptor: 3, mode: SHM_MODE_MAX }, true),
+            (Entry::Shm { descriptor: 3, mode: SHM_MODE_MAX + 1 }, false),
+            (Entry::Read { descriptor: 3 }, true),
+        ] {
+            assert_eq!(entry.is_sound(), sound, "{entry:?}");
+            let mut room = [0u8; 32];
+            let back = entry.encode(&mut room).and_then(|n| Entry::decode(&room[..n]));
+            assert_eq!(back.as_ref() == Some(&entry), sound, "is_sound agrees with a round trip: {entry:?}");
+        }
         // with_descriptor: every kind keeps the rest of itself.
         for entry in ok.iter().cloned() {
             let moved = entry.clone().with_descriptor(5);
