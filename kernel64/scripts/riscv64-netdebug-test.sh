@@ -55,7 +55,11 @@ boot() {
     ticks=0
     size=-1
     while [ $ticks -lt 1800 ] && kill -0 $qemu 2> /dev/null; do
-        grep -aEq '^\[net\] this machine is|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|panicked at' "$log" && break
+        # [net]'s line unanchored here and in the serial checks below
+        # (test-robust-1): the shell's prompt shares the serial line, and
+        # a service's line can follow it ("taaj:/> [shell] ready ...",
+        # riscv64's init log).
+        grep -aEq '\[net\] this machine is|KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|panicked at' "$log" && break
         now=$(wc -c < "$log")
         if [ "$now" != "$size" ]; then size=$now; ticks=0; fi
         sleep 0.1
@@ -83,7 +87,7 @@ check() {
     serial "$name" '\[netdebug\] 0x[0-9a-f]+ virtio-net \(mmio, '"$2"'\) kept by the kernel, [0-9a-f:]{17} at 10\.0\.2\.15: the log goes to 10\.0\.2\.2:'"$PORT"' too' "the kernel did not take the virtio-mmio card ($(grep -a '\[netdebug\]' "$LOG.$name.text" | head -1))"
     kept=$(sed -n 's/^\[netdebug\] \(0x[0-9a-f]*\) virtio-net (mmio.*/\1/p' "$LOG.$name.text" | head -1)
     serial "$name" "^\\[virtio\\] $kept: kept by the kernel for debugging over the network, not handed to init" "the kept card's place was handed to init all the same"
-    serial "$name" '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the other card"
+    serial "$name" '\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the other card"
     host "$name" '^\[netdebug\] .* kept by the kernel' "the card's own line did not reach the host"
     host "$name" '^\[net\] this machine is' "the network service's line did not reach the host"
     early=$(python3 -I "$HERE/netdebug-early.py" "$LOG.$name.text" "$LOG.$name.host.text") || fail "$name: $early"
@@ -108,6 +112,6 @@ grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED|panicked at' "$LOG.
 serial noncoherent "command line +.*$LINE" "the kernel did not have the option on its command line"
 serial noncoherent '\[netdebug\] 0x[0-9a-f]+ virtio-net: its place does not see the caches \(dma-noncoherent\) - not used' "the kernel did not refuse a card whose place does not see the caches ($(grep -a '\[netdebug\]' "$LOG.noncoherent.text" | head -1))"
 grep -aE '\[netdebug\] .* kept by the kernel' "$LOG.noncoherent.text" && fail "noncoherent: the kernel kept the card all the same"
-serial noncoherent '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address"
+serial noncoherent '\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address"
 [ ! -s "$LOG.noncoherent.host.text" ] || fail "noncoherent: the host received $(wc -c < "$LOG.noncoherent.host.text") bytes from a card the kernel did not take"
 echo "riscv64-netdebug-test: a virtio-mmio card kept by the kernel on RISC-V's virt, version 1 and 2, the boot's first lines and the network service's line received by the host as UDP, init's network on the other card; left alone where the tree says dma-noncoherent"

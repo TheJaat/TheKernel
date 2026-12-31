@@ -348,10 +348,15 @@ $(keys 'keyring state') ret ~ $(keys 'echo == try ==') ret ~ \
 $(keys 'kernels try boot/kernel2.elf') ret see~~:the,next,start,tries ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.hangback"
 has "$LOG.hangback" '^== end ==$' "the hangback boot's steps did not all run"
-# The loader's line, unanchored and from the slot's letter on: the
-# firmware's console and COM1 both reach the log, and their copies can
-# cut each other ("  kernel ernel B was tried ...", j102-pkg-1's run).
-has "$LOG.hangback" 'B was tried and not marked good' "hangback: the loader did not give up on B"
+# The loader gave up on B: told by the kernel's own line, as `tried`
+# tells a try - A booted ("slot=a", on COM1 alone), with boot.state
+# naming B as a try with no start left (the hang boot's check) and
+# "[kernels] kernel B was tried and did not come up" below. Not by the
+# loader's "  kernel B was tried and not marked good: booting kernel A":
+# OVMF writes it to both its consoles, and the copies cut each other
+# anywhere ("  kernel ernel B was tried ...", j102-pkg-1's run) - the
+# piece this matched before was only waiting for its cut (test-robust-1).
+has "$LOG.hangback" '^  command line   slot=a$' "hangback: the loader did not give up on B (kernel A not booted: $(grep -a 'command line' "$LOG.hangback.text" | head -1))"
 [ "$(pcr9 "$LOG.hangback")" = "$A" ] || fail "hangback: the loader's PCR 9 is \"$(pcr9 "$LOG.hangback")\", not A's ($A)"
 has "$LOG.hangback" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs as when it was sealed\)$' \
     "hangback: A's own copy did not unlock the ring after B hung (third review): $(grep -a '\[keyd\]' "$LOG.hangback.text" | head -3 | tr '\n' ' ')"
@@ -455,7 +460,11 @@ boot "$LOG.fallback" "see:[shell],ready see~~:[kernels],kernel,A,was,tried \
 $(keys 'keyring state') ret ~ $(keys 'echo == back ==') ret ~ $(keys 'kernels back') ret see~~:kernels: ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.fallback"
 has "$LOG.fallback" '^== end ==$' "the sixth boot's steps did not all run"
-has "$LOG.fallback" 'A was tried and not marked good' "fallback: the loader did not go back to B"
+# The loader went back to B: the kernel's "slot=b" (A's try had no start
+# left, the cut boot's check), with "[kernels] kernel A was tried and did
+# not come up" below - not the loader's line, which OVMF's two copies cut
+# (see hangback; test-robust-1).
+has "$LOG.fallback" '^  command line   slot=b$' "fallback: the loader did not go back to B (kernel B not booted: $(grep -a 'command line' "$LOG.fallback.text" | head -1))"
 [ "$(pcr9 "$LOG.fallback")" = "$B" ] || fail "fallback: the loader's PCR 9 is \"$(pcr9 "$LOG.fallback")\", not B's ($B)"
 has "$LOG.fallback" '^'"$PROMPT"'\[keyd\] unlocked by the TPM \(PCRs as when it was sealed\)$' "fallback: keyd did not unlock with B's own copy"
 has "$LOG.fallback" '^\[kernels\] kernel A was tried and did not come up: kernel B stays the good one$' "fallback: kernels good did not tell the try failed"

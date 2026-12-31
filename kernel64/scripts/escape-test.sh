@@ -63,5 +63,8 @@ fi
 said "^escape: $CHILDREN children, $ROUNDS rounds each, seeds $SEED to " "escape did not start"
 said "^escape: 10 touches of the kernel's memory, each a fault" "not every touch of the kernel's memory faulted"
 said "^escape: done - $CHILDREN sandboxed programs, [0-9]+ probes, 0 escapes, 0 odd" "escape did not finish clean"
-said '^\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
+# The shell's "ran" line anywhere on a line (test-robust-1): it comes
+# through the log after the shell has written its next prompt, and on
+# AArch64's serial line often on it ("taaj:/> [shell] ran ...").
+said '\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
 grep -aE "^escape: done" "$LOG" | head -1

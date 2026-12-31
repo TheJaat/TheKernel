@@ -220,7 +220,10 @@ else
     wait
     for machine in off reboot; do
         has "$LOG.$machine" '^\[psci\] power: SYSTEM_OFF and SYSTEM_RESET - handed to init$' "the kernel did not hand on a power handle"
-        has "$LOG.$machine" '^\[power\] PSCI: SYSTEM_OFF and SYSTEM_RESET; ready$' "power did not start"
+        # power's line anywhere on a line (test-robust-1): it comes as the
+        # shell starts, and can land in its prompt or the keys typed
+        # ("tp[power] PSCI: ...", an AArch64 http log).
+        has "$LOG.$machine" '\[power\] PSCI: SYSTEM_OFF and SYSTEM_RESET; ready$' "power did not start"
         stopped_in_order "$LOG.$machine" ""
         text "$LOG.$machine" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|\[init\] could not|firmware refused' && fail "$LOG.$machine: something failed"
     done

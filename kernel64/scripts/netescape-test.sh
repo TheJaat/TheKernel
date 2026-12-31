@@ -56,5 +56,8 @@ fi
 grep -aE "^netescape: seed" "$LOG" | head -10
 said "^netescape: $CHILDREN children, $ROUNDS rounds each, seeds $SEED to " "netescape did not start"
 said "^netescape: done - $CHILDREN programs with a connection, a listener and a socket, [0-9]+ probes \([0-9]+ passed on, [1-9][0-9]* datagrams from them seen, [1-9][0-9]* of the [0-9]+ sent as they ended, [0-9]+ channels given up by the service\), 0 escapes, 0 odd" "netescape did not finish clean"
-said '^\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
+# The shell's "ran" line anywhere on a line (test-robust-1): it comes
+# through the log after the shell has written its next prompt, and on
+# AArch64's serial line often on it ("taaj:/> [shell] ran ...").
+said '\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
 grep -aE "^netescape: done" "$LOG"

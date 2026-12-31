@@ -340,7 +340,10 @@ has() { # has NAME PATTERN WHY
     part "$1" | grep -aEq "$2" || fail "$3"
 }
 
-grep -aq '^\[imaged\] ready' "$WORK/log" || fail "imaged did not start"
+# Anywhere in a line, as [packages]' below (test-robust-1): imaged says
+# it is ready at the boot, when the shell's prompt and keys typed early
+# share AArch64's serial line.
+grep -aq '\[imaged\] ready' "$WORK/log" || fail "imaged did not start"
 grep -aq '^== end ==$' "$WORK/log" || fail "the steps did not all run"
 # The base libc package (shlib-12) and the test's, both in use: the
 # package service checked libc's signature by the build's key and

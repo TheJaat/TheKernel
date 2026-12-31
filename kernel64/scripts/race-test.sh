@@ -73,5 +73,8 @@ said "^race: sends: [1-9][0-9]* delivered" "probe 1 delivered nothing"
 said "^race: compositions: [1-9][0-9]* made and checked, [1-9][0-9]* refused" "probe 2 did not see the race both ways"
 said "^race: receives: [1-9][0-9]* written, [1-9][0-9]* refused, [1-9][0-9]* buffers taken away, [1-9][0-9]* sentinel pages checked" "probe 3 did not see the race both ways"
 said "^race: done - 3 probes, $ROUNDS rounds each, 0 escapes, 0 odd" "race did not finish clean"
-said '^\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
+# The shell's "ran" line anywhere on a line (test-robust-1): it comes
+# through the log after the shell has written its next prompt, and on
+# AArch64's serial line often on it ("taaj:/> [shell] ran ...").
+said '\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
 grep -aE "^race: (sends|compositions|receives|done)" "$LOG"

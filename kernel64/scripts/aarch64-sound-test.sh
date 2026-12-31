@@ -47,17 +47,19 @@ logged() { # logged PATTERN WHY
 grep -aq '^== end ==$' "$LOG.text" || fail "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
 # What it found: QEMU's virtio-snd has two streams (out and in) and no
-# jacks by default.
-logged '^\[vsound\] virtio sound: [0-9]+ stream\(s\), [0-9]+ jack\(s\) \([0-9]+ plugged in\); out: stream [0-9]+' \
+# jacks by default. (vsound's lines anywhere on a line, test-robust-1:
+# the keys are typed on this serial line from the shell's start, and a
+# driver's line can follow the prompt or land inside a typed one.)
+logged '\[vsound\] virtio sound: [0-9]+ stream\(s\), [0-9]+ jack\(s\) \([0-9]+ plugged in\); out: stream [0-9]+' \
     "vsound did not find the device's output stream"
 logged '\[vsound\] playing: [0-9]+ Hz, 2 channel\(s\), (16|32)-bit' "the driver did not start a stream"
 logged '^beep: 440 Hz for 500 ms, played$' "beep (440 Hz, 500 ms) did not finish"
 logged '^beep: 1000 Hz for 300 ms, played$' "beep 1000 300 did not finish"
-logged '^\[vsound\] played [0-9]+ bytes \([0-9]+ ms\), 0 underrun\(s\), 0 message\(s\) from the device dropped$' \
+logged '\[vsound\] played [0-9]+ bytes \([0-9]+ ms\), 0 underrun\(s\), 0 message\(s\) from the device dropped$' \
     "the driver did not play everything cleanly (an underrun, or a message from the device it could not use)"
 # A device that lied about its queues (virtio-used-1): QEMU's does not.
-if grep -aEq '^\[(vsound|blk)\] the device (gave back|broke)' "$LOG.text"; then fail "a driver said its device lied"; fi
-if grep -aEq '^\[vsound\] (the device would not start|started without)' "$LOG.text"; then fail "vsound did not start"; fi
+if grep -aEq '\[(vsound|blk)\] the device (gave back|broke)' "$LOG.text"; then fail "a driver said its device lied"; fi
+if grep -aEq '\[vsound\] (the device would not start|started without)' "$LOG.text"; then fail "vsound did not start"; fi
 [ -s "$LOG.wav" ] || fail "QEMU wrote no sound"
 # `apart`: on a fast host nothing is recorded between the two.
 python3 -I "$HERE/wav-tones.py" "$LOG.wav" apart > "$LOG.tones" 2>&1 || fail "the recording could not be read"

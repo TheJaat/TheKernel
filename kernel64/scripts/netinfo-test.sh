@@ -124,11 +124,15 @@ LINES=$(grep -aE "$TABLE" "$LOG.text" | sed -n '/\/32 /,$p' | head -2 | sed -E '
 [ "$LINES" = "route $FAR/32 by way of 10.0.2.2 on 0, admin|route 10.0.2.0/24 straight on 0, link|" ] \
     || fail "the route set is not first in the table, before the card's network: $LINES"
 # The service's own account of each change; none for the refused one.
-has "^\[net\] no router on interface 0 from now on" "the service did not say the default went"
-has "^\[net\] a route set: $F/32 by way of 10\.0\.2\.2, out of interface 0$" "the service did not say the route was set"
-has "^\[net\] the route to $F/32 taken away$" "the service did not say the route went"
-has "^\[net\] interface 0's router is 10\.0\.2\.3 from now on$" "the service did not say an admin set the router"
-has "^\[net\] interface 0's router is its lease's again: 10\.0\.2\.2$" "the service did not go back to the lease's router"
+# Its lines anywhere on a line, by net's own "[net] " (test-robust-1):
+# the service writes them while route ends and the shell writes its
+# prompt, so on AArch64 one can follow "taaj:/> " - or land in the next
+# line typed - as the kernel's do (night-c1, above).
+has "\[net\] no router on interface 0 from now on" "the service did not say the default went"
+has "\[net\] a route set: $F/32 by way of 10\.0\.2\.2, out of interface 0$" "the service did not say the route was set"
+has "\[net\] the route to $F/32 taken away$" "the service did not say the route went"
+has "\[net\] interface 0's router is 10\.0\.2\.3 from now on$" "the service did not say an admin set the router"
+has "\[net\] interface 0's router is its lease's again: 10\.0\.2\.2$" "the service did not go back to the lease's router"
 # Each default the table showed, in order: the lease's, the admin's (on
 # x86_64 after a new lease), the lease's again.
 DEFAULTS=$(grep -aE '^route +default +by way of ' "$LOG.text" | sed -E 's/^route +default +by way of ([0-9.]+) on 0, (dhcp|admin)$/\2 \1/' | tr '\n' '|')
@@ -142,6 +146,6 @@ if [ "$ARCH" = x86_64 ]; then
     awk '/this machine is 10\.0\.2\.15\/24 again/ { lease = 1 } lease && /^route +default +by way of 10\.0\.2\.3 on 0, admin$/ { found = 1 } END { exit !found }' "$LOG.text" \
         || fail "after the new lease, the table did not show the admin's router"
 fi
-[ "$(grep -acE '^\[net\] a route set' "$LOG.text")" = 1 ] || fail "a route was set more than once: the refused one too?"
+[ "$(grep -acE '\[net\] a route set' "$LOG.text")" = 1 ] || fail "a route was set more than once: the refused one too?"
 grep -aE "^interface |$TABLE|^\\[net\\] (a route|the route|no router|interface 0|the router an admin|this machine is .* again)" "$LOG.text" | head -24
 echo "$ARCH: netinfo showed the interface and the table, each line's origin; a route set by net.admin's program carried a ping the default no longer did, and with it taken away the ping had no route; an admin's router outlasted a new lease (x86_64), and let go was the lease's again; netinfo, given only net, was refused"

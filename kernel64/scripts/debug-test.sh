@@ -46,11 +46,14 @@ has() { text | grep -aEq "$1" || fail "$2"; }
 keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 
 [ -f "$DISK" ] || fail "no test disk at $DISK"
+# The second regs, cont and stop wait with next: (test-robust-1): "pc",
+# "going on" and "as asked" were printed by the first regs, cont and
+# stop, so see: (anywhere in the log) let the next key go at once.
 echo "Booting x86_64 for the debugger (log: $LOG)..."
 DISK=$DISK SMP=2 KEYS="$(keys 'debug forever spin') ret see:debug:,started \
 $(keys 'stop') ret see:stopped,as $(keys 'regs') ret see:flags $(keys 'x pc 16') ret see:0x \
 $(keys 'break pc') ret see:a,breakpoint,at $(keys 'cont') ret see:going $(keys 'wait') ret see:at,a,breakpoint \
-$(keys 'regs') ret see:pc $(keys 'cont') ret see:going,on $(keys 'stop') ret see:as,asked $(keys 'threads') ret see:threads: \
+$(keys 'regs') ret next:pc $(keys 'cont') ret next:going,on $(keys 'stop') ret next:as,asked $(keys 'threads') ret see:threads: \
 $(keys 'detach') ret see:detached $(keys 'quit') ret see:ended,it \
 $(keys 'stty tostop') ret $(keys 'debug yes &') ret see:yes\":,stopped,by,SIGTTOU \
 $(keys 'kill %1') ret see:yes\",ended,by,signal,9 $(keys 'stty -tostop') ret \

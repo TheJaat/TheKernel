@@ -62,7 +62,10 @@ ran=$(grep -anE '^pagerrestart: a toucher waiting for a page its pager never gav
 [ -n "$woke" ] && [ "$woke" -lt "$ran" ] || fail "a toucher waiting for an unanswered page was not woken by its pager's close"
 has '^pagerrestart: its pager gone, a page there was read; one not there failed \(EFAULT\) after [0-9]+ ticks, and at once after that$' "a touch of a page whose pager is gone did not fail after the wait"
 has '^pagerrestart: told no pager will come, a page not there failed at once$' "a touch with no pager to come did not fail at once"
-has "^\[fs\] paged objects taken back from the last one: 2 given a new pager, 1 whose file's version is gone \(SIGBUS for a page not read yet\), 0 ended meanwhile$" "the restarted file service did not take back its paged objects"
+# fs's line anywhere on a line (test-robust-1): the restarted service
+# writes it while pagerrestart writes its own, and on AArch64 the shell's
+# prompt or a typed key can come first on the line.
+has "\[fs\] paged objects taken back from the last one: 2 given a new pager, 1 whose file's version is gone \(SIGBUS for a page not read yet\), 0 ended meanwhile$" "the restarted file service did not take back its paged objects"
 # /pagerlate touched pages while fs was gone: the kernel found the pager
 # gone then, after the kill, before fs was back.
 killed=$(grep -anE '^pagerrestart: three paged programs waiting' "$text" | head -1 | cut -d: -f1)

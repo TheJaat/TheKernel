@@ -60,7 +60,10 @@ said "^fuzz: $CHILDREN children, $CALLS calls each, seeds $SEED to " "fuzz did n
 said "^fuzz: [0-9]+ made all their calls, [0-9]+ were killed for breaking a rule, [0-9]+ were stopped after 2 s, [0-9]+ ended otherwise, 0 did not start" \
     "fuzz did not say how every child ended (or one did not start)"
 said "^fuzz: done - $CHILDREN programs with no handles, [0-9]+ calls from those that finished, the kernel still here" "fuzz did not finish"
-said '^\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
+# The shell's "ran" line anywhere on a line (test-robust-1): it comes
+# through the log after the shell has written its next prompt, and on
+# AArch64's serial line often on it ("taaj:/> [shell] ran ...").
+said '\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
 grep -aE "^fuzz: [0-9]+ made all" "$LOG" | head -1
 # Most children make all their calls (fuzz-stops-1; the rule agreed with
 # TheJat-WSL, mail 250): at least 90 in 100. Fewer means a call that

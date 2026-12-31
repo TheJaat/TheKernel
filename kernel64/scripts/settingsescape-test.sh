@@ -48,5 +48,8 @@ fi
 grep -aE "^settingsescape: (seed|the|a child)" "$LOG" | head -10
 said "^settingsescape: $CHILDREN children, $ROUNDS rounds each, seeds $SEED to " "settingsescape did not start"
 said "^settingsescape: done - $CHILDREN programs with settings, [0-9]+ probes \([0-9]+ answered Ok, [0-9]+ refused, [0-9]+ unanswered, at most [0-9]+ watches kept for one\), the marker set [1-9][0-9]* times, 0 escapes, 0 odd" "settingsescape did not finish clean"
-said '^\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
+# The shell's "ran" line anywhere on a line (test-robust-1): it comes
+# through the log after the shell has written its next prompt, and on
+# AArch64's serial line often on it ("taaj:/> [shell] ran ...").
+said '\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
 grep -aE "^settingsescape: done" "$LOG"
