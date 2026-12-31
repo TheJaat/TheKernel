@@ -4,10 +4,11 @@
 //! port has come: the first instructions, the TLB refill and the MMU
 //! (entry.rs, mmu.rs), a console (QEMU `virt`'s 16550), exceptions
 //! (traps.rs), the constant timer, context switches, threads - on one
-//! CPU; switching off through QEMU's GED. Not yet: programs (user mode
-//! is written in traps.rs, not run), device interrupts (EIOINTC,
-//! PCH-PIC/MSI), the other CPUs. Where the shared kernel asks for those, the answers here say
-//! "not yet" rather than pretend.
+//! CPU; switching off through QEMU's GED; programs (traps.rs, since
+//! k170-loong-1) and the devices' wired lines (irqchip.rs: the PCH-PIC
+//! and EIOINTC). Not yet: device messages (PCH-MSI), the other CPUs.
+//! Where the shared kernel asks for those, the answers here say "not
+//! yet" rather than pretend.
 //!
 //! The kernel runs at privilege level 0 with no firmware under it: QEMU
 //! starts the kernel itself (hw/loongarch/boot.c), and nothing is left
@@ -22,6 +23,7 @@ pub mod context;
 pub mod energy;
 mod controller;
 mod entry;
+mod irqchip;
 pub mod mmu;
 /// PCI Express through ECAM: AArch64's code, as RISC-V uses it - the
 /// generic host bridge is the same on QEMU's `virt` for all three.
@@ -132,9 +134,12 @@ pub fn disable_interrupts() -> bool {
     // returns the old CRMD.
     unsafe {
         asm!(
-            "csrxchg {value}, {mask}, {crmd}",
-            value = inout(reg) 0u64 => old,
-            mask = in(reg) crmd::IE,
+            // Named registers (k170-loong-1): `csrxchg` with rj = $r0 or
+            // $r1 is another instruction (csrrd, csrwr), and a `reg`
+            // operand may be given $ra.
+            "csrxchg $t0, $t1, {crmd}",
+            inout("$t0") 0u64 => old,
+            in("$t1") crmd::IE,
             crmd = const csr::CRMD,
             options(nomem, nostack, preserves_flags),
         )
@@ -152,8 +157,11 @@ pub fn enable_interrupts() {
     // SAFETY: sets CRMD.IE; the trap entry handles what then arrives.
     unsafe {
         asm!(
-            "csrxchg {value}, {value}, {crmd}",
-            value = inout(reg) crmd::IE => _,
+            // Named registers (k170-loong-1): `csrxchg` with rj = $r0 or
+            // $r1 is another instruction (csrrd, csrwr), and a `reg`
+            // operand may be given $ra.
+            "csrxchg $t0, $t0, {crmd}",
+            inout("$t0") crmd::IE => _,
             crmd = const csr::CRMD,
             options(nomem, nostack, preserves_flags),
         )
@@ -303,6 +311,9 @@ pub fn halt_masked() {
 /// What `init_interrupts` set up, for the kernel to say.
 pub struct Interrupts {
     pub timer_hz: u64,
+    /// The PCH-PIC's lines, or None if the tree names no PCH-PIC (or
+    /// one whose vectors the EIOINTC has not): no device interrupts.
+    pub device_lines: Option<u32>,
 }
 
 /// Caches and devices: QEMU's `virt` devices see the caches (LoongArch
@@ -313,13 +324,14 @@ pub fn dma_sync(_virt: u64, _length: u64, _to_device: bool) {
     unsafe { asm!("dbar 0", options(nostack, preserves_flags)) };
 }
 
-/// Sets up the constant timer at the rate the CPU gives. No device
-/// interrupts yet (controller.rs). Interrupts stay masked. None if the
-/// CPU gives no rate.
+/// Sets up the constant timer at the rate the CPU gives, and the
+/// devices' lines - the PCH-PIC the tree names and the CPU's EIOINTC
+/// (irqchip.rs, k170-loong-1), each line masked until its driver waits.
+/// Interrupts stay masked. None if the CPU gives no rate.
 ///
 /// # Safety
 /// Once, on the boot CPU, after `mm::init`, interrupts masked.
-pub unsafe fn init_interrupts(_machine: &kernel64::devicetree::Machine) -> Option<Interrupts> {
+pub unsafe fn init_interrupts(machine: &kernel64::devicetree::Machine) -> Option<Interrupts> {
     smp::map_power();
     let hz = timer::rate_from_cpu();
     if hz == 0 {
@@ -327,29 +339,48 @@ pub unsafe fn init_interrupts(_machine: &kernel64::devicetree::Machine) -> Optio
     }
     // SAFETY: the caller's promises are `init`'s.
     unsafe { timer::init(hz) };
-    Some(Interrupts { timer_hz: hz })
+    // SAFETY: as above.
+    let device_lines = machine.loongarch.pch_pic.and_then(|pic| unsafe { irqchip::init(&pic, smp::boot_cpu()) });
+    Some(Interrupts { timer_hz: hz, device_lines })
 }
 
 static UNEXPECTED: AtomicU64 = AtomicU64::new(0);
+static DEVICE_INTERRUPTS: AtomicU64 = AtomicU64::new(0);
 
-/// No device interrupts yet: always 0.
+/// The devices' interrupts taken since boot.
 pub fn device_interrupts() -> u64 {
-    0
+    DEVICE_INTERRUPTS.load(Ordering::Relaxed)
 }
 
-/// The interrupts pending (ESTAT.IS) that ECFG let in: the timer's, or
-/// one nothing asked for. Then the scheduler may take the CPU
-/// (`interrupt_done`), as on the other CPUs.
+/// The interrupts pending (ESTAT.IS) that ECFG let in: the timer's, the
+/// EIOINTC's (the devices'), or one nothing asked for. Then the
+/// scheduler may take the CPU (`interrupt_done`), as on the other CPUs.
 fn interrupt(pending: u64) {
     // The CPU's time, not the interrupted thread's (irq-time-1): the
-    // timer's, the only line ECFG lets in, if it is pending
-    // (irq-time-3).
+    // timer's if it is pending (irq-time-3), else a device's.
     crate::interrupts::handler_entered_for(if pending & line::TIMER != 0 { kernel64::irqtime::Source::Timer } else { kernel64::irqtime::Source::Other });
     crate::tracing::point(abi::trace::kind::INTERRUPT, pending);
     if pending & line::TIMER != 0 {
         timer::on_interrupt();
     }
-    let other = pending & !line::TIMER;
+    if pending & irqchip::LINE != 0 {
+        irqchip::take_pending(|source| match source {
+            // A device's: masked, then counted - its driver unmasks it
+            // when it waits (`rearm`), as on RISC-V.
+            Some(source) if crate::interrupts::source_fired(source) => {
+                DEVICE_INTERRUPTS.fetch_add(1, Ordering::Relaxed);
+            }
+            Some(source) => {
+                UNEXPECTED.fetch_add(1, Ordering::Relaxed);
+                kprintln!("[irq] unexpected interrupt from line {source}: masked");
+            }
+            None => {
+                UNEXPECTED.fetch_add(1, Ordering::Relaxed);
+                kprintln!("[irq] an EIOINTC vector that is no PCH-PIC line: cleared");
+            }
+        });
+    }
+    let other = pending & !(line::TIMER | irqchip::LINE);
     if other != 0 {
         UNEXPECTED.fetch_add(1, Ordering::Relaxed);
         kprintln!("[irq] unexpected interrupt, lines {other:#x}");

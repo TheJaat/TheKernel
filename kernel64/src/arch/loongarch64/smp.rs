@@ -15,6 +15,12 @@ pub fn set_boot_hart(cpu: u64) {
     BOOT_CPU.store(cpu, Ordering::Relaxed);
 }
 
+/// The boot CPU's id (CSR CPUID): where the EIOINTC sends the devices'
+/// interrupts (irqchip.rs).
+pub fn boot_cpu() -> u64 {
+    BOOT_CPU.load(Ordering::Relaxed)
+}
+
 /// The boot CPU's place in the tree's list of CPUs, 0 if not listed.
 pub fn boot_place(machine: &Machine) -> usize {
     let boot = BOOT_CPU.load(Ordering::Relaxed);

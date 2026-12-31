@@ -1,34 +1,54 @@
 //! LoongArch's interrupt controller and timer, as `arch::irq` asks for
-//! them (K170). The first step drives no device by interrupt: QEMU's
-//! `virt` routes them through its EIOINTC and PCH-PIC (or PCH-MSI),
-//! which are the next step's. Until then every device line and message
-//! is refused - a driver that asks polls, or gives up, as it does on a
-//! machine without that line - and the controller says so in its name.
+//! them (K170): the PCH-PIC and EIOINTC (irqchip.rs, k170-loong-1) for
+//! the devices' wired lines, and the CPU's constant timer. No messages
+//! (PCH-MSI) yet: a driver that asks for one polls, or gives up, as on
+//! a machine without them.
 
-use super::timer;
+use super::{irqchip, timer};
 use crate::arch::irq::{CrossCpu, InterruptController, Timer};
-use crate::interrupts::InterruptLine;
+use crate::interrupts::{self, InterruptLine};
 
-pub struct NoDevices;
+pub struct PchPic;
 pub struct ConstantTimer;
 
-pub static CONTROLLER: NoDevices = NoDevices;
+pub static CONTROLLER: PchPic = PchPic;
 pub static TIMER: ConstantTimer = ConstantTimer;
 
-impl InterruptController for NoDevices {
+impl InterruptController for PchPic {
     fn name(&self) -> &'static str {
-        "none yet (the CPU's own lines only)"
+        if irqchip::on() {
+            "PCH-PIC and EIOINTC"
+        } else {
+            "none (the CPU's own lines only)"
+        }
     }
 
-    fn wired(&self, _number: u32, _edge: bool) -> Option<&'static InterruptLine> {
-        None
+    /// A device line: masked until its driver waits (`rearm`), as on
+    /// the other CPUs, and an edge or a level as the tree says.
+    fn wired(&self, number: u32, edge: bool) -> Option<&'static InterruptLine> {
+        if !irqchip::has(number) {
+            return None;
+        }
+        // Asked again for the same line: the one already given (as
+        // MIPS64's), not a second that would never fire.
+        if let Some(line) = interrupts::wired_line(number) {
+            return Some(line);
+        }
+        let line = interrupts::allocate_device_line_for(number)?;
+        irqchip::configure(number, edge);
+        Some(line)
     }
 
+    /// Device messages (PCH-MSI) are not driven yet.
     fn message(&self, _cpu: usize, _requester: u16) -> Option<(&'static InterruptLine, u64, u32)> {
         None
     }
 
-    fn rearm(&self, _source: u32) {}
+    fn rearm(&self, source: u32) {
+        if irqchip::has(source) {
+            irqchip::unmask(source);
+        }
+    }
 
     /// One CPU only, for now: nobody to send to.
     fn send(&self, _cpus: kernel64::smp::CpuSet, _what: CrossCpu) {}

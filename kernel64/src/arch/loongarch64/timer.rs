@@ -90,8 +90,11 @@ pub unsafe fn start_here() {
     // SAFETY: only lets the timer's line in.
     unsafe {
         asm!(
-            "csrxchg {bits}, {bits}, {ecfg}",
-            bits = inout(reg) interrupt::TIMER => _,
+            // Named registers (k170-loong-1): `csrxchg` with rj = $r0 or
+            // $r1 is another instruction (csrrd, csrwr), and a `reg`
+            // operand may be given $ra.
+            "csrxchg $t0, $t0, {ecfg}",
+            inout("$t0") interrupt::TIMER => _,
             ecfg = const csr::ECFG,
             options(nomem, nostack),
         )
