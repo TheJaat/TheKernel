@@ -198,7 +198,15 @@ if [ -n "$DBUS" ]; then
     DBUS_SESSION_BUS_ADDRESS=$DBUS timeout 10 gdbus call --session -d org.freedesktop.DBus -o /org/freedesktop/DBus \
         -m org.freedesktop.DBus.GetId > /dev/null 2>&1 || { kill "$bus"; fail "the test's own D-Bus does not answer"; }
     DISPLAY_ARGS="-display dbus,addr=$DBUS"
+    # Its 300 tries counted from QEMU's start, not this line's:
+    # qemu-boot.sh first waits for boot slots (boot-slots.sh), and in
+    # test64, its parts side by side, that wait alone outran the tries -
+    # "The name org.qemu was not provided", in both of stack-batch-2's
+    # test64s, never alone. qemu-boot.sh makes $LOG (removed above) just
+    # before it starts QEMU; if it never does, the kill after the boot
+    # ends this wait.
     (
+        until [ -e "$LOG" ]; do sleep 0.1; done
         ticks=0
         until DBUS_SESSION_BUS_ADDRESS=$DBUS gdbus call --session -d org.qemu -o /org/qemu/Display1/Console_0 \
             -m org.qemu.Display1.Console.SetUIInfo 294 165 0 0 2560 1440 > "$LOG.uiinfo" 2>&1; do
