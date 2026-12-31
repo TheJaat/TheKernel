@@ -32,6 +32,10 @@
 #   gpu-1920   reports after each part what TRANSFER_TO_HOST_2D and
 #   gpu-2560   RESOURCE_FLUSH cost it)
 #
+# COMPOSE_WINDOWS (look-1): how many windows in all, 4 if not set - more
+# are more counters, opened before edit (10: look-1's budget of a 1080p
+# frame with ten shadowed windows).
+#
 # TAAJ_ACCEL (from the Makefile) says KVM or TCG; `make
 # composebench64-test TAAJ_ACCEL=tcg COMPOSE_BOOTS=vga-1920` is the
 # emulated run The-Jat's machines can compare with.
@@ -56,7 +60,18 @@ keys() {
 }
 
 BOOTS=${COMPOSE_BOOTS:-vga-1024 vga-1920 vga-2560 gpu-1024 gpu-1920 gpu-2560}
-steps="$(keys 'counter & counter & edit &') ret see:window,4, alt-tab ~"
+WINDOWS=${COMPOSE_WINDOWS:-4}
+case $WINDOWS in
+    [4-9]|1[0-9]) ;;
+    *) fail "COMPOSE_WINDOWS is 4 to 19, not $WINDOWS" "$LOG" ;;
+esac
+opens="counter & counter &"
+n=4
+while [ "$n" -lt "$WINDOWS" ]; do
+    opens="$opens counter &"
+    n=$((n + 1))
+done
+steps="$(keys "$opens edit &") ret see:window,$WINDOWS, alt-tab ~"
 # Up to 270 s for the bench (three waits of 90): under TCG a translucent
 # 1920x1080 frame takes tens of milliseconds, and there are ~1,800 frames.
 steps="$steps $(keys 'display bench compose') ret see~~:compose-bench:,done see~~:compose-bench:,done see~~:compose-bench:,done ~"
@@ -85,8 +100,8 @@ for boot in $BOOTS; do
     DISK="$log.disk" SMP=2 KEYS="$boot_steps" QEMU_ARGS="$args" "$HERE/qemu-boot.sh" "$IMAGE" "$log" 600
     rm -f "$log.disk"
 
-    grep -aEq "\\[display\\] compose-bench: a ${width}x$height screen, the desktop [0-9]+x[0-9]+ \\(each pixel [0-9]x[0-9]\\), 4 windows" "$log" \
-        || fail "$boot: the bench did not run on a ${width}x$height screen with four windows" "$log"
+    grep -aEq "\\[display\\] compose-bench: a ${width}x$height screen, the desktop [0-9]+x[0-9]+ \\(each pixel [0-9]x[0-9]\\), $WINDOWS windows" "$log" \
+        || fail "$boot: the bench did not run on a ${width}x$height screen with $WINDOWS windows" "$log"
     for part in 'solid, the whole screen' 'the back buffer to the screen alone' 'solid, a line of the terminal' \
         "solid, the terminal's content" 'solid, the terminal dragged a pixel a frame' 'translucent, the whole screen' \
         'translucent, a line of the terminal' "translucent, the terminal's content" 'translucent, the terminal dragged a pixel a frame'; do

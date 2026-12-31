@@ -789,6 +789,10 @@ blue=$(accent_cells "$LOG.accent.ppm" 2b6cb0); blue_before=$(accent_cells "$LOG.
 echo "the accent (look-1): $blue blue pixels, $blue_before before"
 [ "$blue" -ge 300 ] || fail "display accent blue did not draw the start button and the focused title bar blue (look-1): $blue pixels"
 [ "$blue_before" -lt 50 ] || fail "the amber picture already had the blue accent's colour (look-1): $blue_before pixels"
+# The same picture's counter, without the focus beside the terminal
+# (look-1's shadows and corners): its shadow the lighter one, its top
+# corners rounded and anti-aliased (look-check.py says what it found).
+python3 -I "$HERE/look-check.py" "$LOG.accent.ppm" || fail "the window without the focus is not drawn as look-1 draws it (look-check.py, $LOG.accent.ppm)"
 said '\[term\] window 1: pane 1 closed' "Ctrl+Shift+W did not close the tab's pane (K271)"
 said "\\[term\\] a mouse report for the program: press of button 0 at column [0-9]+, row [0-9]+, xterm's form" "a click did not come to the program as xterm's mouse report (K273)"
 said "\\[term\\] a mouse report for the program: release of button 0 .*xterm's form" "a release did not come to the program as xterm's mouse report (K273)"
