@@ -641,6 +641,9 @@ said '\[display\] window 2 resized to 300x150' "counter's window did not take it
 said '\[display\] window 2: its program is asked to close it' "the close box did not ask counter to close"
 said '\[counter\] closed by its close box' "counter did not hear its close box"
 said '\[display\] window 2 closed' "counter's window did not go"
+# Its ghost (look-1): its last picture kept to fade and shrink where it
+# was - made before its memory was let go.
+said '\[display\] window 2 closing: ghost [0-9]+, [0-9]+x[0-9]+' "counter's window closed without its ghost (look-1)"
 said '\[process\] [0-9]+ "counter" exited with code 0' "counter did not end cleanly"
 said '\[shell\] line: "echo done"' "the keys did not go back to the shell after counter closed"
 # Another terminal (K?-more-terminals): its own window and shell, the
