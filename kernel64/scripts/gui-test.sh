@@ -827,10 +827,15 @@ said '\[display\] menu search "zz": nothing - chosen none' "a search that matche
 # (put-menu-package), so /system/bin lists it - an optional entry shown
 # for a package's program (ui-polish-1) - from the same read as the
 # packages' entries: with them, or neither. Counted in the menu's line.
+# The shell's own list may name video too: it looks in /system/bin as
+# well (`tell_installed`), so when packages has put pcounter's package
+# at /system before the shell's first look, video is found there - "edit,
+# view, clock, calendar, video, mail", in stack-batch-2's second test64
+# ("[packages] in use at /system" first); alone, the shell looked first.
 if [ "$ARCH" = aarch64 ]; then
-    INSTALLED='edit, view, mail'; OPTIONAL_ROWS='Editor, Pictures(, Video player)?, Mail'; MENU_ENTRIES=11; OPTIONAL_COUNT=4
+    INSTALLED='edit, view(, video)?, mail'; OPTIONAL_ROWS='Editor, Pictures(, Video player)?, Mail'; MENU_ENTRIES=11; OPTIONAL_COUNT=4
 else
-    INSTALLED='edit, view, clock, calendar, mail'; OPTIONAL_ROWS='Calendar, Clock, Editor, Pictures(, Video player)?, Mail'; MENU_ENTRIES=13; OPTIONAL_COUNT=6
+    INSTALLED='edit, view, clock, calendar(, video)?, mail'; OPTIONAL_ROWS='Calendar, Clock, Editor, Pictures(, Video player)?, Mail'; MENU_ENTRIES=13; OPTIONAL_COUNT=6
 fi
 shell_said "\\[shell\\] the menu.s optional programs: $INSTALLED \\(told\\)" "the shell did not tell the display the optional programs in /bin (ui-polish-1)"
 said "\\[display\\] installed programs \\(from the shell\\): $INSTALLED[[:space:]]*\$" "the display did not take the installed programs from desktop.installed (ui-polish-1)"
