@@ -3,8 +3,9 @@
 //! kernel (`ipc::Shared::tell_ports_placed`, `ipc::port_bind`) asks it.
 //!
 //! READY: a message at the end, or its peer closed. WRITABLE: room to
-//! send, or its peer closed (told as room). QUIET_END: as READY - the key is queued for
-//! either, and a key handed out is checked as READY's is - but the peer's
+//! send, or its peer closed (told as room). QUIET_END: as READY - the
+//! key is queued for either, and a key handed out is checked as READY's
+//! is - but the peer's
 //! close queues it without waking anyone: the port's waiter takes it at
 //! its next wait that wakes for something else, or that finds keys
 //! queued already, or at its deadline. A server whose open files mostly
@@ -52,9 +53,9 @@ pub fn tell(what: u64, event: Event) -> Tell {
 }
 
 /// Whether a binding for `what` is ready as READY is - a message there,
-/// or the peer closed - rather than as WRITABLE.
+/// or the peer closed: READY's and QUIET_END's, no other kind.
 pub fn as_ready(what: u64) -> bool {
-    what != abi::wait::WRITABLE
+    matches!(what, abi::wait::READY | abi::wait::QUIET_END)
 }
 
 /// The right port_bind wants of the handle for `what`, or None if a
@@ -88,7 +89,8 @@ mod tests {
         assert_eq!(tell(QUIET_END, Event::Message), Tell::Wake);
         assert_eq!(tell(QUIET_END, Event::PeerClosed), Tell::Quiet, "queued, nobody woken");
         assert_eq!(tell(QUIET_END, Event::Room), Tell::No);
-        assert!(as_ready(QUIET_END) && as_ready(READY) && !as_ready(WRITABLE));
+        assert!(as_ready(QUIET_END) && as_ready(READY));
+        assert!(!as_ready(WRITABLE) && !as_ready(JOB) && !as_ready(5));
     }
 
     #[test]
