@@ -1315,8 +1315,10 @@ fi
 # divider, reached by Tab and moved by Right. The sixth: a slider moved
 # by Right, a spin box stepped by Up, a busy bar that moves (reduce
 # motion is off), a toolbar whose third button (Right, Right, Enter)
-# sets the volume to 100. Ctrl+Page Up back to the
-# first page; Escape then closes the window.
+# sets the volume to 100. The seventh: a date picker on today, said with
+# its weekday, moved a day by Right; a colour picker, said with the
+# accent palette's name, whose Right chooses the next swatch (blue).
+# Ctrl+Page Up back to the first page; Escape then closes the window.
 WIDGETS="$MAIN_LOG.widgets"
 # A see: or next: word's commas stand for spaces: the words waited for
 # hold no comma of their own (the checks below read the whole lines).
@@ -1334,7 +1336,8 @@ W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,List tab see:Item,1 tab tab tab t
 W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Panes tab next:empty $(keys 'q7zx') kp_enter see:[widgets],password:,4,characters"
 W_STEPS="$W_STEPS tab see:and,right right see:[widgets],split: !screendump,$WIDGETS.panes.ppm"
 W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Values tab see:0,to,100 right see:[widgets],volume:,5 tab see:spin,box up see:[widgets],copies:,2 tab see:toolbar,button right right kp_enter see:[widgets],toolbar:,Full see:[widgets],volume:,100 !screendump,$WIDGETS.values.ppm"
-W_STEPS="$W_STEPS ctrl-pgup next:[widgets],page:,Panes ctrl-pgup next:[widgets],page:,List ctrl-pgup next:[widgets],page:,Notes ctrl-pgup next:[widgets],page:,Adjust ctrl-pgup see:[widgets],page:,Choose esc see:[widgets],closed"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Pick tab see:date,picker right see:[widgets],date: tab see:colour,picker right see:[widgets],picked,colour: !screendump,$WIDGETS.pick.ppm"
+W_STEPS="$W_STEPS ctrl-pgup next:[widgets],page:,Values ctrl-pgup next:[widgets],page:,Panes ctrl-pgup next:[widgets],page:,List ctrl-pgup next:[widgets],page:,Notes ctrl-pgup next:[widgets],page:,Adjust ctrl-pgup see:[widgets],page:,Choose esc see:[widgets],closed"
 echo "Booting $ARCH again for the toolkit's elements (log: $WIDGETS)..."
 if [ "$ARCH" = aarch64 ]; then
     SCREEN=1 KEYS="$W_STEPS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 \
@@ -1347,7 +1350,7 @@ cat "$WIDGETS.waits" >&2
 grep -a 'never saw\|did not run\|stall' "$WIDGETS.waits" | grep -av "never saw 'reading [12] keys'\|never saw 'raw: " > "$WIDGETS.waits.bad"
 LOG=$WIDGETS
 [ -s "$WIDGETS.waits.bad" ] && fail "a wait of the typer ran out: $(head -1 "$WIDGETS.waits.bad") (widgets-1)"
-said '\[widgets\] window [0-9]+ open, 560x360' "widgets did not open its window (widgets-1)"
+said '\[widgets\] window [0-9]+ open, 640x360' "widgets did not open its window (widgets-1)"
 said '\[widgets\] says: Colour, orange, combo box, 2 of 6' "the drop-down was not said with its label, role and place (widgets-1)"
 said '\[widgets\] colour: orange' "Down did not choose the next item of the drop-down (widgets-1)"
 said '\[display\] popup [0-9]+ \(menu\) of window [0-9]+ opened' "the drop-down's list was not a popup of the display's (widgets-1)"
@@ -1381,6 +1384,10 @@ said '\[widgets\] copies: 2' "Up did not step the spin box (widgets-1)"
 said '\[widgets\] says: (.*, )?Mute, toolbar button, 1 of 3' "Tab did not reach the toolbar, or it was not said (widgets-1)"
 said '\[widgets\] toolbar: Full' "Right, Right and Enter did not press the toolbar's third button (widgets-1)"
 said '\[widgets\] volume: 100' "the toolbar's button did not set the volume (widgets-1)"
+said '\[widgets\] says: Date, [0-9]{4}-[0-9]{2}-[0-9]{2}, [A-Z][a-z]+day, date picker' "Tab did not reach the date picker, or it was not said (widgets-1)"
+said '\[widgets\] date: [0-9]{4}-[0-9]{2}-[0-9]{2}' "Right did not move the date picker a day (widgets-1)"
+said '\[widgets\] says: Colour, #e8a838, amber, colour picker' "Tab did not reach the colour picker, or it was not said (widgets-1)"
+said '\[widgets\] picked colour: #2b6cb0' "Right did not choose the colour picker's next swatch (widgets-1)"
 said '\[widgets\] page: Choose' "Ctrl+Page Up did not show the first page again (widgets-1)"
 said '\[widgets\] closed' "Escape did not close widgets (widgets-1)"
 # The pictures: the list's popup where the display said it put it, its
