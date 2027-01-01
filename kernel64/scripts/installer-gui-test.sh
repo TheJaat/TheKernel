@@ -33,8 +33,9 @@
 #   plain    disk 2 alone by UEFI: a log-in as bea, a file written.
 #
 # Screenshots of each step of the first install are kept beside LOG
-# (LOG.STEP.ppm). The passwords are test passwords; neither is in any
-# log or screenshot's text.
+# (LOG.STEP.ppm). The passwords are test passwords; neither is in a log
+# the machines wrote (the screenshots are looked at by a person: the
+# fields show dots).
 
 set -u
 IMAGE=$1
@@ -92,6 +93,7 @@ for n in 1 2 3; do
 done
 before1=$(sha256sum < "$LOG.r1")
 before2=$(sha256sum < "$LOG.r2")
+before3=$(sha256sum < "$LOG.r3")
 # Disk 3's writes to sector 153600 fail with EIO: 10 MiB into its TaajFS
 # (which starts at 133120, after the GPT and the 64 MiB EFI system
 # partition), written while the volume is made or its files copied -
@@ -110,16 +112,22 @@ refuse="$refuse $(at 'Encryption') ret $(at 'Check the password') $(keys $ADA) r
 # The confirmation typed wrong: Install refused, nothing written.
 refuse="$refuse $(keys 'erase disk 2') ret next:[installer],refused: $(shot refused)"
 # Escape, step by step back to the start, and out.
-back="esc $(at 'Check the password') esc $(at 'Encryption') esc $(at 'The first user') esc $(at 'Choose the disk') esc $(at 'Install TheTaaJ') esc next:[installer],closed,at ~"
-refuse="$refuse $back"
+# The installer's end waited for by its window going (the display's line,
+# after the program has returned), not by "closed at", which is said
+# before: the next `installer` typed meanwhile could reach the closing
+# window (code review of step 5). Windows 2, 3 and 4 are the three
+# installers of this boot (1 is the terminal's); 2 and 3 of the next.
+gone() { echo "next:[display],window,$1,closed"; }
+back() { echo "esc $(at 'Check the password') esc $(at 'Encryption') esc $(at 'The first user') esc $(at 'Choose the disk') esc $(at 'Install TheTaaJ') esc $(gone "$1")"; }
+refuse="$refuse $(back 2)"
 # Disk 2 to the confirmation, its phrase typed but Enter never pressed:
 # Escape back and out, nothing written.
 refuse="$refuse $(start) ret $(at 'Choose the disk') down next:[installer],chosen:,disk,2 ret $(at 'The first user') $(user ada $ADA)"
-refuse="$refuse $(at 'Encryption') ret $(at 'Check the password') $(keys $ADA) ret $(at 'Confirm') $(keys 'erase disk 2') $back"
+refuse="$refuse $(at 'Encryption') ret $(at 'Check the password') $(keys $ADA) ret $(at 'Confirm') $(keys 'erase disk 2') $(back 3)"
 # Disk 3, confirmed: the install starts, and fails part way.
 refuse="$refuse $(start) ret $(at 'Choose the disk') down down next:[installer],chosen:,disk,3 ret $(at 'The first user') $(user ada $ADA)"
 refuse="$refuse $(at 'Encryption') ret $(at 'Check the password') $(keys $ADA) ret $(at 'Confirm') $(keys 'erase disk 3') ret"
-refuse="$refuse next~~:[installer],failed: $(shot failed) ret next:[installer],closed,at ~"
+refuse="$refuse next~~:[installer],failed: $(shot failed) ret $(gone 4)"
 refuse="$refuse $(keys 'echo == end ==') ret ~"
 echo "Booting x86_64 from the ISO: the installer refused, cancelled, and failing part way (log: $LOG.refuse)..."
 DISK="$DISK" KEYS="$refuse" QEMU_ARGS="-drive file=$LOG.r1,format=raw,if=none,id=t0 -device nvme,serial=taaj0009,drive=t0 \
@@ -134,10 +142,13 @@ has "$LOG.refuse" '^\[installer\] refused: .*erase disk 1' "a wrong confirmation
 [ "$(count "$LOG.refuse" '^\[installer\] closed at ')" -ge 3 ] || fail "$LOG.refuse: the installer did not close three times"
 [ "$(count "$LOG.refuse" '^\[installer\] installing on disk')" -eq 1 ] || fail "$LOG.refuse: an install started other than disk 3's"
 has "$LOG.refuse" '^\[installer\] installing on disk 3 \(encrypted\)$' "disk 3's install did not start"
-has "$LOG.refuse" '^\[installer\] failed: ' "disk 3's failure was not told"
+has "$LOG.refuse" '^\[installer\] failed: .* Disk 3 now has no partition table' "disk 3 did not fail part way (after its erase), or did not say what it was left as"
 hasnt "$LOG.refuse" '^\[installer\] done' "an install finished on the failing disk"
 [ "$(sha256sum < "$LOG.r1")" = "$before1" ] || fail "disk 1, cancelled at the confirmation, was written"
 [ "$(sha256sum < "$LOG.r2")" = "$before2" ] || fail "disk 2, closed at the confirmation, was written"
+# Disk 3 random bytes and no table before: written to (erased), and no
+# table after - a failure before any write would pass the table check.
+[ "$(sha256sum < "$LOG.r3")" != "$before3" ] || fail "disk 3 was not written: it did not fail part way"
 has_table "$LOG.r3" && fail "disk 3 failed part way but has a partition table: it might boot half-installed"
 rm -f "$LOG.r1" "$LOG.r2" "$LOG.r3"
 
@@ -149,11 +160,11 @@ install="$(start) $(shot welcome) ret $(at 'Choose the disk') next:[installer],c
 # The user step's picture with its fields filled: the passwords as dots.
 install="$install $(at 'The first user') $(keys ada) tab $(keys $ADA) tab $(keys $ADA) pause $(shot user) ret $(at 'Encryption') $(shot encryption) ret"
 install="$install $(at 'Check the password') $(keys $ADA) ret $(at 'Confirm') $(shot confirm)"
-install="$install $(keys 'erase disk 1') ret $(at 'Installing') $(shot installing) next~~:[installer],done: $(shot done) ret next:[installer],closed,at ~"
+install="$install $(keys 'erase disk 1') ret $(at 'Installing') $(shot installing) next~~:[installer],done: $(shot done) ret $(gone 2)"
 # Plain: Do not encrypt, then its warning acknowledged.
 install="$install $(start) ret $(at 'Choose the disk') down next:[installer],chosen:,disk,2 ret"
 install="$install $(at 'The first user') $(user bea $BEA) $(at 'Encryption') tab ret pause $(shot plainwarn) tab ret next:[installer],plain,chosen tab ret"
-install="$install $(at 'Check the password') $(keys $BEA) ret $(at 'Confirm') $(keys 'erase disk 2') ret next~~:[installer],done: ret next:[installer],closed,at ~"
+install="$install $(at 'Check the password') $(keys $BEA) ret $(at 'Confirm') $(keys 'erase disk 2') ret next~~:[installer],done: ret $(gone 3)"
 install="$install $(keys 'echo == end ==') ret ~"
 echo "Booting x86_64 from the ISO: two installs, encrypted and plain (log: $LOG.install)..."
 DISK="$DISK" KEYS="$install" QEMU_ARGS="-drive file=$TARGET,format=raw,if=none,id=t0 -device nvme,serial=taaj0009,drive=t0 \
@@ -172,8 +183,8 @@ hasnt "$LOG.install" '^\[installer\] failed' "an install failed"
 # the plain one does.
 grep -aqF 'Read me, from the host' "$TARGET" && fail "the encrypted install holds a file's words as they were"
 "$TFSTOOL" get "$PLAIN" docs/readme 2>/dev/null | grep -aq 'Read me, from the host' || fail "the plain install's docs/readme is not the live one"
-"$TFSTOOL" get "$PLAIN" etc/users 2>/dev/null | grep -aq '^bea' || fail "the plain install's user list has no bea"
-"$TFSTOOL" get "$PLAIN" etc/users 2>/dev/null | grep -aq 'ada' && fail "the plain install's user list has the other install's user"
+"$TFSTOOL" get "$PLAIN" etc/users 2>/dev/null | grep -aq '^bea:' || fail "the plain install's user list has no bea"
+"$TFSTOOL" get "$PLAIN" etc/users 2>/dev/null | grep -aq '^ada:' && fail "the plain install's user list has the other install's user"
 
 # --- 3. The encrypted disk, by UEFI and by BIOS; the plain one. -------
 LOCKED='next~~:[login],the,disk,is,locked'
@@ -213,7 +224,8 @@ has "$LOG.plain" '^\[login\] user 1000 logged in \(an administrator\)$' "bea was
 has "$LOG.plain" '^/home/bea$' "bea's session did not start in her home"
 has "$LOG.plain" '^plain$' "a file written on the plain install could not be read back"
 
-# The passwords: in no log, at any boot.
+# The passwords: in no log the machine wrote, at any boot. (qemu-boot's
+# own LOG.lines, the lines the host typed, has them; deleted below.)
 for log in "$LOG.refuse" "$LOG.install" "$LOG.uefi" "$LOG.bios" "$LOG.plain"; do
     hasnt "$log" 'tulip-river|amber-stone' "a password is in the log"
 done
@@ -221,5 +233,5 @@ done
 for picture in refused failed welcome disk user encryption confirm installing done plainwarn; do
     [ -s "$LOG.$picture.ppm" ] || fail "no screenshot of the $picture step"
 done
-rm -f "$TARGET" "$PLAIN" "$LOG.blkdebug"
+rm -f "$TARGET" "$PLAIN" "$LOG.blkdebug" "$LOG".*.lines
 echo "installer: driven by keys, it refused a wrong confirmation and left two cancelled disks as they were, failed part way on a failing disk leaving no table, installed encrypted with a first user and plain after the warning; the encrypted disk booted by UEFI and by BIOS to ada's log-in, which unlocked it, and the plain one to bea's"
