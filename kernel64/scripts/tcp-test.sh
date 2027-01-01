@@ -136,10 +136,14 @@ tls_port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1
 openssl s_server -quiet -www -tls1_3 -accept "$tls_port" -cert "$CERTS/leaf.pem" -key "$CERTS/leaf.key.pem" -cert_chain "$CERTS/intermediate.pem" < /dev/null > "$LOG.tls" 2>&1 &
 tlsd=$!
 
+# The firewall (K305) lets nothing in to a port a plain "net" program
+# listens on without a rule: `netfilter in accept tcp port 8000` first
+# (K305 review B4). Each test has its own disk, so the kept rule is
+# this test's alone.
 KEYS="$(keys 'tcpecho 7 5') spc shift-7 ret ~ $(keys "tcpsend 10.0.2.2 $ask_port hello from taaj") ret ~ \
 $(keys "tcpsend 10.0.2.2 $ask_port fill 300000") ret ~~ $(keys "cnet send 10.0.2.2 $ask_port hello from c") ret ~ \
 $(keys "tcpsend 10.0.2.2 $closed_port") ret ~ $(keys 'tcpsend 10.0.2.99 80') ret ~ $(keys 'tcpecho 7 1') ret ~ $(keys 'cnet serve 7 1') ret ~ \
-$(keys 'cnet serve 8000 2') ret ~~ $(keys "cnet self 10.0.2.2 $closed_port") ret ~~ \
+$(keys 'netfilter in accept tcp port 8000') ret ~ $(keys 'cnet serve 8000 2') ret ~~ $(keys "cnet self 10.0.2.2 $closed_port") ret ~~ \
 $(keys "cnet resolve taaj.test $dns") ret ~ $(keys "cnet resolve alias.taaj.test $dns") ret ~ $(keys "cnet resolve nowhere.taaj.test $dns") ret ~ \
 $(keys 'cnet resolve localhost') ret ~ $(keys 'cnet resolve 10.0.2.2') ret ~ \
 $(keys "cnet resolve hostsonly.test $dns") ret ~ $(python3 -I "$HERE/key-names.py" 'append /etc/hosts 127.0.0.1 hostsonly.test') ret ~ \
@@ -191,6 +195,8 @@ said "^tcpsend: 10\.0\.2\.2:$closed_port: nothing is listening on that port ther
 said '^tcpsend: 10\.0\.2\.99:80: nobody on this network has that address' "a connection to nobody did not say so"
 said '^cnet: port 7: this program was not given that' "a program with \"net\" was given a port below 1024 (K56)"
 said '^tcpecho: port 7: another program has that port' "a port that is listened on was given out again"
+# (The built-in two, icmp and icmp6, and cnet serve's port: K305.)
+said '^netfilter: 3 rules' "netfilter did not add the rule for cnet serve's port"
 said '^netfilter: drop from 10\.0\.2\.2/32 icmp' "netfilter did not list its rule"
 said '^no answer from 10\.0\.2\.2: seq=1' "the filter did not drop the ping's answer"
 said '^netfilter: 0 rules' "netfilter did not clear the rules"

@@ -114,7 +114,11 @@ peer=$!
 # In the background (&), so the shell takes `service restart fs` while
 # sshd serves: after the sixth connection (status 127's), and once fs
 # says it is ready again, `echo fs: restarted` tells this host's side.
-STEPS="$(keys 'sshd -h /hostkey -a /authorized_keys -n 7 &') ret see~~:sshd:,listening \
+# The firewall (K305) lets nothing in to a port a plain "net" program
+# listens on without a rule: `netfilter in accept tcp port 2222` first
+# (K305 review B4). Each test has its own disk, so the kept rule is
+# this test's alone.
+STEPS="$(keys 'netfilter in accept tcp port 2222') ret ~ $(keys 'sshd -h /hostkey -a /authorized_keys -n 7 &') ret see~~:sshd:,listening \
 see~~:status,127 $(keys 'service restart fs') ret next:[fs],ready $(keys 'echo fs: restarted') ret \
 see~~:sshd:,7,connections,served ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:2222"
