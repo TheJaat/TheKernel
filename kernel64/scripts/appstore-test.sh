@@ -24,6 +24,11 @@
 #   software &, Ctrl+R            "Could not reach the repository": the
 #                                 list of what is installed still there
 #   Installed                     memo 1.0.0
+#   the source a host that takes the connection and never answers;
+#   software & again, Ctrl+R, and softwared killed (`service kill`)
+#   in the middle: "The installer service stopped" - the window does
+#                                 not wait for ever; init starts
+#                                 softwared again
 #   echo /repo > /packages/source, software & again, Ctrl+R
 #                                 the list and its descriptions taken
 #   "tally" searched, its page    what it may use, in words; tallylib
@@ -123,9 +128,39 @@ for file in index details tallylib-1.0.0.pkg tally-1.0.0.pkg memo-1.1.0.pkg memo
 done
 "$TFSTOOL" mkdir "$DISK" packages > /dev/null 2>&1
 "$TFSTOOL" rm "$DISK" packages/active > /dev/null 2>&1
+# A certificate to trust, so that an HTTPS source is tried at all: the
+# silent host's connection (no certificate is ever shown).
+"$TFSTOOL" mkdir "$DISK" packages/anchors > /dev/null 2>&1
+"$TFSTOOL" put "$DISK" packages/anchors/test.der "$ROOT/tls/tests/certs/ec-root.der" > /dev/null || fail "cannot put packages/anchors/test.der"
 for pair in packages/memo-1.0.0.pkg=memo-1.0.0.pkg packages/active=active packages/source=source; do
     "$TFSTOOL" put "$DISK" "${pair%%=*}" "$WORK/${pair#*=}" > /dev/null || fail "cannot put ${pair%%=*}"
 done
+
+# A host that takes a connection and says nothing (the source of the
+# request softwared is killed in the middle of): its port in
+# $WORK/silent.port; it ends by itself after ten minutes, and at the
+# test's end.
+python3 -I -c '
+import socket, sys, time
+s = socket.socket()
+s.bind(("127.0.0.1", 0))
+s.listen(4)
+open(sys.argv[1], "w").write("%d\n" % s.getsockname()[1])
+s.settimeout(1)
+held, end = [], time.time() + 600
+while time.time() < end:
+    try:
+        held.append(s.accept()[0])
+    except socket.timeout:
+        pass
+' "$WORK/silent.port" > /dev/null 2>&1 &
+silent=$!
+trap 'kill $silent 2> /dev/null' EXIT
+for _ in 1 2 3 4 5 6 7 8 9 10; do
+    [ -s "$WORK/silent.port" ] && break
+    sleep 1
+done
+SILENT=$(cat "$WORK/silent.port" 2> /dev/null) && [ -n "$SILENT" ] || fail "the silent host did not start"
 
 READY='see~~:ready,-,type,a,command'
 # From the list (the focus when the window opens): Shift+Tab to the
@@ -140,6 +175,13 @@ YES='shift-tab ret'
 S="$READY $(keys 'software &') ret see:[software],window see:an,administrator's"
 S="$S ctrl-r see~~:[software],answered:,Could,not,reach,the,repository"
 S="$S $INSTALLED ret see:[software],list:,Installed esc esc see:[software],closed ~"
+# softwared killed in the middle of a request: the window says so (it
+# waited for ever before), and init starts softwared again - the
+# Refresh after it is answered.
+S="$S $(line "echo https://10.0.2.2:$SILENT > /packages/source")"
+S="$S $(keys 'software &') ret next:[software],window ctrl-r next~~:[softwared],started alt-tab next:focus:,window,1"
+S="$S $(keys 'service kill softwared') ret next~~:[software],answered:,The,installer,service,stopped ~"
+S="$S alt-tab next:focus:,window esc next:[software],closed ~"
 S="$S $(line 'echo /repo > /packages/source')"
 S="$S $(keys 'software &') ret next:[software],window ctrl-r next~~:[software],answered:,Done"
 S="$S $FIELD $(keys 'tally') next:[software],list:,Found tab ret next:[software],page,tally !screendump,$LOG.page.ppm"
@@ -182,6 +224,10 @@ said "$A" "\\[software\\] window [0-9]+ open, an administrator's" "the machine's
 # No repository: said, and what is installed still listed.
 said "$A" '\[software\] answered: Could not reach the repository \(/nowhere/?index: ' "Refresh with no repository did not say it could not be reached"
 said "$A" '\[software\] list: Installed: 1 rows: memo 1\.0\.0 \(installed\): .*Short notes' "the Installed view did not list memo offline"
+# softwared killed mid-request: the window told, softwared started again.
+said "$A" '\[softwared\] started: Refresh' "the Refresh of the silent source did not start"
+said "$A" '\[software\] answered: The installer service stopped before it finished; try again' "the window did not say softwared stopped in the middle (it waits for ever)"
+[ "$(text "$A" | grep -ac '\[softwared\] ready: software\.admin')" -ge 2 ] || fail "$A: softwared was not started again after it was killed"
 # The list taken, described.
 said "$A" "\\[softwared\\] test's index 1 taken from /repo" "Refresh did not take the repository's index"
 said "$A" '\[softwared\] 6 programs described' "Refresh did not take the repository's descriptions"
@@ -231,4 +277,4 @@ echo "$BOBS" | grep -aEq '/packages/lock: no such file' || fail "$B: bob saw /pa
 echo "$BOBS" | grep -aEq '^ *[0-9]+  lock$' && fail "$B: ls /packages showed bob the lock"
 text "$B" | sed -n '/user 1000 logged in/,$p' | grep -aEq "\[software\] window [0-9]+ open, an administrator's" || fail "$B: ann's session, an administrator's, did not have software.admin"
 [ -s "$LOG.page.ppm" ] && [ -s "$LOG.updates.ppm" ] || fail "no screenshots"
-echo "appstore: offline, refreshed, a page's permissions in words, installed with its need and started from the menu, updated (asked first, kept), removed, a tampered package refused; a user read-only, the lock hidden from them"
+echo "appstore: offline, softwared killed mid-request (said, started again), refreshed, a page's permissions in words, installed with its need and started from the menu, updated (asked first, kept), removed, a tampered package refused; a user read-only, the lock hidden from them"
