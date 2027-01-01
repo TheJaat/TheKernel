@@ -241,6 +241,10 @@ pub static LOGIND: &[u8] = program!("logind");
 /// on (sshd-boot-1), with the network and logind's name only. A
 /// user's own sshd (sshd-2's) is the same program, from the disk.
 pub static SSHD: &[u8] = program!("sshd");
+/// SMB shares as files (smb-1, K302): /mnt/smb/NAME/SHARE, mounted by
+/// the `smb` command on smb.admin. Holds the network service and
+/// nothing of the disk.
+pub static SMBFS: &[u8] = program!("smbfs");
 pub static SHELL: &[u8] = program!("shell");
 pub static REGISTRY: &[u8] = program!("registry");
 /// Switches the machine off and resets it, when init asks: ACPI's ports
@@ -592,6 +596,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("keyd", KEYD),
     ("logind", LOGIND),
     ("sshd", SSHD),
+    ("smbfs", SMBFS),
     ("fs", FS),
     ("mnt", MNT),
     ("dev", DEV),
@@ -663,6 +668,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("keyd", KEYD),
     ("logind", LOGIND),
     ("sshd", SSHD),
+    ("smbfs", SMBFS),
     ("fs", FS),
     ("mnt", MNT),
     ("dev", DEV),
