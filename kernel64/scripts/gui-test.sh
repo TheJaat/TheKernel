@@ -333,6 +333,14 @@ steps="$steps $(keys 'display accent amber') ret see:[display],accent,#e8a838"
 steps="$steps $(keys 'display transparency off') ret see:[display],transparency,off"
 for _ in 1 2 3 4 5 6; do steps="$steps !screendump,$LOG.solid.ppm"; done
 steps="$steps $(keys 'display transparency on') ret see:[display],transparency,on"
+# Theme packs (look-1): the system's Daylight loaded - the light theme,
+# the blue accent, the softer shadow - then a pack that breaks a rule
+# refused whole, the look saved as a pack, and TheTaaJ's put back.
+steps="$steps $(keys 'setting pack load daylight') ret see:[display],the,shape:,corners,8,shadow,1"
+steps="$steps $(keys 'echo pack = 1 > /tmp/bad.pack') ret $(keys 'echo name = x >> /tmp/bad.pack') ret $(keys 'echo shadow = 9 >> /tmp/bad.pack') ret"
+steps="$steps $(keys 'setting pack load < /tmp/bad.pack') ret"
+steps="$steps $(keys 'setting pack save Day') ret"
+steps="$steps $(keys 'setting pack load thetaaj') ret see:[display],the,shape:,corners,8,shadow,2"
 # Sticky keys' latches (K127, m8-small-1): shown in the panel and said -
 # Shift let go alone latched, again locked, a third time let go; then
 # off again. Mouse keys' speed set to the fastest and back to X's.
@@ -848,6 +856,13 @@ shell_said 'raw: 1b 4f 4d' "the keypad's Enter did not come as ESC O M after ESC
 said '\[term\] window [0-9]+: every move of the pointer asked for' "the terminal did not ask for the pointer's moves for 1003 (term-8)"
 shell_said 'raw: 1b 5b 4d 43' "a move with no button held did not reach the program as a 1003 report (term-8)"
 said '\[term\] window [0-9]+: every move of the pointer no longer asked for' "the terminal did not give the pointer's moves back after 1003 was reset (term-8)"
+said '\[display\] the shape: corners 8 shadow 1' "setting pack load daylight did not reach the display's shadows (look-1)"
+[ "$(grep -ac '\[display\] light theme on' "$LOG")" -ge 2 ] || fail "setting pack load daylight did not turn the light theme on (look-1)"
+# The setting program's own lines: on AArch64 its output goes only to the
+# screen (shell_said, above).
+shell_said 'setting: the pack is refused, nothing changed: line 3: a value out of range' "a pack with shadow = 9 was not refused whole (look-1)"
+shell_said 'name = Day' "setting pack save did not write the look as a pack (look-1)"
+said '\[display\] the shape: corners 8 shadow 2' "setting pack load thetaaj did not bring the shadows back (look-1)"
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] menu search "fm": Files - chosen Files' "typing in the open menu did not search its programs by name or program (K233, ui-polish-1)"
 # Files' Open (files-launch-1): each program asked of the desk, started

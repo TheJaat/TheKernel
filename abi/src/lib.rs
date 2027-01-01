@@ -5517,8 +5517,16 @@ pub mod display {
     /// all of them solid. High contrast turns it off whatever it says.
     /// Kept by settingsd as `desktop.transparency` (`gui::blur`). From
     /// Settings' Appearance page or the shell (`display transparency
-    /// on|off`). 37 is look-1's SHAPE (theme packs), provisional.
+    /// on|off`).
     pub const TRANSPARENCY: u8 = 38;
+
+    /// Two bytes follow (look-1's theme packs): the windows' corners'
+    /// radius, 0 to 8 (`look::RADIUS_MAX`), and the shadows' strength,
+    /// 0 none to 3 (2 as before, `compose::shadow_of`). Kept by
+    /// settingsd as `desktop.shape` (`look::SHAPE_SETTING`). From the
+    /// shell (`display shape CORNERS SHADOW`) or a pack (`setting pack
+    /// load`, which writes the setting).
+    pub const SHAPE: u8 = 37;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
