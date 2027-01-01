@@ -1314,7 +1314,8 @@ fi
 # said as one, whose text never reaches the log, and a split pane's
 # divider, reached by Tab and moved by Right. The sixth: a slider moved
 # by Right, a spin box stepped by Up, a busy bar that moves (reduce
-# motion is off). Ctrl+Page Up back to the
+# motion is off), a toolbar whose third button (Right, Right, Enter)
+# sets the volume to 100. Ctrl+Page Up back to the
 # first page; Escape then closes the window.
 WIDGETS="$MAIN_LOG.widgets"
 # A see: or next: word's commas stand for spaces: the words waited for
@@ -1332,7 +1333,7 @@ W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Notes tab see:line,1,of,1 $(keys 
 W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,List tab see:Item,1 tab tab tab tab tab tab tab tab tab tab tab see:Item,12 kp_enter see:[widgets],item:,12 !screendump,$WIDGETS.list-page.ppm"
 W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Panes tab next:empty $(keys 'q7zx') kp_enter see:[widgets],password:,4,characters"
 W_STEPS="$W_STEPS tab see:and,right right see:[widgets],split: !screendump,$WIDGETS.panes.ppm"
-W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Values tab see:0,to,100 right see:[widgets],volume:,5 tab see:spin,box up see:[widgets],copies:,2 !screendump,$WIDGETS.values.ppm"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Values tab see:0,to,100 right see:[widgets],volume:,5 tab see:spin,box up see:[widgets],copies:,2 tab see:toolbar,button right right kp_enter see:[widgets],toolbar:,Full see:[widgets],volume:,100 !screendump,$WIDGETS.values.ppm"
 W_STEPS="$W_STEPS ctrl-pgup next:[widgets],page:,Panes ctrl-pgup next:[widgets],page:,List ctrl-pgup next:[widgets],page:,Notes ctrl-pgup next:[widgets],page:,Adjust ctrl-pgup see:[widgets],page:,Choose esc see:[widgets],closed"
 echo "Booting $ARCH again for the toolkit's elements (log: $WIDGETS)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -1377,6 +1378,9 @@ said '\[widgets\] says: Volume, 0, slider, 0 to 100' "Tab did not reach the slid
 said '\[widgets\] volume: 5' "Right did not move the slider a step (widgets-1)"
 said '\[widgets\] says: Copies, 1, spin box, 1 to 99' "Tab did not reach the spin box, or it was not said (widgets-1)"
 said '\[widgets\] copies: 2' "Up did not step the spin box (widgets-1)"
+said '\[widgets\] says: (.*, )?Mute, toolbar button, 1 of 3' "Tab did not reach the toolbar, or it was not said (widgets-1)"
+said '\[widgets\] toolbar: Full' "Right, Right and Enter did not press the toolbar's third button (widgets-1)"
+said '\[widgets\] volume: 100' "the toolbar's button did not set the volume (widgets-1)"
 said '\[widgets\] page: Choose' "Ctrl+Page Up did not show the first page again (widgets-1)"
 said '\[widgets\] closed' "Escape did not close widgets (widgets-1)"
 # The pictures: the list's popup where the display said it put it, its
