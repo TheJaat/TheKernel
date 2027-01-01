@@ -30,6 +30,7 @@
 #   cp big.bin big.copy read and written back, checked on the host
 #   cp /welcome from-taaj.txt, mv it to moved.txt, mkdir made,
 #   rm gone.txt         each checked on the host
+#   echo > redir.txt    the shell's redirect (requests, not a stream), checked on the host
 #   smb mount //10.0.2.2/secret ... as sec
 #                       the share Samba requires encryption on
 #   smb mount ... port CUT as cut, cp big.bin
@@ -179,6 +180,7 @@ $(keys "cp /welcome $in_box/from-taaj.txt") ret ~ \
 $(keys "mv $in_box/from-taaj.txt $in_box/moved.txt") ret ~ \
 $(keys "mkdir $in_box/made") ret ~ \
 $(keys "rm $in_box/gone.txt") ret ~ \
+$(keys "echo redirected > $in_box/redir.txt") ret ~ \
 $(keys "ls $in_box") ret ~ \
 $(keys "smb mount //10.0.2.2/secret user $user port $port as sec < /pass") ret ~~ \
 $(keys "cat /mnt/smb/sec/secret/hello.txt") ret ~ \
@@ -228,6 +230,7 @@ AFTER=$(awk '/\[shell\] line: "ls \/mnt\/smb\/box\/share"/ { n++ } n == 2 { prin
 printf '%s\n' "$AFTER" | grep -aEq '(^| )moved\.txt' || fail "ls after the changes did not list moved.txt"
 printf '%s\n' "$AFTER" | grep -aEq '(^| )made/?' || fail "ls after the changes did not list made"
 ! printf '%s\n' "$AFTER" | grep -aEq '(^| )gone\.txt' || fail "ls after rm still listed gone.txt"
+printf '%s\n' "$AFTER" | grep -aEq '(^| )redir\.txt' || fail "ls after the redirect did not list redir.txt"
 said "^cut  //10\.0\.2\.2:$cut_port/share  as $user  SMB 3\.1\.1, .*  down: the server closed the connection" "smb list did not say cut is down, and why"
 said "^quiet  //10\.0\.2\.2:$quiet_port/share  as $user  SMB 3\.1\.1, .*  down: the server did not answer in time" "smb list did not say quiet is down, and why"
 # The last ls /mnt/smb: the mounts left, box gone.
@@ -246,7 +249,8 @@ share_dir="$WORK/samba/share"
 [ ! -e "$share_dir/from-taaj.txt" ] || fail "from-taaj.txt is still there after mv"
 [ -d "$share_dir/made" ] || fail "mkdir did not make the directory on the share"
 [ ! -e "$share_dir/gone.txt" ] || fail "rm did not remove gone.txt"
+[ "$(cat "$share_dir/redir.txt" 2>/dev/null)" = "redirected" ] || fail "the shell's redirect to the share did not write redir.txt"
 # smbd itself said nothing was signed wrongly or refused.
 ! grep -aqi 'signature.*fail\|bad smb2 signature' "$LOG.smbd" "$WORK/samba/log/"* 2>/dev/null || fail "smbd logged a bad signature"
 
-echo "SMB checked against ${samba_version:-Samba}: mount ($cipher), list, a 4 MiB read (SHA-256), write, rename, mkdir, rm, an encryption-required share, a wrong password refused, a server gone and a server silent mid-read"
+echo "SMB checked against ${samba_version:-Samba}: mount ($cipher), list, a 4 MiB read (SHA-256), write, rename, mkdir, rm, a redirect, an encryption-required share, a wrong password refused, a server gone and a server silent mid-read"
