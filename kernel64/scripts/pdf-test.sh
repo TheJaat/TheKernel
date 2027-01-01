@@ -1,5 +1,5 @@
 #!/bin/sh
-# pdf-test.sh - the PDF viewer (pdf-1, K297): pdfview, and its renderer
+# pdf-test.sh - the PDF viewer (pdf-1, K298): pdfview, and its renderer
 # pdfrender run with nothing (no names, no files, no log).
 #
 # The PDFs are made on the host by tools/make-test-pdf.py (none is
