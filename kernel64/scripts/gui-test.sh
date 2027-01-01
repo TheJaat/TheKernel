@@ -1302,7 +1302,10 @@ fi
 # choose green; Enter opens it again and Escape closes it, the window
 # staying. Tab to the name field: its tooltip shows 600 ms later, in a
 # TOOLTIP popup (pictured); typing sends it away; "Ada" and Enter say
-# what was chosen. Escape then closes the window.
+# what was chosen. Ctrl+Tab shows the tabs' second page (the field,
+# hidden, gives the focus to the tabs); Tab reaches its radio buttons,
+# said with their label and state, and Down chooses the next; Ctrl+Page
+# Up shows the first page again. Escape then closes the window.
 WIDGETS="$4.widgets"
 W_STEPS="$(keys 'widgets') ret see:[widgets],window see:[widgets],says:,Colour"
 W_STEPS="$W_STEPS down see:[widgets],colour:,orange"
@@ -1310,7 +1313,9 @@ W_STEPS="$W_STEPS kp_enter see:[app],list,shown,in,a,popup !screendump,$WIDGETS.
 W_STEPS="$W_STEPS down down kp_enter see:[widgets],colour:,green"
 W_STEPS="$W_STEPS kp_enter next:[app],list,shown,in,a,popup esc next:[app],list,closed,by,Escape"
 W_STEPS="$W_STEPS tab see:[app],tooltip,shown !screendump,$WIDGETS.tip.ppm !screendump,$WIDGETS.tip-b.ppm"
-W_STEPS="$W_STEPS $(keys 'Ada') kp_enter see:[widgets],ok:,green,for,Ada esc see:[widgets],closed"
+W_STEPS="$W_STEPS $(keys 'Ada') kp_enter see:[widgets],ok:,green,for,Ada"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Adjust tab see:[widgets],says:,Size down see:[widgets],size:,Medium"
+W_STEPS="$W_STEPS ctrl-pgup see:[widgets],page:,Choose esc see:[widgets],closed"
 echo "Booting $ARCH again for the toolkit's elements (log: $WIDGETS)..."
 if [ "$ARCH" = aarch64 ]; then
     SCREEN=1 KEYS="$W_STEPS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 \
@@ -1323,7 +1328,7 @@ cat "$WIDGETS.waits" >&2
 grep -a 'never saw\|did not run\|stall' "$WIDGETS.waits" | grep -av "never saw 'reading [12] keys'\|never saw 'raw: " > "$WIDGETS.waits.bad"
 LOG=$WIDGETS
 [ -s "$WIDGETS.waits.bad" ] && fail "a wait of the typer ran out: $(head -1 "$WIDGETS.waits.bad") (widgets-1)"
-said '\[widgets\] window [0-9]+ open, 420x300' "widgets did not open its window (widgets-1)"
+said '\[widgets\] window [0-9]+ open, 480x360' "widgets did not open its window (widgets-1)"
 said '\[widgets\] says: Colour, orange, combo box, 2 of 6' "the drop-down was not said with its label, role and place (widgets-1)"
 said '\[widgets\] colour: orange' "Down did not choose the next item of the drop-down (widgets-1)"
 said '\[display\] popup [0-9]+ \(menu\) of window [0-9]+ opened' "the drop-down's list was not a popup of the display's (widgets-1)"
@@ -1335,6 +1340,10 @@ ok_at=$(grep -an '\[widgets\] ok: green for Ada' "$LOG" | head -1 | cut -d: -f1)
 [ -n "$ok_at" ] && [ "$ok_at" -gt "$esc_at" ] || fail "Escape in the open list closed the window, not the list (widgets-1)"
 said '\[display\] popup [0-9]+ \(tool tip\) of window [0-9]+ opened' "the name field's tooltip was not a popup of the display's (widgets-1)"
 said '\[widgets\] ok: green for Ada' "the name typed and Enter did not reach widgets (widgets-1)"
+said '\[widgets\] page: Adjust' "Ctrl+Tab did not show the second page of the tabs (widgets-1)"
+said '\[widgets\] says: Size, Small, radio button, checked, 1 of 3' "Tab did not reach the radio buttons on the page shown, or they were not said (widgets-1)"
+said '\[widgets\] size: Medium' "Down did not choose the next radio button (widgets-1)"
+said '\[widgets\] page: Choose' "Ctrl+Page Up did not show the first page again (widgets-1)"
 said '\[widgets\] closed' "Escape did not close widgets (widgets-1)"
 # The pictures: the list's popup where the display said it put it, its
 # edge all round one colour (the theme's border), not the colour inside
