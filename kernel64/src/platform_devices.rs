@@ -764,6 +764,15 @@ pub fn offer(to_init: &Object) {
 /// also an address asked (refused) and a node of the kernel's (refused)
 /// through `ask` itself.
 fn selftest() -> Result<String, String> {
+    // A CPU with no interrupt lines to grant (the stubs above: K175's
+    // ARMv7 and RV32, MIPS64, SPARC64) has no held, kept or free line to
+    // ask about - every line ask is refused there - so the test, whose
+    // cases need one of each, is not run. platform-dev-1 runs it from
+    // `start_init`, which those CPUs share: ARMv7's init boot said
+    // "platform: FAILED: no line to stand in as held" (stack-night-5).
+    if !cfg!(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64")) {
+        return Ok(String::from("not run - no interrupt lines are granted on this CPU"));
+    }
     if let Some(what) = MEMORY.lock().cut {
         return Ok(alloc::format!("not run - {what}, so every ask is refused"));
     }

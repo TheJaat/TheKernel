@@ -1038,7 +1038,9 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         // as its BARs are, and nothing else of the firmware's.
         op::OPREGION => match device.bus {
             Bus::Pci(_) => insert(crate::devices::opregion(&device)?),
-            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
+            // Every CPU Bus::Mmio is built for (K175: ARMv7 and RV32 have
+            // it too, which k217-kms-1's arm left out).
+            #[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm"))]
             Bus::Mmio { .. } => Err(Error::NotFound),
             Bus::Fixed { .. } => Err(Error::NotFound),
         },

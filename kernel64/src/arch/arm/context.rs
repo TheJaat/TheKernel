@@ -225,6 +225,14 @@ pub unsafe fn load_thread_pointer(value: u64) {
 #[derive(Default)]
 pub struct FpArea;
 
+impl FpArea {
+    /// A thread's (k254-fpu-1's call, from threads.rs, which gave
+    /// x86_64 a block of its own per thread): nothing to make here.
+    pub fn new(_uses: bool) -> FpArea {
+        FpArea
+    }
+}
+
 pub fn set_fpu(_on: bool) {}
 
 pub fn fp_leave(_area: &mut FpArea) {}

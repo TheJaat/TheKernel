@@ -57,6 +57,10 @@ pub mod machine;
 /// The exec that keeps the pid, as libc does it (TheTaaJ J57): the order
 /// of its steps, which keeps the caller whole if any fails.
 pub mod exec;
+/// The kernel's clock, read by programs without a system call
+/// (TheTaaJ spawn-fast-1): the page's words and the rules to write and
+/// read them.
+pub mod timepage;
 
 pub mod call {
     /// exit(code) - ends the process. Never returns.
@@ -728,7 +732,8 @@ pub mod call {
     /// Its fifth word (loader-safe-1; 0 until then, and 0 is still all
     /// of the above): a deadline, in nanoseconds of the monotonic clock
     /// (CLOCK MONOTONIC). With one, a clean paged object or an alias of
-    /// one - a file service's (clean-pager-1) - is read too, and every
+    /// one - a file service's (clean-pager-1) - is read too, and a file's
+    /// shared object (`pager::FILE`, fs-pages-2: libc's read()), and every
     /// wait for a page a pager gives, a marked mixed object's as well,
     /// ends by the deadline: TimedOut if a page has not come by then;
     /// BadAddress if its pager says it cannot be had (K294: a bad
@@ -1147,8 +1152,9 @@ pub mod call {
     /// (MEMORY_SAME_ACCOUNT, 115, swap-limits-1: the highest; 109 is
     /// JOB_TERMINAL, 108 SCHED_GROUP_WEIGHT, 112 and 113 K251's register
     /// calls; 110, 111 and 114 free in this stack.)
-    /// (CPU_POWER, 116, k157-cpu-power-1: the highest now.)
-    pub const LAST: u64 = CPU_POWER;
+    /// (CPU_POWER, 116, k157-cpu-power-1.)
+    /// (TIME_PAGE, 117, spawn-fast-1: the highest now.)
+    pub const LAST: u64 = TIME_PAGE;
     /// cpu_power(handle, op, cpu, value, out) (K157, k157-cpu-power-1):
     /// the CPUs' power policy's levers - the longest idle-state exit
     /// latency an idle CPU may take, and each CPU's speed floor, ceiling
@@ -1160,6 +1166,12 @@ pub mod call {
     /// all of it. 116: 110, 111 and 114 are held on branches not yet
     /// merged.
     pub const CPU_POWER: u64 = 116;
+    /// time_page() -> handle (spawn-fast-1): a handle to the time page
+    /// (abi::timepage), READ only - mapped read-only, a program reads the
+    /// kernel's clock there without a system call. The same page for
+    /// every program, holding only what CLOCK tells anyone. NotFound if
+    /// the kernel has none (no memory for it at boot): CLOCK then. 117.
+    pub const TIME_PAGE: u64 = 117;
     /// job_terminal(handle, op, value) (K45, k45-k253-1, k45-2): a job's
     /// place at its terminal, which its shell keeps on the job's group of
     /// processes - `job_terminal`'s module says each op. SET and SIGNAL
@@ -1969,8 +1981,9 @@ pub mod memory_read {
         /// Plain memory, frame by frame (memrw-1; a device's is still
         /// refused, by the kernel, as not RAM to copy).
         Plain,
-        /// A clean paged object or an alias of one, page by page through
-        /// its pager, with the caller's deadline.
+        /// A clean paged object or an alias of one, or a file's shared
+        /// object (fs-pages-2), page by page through its pager, with the
+        /// caller's deadline.
         Clean,
         /// A mixed object imaged composed and marked (k261-rest-1): its
         /// file pages through their pagers, its own from its frames.
@@ -1979,17 +1992,26 @@ pub mod memory_read {
 
     /// How MEMORY_READ reads an object that is `paged` (or an alias of a
     /// paged object), `clean` (its pager a clean object's: a file
-    /// service's), `mixed`, and marked `linked` by imaged - with a
-    /// deadline (`timed`) or not. A mixed object only if marked
-    /// (AccessDenied otherwise, `may_read_mixed`); a paged one only with
-    /// a deadline and only if clean (WrongType otherwise: without a
-    /// deadline, the caller maps it as before; another pager may be the
-    /// asker's own, and is never waited on).
-    pub fn source(paged: bool, clean: bool, mixed: bool, linked: bool, timed: bool) -> Result<Source, Error> {
+    /// service's), a file's shared object (`file`, `pager::FILE`),
+    /// `mixed`, and marked `linked` by imaged - with a deadline (`timed`)
+    /// or not. A mixed object only if marked (AccessDenied otherwise,
+    /// `may_read_mixed`); a paged one only with a deadline and only if
+    /// clean or a file's (WrongType otherwise: without a deadline, the
+    /// caller maps it as before; another pager - a swap object's - may be
+    /// the asker's own, and is never waited on).
+    ///
+    /// A file's shared object (fs-pages-2): libc's read() copies from
+    /// the one its file service handed it, as a touch of a mapping of it
+    /// would - but a page its pager cannot give, or not by the deadline,
+    /// is an error the caller answers by asking the service, never the
+    /// end of the caller. Its pager is the reader's file service, which a
+    /// read request waits on too; the deadline bounds the wait whoever
+    /// made the object.
+    pub fn source(paged: bool, clean: bool, file: bool, mixed: bool, linked: bool, timed: bool) -> Result<Source, Error> {
         if mixed {
             return if crate::may_read_mixed(linked) { Ok(Source::Mixed) } else { Err(Error::AccessDenied) };
         }
-        match (paged, clean && timed) {
+        match (paged, (clean || file) && timed) {
             (false, _) => Ok(Source::Plain),
             (true, true) => Ok(Source::Clean),
             (true, false) => Err(Error::WrongType),
@@ -3447,6 +3469,45 @@ pub mod stream {
         let name = message.strip_prefix(LAUNCH)?.strip_prefix(&[LAUNCH_IN_TERMINAL])?;
         let ok = !name.is_empty() && name.len() <= LAUNCH_NAME_MAX && name.iter().all(|b| b.is_ascii_alphanumeric() || *b == b'-');
         ok.then(|| core::str::from_utf8(name).ok()).flatten()
+    }
+
+    /// A LAUNCH whose name starts with '!' (desktop-basics-1): the
+    /// desktop's own - one of DESKTOP_COMMANDS after it. The menu's power
+    /// group: "poweroff", "reboot" or "suspend", which the shell does as
+    /// if that command were typed (the same path to init, the same
+    /// rights: the shell's); and "wallpaper", the kept wallpaper's setting
+    /// changed, which the shell starts `wallpaper` for, as at boot. '!' is
+    /// never in a program's name, so a LAUNCH is one or the other.
+    pub const LAUNCH_DESKTOP: u8 = b'!';
+
+    /// The words a LAUNCH_DESKTOP may carry.
+    pub const DESKTOP_COMMANDS: [&str; 4] = ["poweroff", "reboot", "suspend", "wallpaper"];
+
+    /// The word a LAUNCH message carries for the desktop (after
+    /// LAUNCH_DESKTOP, one of DESKTOP_COMMANDS); None if it is not one.
+    pub fn desktop_asked(message: &[u8]) -> Option<&'static str> {
+        let word = message.strip_prefix(LAUNCH)?.strip_prefix(&[LAUNCH_DESKTOP])?;
+        DESKTOP_COMMANDS.into_iter().find(|command| command.as_bytes() == word)
+    }
+
+    /// A LAUNCH whose name is an absolute path (desktop-basics-1): a
+    /// menu entry or desktop icon that opens a folder or a file - the
+    /// samples' folder - which the shell opens as a path Ctrl+clicked
+    /// in the terminal is (OPEN: its program chosen by what the path is,
+    /// the path an argument of its own, never a command line). The
+    /// path keeps OPEN's rule, and fits the terminal's 64-byte LAUNCH:
+    /// at most LAUNCH_PATH_MAX bytes.
+    pub const LAUNCH_PATH_MAX: usize = 56;
+
+    /// The path a LAUNCH message names (its name, when it starts with
+    /// '/'); None if it is not one.
+    pub fn launched_path(message: &[u8]) -> Option<&str> {
+        let path = message.strip_prefix(LAUNCH)?;
+        if path.len() > LAUNCH_PATH_MAX {
+            return None;
+        }
+        let ok = path.len() > 1 && path[0] == b'/' && path.iter().all(|&b| b.is_ascii_graphic() && b != b'\'' && b != b'"' && b != b'\\');
+        ok.then(|| core::str::from_utf8(path).ok()).flatten()
     }
 
     /// The program a LAUNCH message names; None if it is not one.
@@ -6603,6 +6664,12 @@ pub mod power {
     /// A thermal zone at a trip point: value the tenths of a degree
     /// Celsius; the text names the zone and the trip.
     pub const EVENT_THERMAL: u8 = 7;
+    /// Whether the batteries charge (power-watch-1): value 1 charging,
+    /// 0 not - on the battery, or on the mains and full or held below
+    /// full (a charge limit). Told with the state where a battery's
+    /// charge is known, then when it changes; the source (EVENT_SOURCE)
+    /// says whether the mains are there.
+    pub const EVENT_CHARGING: u8 = 8;
     /// The levels EVENT_BATTERY is told at as soon as they are reached,
     /// on battery: a desktop warns at the first, and should save at the
     /// second.
@@ -6655,6 +6722,13 @@ pub mod power {
     /// (protocols::power::ThermalZones), a count of 0 where there are
     /// none (or no ACPI). For `sysinfo`.
     pub const THERMAL: u8 = 15;
+    /// To power, number 18 (desktop-basics-1): "can this machine
+    /// suspend?" - CAN_SUSPEND alone, with one handle, the channel the
+    /// answer goes on (power closes it after). Sent on "power.watch",
+    /// passed on by init as THERMAL is. The answer: one byte, 1 if S3 is
+    /// there (the DSDT's \_S3 and the kernel's FACS), else 0 - 0 too
+    /// where power has no firmware (no ACPI). For the menu's Sleep.
+    pub const CAN_SUSPEND: u8 = 18;
     /// To power, number 16 (m7-power-1, K247): "what does each power
     /// item save?" - SAVINGS alone, with one handle, the channel the
     /// answer goes on (power closes it after). Sent on "power.watch",
@@ -10049,16 +10123,20 @@ mod tests {
         use super::memory_read::{source, Source};
         use super::Error;
         for timed in [false, true] {
-            assert_eq!(source(false, false, false, false, timed), Ok(Source::Plain), "plain memory");
-            assert_eq!(source(false, false, false, true, timed), Ok(Source::Plain), "a marked plain image");
-            assert_eq!(source(true, false, false, false, timed), Err(Error::WrongType), "a swap or file object: maybe the asker's pager");
-            assert_eq!(source(false, false, true, true, timed), Ok(Source::Mixed), "a mixed image imaged marked");
-            assert_eq!(source(false, false, true, false, timed), Err(Error::AccessDenied), "a mixed object nobody marked");
-            assert_eq!(source(true, true, true, false, timed), Err(Error::AccessDenied));
+            assert_eq!(source(false, false, false, false, false, timed), Ok(Source::Plain), "plain memory");
+            assert_eq!(source(false, false, false, false, true, timed), Ok(Source::Plain), "a marked plain image");
+            assert_eq!(source(true, false, false, false, false, timed), Err(Error::WrongType), "a swap or file object: maybe the asker's pager");
+            assert_eq!(source(false, false, false, true, true, timed), Ok(Source::Mixed), "a mixed image imaged marked");
+            assert_eq!(source(false, false, false, true, false, timed), Err(Error::AccessDenied), "a mixed object nobody marked");
+            assert_eq!(source(true, true, false, true, false, timed), Err(Error::AccessDenied));
         }
-        assert_eq!(source(true, true, false, false, true), Ok(Source::Clean), "a file service's clean object, with a deadline");
-        assert_eq!(source(true, true, false, false, false), Err(Error::WrongType), "without one, as before memrw-1's rule");
-        assert_eq!(source(true, true, false, true, true), Ok(Source::Clean));
+        assert_eq!(source(true, true, false, false, false, true), Ok(Source::Clean), "a file service's clean object, with a deadline");
+        assert_eq!(source(true, true, false, false, false, false), Err(Error::WrongType), "without one, as before memrw-1's rule");
+        assert_eq!(source(true, true, false, false, true, true), Ok(Source::Clean));
+        // fs-pages-2: a file's shared object, with a deadline only.
+        assert_eq!(source(true, false, true, false, false, true), Ok(Source::Clean), "a file's shared object, with a deadline");
+        assert_eq!(source(true, false, true, false, false, false), Err(Error::WrongType), "a file's shared object without one");
+        assert_eq!(source(true, false, true, true, false, true), Err(Error::AccessDenied), "mixed wins");
     }
 
     /// loader-safe-1's review: a page is asked for only with a tick or
@@ -10907,6 +10985,39 @@ mod tests {
         assert_eq!(super::stream::launched_in_terminal(b"\0launch\0+sc; rm"), None, "one word");
         let long = [super::stream::LAUNCH, b"+", &[b'a'; super::stream::LAUNCH_NAME_MAX + 1][..]].concat();
         assert_eq!(super::stream::launched_in_terminal(&long), None);
+    }
+
+    #[test]
+    fn a_desktop_launch_names_one_of_its_words() {
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0!poweroff"), Some("poweroff"));
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0!reboot"), Some("reboot"));
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0!suspend"), Some("suspend"));
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0!wallpaper"), Some("wallpaper"));
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0!ls"), None, "no other command");
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0!poweroff "), None);
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0!wallpaper /x.png"), None, "no argument");
+        assert_eq!(super::stream::desktop_asked(b"\0launch\0poweroff"), None, "a plain launch");
+        assert_eq!(super::stream::desktop_asked(b"!poweroff\n"), None, "typed");
+        // Neither a plain launch, nor one in a terminal, nor a path.
+        assert_eq!(super::stream::launched(b"\0launch\0!poweroff"), None);
+        assert_eq!(super::stream::launched_in_terminal(b"\0launch\0!poweroff"), None);
+        assert_eq!(super::stream::launched_path(b"\0launch\0!poweroff"), None);
+    }
+
+    #[test]
+    fn a_path_launch_is_an_absolute_path_that_fits_the_terminals_message() {
+        assert_eq!(super::stream::launched_path(b"\0launch\0/Samples"), Some("/Samples"));
+        assert_eq!(super::stream::launched_path(b"\0launch\0/Samples/Pictures/lake.png"), Some("/Samples/Pictures/lake.png"));
+        assert_eq!(super::stream::launched_path(b"\0launch\0/"), None, "the root alone");
+        assert_eq!(super::stream::launched_path(b"\0launch\0Samples"), None, "a program's name");
+        assert_eq!(super::stream::launched_path(b"\0launch\0/a b"), None, "a blank");
+        assert_eq!(super::stream::launched_path(b"\0launch\0/a'b"), None, "a quote");
+        assert_eq!(super::stream::launched_path(b"\0open\0/Samples"), None, "an OPEN, not a LAUNCH");
+        assert_eq!(super::stream::launched(b"\0launch\0/Samples"), None, "not a program");
+        let fits = [super::stream::LAUNCH, b"/", &[b'a'; super::stream::LAUNCH_PATH_MAX - 1][..]].concat();
+        assert!(super::stream::launched_path(&fits).is_some() && fits.len() <= 64);
+        let long = [super::stream::LAUNCH, b"/", &[b'a'; super::stream::LAUNCH_PATH_MAX][..]].concat();
+        assert_eq!(super::stream::launched_path(&long), None);
     }
 
     #[test]

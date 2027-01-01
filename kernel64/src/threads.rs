@@ -151,6 +151,23 @@ struct Thread {
     /// process or futex - not only "blocked (waiting)". Written only by
     /// the thread itself (`note_wait`), read by the dump with no lock.
     note: kernel64::waitnote::Slot,
+    /// Pipe writes left that wake their reader plain (ipc-direct-1,
+    /// `stream_hold_allowed`): set when a reader it woke onto its CPU was
+    /// still waiting there at the release - a writer that goes on working
+    /// rather than reading (`stream_released`) - and counted down by each
+    /// write that wakes a reader.
+    stream_backoff: u8,
+    /// How many such misses came one soon after another, with no hit
+    /// between (a wait soon after its own hold, `note_quick_wait`): the
+    /// backoff is 2^this - 1 writes (1, 3, 7 ... 255).
+    stream_level: u8,
+    /// When the last miss was (`now_ns`).
+    stream_missed_at: u64,
+    /// When it last waited while its own pipe hold was still young
+    /// (`note_quick_wait`), else 0: a writer whose read follows its write,
+    /// whose holds set no timer for QUICK_NS after (`kernel64::synchold`).
+    /// Cleared by a miss.
+    stream_quick_at: u64,
 }
 
 impl Thread {
@@ -158,7 +175,7 @@ impl Thread {
         let stack_top = stack.as_ref().map(KernelStack::top);
         // A program's thread uses the vector registers: its block (x86_64).
         let fp = context::FpArea::new(process.is_some());
-        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, #[cfg(target_arch = "x86_64")] user_gs: 0, signal_stack: (0, 0), fp, refuses_signals: false, in_signal_entry: false, call: None, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false, note: kernel64::waitnote::Slot::new() })
+        Box::new(Thread { name, rsp, _stack: stack, stack_top, process, entry, pointer, #[cfg(target_arch = "x86_64")] user_gs: 0, signal_stack: (0, 0), fp, refuses_signals: false, in_signal_entry: false, call: None, awaited_signals: 0, execing: false, robust_list: 0, serving: false, context: None, client: None, leaving: AtomicBool::new(false), own_fp: false, note: kernel64::waitnote::Slot::new(), stream_backoff: 0, stream_level: 0, stream_missed_at: 0, stream_quick_at: 0 })
     }
 
     /// Whether the switch saves and loads its vector registers: a
@@ -253,12 +270,14 @@ struct Hot {
     /// of when to look:
     /// - RELEASE_NOW: at the end of this system call - a call's request,
     ///   whose caller waits for the answer within the same call;
-    /// - RELEASE_HELD: at the end of the first system call made SYNC_HOLD_NS
+    /// - RELEASE_HELD: at the end of the first system call made HOLD_NS (`kernel64::synchold`)
     ///   or more after it, or at the next tick - an answer, sent by a server
     ///   whose next wait is most likely soon: the wait for its next request.
     ///   A server that waits runs its caller here; one that goes on working
-    ///   lets it go to another CPU after SYNC_HOLD_NS, and one that makes no
-    ///   system call meanwhile holds it up for a slice at most.
+    ///   lets it go to another CPU after HOLD_NS, and one that makes no
+    ///   system call meanwhile holds it up for a slice at most - a pipe's
+    ///   writer no longer than HOLD_NS: its return to its program
+    ///   sets the timer for then (ipc-direct-1, `kernel64::synchold`).
     ///
     /// Until sched-30 an answer was held only to the end of the server's
     /// next system call: right when that is the wait (channel_call's
@@ -270,6 +289,11 @@ struct Hot {
     sync_woken: AtomicU8,
     /// When a RELEASE_HELD wake-up was made on each CPU (`now_ns`).
     sync_held_since: AtomicU64,
+    /// The sync wake-up kept is a pipe's reader's (ipc-direct-1,
+    /// `Placement::Stream`): the handle of the writer that made it, else
+    /// 0. Its release finding the reader still queued, with that writer
+    /// still running here, is counted against it (`stream_released`).
+    sync_stream: AtomicUsize,
 }
 
 impl Hot {
@@ -282,6 +306,7 @@ impl Hot {
             asked: AtomicBool::new(false),
             sync_woken: AtomicU8::new(0),
             sync_held_since: AtomicU64::new(0),
+            sync_stream: AtomicUsize::new(0),
         }
     }
 }
@@ -985,21 +1010,148 @@ pub fn process_cpu_ns() -> Option<u64> {
 
 const RELEASE_NOW: u8 = 1;
 const RELEASE_HELD: u8 = 2;
-/// How long an answered caller is held for a server that has not waited
-/// yet. Against what holding it saves: a wake-up across CPUs, 20-56 us
-/// under KVM (entry 181, call-reply-1), more on a PC whose other CPU
-/// sleeps deeply. Long enough for a server's few closing calls before
-/// its wait (2-5 us under KVM); short enough that a server that goes on
-/// working - init's log line after a start, 0.1-3 ms - delays its caller
-/// by less than the wake-up it would have saved.
-const SYNC_HOLD_NS: u64 = 10_000;
+/// The choice for the sync wake-up kept on `cpu` (`kernel64::synchold`):
+/// its kind from `HOT`'s hint, a pipe's if `sync_stream` names a writer.
+/// Interrupts are off.
+fn hold_step(cpu: usize, at: kernel64::synchold::At) -> kernel64::synchold::Step {
+    use kernel64::synchold::{step, Kind, Step};
+    let kind = match HOT[cpu].sync_woken.load(Ordering::Relaxed) {
+        0 => return Step::Keep,
+        RELEASE_HELD => Kind::Held,
+        _ => Kind::Now,
+    };
+    let stream = kernel64::synchold::writer_runs(HOT[cpu].sync_stream.load(Ordering::Relaxed), HOT[cpu].current.load(Ordering::Relaxed));
+    // The clock read only for a held one: none at most system calls' ends.
+    let (since, now) = if kind == Kind::Held { (HOT[cpu].sync_held_since.load(Ordering::Relaxed), now_ns()) } else { (0, 0) };
+    // `now` is 0 for a call's request (Kind::Now), and `quick` may then
+    // read true: `step` asks it only of a held one.
+    // SAFETY: the running thread's own record, interrupts off.
+    let quick = kernel64::synchold::still_quick(unsafe { (*here()).stream_quick_at }, now);
+    step(kind, stream, quick, since, now, at)
+}
+
+/// The running thread is about to wait (`announce`): if it made the pipe
+/// hold this CPU keeps, and that hold is younger than HOLD_NS, it is a
+/// writer that waits soon after a write - a ping-pong's - and its holds
+/// set no timer for a while (`stream_quick_at`), and its backoff starts
+/// over (`stream_level`). Interrupts are off.
+fn note_quick_wait(cpu: usize) {
+    let me = HOT[cpu].current.load(Ordering::Relaxed);
+    let by = HOT[cpu].sync_stream.load(Ordering::Relaxed);
+    let held = HOT[cpu].sync_woken.load(Ordering::Relaxed) == RELEASE_HELD;
+    // The clock read only when the hold is this thread's.
+    if !held || !kernel64::synchold::writer_runs(by, me) {
+        return;
+    }
+    let now = now_ns();
+    if kernel64::synchold::quick_after_wait(by, me, held, HOT[cpu].sync_held_since.load(Ordering::Relaxed), now) {
+        // SAFETY: the running thread's own record, interrupts off.
+        unsafe {
+            (*at(me)).stream_quick_at = now;
+            // A hit: its backoff's count of misses starts over, so that a
+            // ping-pong's rare late round costs it one plain write, never
+            // a climb to 255 from misses that are close in time but rare
+            // among its writes.
+            (*at(me)).stream_level = 0;
+        }
+    }
+}
+
+/// The timer set to interrupt by `at` (ns), if it is set for later: a
+/// pipe's hold let go when due (`kernel64::synchold`). Interrupts are off.
+fn arm_hold_timer(at: u64) {
+    arch::timer_wake_by(crate::clock::counter_at(at));
+}
 
 /// The tick's part (K199): a sync wake-up still held on this CPU is
 /// released - its waker kept running a whole slice.
 fn sync_release_at_tick(policy: &Scheduler, cpu: usize) {
     if HOT[cpu].sync_woken.swap(0, Ordering::Relaxed) != 0 {
-        policy.sync_release(cpu);
+        let queued = policy.sync_release(cpu);
+        stream_released(cpu, queued, true);
     }
+}
+
+/// The most pipe writes a writer's misses turn plain in a row: 2^8 - 1.
+/// A writer that goes on working after a write holds its reader to its
+/// next system call made 10 us later, or to the tick - up to a slice,
+/// another CPU idling - and after such a miss it holds none for a while;
+/// one in up to this many writes tries again, so that a writer that turns
+/// to reading after all (a ping-pong, a pipeline that settles) gets the
+/// hold back. Linux keeps the same kind of count of how a thread's
+/// wake-ups go (`wakee_flips`).
+const STREAM_LEVEL_MAX: u8 = 8;
+
+/// Misses further apart than this start the count over (`stream_level`
+/// 1): a ping-pong's rare miss - a tick or an interrupt between its write
+/// and its read - costs it one plain write, not the hold for a while.
+const STREAM_MISS_APART_NS: u64 = 100_000_000;
+
+/// A sync wake-up kept on `cpu` was just released, its thread `queued`
+/// still (`Scheduler::sync_release`). If it was a pipe's reader, and its
+/// writer still runs here - it made the wake-up and went on working, to
+/// its next system call 10 us later or to the tick (`timed`) - and the
+/// reader still waited: a miss, and the writer backs off (`stream_level`).
+/// Not a release made by the next sync wake-up (`release_previous_sync`):
+/// a writer that writes again soon is no sign of one that goes on
+/// working. A writer no longer running here left the CPU, and the reader
+/// had it: its record is not touched (it may be gone). Interrupts are
+/// off.
+fn stream_released(cpu: usize, queued: bool, timed: bool) {
+    let by = HOT[cpu].sync_stream.swap(0, Ordering::Relaxed);
+    let me = HOT[cpu].current.load(Ordering::Relaxed);
+    if by == 0 || !queued || !timed || by != me {
+        return;
+    }
+    let now = now_ns();
+    // SAFETY: the running thread's own record, its CPU's interrupts off
+    // (`at`'s rule).
+    unsafe {
+        let thread = at(me);
+        let level = if now.saturating_sub((*thread).stream_missed_at) > STREAM_MISS_APART_NS {
+            1
+        } else {
+            ((*thread).stream_level + 1).min(STREAM_LEVEL_MAX)
+        };
+        (*thread).stream_level = level;
+        (*thread).stream_backoff = ((1u16 << level) - 1) as u8;
+        (*thread).stream_missed_at = now;
+        // Not a writer that waits soon after all: its holds set the timer.
+        (*thread).stream_quick_at = 0;
+    }
+}
+
+/// Whether a plain send now is a program's, made in its system call: the
+/// only sends whose reader is held for the sender (ipc-direct-1,
+/// `Placement::Stream`) - the hold's bound is set at the call's end, on
+/// the way back to the program (`preempt_if_asked`), which neither a
+/// kernel thread nor an interrupt handler passes through. (i686's
+/// handlers keep no interrupt clock, so `in_handler` is false there; no
+/// handler sends on a channel - the kernel's own sends wake plain,
+/// `readable_now` - so nothing depends on it today.)
+pub fn sends_from_program() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: the running thread's own record, interrupts off.
+    let program = !interrupts::in_handler() && unsafe { (*here()).process.is_some() };
+    arch::restore_interrupts(were_enabled);
+    program
+}
+
+/// Whether the running thread's pipe write may hold the reader it wakes
+/// on this CPU (ipc-direct-1, `WaitQueue::wake_all_placed`): not while
+/// its backoff counts down (`stream_released`); each write that wakes a
+/// reader counts one.
+fn stream_hold_allowed() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: the running thread's own record, interrupts off.
+    let allowed = unsafe {
+        let thread = here();
+        let left = (*thread).stream_backoff;
+        (*thread).stream_backoff = left.saturating_sub(1);
+        left == 0
+    };
+    arch::restore_interrupts(were_enabled);
+    allowed
 }
 
 /// A sync wake-up's release (RELEASE_NOW or RELEASE_HELD) set on `cpu`,
@@ -1009,6 +1161,23 @@ fn mark_sync(cpu: usize, release: u8) {
         HOT[cpu].sync_held_since.store(now_ns(), Ordering::Relaxed);
     }
     HOT[cpu].sync_woken.store(release, Ordering::Relaxed);
+}
+
+/// The sync wake-up made before on `cpu` and not yet released, released
+/// now (ipc-direct-1), before another is made: offered to another CPU if
+/// its thread still waits in this CPU's queue (`Scheduler::sync_release`),
+/// nothing if it has run - most often, as a pipe's reader that took its
+/// byte. The policy keeps one sync wake-up a CPU (`sync_woken`), and each
+/// new one replaced the last: with sync wake-ups from pipes and ports as
+/// well as calls, a thread so replaced was left in this CPU's queue,
+/// offered to none of the idle others, until this CPU came to it.
+/// Released by the policy's record, not only by `HOT`'s hint, which
+/// `preempt_if_asked` clears a moment before its own release. Interrupts
+/// are off.
+fn release_previous_sync(policy: &Scheduler, cpu: usize) {
+    HOT[cpu].sync_woken.store(0, Ordering::Relaxed);
+    let queued = policy.sync_release(cpu);
+    stream_released(cpu, queued, false);
 }
 
 /// A thread held for the running one (K251) and not switched to: queued
@@ -1074,20 +1243,28 @@ pub fn preempt_if_asked() {
     // in this CPU's queue: offered on now, as any wake-up's. Before
     // `asked` is read: the offer may ask this CPU itself.
     let were_enabled = arch::disable_interrupts();
-    let woken = &HOT[arch::cpu()].sync_woken;
-    // A held answer is let go once SYNC_HOLD_NS have passed (the clock
-    // read only then); the answer's own call never lets it go.
-    let release = match woken.load(Ordering::Relaxed) {
-        0 => false,
-        RELEASE_HELD => {
-            now_ns().saturating_sub(HOT[arch::cpu()].sync_held_since.load(Ordering::Relaxed)) >= SYNC_HOLD_NS
-                && woken.compare_exchange(RELEASE_HELD, 0, Ordering::Relaxed, Ordering::Relaxed).is_ok()
+    let cpu = arch::cpu();
+    let woken = &HOT[cpu].sync_woken;
+    // A held one is let go once HOLD_NS have passed (the clock read
+    // only then); a pipe's not yet due sets the timer for when it is, so
+    // that a writer that now computes in its program holds its reader no
+    // longer (`kernel64::synchold`). Interrupts are off from the look to
+    // the swap: the timer's interrupt, which may let it go too, cannot
+    // come between.
+    let release = match hold_step(cpu, kernel64::synchold::At::CallEnd) {
+        kernel64::synchold::Step::Keep => false,
+        kernel64::synchold::Step::Release => woken.swap(0, Ordering::Relaxed) != 0,
+        kernel64::synchold::Step::ArmAt(at) => {
+            arm_hold_timer(at);
+            false
         }
-        _ => woken.swap(0, Ordering::Relaxed) != 0,
     };
     arch::restore_interrupts(were_enabled);
     if release {
-        with(|policy, cpu| policy.sync_release(cpu));
+        with(|policy, cpu| {
+            let queued = policy.sync_release(cpu);
+            stream_released(cpu, queued, true);
+        });
     }
     let were_enabled = arch::disable_interrupts();
     // Read first, and swapped only when set: no locked write at the end
@@ -1315,11 +1492,23 @@ pub type CallFrame = (usize, unsafe fn(usize) -> abi::signal::Context);
 
 /// The running thread is in a system call whose frame is `frame`, or
 /// (None) no longer (debug::call_begins, call_ends).
+#[cfg(not(target_arch = "x86_64"))]
 pub fn set_call_frame(frame: Option<CallFrame>) {
     let were_enabled = arch::disable_interrupts();
     // SAFETY: as in `set_pointer`.
     unsafe { (*here()).call = frame };
     arch::restore_interrupts(were_enabled);
+}
+
+/// `set_call_frame` with interrupts off already (x86-64's way into and
+/// out of a system call, spawn-fast-1): no disable and restore of its
+/// own - about 20 of the CPU's cycles each way.
+/// The caller's word that interrupts are off: on another CPU's thread
+/// meanwhile (a switch), `here` would be that thread.
+#[cfg(target_arch = "x86_64")]
+pub fn set_call_frame_off(frame: Option<CallFrame>) {
+    // SAFETY: as in `set_pointer`; interrupts are off.
+    unsafe { (*here()).call = frame };
 }
 
 /// The running thread's system call frame, if it is in a call.
@@ -1432,6 +1621,86 @@ pub fn with_current_process<R>(f: impl FnOnce(Option<&Arc<Process>>) -> R) -> R 
     let result = f(unsafe { (*here()).process.as_ref() });
     arch::restore_interrupts(were_enabled);
     result
+}
+
+/// Whether a system call's way back to user mode has work to do on this
+/// CPU (spawn-fast-1): a wake-up or a request to choose again made here
+/// (`preempt_if_asked`'s two hints), a scheduling context whose budget
+/// may be spent (`throttle_if_spent`), or the process asked to stop - a
+/// kill, or an exec stopping its other threads (`process::stop_if_killed`).
+/// One look at each, as Linux's way back looks at its thread's work
+/// flags, where each of those functions took interrupts off and on again
+/// for its own: nearly always nothing is asked, and the call then goes
+/// back with none of them called (`syscall::dispatch_inner`).
+///
+/// With interrupts off, kept off by the caller until it is back in user
+/// mode: whatever an interrupt asks after this look is then taken on the
+/// interrupt's own way back (`signals::on_return`, the timer's
+/// `preempt_if_needed`), the moment the program runs again - as for
+/// anything asked after those functions' own looks, before.
+pub fn way_back_work() -> bool {
+    let hot = &HOT[arch::cpu()];
+    if hot.sync_woken.load(Ordering::Relaxed) != 0 || hot.asked.load(Ordering::Relaxed) {
+        return true;
+    }
+    // SAFETY: as in `charge`: the running thread's record lives while it
+    // runs, and with interrupts off it runs here until this returns.
+    let thread = unsafe { &*here() };
+    thread.context.is_some() || thread.process.as_ref().is_some_and(|process| process.must_stop())
+}
+
+/// A system call answered on the way in (spawn-fast-1's second round):
+/// `number` if it only reads the running thread's own, never waits and
+/// never allocates - PROCESS_ID, TICKS - and nothing is waiting for the
+/// way back; None otherwise, and the call takes the usual way
+/// (`syscall::dispatch`). x86-64's entry asks first, with interrupts
+/// still off as SYSCALL left them, and they stay off to user mode.
+///
+/// What the usual way would have done, and why none of it is needed:
+/// - the debugger's frame (K262, `debug::call_begins`): a call that
+///   never waits is never found waiting in it;
+/// - interrupts let in during the call: there is nothing to preempt; an
+///   interrupt that comes meanwhile is taken the moment the program runs
+///   again, with that interrupt's own way back (`signals::on_return`);
+/// - trace points: only with tracing off (else the usual way);
+/// - the way back's work (`way_back_work`, the heap's trim, reclaim) and
+///   a signal for this thread: looked at here, and any one of them sends
+///   the call the usual way, which does it;
+/// - a debugger's step (`debug::stepping`): the usual way too.
+/// The one write the usual way makes for every call - a signal's entry
+/// is over (`set_signal_entry(false)`) - is made here too.
+///
+/// Linux keeps no such door (its getpid goes the whole way, in about 40
+/// ns on bench-1's machine); TheTaaJ's whole way is longer, and these
+/// two are what programs ask most.
+pub fn quick_call(number: u64) -> Option<u64> {
+    if number != abi::call::PROCESS_ID && number != abi::call::TICKS {
+        return None;
+    }
+    if crate::tracing::on() || crate::debug::stepping() || crate::mm::trim_wanted() || crate::reclaim::due() || way_back_work() {
+        return None;
+    }
+    // SAFETY: as in `charge`: the running thread's record lives while it
+    // runs, and with interrupts off it runs here until this returns.
+    let thread = unsafe { &mut *here() };
+    let process = thread.process.as_ref()?;
+    if !thread.refuses_signals && process.has_signals_pending() {
+        return None;
+    }
+    thread.in_signal_entry = false;
+    Some(if number == abi::call::PROCESS_ID { process.pid } else { crate::interrupts::ticks() })
+}
+
+/// Whether a signal may be waiting for the running thread (spawn-fast-1):
+/// it takes signals (SIGNALS_REFUSE) and its process has one pending -
+/// `process::take_signal`'s first two looks, at once.
+pub fn signal_waiting() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    // SAFETY: as in `charge`.
+    let thread = unsafe { &*here() };
+    let waiting = !thread.refuses_signals && thread.process.as_ref().is_some_and(|process| process.has_signals_pending());
+    arch::restore_interrupts(were_enabled);
+    waiting
 }
 
 /// The process the running thread belongs to, if any.
@@ -1709,13 +1978,31 @@ pub fn count() -> usize {
 /// (A fair thread does not keep it for an earlier deadline here, as it
 /// would at a tick: `Scheduler::pick_next_yielding`.)
 pub fn yield_now() {
+    // Nothing a choice could change (ipc-direct-1, `yield_keeps_cpu`):
+    // nobody waits anywhere and nothing asked this CPU - no lock, no
+    // clock, no count; the thread goes on, as Linux's yield with nothing
+    // else runnable. Its time is counted at its next tick or switch.
+    // Threads that exited are reaped as after any choice (`schedule_as`):
+    // the self-tests count frames after a yield, waiting for that.
+    let were_enabled = arch::disable_interrupts();
+    let keeps = try_policy().is_some_and(|policy| policy.yield_keeps_cpu(arch::cpu()));
+    if keeps {
+        reap();
+    }
+    arch::restore_interrupts(were_enabled);
+    if keeps {
+        return;
+    }
     schedule_as(true, None);
 }
 
 /// Says that the current thread will leave the CPU into `state` at the
 /// next `schedule`. Interrupts must be off, and stay off until then.
 fn announce(state: State) {
-    with(|policy, cpu| policy.suspend_current(cpu, state));
+    with(|policy, cpu| {
+        policy.suspend_current(cpu, state);
+        note_quick_wait(cpu);
+    });
     if let State::Sleeping(until) = state {
         // This CPU's timer, for this sleeper if it is due before the
         // next tick (K24). Interrupts are off: callers announce so.
@@ -2241,13 +2528,35 @@ pub fn on_tick_elsewhere() {
 
 /// An early timer interrupt, set for a sleeper due before this CPU's
 /// tick (K24): wakes whoever is due, and sets the timer for the next.
+///
+/// Or set for a pipe's held reader (`kernel64::synchold`): let go if due
+/// - offered to another CPU, its writer still computing here - or the
+/// timer set again for a hold made since, if not.
 pub fn on_timer_early() {
     if let Some(policy) = try_policy() {
         let cpu = arch::cpu();
         TIMER_INTERRUPTS[cpu].fetch_add(1, Ordering::Relaxed);
         policy.wake_sleepers(now_ns(), cpu);
+        release_hold_if_due(policy, cpu);
         tell_idle_cpus(policy, cpu);
         arm_for_sleepers(policy);
+    }
+}
+
+/// An early timer interrupt's part (`on_timer_early`): the sync wake-up
+/// kept here, let go if due, its timer set again if a pipe's is not.
+/// A hold its writer's wait already took finds its thread run: let go,
+/// nothing offered, no miss counted. Interrupts are off.
+fn release_hold_if_due(policy: &Scheduler, cpu: usize) {
+    match hold_step(cpu, kernel64::synchold::At::Timer) {
+        kernel64::synchold::Step::Keep => {}
+        kernel64::synchold::Step::Release => {
+            if HOT[cpu].sync_woken.swap(0, Ordering::Relaxed) != 0 {
+                let queued = policy.sync_release(cpu);
+                stream_released(cpu, queued, true);
+            }
+        }
+        kernel64::synchold::Step::ArmAt(at) => arm_hold_timer(at),
     }
 }
 
@@ -2288,6 +2597,26 @@ pub extern "C" fn thread_entry() -> ! {
 /// not its number, so that `wake_all` needs no look-up in the
 /// scheduler's directory, a lock every CPU's wake-ups used to share
 /// (K194, journal entry 249).
+/// Where a wake-up puts the first thread it wakes (ipc-direct-1,
+/// `WaitQueue::wake_all_placed`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Placement {
+    /// Wherever the scheduler puts any wake-up: another CPU if one idles.
+    Plain,
+    /// On this CPU, which its waker leaves within this system call (a
+    /// call's request: the caller waits for the answer).
+    WakerWaits,
+    /// On this CPU, held a few microseconds for a waker that most likely
+    /// waits soon (an answer).
+    WakerWaitsSoon,
+    /// As WakerWaitsSoon, for the reader of a program's plain send - a
+    /// pipe's write (whence the name), a message on a channel: a release
+    /// that finds it still waiting is counted against its writer
+    /// (`stream_released`), and a writer that goes on working holds it
+    /// HOLD_NS at most (`kernel64::synchold`).
+    Stream,
+}
+
 pub struct WaitQueue {
     waiters: IrqLock<VecDeque<Waker>>,
 }
@@ -2348,16 +2677,19 @@ impl WaitQueue {
     ///
     /// The queue's lock is held while waking, so that a waiter cannot
     /// leave and come back between being read here and being woken.
-    pub fn wake_all(&self) {
+    /// True if anybody waited (ipc.rs: whether a send's wake-up at the
+    /// channel found its reader, before the ports).
+    pub fn wake_all(&self) -> bool {
         let waiters = self.waiters.lock();
         if waiters.is_empty() {
-            return;
+            return false;
         }
         with(|policy, cpu| {
             for waker in waiters.iter() {
                 policy.wake_by(waker, cpu);
             }
         });
+        true
     }
 
     /// `wake_all`, each waiter first lent `priority` (K65): a call's
@@ -2367,13 +2699,14 @@ impl WaitQueue {
     /// the request, and could not be lent anything when it took it.
     /// A waiter that finds the message gone - another thread of a pool
     /// took it - gives the loan back when it waits again (ipc.rs).
-    pub fn wake_all_lending(&self, priority: Option<i8>) {
+    pub fn wake_all_lending(&self, priority: Option<i8>) -> bool {
         let Some(priority) = priority else { return self.wake_all() };
         let waiters = self.waiters.lock();
         if waiters.is_empty() {
-            return;
+            return false;
         }
         with(|policy, cpu| {
+            release_previous_sync(policy, cpu);
             // The first waiter is woken onto this CPU (K192): the caller
             // waits for the answer next, and this CPU then runs it. The
             // others - a pool's other threads, which will find the
@@ -2388,6 +2721,7 @@ impl WaitQueue {
                 }
             }
         });
+        true
     }
 
     /// `wake_all` for an answer (K199): sent by a thread serving a call
@@ -2395,12 +2729,13 @@ impl WaitQueue {
     /// in `channel_call` for exactly this. The first waiter is woken
     /// onto this CPU, which runs it when the server waits for its next
     /// request; released later if it does not (`RELEASE_HELD`).
-    pub fn wake_all_answering(&self) {
+    pub fn wake_all_answering(&self) -> bool {
         let waiters = self.waiters.lock();
         if waiters.is_empty() {
-            return;
+            return false;
         }
         with(|policy, cpu| {
+            release_previous_sync(policy, cpu);
             for (n, waker) in waiters.iter().enumerate() {
                 if n == 0 && policy.wake_by_sync(waker, cpu) {
                     HOT[cpu].sync_held_since.store(now_ns(), Ordering::Relaxed);
@@ -2410,6 +2745,83 @@ impl WaitQueue {
                 }
             }
         });
+        true
+    }
+
+    /// `wake_all`, the first waiter woken onto this CPU as `placement`
+    /// says (ipc-direct-1), lending nothing:
+    /// - `Placement::Plain`: as `wake_all`;
+    /// - `Placement::WakerWaits`: released at the end of this system call
+    ///   (RELEASE_NOW), as a call's request's server - the waker waits
+    ///   for the answer within this call, and this CPU then runs it;
+    /// - `Placement::WakerWaitsSoon`: held up to HOLD_NS
+    ///   (RELEASE_HELD), as an answer's caller: Linux's sync wake-up of a
+    ///   pipe's reader (WF_SYNC), the writer most likely reading next.
+    ///
+    /// One sync wake-up is kept on a CPU at a time: one made before and
+    /// not yet released is released first (`release_previous_sync`), as
+    /// every sync wake-up does now.
+    ///
+    /// True if anybody waited.
+    pub fn wake_all_placed(&self, placement: Placement) -> bool {
+        let release = match placement {
+            Placement::Plain => return self.wake_all(),
+            Placement::WakerWaits => RELEASE_NOW,
+            Placement::WakerWaitsSoon | Placement::Stream => RELEASE_HELD,
+        };
+        let waiters = self.waiters.lock();
+        if waiters.is_empty() {
+            return false;
+        }
+        // A pipe's second write to the reader already held here for it
+        // (write, write, read): kept as it is - released and held again,
+        // it would be offered to another CPU in between.
+        if placement == Placement::Stream {
+            let kept = with(|policy, cpu| {
+                // Only the writer that made the hold keeps it: a cheap
+                // look first, before the policy's two locks.
+                let mine = HOT[cpu].sync_stream.load(Ordering::Relaxed) == HOT[cpu].current.load(Ordering::Relaxed);
+                if !mine || !policy.sync_keeps(&waiters[0], cpu) {
+                    return false;
+                }
+                for waker in waiters.iter().skip(1) {
+                    policy.wake_by(waker, cpu);
+                }
+                true
+            });
+            if kept {
+                return true;
+            }
+        }
+        // A pipe's writer in its backoff (`stream_hold_allowed`, counted
+        // by writes that find a reader waiting): plain.
+        if placement == Placement::Stream && !stream_hold_allowed() {
+            with(|policy, cpu| {
+                for waker in waiters.iter() {
+                    policy.wake_by(waker, cpu);
+                }
+            });
+            return true;
+        }
+        with(|policy, cpu| {
+            release_previous_sync(policy, cpu);
+            for (n, waker) in waiters.iter().enumerate() {
+                // Lending nothing, the waiter may wait here only behind
+                // threads no more important than itself (`sync_fits`): a
+                // more important one than the waker is woken plain - it
+                // asks for a CPU now, this one or an idle one.
+                let strict = placement == Placement::WakerWaits;
+                if n == 0 && policy.sync_fits(waker, cpu, strict) && policy.wake_by_sync(waker, cpu) {
+                    mark_sync(cpu, release);
+                    if placement == Placement::Stream {
+                        HOT[cpu].sync_stream.store(HOT[cpu].current.load(Ordering::Relaxed), Ordering::Relaxed);
+                    }
+                } else {
+                    policy.wake_by(waker, cpu);
+                }
+            }
+        });
+        true
     }
 
     /// `wake_all_lending` (lending `lend`) or `wake_all_answering` - the
@@ -2423,6 +2835,7 @@ impl WaitQueue {
             return None;
         }
         with(|policy, cpu| {
+            release_previous_sync(policy, cpu);
             let mut held = None;
             for (n, waker) in waiters.iter().enumerate() {
                 // Lent before it is held: it runs at the loan, chosen or

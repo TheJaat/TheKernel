@@ -216,6 +216,12 @@ mod remap {
     pub fn device_source(_requester: u16) -> Option<Source> {
         None
     }
+    /// Moving remapped interrupts (k256-offline-1's, from controller.rs):
+    /// never asked, as `remapping` is false - controller.rs moves the
+    /// devices' own messages instead.
+    pub fn retarget(_plan: &mut dyn FnMut(&[kernel64::irqmove::Found]) -> alloc::vec::Vec<(usize, u8)>) -> Result<usize, &'static str> {
+        Err("no IOMMU on i686 yet")
+    }
 }
 #[cfg(target_arch = "x86")]
 pub use remap::*;

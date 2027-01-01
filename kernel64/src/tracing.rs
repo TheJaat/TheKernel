@@ -27,6 +27,14 @@ static TRACE: AtomicPtr<Trace> = AtomicPtr::new(core::ptr::null_mut());
 static NEXT: [kernel64::smp::Padded<AtomicU64>; kernel64::smp::MAX_CPUS] =
     [const { kernel64::smp::Padded::new(AtomicU64::new(0)) }; kernel64::smp::MAX_CPUS];
 
+/// Whether trace points are being written (`point` writes nothing
+/// otherwise): `threads::quick_call` answers a call only with them off.
+pub fn on() -> bool {
+    let trace = TRACE.load(Ordering::Acquire);
+    // SAFETY: made once by `offer`, never freed.
+    !trace.is_null() && unsafe { &*trace }.on()
+}
+
 /// A trace point: `kind` (abi::trace::kind) happened, with `value`.
 #[inline]
 pub fn point(kind: u16, value: u64) {
@@ -36,7 +44,7 @@ pub fn point(kind: u16, value: u64) {
     }
     // SAFETY: made once by `offer`, never freed.
     let trace = unsafe { &*trace };
-    if !trace.on() {
+    if !trace.on() || !trace.wants(kind) {
         return;
     }
     let cpu = crate::arch::cpu();

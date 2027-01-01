@@ -187,6 +187,21 @@ pub fn apic_id_of(cpu: usize) -> Option<u32> {
     (answered > 0).then(|| APIC_IDS[kernel64::smp::entry_cpu(cpu, answered)].load(Ordering::Relaxed))
 }
 
+/// The CPU a device's message for `cpu` goes to, counted round the CPUs
+/// that answered, as `apic_id_of`; None before any has. x86_64's call,
+/// for its controller.rs by path (k256-offline-1): no CPU goes offline
+/// on i686, so this is x86_64's without the offline ones.
+pub fn message_cpu(cpu: usize) -> Option<usize> {
+    let answered = ANSWERED.load(Ordering::Acquire);
+    (answered > 0).then(|| kernel64::smp::entry_cpu(cpu, answered))
+}
+
+/// How many CPUs this kernel started, the boot CPU among them (as
+/// x86_64's, for controller.rs by path - k256-offline-1).
+pub fn started_cpus() -> usize {
+    ANSWERED.load(Ordering::Acquire).max(1)
+}
+
 /// Whether other CPUs were started.
 pub fn started() -> bool {
     OTHERS.load(Ordering::Acquire) > 0

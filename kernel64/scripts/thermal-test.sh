@@ -92,6 +92,15 @@
 #           1), not the proportional guess (level 2); its _FSL notifies
 #           (0x80), and power reads _FST again - 1150 RPM, under the
 #           state's 1200, said; `sysinfo` shows the fan and its speed.
+#   boot 12: a battery charging on the mains (power-watch-1): 36000 of
+#           45000 mWh, _BST's charging bit, the adapter plugged in.
+#           power tells its watchers the batteries charge
+#           (EVENT_CHARGING) - `powerwatch 3` sees the source, the charge
+#           and it - and the display, watching on its own names, shows
+#           the panel's battery: "80%, charging".
+# And the display watches power (power-watch-1): boot 3's panel shows
+# "66%, on battery"; boot 8's warns of the low battery, once, as a
+# notification (the screen reader says notifications).
 set -u
 ISO=$1
 DISK=$2
@@ -100,7 +109,7 @@ TOOL=$4
 HERE=$(cd "$(dirname "$0")" && pwd)
 
 fail() {
-    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6, $LOG.7, $LOG.8, $LOG.9, $LOG.10, $LOG.11)"
+    echo "FAIL: $1 (logs: $LOG.1, $LOG.2, $LOG.3, $LOG.4, $LOG.5, $LOG.6, $LOG.7, $LOG.8, $LOG.9, $LOG.10, $LOG.11, $LOG.12)"
     exit 1
 }
 text() { tr -d '\r\f' < "$1"; }
@@ -120,6 +129,7 @@ python3 -I "$TOOL" "$LOG.trip.aml" --battery 1,30000,45000,10000 --ac 0 --drain 
 python3 -I "$TOOL" "$LOG.touchpad.aml" --touchpad 1 --pins 1 || fail "the touchpad's SSDT could not be made"
 python3 -I "$TOOL" "$LOG.tznotify.aml" --tmp 50 --crt 100 --psv 60 --tz-notify 3,62 || fail "the notifying zone's SSDT could not be made"
 python3 -I "$TOOL" "$LOG.fanlevels.aml" --tmp 50 --crt 100 --fan-levels 1 || fail "the fan with levels' SSDT could not be made"
+python3 -I "$TOOL" "$LOG.charging.aml" --battery 2,36000,45000,9000 --ac 1 || fail "the charging battery's SSDT could not be made"
 
 echo "Booting x86_64 with a warm thermal zone (log: $LOG.1)..."
 STEPS="see~~:passive,cooling ~ $(keys 'profile') ret ~ $(keys 'sysinfo') ret ~"
@@ -204,6 +214,11 @@ has "$LOG.3" '^battery: 66%, discharging at 10000 mW, 3:00 left; on battery$' "t
 # typed can come first.)
 has "$LOG.3" 'powerwatch: power: on battery \(source 2\)$' "powerwatch was not told the source"
 has "$LOG.3" 'powerwatch: battery: 66% \(battery 66\)$' "powerwatch was not told the charge"
+# power-watch-1: the display watches power on its own names (init starts
+# it as a service: no SERVICES handle), holds each suspend, and shows
+# the battery in the panel - discharging here, no label.
+has "$LOG.3" '^\[display\] watching power: the panel.s battery, and each suspend held until the lock is drawn$' "the display did not watch power"
+has "$LOG.3" '^\[display\] the panel.s battery: 66%, on battery$' "the panel did not show the battery"
 # K247 (m7-power-1): `energy`'s savings, power's answer to SAVINGS -
 # the kernel took no idle states and no T-states here (no mwait or
 # clock modulation under QEMU), said so; _TPC's 75 % kept as the cap;
@@ -308,6 +323,11 @@ warned=$(grep -n 'battery critical: 3% on battery' "$LOG.8" | head -1 | cut -d: 
 asked=$(grep -n 'battery critical: 3% - asking init' "$LOG.8" | head -1 | cut -d: -f1)
 off=$(grep -n 'battery critical: 3% - switching off' "$LOG.8" | head -1 | cut -d: -f1)
 [ "$warned" -lt "$asked" ] && [ "$asked" -lt "$off" ] || fail "the flat battery's steps came out of order"
+# power-watch-1: the desktop warns of the low battery - a notification,
+# which the screen reader says - once (power tells 3% once here; the
+# latch across several tellings is host-tested, gui's desktop::tests).
+has "$LOG.8" '^\[display\] notification: Battery low: 3% left\. Plug in the charger\.$' "the desktop did not warn of the low battery"
+[ "$(text "$LOG.8" | grep -ac '^\[display\] notification: Battery low')" = 1 ] || fail "the low battery was warned of more than once"
 
 echo "Booting on a battery that notifies at its trip (log: $LOG.9)..."
 STEPS="see~~:notify,at,24750 ~ $(keys 'poweroff') ret"
@@ -382,7 +402,16 @@ text "$LOG.11" | grep -aq 'fan \\_SB_\.FAN1: level 2' && fail "the fan was run a
 has "$LOG.11" "\\[power\\] fan \\\\_SB_\\.FAN1: the firmware says its state changed \\(Notify 0x80\\) - level 1, 1150 RPM - slower than its state's 1200 RPM \\(the firmware's low speed notification, _FIF\\)$" "the fan's Notify was not taken, or its slow speed not said"
 has "$LOG.11" '^  fan +\\_SB_\.FAN1 on, level 1 \(1150 RPM\)$' "sysinfo did not show the fan's level and speed"
 
-for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8" "$LOG.9" "$LOG.10" "$LOG.11"; do
+echo "Booting on a battery that charges (log: $LOG.12)..."
+STEPS="see~~:this,machine,is $(keys 'powerwatch 3') ret see:(charging,1) $(keys 'poweroff') ret"
+DISK=$DISK QEMU_ARGS="-acpitable file=$LOG.charging.aml" KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.12" 180 > /dev/null 2> "$LOG.12.err"
+has "$LOG.12" 'powerwatch: power: on mains \(source 1\)$' "powerwatch was not told the mains"
+has "$LOG.12" 'powerwatch: battery: 80% \(battery 80\)$' "powerwatch was not told the charge"
+has "$LOG.12" 'powerwatch: battery: charging \(charging 1\)$' "powerwatch was not told the batteries charge (EVENT_CHARGING)"
+has "$LOG.12" '^\[display\] the panel.s battery: 80%, charging$' "the panel did not show the battery charging"
+text "$LOG.12" | grep -aq '^\[display\] notification: Battery low' && fail "a battery at 80% on the mains was warned of"
+
+for l in "$LOG.1" "$LOG.2" "$LOG.3" "$LOG.4" "$LOG.5" "$LOG.6" "$LOG.7" "$LOG.8" "$LOG.9" "$LOG.10" "$LOG.11" "$LOG.12"; do
     text "$l" | grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' && fail "the kernel stopped ($l)"
 done
-echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted; power.button was watched, across settingsd's restart; a zone that notifies was read at once and capped by its passive formula; a fan with levels ran at the state its _FPS names, and its Notify was read"
+echo "thermal-test: a warm zone cooled (fan on, CPU slowed), a critical one switched the machine off through init; on battery, auto was the saver; a missing EC was said, not waited for; a GPE came by the SCI; a lid's close did as set, and power.lid was watched and lasted; power.button was watched, across settingsd's restart; a zone that notifies was read at once and capped by its passive formula; a fan with levels ran at the state its _FPS names, and its Notify was read; the panel showed the battery discharging and charging, and warned of it low"

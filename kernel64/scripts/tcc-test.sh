@@ -183,8 +183,14 @@ rm -f "$DISK"
 # ("src/libc/programs/clib is not a program"). 64 MiB since full-1219
 # (2026-12-18): with its stack's libc, x86_64's run was left 241 blocks
 # (964 KiB) after /src/build, and clib's file to map, 1 MiB, did not
-# fit ("a 1 MiB file to map").
-"$TFSTOOL" mkfs "$DISK" 16384 > /dev/null && truncate -s 64M "$DISK" || fail "cannot make the disk"
+# fit ("a 1 MiB file to map"). 96 MiB since stack-batch-1 (2026-12-29):
+# x86_64's run had 103 blocks free when the second clib (the one TCC's C
+# library was linked into) truncated its big file to 1 MiB - a rewrite
+# of the 1 MiB kept, 256 blocks before the old ones are let go - and
+# truncate said the file system is full (measured by statvfs in clib;
+# a sync() freed 12 more). Thirteen static programs of 2.8 MB each fill
+# it; AArch64's run ended 582 blocks free.
+"$TFSTOOL" mkfs "$DISK" 24576 > /dev/null && truncate -s 96M "$DISK" || fail "cannot make the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-tcc.sh" "$DISK" "$TCC_DIR" "$LIBC_A" || fail "cannot put tcc on the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-zlib.sh" "$DISK" "$LIBZ_A" || fail "cannot put zlib on the disk"
 TFSTOOL="$TFSTOOL" "$ROOT/tools/put-sources.sh" "$DISK" "$ARCH" "$TCC_DIR" || fail "cannot put the sources on the disk"

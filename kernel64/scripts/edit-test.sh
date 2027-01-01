@@ -160,10 +160,17 @@ steps="$steps ctrl-s see:saved,utf8 ctrl-q see:window,5,closed"
 steps="$steps $(keys 'cat utf8') ret ~"
 # Opened at a place (edit-3): vi's +LINE:COLUMN, and a compiler's
 # NAME:LINE past the text's end - the last line.
-steps="$steps $(keys 'edit +2:3 utf8') ret see:opened,at,line,2 see:window,6,open ctrl-q see:[edit],quit"
+# Each editor's end waited for by the shell's "ran" line (`~`), after
+# which its window is gone and the terminal has the focus again: `see:`
+# finds text anywhere in the log, so the second editor's
+# `see:[edit],quit` was met by the first's, and the next command's first
+# keys went to the closing editor (stack-night-5's confirmation test64,
+# AArch64 under load: "splay contrast on" ran, so calc was never told
+# of high contrast).
+steps="$steps $(keys 'edit +2:3 utf8') ret see:opened,at,line,2 see:window,6,open ctrl-q see:[edit],quit ~"
 # edit-4: everything selected, Tab a stop in, Shift+Tab back out - then
 # quit without saving (asked twice: it was changed).
-steps="$steps $(keys 'edit utf8:9') ret see:opened,at,line,3 see:window,7,open ctrl-a tab see:[edit],indented shift-tab see:[edit],outdented ctrl-q see:unsaved,changes ctrl-q see:[edit],quit"
+steps="$steps $(keys 'edit utf8:9') ret see:opened,at,line,3 see:window,7,open ctrl-a tab see:[edit],indented shift-tab see:[edit],outdented ctrl-q see:unsaved,changes ctrl-q see:[edit],quit ~"
 # The applications (K121) and the pictures (K122): in pics/, a JPEG, a
 # PNG and a text, from the image crate's tests.
 "$TFSTOOL" mkdir "$DISK" pics > /dev/null || fail "cannot make pics on the disk"
@@ -173,8 +180,15 @@ done
 printf 'a note\n' > "$LOG.note.txt"
 "$TFSTOOL" put "$DISK" pics/note.txt "$LOG.note.txt" > /dev/null || fail "cannot put note.txt on the disk"
 # calc opened in high contrast (K127): told so as it opens, drawn in it.
+# Its picture taken once it has worked out a sum (stack-batch-1), not at
+# `[app] high contrast on`: the app library says that line when told,
+# before calc draws again (`AppEvent::Theme`), so a picture taken at once
+# could come before the new colours were drawn and shown - AArch64 under
+# test64's load: the frame high contrast, calc's panel still 283044. The
+# panel is looked at in its left margin (below), where no button and no
+# text of the sum ever is.
 steps="$steps $(keys 'display contrast on') ret see:high,contrast,on"
-steps="$steps $(keys 'calc') spc shift-7 ret see:[calc],window see:[app],high,contrast,on !screendump,$LOG.calc.ppm 1 2 shift-equal 3 shift-8 4 ctrl-j see:12+3*4,=,24 alt-f4 see:[calc],closed"
+steps="$steps $(keys 'calc') spc shift-7 ret see:[calc],window see:[app],high,contrast,on 1 2 shift-equal 3 shift-8 4 ctrl-j see:12+3*4,=,24 !screendump,$LOG.calc.ppm alt-f4 see:[calc],closed"
 steps="$steps $(keys 'display contrast off') ret see:high,contrast,off"
 steps="$steps $(keys 'view pics') slash $(keys 'pic') dot $(keys 'jpg') spc shift-7 ret see:[view],pics/pic.jpg: shift-equal see:own,size alt-f4 see:[view],closed"
 steps="$steps $(keys 'cd pics') ret ~ $(keys 'fileman') spc shift-7 ret see:[fileman],window down down see:preview,of,pic.jpg !screendump,$LOG.fileman.ppm delete see:asked:,Remove ctrl-j see:removed alt-f4 see:[fileman],closed $(keys 'cd') ret ~"

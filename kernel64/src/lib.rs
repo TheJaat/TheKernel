@@ -61,6 +61,7 @@ pub mod policy;
 pub mod psci;
 pub mod protections;
 pub mod queue;
+pub mod synchold;
 pub mod regions;
 pub mod robust;
 pub mod slew;

@@ -136,7 +136,11 @@ code() {
     [ "$(cat "$WORK/$1.code" 2>/dev/null)" = "$2" ] || fail "$3 (status $(cat "$WORK/$1.code" 2>/dev/null), $(head -c 300 "$WORK/$1.err" 2>/dev/null))"
 }
 [ -f "$WORK/done" ] || fail "this host's ssh did not finish its seven connections"
-said '^sshd: listening on port 2222; host key SHA256:' "sshd did not start"
+# sshd's lines from their start, or after the shell's prompt
+# (stack-batch-1): sshd runs in the background, and on AArch64 the
+# serial line is the terminal too - aarch64-sshd-test failed "sshd did
+# not start" at `taaj:/> sshd: listening on port 2222; ...`.
+said '(^|> )sshd: listening on port 2222; host key SHA256:' "sshd did not start"
 code hello 0 "echo did not run"
 [ "$(cat "$WORK/hello.out")" = "hello from TheTaaJ" ] || fail "echo's output did not come back: $(head -c 200 "$WORK/hello.out")"
 code status 3 "exit 3 did not come back as status 3"
@@ -147,14 +151,14 @@ cmp -s "$WORK/bulk" "$WORK/bulk.out" || fail "the 300000 bytes did not all come 
 code stranger 255 "a key not in authorized_keys was let in"
 grep -q 'Permission denied (publickey)' "$WORK/stranger.err" || fail "the stranger was not told Permission denied"
 code missing 127 "a program that is not there did not end with status 127"
-said '^sshd: 10\.0\.2\.2: "tester" logged in with SHA256:' "sshd did not log the login"
-said '^sshd: 10\.0\.2\.2: "tester" refused with SHA256:' "sshd did not log the stranger refused"
-said '^sshd: 10\.0\.2\.2: done, status 3, 0 new key exchanges' "sshd did not log exit 3's status"
-said '^sshd: 10\.0\.2\.2: done, status 0, [1-9][0-9]* new key exchanges' "sshd did no new key exchange for the 300000 bytes"
+said '(^|> )sshd: 10\.0\.2\.2: "tester" logged in with SHA256:' "sshd did not log the login"
+said '(^|> )sshd: 10\.0\.2\.2: "tester" refused with SHA256:' "sshd did not log the stranger refused"
+said '(^|> )sshd: 10\.0\.2\.2: done, status 3, 0 new key exchanges' "sshd did not log exit 3's status"
+said '(^|> )sshd: 10\.0\.2\.2: done, status 0, [1-9][0-9]* new key exchanges' "sshd did no new key exchange for the 300000 bytes"
 said '^fs: restarted' "the file service was not restarted under sshd"
 code afterfs 0 "after the file service was restarted, a command did not run ($(head -c 200 "$WORK/afterfs.out" 2>/dev/null))"
 [ "$(cat "$WORK/afterfs.out")" = "after fs restart" ] || fail "after the file service was restarted, echo's output did not come back: $(head -c 200 "$WORK/afterfs.out")"
-said '^sshd: 7 connections served' "sshd did not end after seven connections"
+said '(^|> )sshd: 7 connections served' "sshd did not end after seven connections"
 grep -a 'has not answered for' "$LOG" && fail "a service stopped answering during the test"
 echo "sshd: OpenSSH's ssh logged in to TheTaaJ - output, status, input, 300000 bytes through new key exchanges, a stranger refused, a command after the file service was restarted"
 exit 0

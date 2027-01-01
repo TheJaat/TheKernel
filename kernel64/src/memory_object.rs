@@ -134,6 +134,9 @@ pub struct Paged {
     /// end it: once the pager keeps pages again it gives none back, and
     /// the hold runs out.
     held_until: AtomicU64,
+    /// Counted among reclaim's live paged objects (`reclaim::paged_made`):
+    /// its drop counts it down (`reclaim::paged_gone`).
+    listed: AtomicBool,
     /// Who pays for its lists' kernel memory (`Pages::cost` of their
     /// length, the fourth review): its maker, charged before they were
     /// made or grown, given back when it goes. None for an object made
@@ -151,6 +154,12 @@ pub enum GiveBack {
     /// pager - whose bytes, not these, are the latest.
     Stale,
 }
+
+/// Places in a pager's channel that STOREs leave to FILLs (`can_store`):
+/// a toucher's page-in is never refused for a channel full of its
+/// program's pages on their way out - only past FILL_ROOM page-ins at
+/// once, which then wait a tick as before.
+pub const FILL_ROOM: usize = 4;
 
 impl Paged {
     pub fn pages(&self) -> u64 {
@@ -236,6 +245,23 @@ impl Paged {
     /// Page `n`'s state.
     pub fn page(&self, n: u64) -> Page {
         self.pages.lock().get(n as usize).copied().unwrap_or(Page::Missing)
+    }
+
+    /// The pages there from `from` on, before `to`, into `found` (its
+    /// room at most), under one hold of the pages' lock, which looks at
+    /// `scan` pages at most (reclaim-recency-1: reclaim's look took the
+    /// lock once per page). Returns the page the scan stopped before.
+    pub fn present(&self, from: u64, to: u64, scan: u64, found: &mut Vec<(u64, PhysAddr)>) -> u64 {
+        let pages = self.pages.lock();
+        let to = to.min(pages.len() as u64).min(from.saturating_add(scan));
+        let mut n = from;
+        while n < to && found.len() < found.capacity() {
+            if let Page::Present(frame) = pages[n as usize] {
+                found.push((n, frame));
+            }
+            n += 1;
+        }
+        n
     }
 
     /// `work` with the pages locked: what maps a page holds this, so an
@@ -958,9 +984,12 @@ impl Paged {
     }
 
     /// Whether the pager's channel would take a STORE now (swap-stall-1):
-    /// looked at before a page is taken out of its mappings for one.
+    /// looked at before a page is taken out of its mappings for one. With
+    /// FILL_ROOM places left over (reclaim-recency-1): STOREs never fill
+    /// the channel, so a toucher's FILL always finds a place, and is not
+    /// left sleeping a tick at a time behind its own program's STOREs.
     pub fn can_store(&self) -> bool {
-        crate::ipc::kernel_can_send(&self.pager.lock())
+        crate::ipc::kernel_room(&self.pager.lock()) > FILL_ROOM
     }
 
     /// Sends the pager page `n`'s bytes, read from `frame`, before it is
@@ -1266,6 +1295,7 @@ impl MemoryObject {
             mapped_count: AtomicU64::new(0),
             hand: AtomicU64::new(0),
             held_until: AtomicU64::new(0),
+            listed: AtomicBool::new(false),
             lists_account: None,
         };
         Some(MemoryObject {
@@ -1462,6 +1492,13 @@ impl MemoryObject {
         self.account = Some(account);
     }
 
+    /// Notes it counted among reclaim's paged objects: true the first
+    /// time, false after, or if it is not itself a paged object (an alias
+    /// is not: its clean object is counted).
+    pub fn list_for_reclaim(&self) -> bool {
+        self.paged.as_deref().is_some_and(|paged| !paged.listed.swap(true, Ordering::Relaxed))
+    }
+
     /// Its pages and pager, if it is a paged object (K88) - or an alias
     /// of a clean one (J29 part 2), whose pages and pager are that
     /// object's: whatever refuses a paged object refuses an alias too.
@@ -1501,6 +1538,13 @@ impl MemoryObject {
     /// 2): a program file the kernel may start a program from.
     pub fn is_clean(&self) -> bool {
         self.pager().is_some_and(|paged| paged.clean)
+    }
+
+    /// Whether it is a file's shared object, or an alias of one
+    /// (j79-shared-1, `abi::pager::FILE`): MEMORY_READ reads it with a
+    /// deadline (fs-pages-2).
+    pub fn is_file(&self) -> bool {
+        self.pager().is_some_and(|paged| paged.file)
     }
 
     /// Copies `out.len()` bytes from `offset` of a paged object (or an
@@ -1733,6 +1777,11 @@ impl kernel64::elf::Source for MemoryObject {
 
 impl Drop for MemoryObject {
     fn drop(&mut self) {
+        // Out of reclaim's count of paged objects first, whatever else it
+        // holds (spawn-fast-1's second round).
+        if self.paged.as_deref().is_some_and(|paged| paged.listed.load(Ordering::Relaxed)) {
+            crate::reclaim::paged_gone();
+        }
         // First what it holds of others (its device's mappings of it),
         // so that nothing reaches its frames once they are free - unless
         // that could not be made sure of: then they are never freed.
