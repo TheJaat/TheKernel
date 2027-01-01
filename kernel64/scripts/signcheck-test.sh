@@ -14,6 +14,23 @@
 #                 it with no names from its manifest, and says so; the
 #                 signed cat still reads a file
 #
+#   publishers    (publishers-1) a third boot, on a copy of the disk with
+#                 `pkg` on it: publishers' packages made on the host with
+#                 keys made for the test - a package of publisher acme
+#                 named `ls`, one with a lib/ file, one asking `mnt`, one
+#                 whose menu entry starts mnt, one named as publisher
+#                 zeta's, one of a publisher whose key has expired - put
+#                 in the packages in use by hand: none is shown. `pkg
+#                 publisher add` shows acme's fingerprint and adds nothing
+#                 until it is typed back; `pkg add` takes acme-cat (cat's
+#                 bytes, asking files and windows) and refuses acme's `ls`
+#                 and the expired publisher's; acme-cat, started from the
+#                 machine's shell on a disk with one home, gets windows
+#                 alone - it cannot read /welcome; `signcheck publishers`
+#                 finds acme's
+#                 key none of the system's; `pkg publisher remove acme`:
+#                 acme-cat is gone
+#
 #   usage: signcheck-test.sh ARCH IMAGE DISK LOG SIGNING_PUB LS
 #   (ARCH x86_64 or aarch64; LS the host's copy of the machine's ls)
 
@@ -27,6 +44,7 @@ LS=$6
 HERE=$(cd "$(dirname "$0")" && pwd)
 ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
+PKGTOOL=${PKGTOOL:-$ROOT/tools/pkgtool/target/release/pkgtool}
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
@@ -119,4 +137,105 @@ part trusted untrusted | grep -aEq '^\[shell\] ls is not signed \(.*\): started 
 part trusted untrusted | grep -aq '^Hello from the host' && fail "the unsigned ls read the disk after a key was trusted (log: $LOG.later)"
 part untrusted end | grep -aq '^Hello from the host' || fail "the key taken away again was not seen (log: $LOG.later)"
 rm -f "$SWAPPED"
-echo "signcheck ($ARCH): $listed programs in the signed list; signed, changed, unlisted, outside /bin and unsealed images told apart; the shell runs an unsigned /bin program with no names, and sees a key trusted or taken away while it runs"
+
+# Publishers (publishers-1). The keys are made here, for this test alone,
+# and removed with the rest: no key is kept anywhere.
+PUBS="$LOG.pubs"
+rm -rf "$PUBS" && mkdir -p "$PUBS" || fail "cannot make $PUBS"
+PUBDISK="$DISK.publishers"
+cp "$DISK" "$PUBDISK" || fail "cannot copy the disk"
+for who in acme old; do
+    "$PKGTOOL" key "$PUBS/$who" > /dev/null || fail "pkgtool key $who"
+done
+# acme's fingerprint, as `pkg publisher add` will show it.
+ACME_ID=$("$PKGTOOL" publisher add "$PUBS/acme.list" acme "$PUBS/acme.pub" | sed -n 's/^publisher acme //p')
+[ ${#ACME_ID} -eq 64 ] || fail "pkgtool publisher add gave no fingerprint for acme"
+# The disk's list: only old's, expired on 2020-01-01.
+"$PKGTOOL" publisher add "$PUBS/publishers" old "$PUBS/old.pub" --expires 2020-01-01 > /dev/null || fail "pkgtool publisher add old"
+printf 'uses files\nuses windows\n' > "$PUBS/cat.manifest"
+printf 'uses windows\nuses mnt\n' > "$PUBS/mnt.manifest"
+printf 'name Sneaky\nprogram mnt\n' > "$PUBS/entry"
+pack() { # pack WHO NAME [pkgtool pack's options...]: $PUBS/NAME-1.0.0.pkg
+    who=$1 name=$2
+    shift 2
+    "$PKGTOOL" pack "$PUBS/$name-1.0.0.pkg" --key "$PUBS/$who.seed" --name "$name" --version 1.0.0 "$@" > /dev/null \
+        || fail "cannot pack $name"
+}
+pack acme acme-cat --manifest "$PUBS/cat.manifest" --file "bin/acme-cat=$CAT:755"
+pack acme ls --file "bin/ls=$CAT:755"
+pack acme acme-lib --file "bin/acme-lib=$CAT:755" --file "lib/libacme.so=$CAT"
+pack acme acme-mnt --manifest "$PUBS/mnt.manifest" --file "bin/acme-mnt=$CAT:755"
+pack acme acme-menu --file "bin/acme-menu=$CAT:755" --file "apps/acme-menu.entry=$PUBS/entry"
+pack acme zeta-x --file "bin/zeta-x=$CAT:755"
+pack old old-app --file "bin/old-app=$CAT:755"
+# The host's own check of a publisher's package: acme-cat passes, acme's
+# ls does not.
+"$PKGTOOL" show "$PUBS/acme-cat-1.0.0.pkg" --publisher "acme=$PUBS/acme.pub" > /dev/null || fail "pkgtool show --publisher refused acme-cat"
+"$PKGTOOL" show "$PUBS/ls-1.0.0.pkg" --publisher "acme=$PUBS/acme.pub" > /dev/null 2>&1 && fail "pkgtool show --publisher took acme's ls"
+BAD="ls acme-lib acme-mnt acme-menu zeta-x old-app"
+: > "$PUBS/active"
+for name in $BAD; do
+    "$TFSTOOL" put "$PUBDISK" "packages/$name-1.0.0.pkg" "$PUBS/$name-1.0.0.pkg" > /dev/null || fail "cannot put $name"
+    echo "$name 1.0.0" >> "$PUBS/active"
+done
+LC_ALL=C sort -o "$PUBS/active" "$PUBS/active"
+"$TFSTOOL" put "$PUBDISK" packages/active "$PUBS/active" > /dev/null || fail "cannot put packages/active"
+"$TFSTOOL" put "$PUBDISK" packages/publishers "$PUBS/publishers" > /dev/null || fail "cannot put packages/publishers"
+# One home on the disk (publishers-1's second review): the machine's
+# shell, whose files is the whole disk, listed one home too, and was
+# taken for that user's session - now the file service is asked.
+"$TFSTOOL" mkdir "$PUBDISK" home > /dev/null 2>&1
+"$TFSTOOL" mkdir "$PUBDISK" home/ann > /dev/null || fail "cannot make /home/ann"
+for file in acme.pub acme-cat-1.0.0.pkg ls-1.0.0.pkg old-app-1.0.0.pkg; do
+    "$TFSTOOL" put "$PUBDISK" "$file" "$PUBS/$file" > /dev/null || fail "cannot put /$file"
+done
+STEPS="see:[shell],ready $(keys 'echo == fingerprint ==') ret ~ $(keys 'pkg publisher add acme /acme.pub') ret ~ \
+$(keys 'echo == add ==') ret ~ $(keys "pkg publisher add acme /acme.pub --fingerprint $ACME_ID") ret next~~:publisher,trusted:,acme ~ \
+$(keys 'pkg publisher list') ret ~ $(keys 'pkg add /acme-cat-1.0.0.pkg') ret next~~:/system:,acme-cat ~ \
+$(keys 'echo == refused ==') ret ~ $(keys 'pkg add /ls-1.0.0.pkg') ret ~ $(keys 'pkg add /old-app-1.0.0.pkg') ret ~ \
+$(keys 'echo == run ==') ret ~ $(keys 'acme-cat /welcome') ret ~ \
+$(keys 'echo == check ==') ret ~ $(keys 'signcheck publishers') ret ~ \
+$(keys 'echo == remove ==') ret ~ $(keys 'pkg publisher remove acme') ret next~~:/system:,none ~ $(keys 'acme-cat /welcome') ret ~ \
+$(keys 'echo == end ==') ret ~"
+if [ "$ARCH" = aarch64 ]; then
+    KEYS="$STEPS" QEMU_ARGS="-smp 2 -drive file=$PUBDISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$LOG.publishers" 300 > /dev/null 2> "$LOG.publishers.err"
+else
+    DISK=$PUBDISK KEYS="$STEPS" SMP=2 "$HERE/qemu-boot.sh" "$IMAGE" "$LOG.publishers" 300 > /dev/null 2> "$LOG.publishers.err"
+fi
+PLOG="$LOG.publishers"
+pfail() {
+    fail "$1 (log: $PLOG)"
+}
+grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$PLOG" && pfail "the machine faulted"
+grep -aEq '^== end ==' "$PLOG" || pfail "the publishers' steps did not all run"
+between() { # between FROM TO: the log between two markers' lines
+    sed -n "/^== $1 ==/,/^== $2 ==/p" "$PLOG"
+}
+between fingerprint add | grep -aq "$ACME_ID" || pfail "pkg publisher add did not show acme's fingerprint"
+between fingerprint add | grep -aq 'not added: no --fingerprint' || pfail "pkg publisher add without --fingerprint did not refuse"
+between fingerprint add | grep -aq 'publisher trusted: acme' && pfail "acme was trusted before its fingerprint was typed"
+between add refused | grep -aq '\[packages\] publisher trusted: acme' || pfail "the packages service did not say acme is trusted"
+grep -aq 'publisher not trusted: old .*expired' "$PLOG" || pfail "the expired publisher was not said to be not trusted"
+# Refused as acme's once acme is trusted (the keys changed: every
+# package checked again) - not only as unsigned before it was, which
+# every one of them is (the code review).
+for name in ls acme-lib acme-mnt acme-menu zeta-x; do
+    between add refused | grep -aEq "\[packages\] $name 1\.0\.0: not used: published by acme: " || pfail "$name, acme's package against the rules, was not refused as acme's by the packages service"
+done
+grep -aEq "\[packages\] old-app 1\.0\.0: not used: " "$PLOG" || pfail "old-app, the expired publisher's, was not refused by the packages service"
+grep -aEq '\[packages\] in use at /system: .*(ls|acme-lib|acme-mnt|acme-menu|zeta-x|old-app) 1\.0\.0' "$PLOG" && pfail "a publisher's package against the rules was shown at /system"
+between add refused | grep -aq 'acme-cat 1.0.0 is published by acme' || pfail "pkg add did not say who published acme-cat"
+between refused run | grep -aEq 'pkg: /ls-1\.0\.0\.pkg: published by acme: ' || pfail "pkg add took acme's package named ls"
+between refused run | grep -aEq 'pkg: /old-app-1\.0\.0\.pkg: ' || pfail "pkg add took the expired publisher's package"
+between run check | grep -aEq '\[shell\] acme-cat: /system/bin/acme-cat, signed by its package, published by acme; given windows[[:space:]]?$' \
+    || pfail "acme-cat, from the machine's shell (one home on the disk), was not given windows alone"
+between run check | grep -aq 'Hello from the host' && pfail "a publisher's program read the disk from the machine's shell"
+between check remove | grep -aEq '\[signcheck\] publisher acme taken, and no system key' || pfail "signcheck publishers did not find acme"
+between check remove | grep -aq '\[signcheck\] FAILED' && pfail "signcheck publishers: $(between check remove | grep -a '\[signcheck\] FAILED' | head -1)"
+between check remove | grep -aEq '\[signcheck\] publishers: 1 taken, 1 not taken; [0-9]+ checks, all passed' || pfail "signcheck publishers did not pass"
+between remove end | grep -aEq 'no longer shown at /system and given no names: .*acme-cat 1\.0\.0' || pfail "pkg publisher remove did not say acme-cat goes"
+between remove end | grep -aq 'publisher no longer trusted: acme' || pfail "the packages service did not say acme is no longer trusted"
+between remove end | grep -aq '\[shell\] acme-cat: /system' && pfail "acme-cat still ran after its publisher was removed"
+rm -rf "$PUBS" "$PUBDISK"
+echo "signcheck ($ARCH): $listed programs in the signed list; signed, changed, unlisted, outside /bin and unsealed images told apart; the shell runs an unsigned /bin program with no names, and sees a key trusted or taken away while it runs; a publisher's key signs its own apps alone, capped outside a user's session, and removed stops them"
