@@ -9433,6 +9433,59 @@ pub mod net {
     pub const GATEWAY_SET: u8 = 22;
     /// GATEWAY_SET's gateway for "the lease's again".
     pub const GATEWAY_FROM_DHCP: [u8; 4] = [255; 4];
+    /// `[MDNS_BIND]`, with `[answer, socket]`, on "net.mdns" only
+    /// (mdns-1, docs/design/mdns.md): the Multicast DNS socket - UDP
+    /// port 5353, the groups 224.0.0.251 and ff02::fb taken on every
+    /// interface while it is bound. One at a time (IN_USE); NOT_ALLOWED
+    /// on any other channel. Answer: `[OK]`. Its messages, both ways,
+    /// are MdnsDatagram (`mdns_datagram_encode`): what came in says the
+    /// interface, whether it came to the group, its TTL (or hop limit)
+    /// and who sent it; what goes out says the interface and where to,
+    /// and goes with TTL 255 (RFC 6762 11) - to the group it names, or
+    /// to one machine. (24 to 29 are other branches' - net-fast-4/5; 32 to 34 settings-net-1's; a further request takes 35 or above.)
+    pub const MDNS_BIND: u8 = 30;
+    /// MdnsDatagram's header: interface (1), flags (1: MDNS_GROUP),
+    /// hops (1), address (16: an IPv4 one as ::ffff:a.b.c.d), port (2).
+    pub const MDNS_HEADER: usize = 21;
+    /// An MdnsDatagram came to the group (not to this machine alone).
+    pub const MDNS_GROUP: u8 = 1;
+    /// The longest mDNS message carried (RFC 6762 17: 9000 bytes).
+    pub const MDNS_DATA_MAX: usize = 9000;
+
+    /// One Multicast DNS datagram on the socket's channel.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct MdnsDatagram<'a> {
+        pub interface: u8,
+        pub group: bool,
+        pub hops: u8,
+        pub address: [u8; 16],
+        pub port: u16,
+        pub data: &'a [u8],
+    }
+
+    pub fn mdns_datagram_encode(out: &mut [u8], datagram: &MdnsDatagram) -> Option<usize> {
+        let length = MDNS_HEADER + datagram.data.len();
+        if datagram.data.len() > MDNS_DATA_MAX || out.len() < length {
+            return None;
+        }
+        out[0] = datagram.interface;
+        out[1] = if datagram.group { MDNS_GROUP } else { 0 };
+        out[2] = datagram.hops;
+        out[3..19].copy_from_slice(&datagram.address);
+        out[19..21].copy_from_slice(&datagram.port.to_le_bytes());
+        out[21..length].copy_from_slice(datagram.data);
+        Some(length)
+    }
+
+    /// None if shorter than its header, longer than MDNS_DATA_MAX, or
+    /// with flags this does not know.
+    pub fn mdns_datagram_decode(message: &[u8]) -> Option<MdnsDatagram<'_>> {
+        let (header, data) = message.split_at_checked(MDNS_HEADER)?;
+        if data.len() > MDNS_DATA_MAX || header[1] & !MDNS_GROUP != 0 {
+            return None;
+        }
+        Some(MdnsDatagram { interface: header[0], group: header[1] & MDNS_GROUP != 0, hops: header[2], address: address16(&header[3..]), port: u16::from_le_bytes([header[19], header[20]]), data })
+    }
     /// Where a route came from, in ROUTES' answer (K209): an interface's
     /// own network, a lease's router, or an admin's (kept over leases).
     pub const ORIGIN_LINK: u8 = 0;
@@ -9811,6 +9864,30 @@ pub mod net {
     #[cfg(test)]
     mod tests {
         use super::*;
+
+        #[test]
+        fn mdns_datagrams_there_and_back() {
+            let datagram = MdnsDatagram { interface: 1, group: true, hops: 255, address: ipv4_mapped([224, 0, 0, 251]), port: 5353, data: b"question" };
+            let mut out = [0u8; MDNS_HEADER + MDNS_DATA_MAX];
+            let n = mdns_datagram_encode(&mut out, &datagram).unwrap();
+            assert_eq!(n, MDNS_HEADER + 8);
+            assert_eq!(&out[..3], &[1, MDNS_GROUP, 255]);
+            assert_eq!(mdns_datagram_decode(&out[..n]), Some(datagram));
+            let alone = MdnsDatagram { group: false, data: &[], ..datagram };
+            let n = mdns_datagram_encode(&mut out, &alone).unwrap();
+            assert_eq!(mdns_datagram_decode(&out[..n]), Some(alone));
+            // Too short; flags not known; more than MDNS_DATA_MAX; no room.
+            assert_eq!(mdns_datagram_decode(&out[..MDNS_HEADER - 1]), None);
+            out[1] = 2;
+            assert_eq!(mdns_datagram_decode(&out[..n]), None);
+            let big = [0u8; MDNS_DATA_MAX + 1];
+            assert_eq!(mdns_datagram_encode(&mut [0u8; 20000], &MdnsDatagram { data: &big, ..datagram }), None);
+            assert_eq!(mdns_datagram_decode(&[0u8; MDNS_HEADER + MDNS_DATA_MAX + 1]), None);
+            assert_eq!(mdns_datagram_encode(&mut [0u8; MDNS_HEADER + 7], &datagram), None);
+            // It fits a message, and its number is no other request's.
+            assert!(MDNS_HEADER + MDNS_DATA_MAX <= crate::MESSAGE_MAX as usize);
+            assert!(![INFO, PING, UDP_BIND, TCP_CONNECT, TCP_LISTEN, UDP_BIND6, CRASH, GATEWAY_SET].contains(&MDNS_BIND));
+        }
 
         #[test]
         fn ipv6_requests_and_messages_there_and_back() {
