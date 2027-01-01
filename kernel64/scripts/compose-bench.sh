@@ -19,7 +19,9 @@
 #                                  the whole screen, the back buffer to the
 #                                  screen alone, a line of the terminal, its
 #                                  whole content, the terminal dragged - the
-#                                  windows solid, then translucent (199)
+#                                  windows solid, then translucent (199);
+#                                  then the start menu opened 40 times, the
+#                                  press and each fade frame timed (look-2)
 #
 # The screens (COMPOSE_BOOTS, a list of these names; all if not set):
 #   vga-1024   QEMU's standard VGA (the loader's mode; gfx-bochs-1's card),
@@ -74,7 +76,9 @@ done
 steps="$(keys "$opens edit &") ret see:window,$WINDOWS, alt-tab ~"
 # Up to 270 s for the bench (three waits of 90): under TCG a translucent
 # 1920x1080 frame takes tens of milliseconds, and there are ~1,800 frames.
-steps="$steps $(keys 'display bench compose') ret see~~:compose-bench:,done see~~:compose-bench:,done see~~:compose-bench:,done ~"
+# And a fourth (look-2): the start menu opened 40 times after, each
+# fade's frames a tick apart - ~5 s under KVM, more under TCG.
+steps="$steps $(keys 'display bench compose') ret see~~:compose-bench:,done see~~:compose-bench:,done see~~:compose-bench:,done see~~:compose-bench:,done ~"
 
 for boot in $BOOTS; do
     size=${boot#*-}
@@ -107,6 +111,12 @@ for boot in $BOOTS; do
         'translucent, a line of the terminal' "translucent, the terminal's content" 'translucent, the terminal dragged a pixel a frame'; do
         grep -aEq "\\[display\\] compose-bench: $part.*: least [0-9]+ us, median [0-9]+ us, p99 [0-9]+ us \\([0-9]+ frames\\)" "$log" \
             || fail "$boot: the bench did not time: $part" "$log"
+    done
+    # The start menu's fade (look-2): its opening frame, with nothing
+    # under it changed and after a change, and its later frames.
+    for part in "opening frame \\([0-9]+x[0-9]+\\), nothing under it changed" 'opening frame, what is under it changed' 'later frames' 'press, before its first frame'; do
+        grep -aEq "\\[display\\] compose-bench: the (frosted|solid) menu's $part: least [0-9]+ us, median [0-9]+ us, p99 [0-9]+ us \\([0-9]+ frames\\)" "$log" \
+            || fail "$boot: the bench did not time the menu's $part" "$log"
     done
     grep -aq '\[display\] compose-bench: done' "$log" || fail "$boot: the bench did not end" "$log"
     # The doubling by hand taken (k234-k232-rest-1: first booted then):
