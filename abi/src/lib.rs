@@ -9533,6 +9533,43 @@ pub mod net {
     /// GATEWAY_SET's gateway for "the lease's again".
     pub const GATEWAY_FROM_DHCP: [u8; 4] = [255; 4];
 
+    // An interface's address by hand (settings-net-1, the Settings app's
+    // Network page and `route address`): the network service's
+    // `net::addressing` holds each interface's, and a trial's timer.
+
+    /// `[ADDRESS_SET, interface (1), mode (1: ADDRESSING_*), address (4),
+    /// prefix (1), router (4), name server (4), trial (2: seconds, low
+    /// byte first)]`, net.admin's: interface `interface`'s IPv4 from now
+    /// on - set by hand (ADDRESSING_MANUAL; the router and name server
+    /// 0.0.0.0 for none), or DHCP's again (ADDRESSING_DHCP; the rest
+    /// ignored, DHCP asked). With `trial` 1 to TRIAL_MAX_SECONDS, what
+    /// was there before is put back by the service itself when the
+    /// trial ends, unless ADDRESS_CONFIRM keeps it first; 0: for good.
+    /// Answer: `[OK]`, NOT_ALLOWED, BAD_REQUEST (no such interface, a
+    /// setting no machine can have - `net::addressing::Manual::check` -
+    /// a trial too long), or IN_USE (a trial is running on it).
+    pub const ADDRESS_SET: u8 = 32;
+    /// `[ADDRESS_CONFIRM, interface (1), keep (1)]`, net.admin's: the
+    /// trial on the interface kept (1) or undone now (0). Answer:
+    /// `[OK]`, NOT_ALLOWED, BAD_REQUEST, or TIMED_OUT - no trial is
+    /// running: it ran out and was undone (or there never was one).
+    pub const ADDRESS_CONFIRM: u8 = 33;
+    /// `[ADDRESSING]`: how each interface has its address. Answer: `[OK,
+    /// then each interface: Addressing::SIZE bytes]`, in INTERFACES'
+    /// order.
+    pub const ADDRESSING: u8 = 34;
+    pub const ADDRESSING_DHCP: u8 = 0;
+    pub const ADDRESSING_MANUAL: u8 = 1;
+    /// What an interface's card is, in ADDRESSING's answer: one found at
+    /// start ("nic", "nic.2"), a USB adapter, the Wi-Fi station.
+    pub const CARD_FIXED: u8 = 0;
+    pub const CARD_USB: u8 = 1;
+    pub const CARD_WIFI: u8 = 2;
+    /// The longest trial: five minutes (`net::addressing`'s).
+    pub const TRIAL_MAX_SECONDS: u16 = 300;
+    /// ADDRESS_SET's request, whole.
+    pub const ADDRESS_SET_SIZE: usize = 18;
+
     // Connections with fewer hops (net-fast-4). A connection used to
     // cost the program a request to the service's control thread, which
     // ordered the shard's thread to make it; then the rings, sent on the
@@ -9704,6 +9741,52 @@ pub mod net {
                 return None;
             }
             Some(Route { network: bytes[0..4].try_into().ok()?, prefix: bytes[4], via: bytes[5..9].try_into().ok()?, interface: bytes[9], kind: bytes[10], origin: bytes[11] })
+        }
+    }
+    /// One interface, in ADDRESSING's answer (settings-net-1).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Addressing {
+        /// ADDRESSING_DHCP or ADDRESSING_MANUAL.
+        pub mode: u8,
+        /// CARD_FIXED, CARD_USB or CARD_WIFI.
+        pub card: u8,
+        /// Seconds left of a trial (ADDRESS_SET), 0 for none.
+        pub trial_left: u16,
+        /// Its name server: the one set by hand, or its lease's; all
+        /// zeros for none.
+        pub name_server: [u8; 4],
+        /// Its last lease's server and length in seconds (DHCP's only;
+        /// all zeros for none).
+        pub lease_server: [u8; 4],
+        pub lease_seconds: u32,
+    }
+
+    impl Addressing {
+        pub const SIZE: usize = 16;
+
+        pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+            let mut out = [0u8; Self::SIZE];
+            out[0] = self.mode;
+            out[1] = self.card;
+            out[2..4].copy_from_slice(&self.trial_left.to_le_bytes());
+            out[4..8].copy_from_slice(&self.name_server);
+            out[8..12].copy_from_slice(&self.lease_server);
+            out[12..16].copy_from_slice(&self.lease_seconds.to_le_bytes());
+            out
+        }
+
+        pub fn from_bytes(bytes: &[u8]) -> Option<Addressing> {
+            if bytes.len() != Self::SIZE || bytes[0] > ADDRESSING_MANUAL || bytes[1] > CARD_WIFI {
+                return None;
+            }
+            Some(Addressing {
+                mode: bytes[0],
+                card: bytes[1],
+                trial_left: u16::from_le_bytes([bytes[2], bytes[3]]),
+                name_server: bytes[4..8].try_into().ok()?,
+                lease_server: bytes[8..12].try_into().ok()?,
+                lease_seconds: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
+            })
         }
     }
     /// An address's state, in INFO6's answer.
