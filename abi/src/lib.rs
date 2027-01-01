@@ -229,15 +229,20 @@ pub mod call {
     /// futex_wake(address, count) - wakes up to `count` threads waiting
     /// at `address`, in the order they began to wait; returns how many.
     pub const FUTEX_WAKE: u64 = 30;
-    /// memory_reserve(size, writable) - reserves `size` bytes (rounded
+    /// memory_reserve(size, flags) - reserves `size` bytes (rounded
     /// up to whole pages, at most RESERVE_MAX) of this process's address
     /// space, at an address the kernel chooses; returns it. No memory is
     /// taken yet: each page gets a zeroed frame the first time it is
     /// touched - by the program, or by a system call reading or writing
     /// it - and is counted against the process's limit then (see
     /// MEMORY_LIMIT). A page past the limit, or past what the machine
-    /// has, ends the process ("out of memory"). `writable` is 0 or 1;
-    /// never executable. Like a mapping, it has an unmapped page on
+    /// has, ends the process ("out of memory"). `flags` (`reserve`,
+    /// webkit-1; before it 0 or 1 alone): bit 0 writable - never
+    /// executable - and bits 8-15 the log2 of the alignment the start
+    /// must have, 0 for the kernel's own choice; `reserve::decode` is
+    /// the rule. InvalidArgument for any other bit or value, and for an
+    /// alignment or size this CPU's mapping area cannot hold
+    /// (`reserve::fits`). Like a mapping, it has an unmapped page on
     /// each side, and MEMORY_UNMAP gives it back, every page it took.
     pub const MEMORY_RESERVE: u64 = 31;
     /// memory_limit(bytes) - lowers this process's memory limit to
@@ -349,6 +354,14 @@ pub mod call {
     /// until it is given access again. `start` and `length` whole pages,
     /// all in one reservation: InvalidArgument if not aligned,
     /// BadAddress if not reserved memory. mprotect.
+    ///
+    /// Frozen (webkit-1, `access::FROZEN` with NONE or READ): the pages
+    /// are read-only, or out of reach, for good - see `access::FROZEN`
+    /// for the rule. With the flag the call also takes whole pages of
+    /// the writable segments of the program the process was started
+    /// from (its `.data` and `.bss`, not its RELRO pages); without it
+    /// those stay BadAddress. Any other value of `access` is
+    /// InvalidArgument.
     pub const MEMORY_PROTECT: u64 = 43;
     /// memory_discard(start, length) - gives back the pages of
     /// `start..start+length` in this process's reserved memory: their
@@ -2623,6 +2636,210 @@ pub mod access {
     /// running (a fetch there faults): only what the program wrote
     /// before is code.
     pub const READ_EXECUTE: u64 = 3;
+    /// Frozen (webkit-1): added to NONE or READ - and to nothing else -
+    /// it makes the pages out of reach, or read-only, for good: what
+    /// Linux and Darwin do to JavaScriptCore's configuration once it is
+    /// set up (WTF's `permanentlyFreezePages`). One way, as code is: a
+    /// frozen page may afterwards only be frozen again with the same
+    /// access or less (READ|FROZEN to NONE|FROZEN); anything else asked
+    /// for it - the same access without FROZEN, READ_WRITE, READ for a
+    /// page frozen out of reach, READ_EXECUTE with or without the jit
+    /// handle - is AccessDenied, and so is freezing a page that is
+    /// code. A reservation holding a frozen page cannot be unmapped or
+    /// have its pages discarded (MEMORY_UNMAP, MEMORY_DISCARD:
+    /// AccessDenied): its address space is never handed out again while
+    /// the process lives. Pages already touched keep their bytes. A
+    /// program's writable image pages may be frozen too (MEMORY_PROTECT
+    /// says which), at most `FROZEN_IMAGE_MAX` ranges of them
+    /// (OutOfMemory past it; ranges side by side with the same access
+    /// count as one). A debugger (debug's WRITE) may still write a
+    /// frozen page's bytes, as it writes code: the page's access does
+    /// not change.
+    pub const FROZEN: u64 = 1 << 8;
+    /// The most separate frozen ranges of a program's image.
+    pub const FROZEN_IMAGE_MAX: usize = 16;
+
+    /// Whether `access` is one MEMORY_PROTECT takes: one of the four, or
+    /// NONE or READ with FROZEN.
+    pub const fn valid(access: u64) -> bool {
+        matches!(access, NONE | READ | READ_WRITE | READ_EXECUTE) || access == NONE | FROZEN || access == READ | FROZEN
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn frozen_goes_only_with_none_or_read() {
+            for access in [NONE, READ, READ_WRITE, READ_EXECUTE, FROZEN, READ | FROZEN] {
+                assert!(valid(access), "{access:#x}");
+            }
+            for access in [4, READ_WRITE | FROZEN, READ_EXECUTE | FROZEN, FROZEN << 1, FROZEN | 4, 1 << 63, u64::MAX] {
+                assert!(!valid(access), "{access:#x}");
+            }
+            assert_eq!(FROZEN, 0x100, "the bit agreed with the other lane (mailbox 713)");
+        }
+    }
+}
+
+/// MEMORY_RESERVE's `flags` (webkit-1): bit 0 writable, bits 8-15 the
+/// log2 of the alignment (`ALIGN_SHIFT`), 0 there for the kernel's own
+/// choice - a page, or 2 MiB for a reservation of 64 MiB or more (big
+/// pages). An alignment asked for is at least that choice: a smaller
+/// one still gets it. Every other bit is InvalidArgument, as is an
+/// alignment below a page of 4 KiB (log2 12) or above 64 GiB (log2
+/// 36). Before webkit-1 the argument was `writable`, 0 or 1: those two
+/// values mean what they meant, and an older kernel refuses the rest.
+pub mod reserve {
+    /// Readable and writable; without it, read-only.
+    pub const WRITABLE: u64 = 1;
+    /// Where the alignment's log2 starts.
+    pub const ALIGN_SHIFT: u32 = 8;
+    /// The alignment's bits.
+    pub const ALIGN_MASK: u64 = 0xFF << ALIGN_SHIFT;
+    /// The smallest alignment that may be asked for, as a log2: 4 KiB.
+    pub const ALIGN_LOG2_MIN: u32 = 12;
+    /// The largest, as a log2: 64 GiB, RESERVE_MAX - WebKit's Gigacage,
+    /// one 64 GiB reservation on a 64 GiB boundary.
+    pub const ALIGN_LOG2_MAX: u32 = 36;
+
+    /// What `flags` asks for.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Reserve {
+        pub writable: bool,
+        /// The alignment in bytes, a power of two; 0 for the kernel's
+        /// own choice.
+        pub align: u64,
+    }
+
+    /// `flags` read strictly: None for a bit outside the two fields, or
+    /// an alignment out of range.
+    pub const fn decode(flags: u64) -> Option<Reserve> {
+        if flags & !(WRITABLE | ALIGN_MASK) != 0 {
+            return None;
+        }
+        let log2 = ((flags & ALIGN_MASK) >> ALIGN_SHIFT) as u32;
+        let align = if log2 == 0 {
+            0
+        } else if log2 >= ALIGN_LOG2_MIN && log2 <= ALIGN_LOG2_MAX {
+            1u64 << log2
+        } else {
+            return None;
+        };
+        Some(Reserve { writable: flags & WRITABLE != 0, align })
+    }
+
+    /// The flags for `writable` memory aligned to `align` bytes (0: the
+    /// kernel's choice); None for an alignment that is not a power of
+    /// two from 4 KiB to 64 GiB.
+    pub const fn encode(writable: bool, align: u64) -> Option<u64> {
+        let log2 = if align == 0 {
+            0
+        } else if align.is_power_of_two() && align.trailing_zeros() >= ALIGN_LOG2_MIN && align.trailing_zeros() <= ALIGN_LOG2_MAX {
+            align.trailing_zeros() as u64
+        } else {
+            return None;
+        };
+        Some(log2 << ALIGN_SHIFT | if writable { WRITABLE } else { 0 })
+    }
+
+    /// Whether a reservation of `size` bytes on a multiple of `align`
+    /// can lie in `area` at all, with a page of `page` bytes (a power of
+    /// two) after it left unmapped, as the kernel places one - size
+    /// rounded up to pages, nothing wrapping. False for a size of 0 or
+    /// an alignment that is not a power of two. Used by the kernel for
+    /// its own mapping area: an alignment or size the CPU's cannot hold
+    /// is InvalidArgument, not OutOfMemory.
+    pub const fn fits(area: &core::ops::Range<u64>, size: u64, align: u64, page: u64) -> bool {
+        if size == 0 || !align.is_power_of_two() || !page.is_power_of_two() {
+            return false;
+        }
+        let Some(rounded) = size.checked_add(page - 1) else { return false };
+        let rounded = rounded & !(page - 1);
+        let Some(start) = area.start.checked_add(align - 1) else { return false };
+        let start = start & !(align - 1);
+        let Some(end) = start.checked_add(rounded) else { return false };
+        let Some(guarded) = end.checked_add(page) else { return false };
+        guarded <= area.end
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::layout::{SV39, W32, W64};
+        use crate::RESERVE_MAX;
+
+        const GIB: u64 = 1 << 30;
+
+        #[test]
+        fn the_old_values_mean_what_they_meant() {
+            assert_eq!(decode(0), Some(Reserve { writable: false, align: 0 }));
+            assert_eq!(decode(1), Some(Reserve { writable: true, align: 0 }));
+        }
+
+        #[test]
+        fn every_alignment_from_4_kib_to_64_gib_goes_both_ways() {
+            for log2 in ALIGN_LOG2_MIN..=ALIGN_LOG2_MAX {
+                for writable in [false, true] {
+                    let flags = encode(writable, 1 << log2).unwrap();
+                    assert_eq!(flags, (log2 as u64) << 8 | writable as u64);
+                    assert_eq!(decode(flags), Some(Reserve { writable, align: 1 << log2 }), "{log2}");
+                }
+            }
+            assert_eq!(encode(true, 0), Some(1));
+            assert_eq!(encode(false, 64 * GIB), Some(36 << 8));
+        }
+
+        #[test]
+        fn anything_else_is_refused() {
+            // Bits outside the fields, one at a time.
+            for bit in (1..8).chain(16..64) {
+                assert_eq!(decode(1 << bit), None, "bit {bit}");
+                assert_eq!(decode(1 << bit | 1 | 12 << 8), None, "bit {bit} with a valid alignment");
+            }
+            // Alignments out of range: 1 to 11, 37 to 255.
+            for log2 in (1..ALIGN_LOG2_MIN as u64).chain(ALIGN_LOG2_MAX as u64 + 1..=255) {
+                assert_eq!(decode(log2 << 8), None, "log2 {log2}");
+                assert_eq!(decode(log2 << 8 | 1), None, "log2 {log2}, writable");
+            }
+            assert_eq!(decode(u64::MAX), None);
+            for align in [1, 2, 2048, 4095, 4097, 3 << 12, 128 * GIB, 1 << 63, u64::MAX] {
+                assert_eq!(encode(true, align), None, "{align:#x}");
+            }
+        }
+
+        /// The Gigacage's reservation (64 GiB on 64 GiB) fits the PC's
+        /// and AArch64's 96 TiB; the 32-bit layouts hold neither that
+        /// size nor that alignment - refused, not wrapped. RISC-V 64's
+        /// 160 GiB area (64 GiB to 224 GiB) holds one such reservation.
+        #[test]
+        fn what_each_layout_holds() {
+            let page = 4096;
+            assert!(fits(&W64.mapping_area, RESERVE_MAX, 64 * GIB, page));
+            assert!(fits(&W64.mapping_area, RESERVE_MAX, 64 * GIB, 64 << 10), "with 64 KiB pages too");
+            assert!(fits(&SV39.mapping_area, RESERVE_MAX, 64 * GIB, page));
+            assert!(!fits(&SV39.mapping_area, RESERVE_MAX, 256 * GIB, page), "past its end");
+            assert!(!fits(&SV39.mapping_area, 200 * GIB, page, page), "more than it has");
+            assert!(!fits(&W32.mapping_area, page, 64 * GIB, page), "32 bits: the alignment is past the end");
+            assert!(!fits(&W32.mapping_area, 4 * GIB, page, page), "32 bits: the size");
+            assert!(!fits(&W32.mapping_area, RESERVE_MAX, 0, page));
+            assert!(fits(&W32.mapping_area, 256 << 20, 256 << 20, page), "a 256 MiB boundary inside 0x4000_0000..0x7000_0000");
+            assert!(!fits(&W32.mapping_area, 768 << 20, page, page), "all of it, with no room for the guard");
+            assert!(fits(&W32.mapping_area, (768 << 20) - page, page, page), "all of it but the guard");
+        }
+
+        #[test]
+        fn nothing_wraps() {
+            let top = u64::MAX - 0xFFF..u64::MAX;
+            assert!(!fits(&top, 4096, 4096, 4096));
+            assert!(!fits(&(0..u64::MAX), u64::MAX, 4096, 4096), "size rounded past the end");
+            assert!(!fits(&(0..u64::MAX), u64::MAX - 4096, 4096, 4096), "the guard past the end");
+            assert!(!fits(&(1..1 << 62), 4096, 1 << 63, 4096), "the aligned start past the end");
+            assert!(!fits(&(u64::MAX - 100..u64::MAX), 4096, 4096, 4096), "rounding the start up wraps");
+            assert!(!fits(&(0..u64::MAX), 0, 4096, 4096), "nothing");
+            assert!(!fits(&(0..u64::MAX), 4096, 3, 4096));
+        }
+    }
 }
 
 /// The most RANDOM gives in one call.
