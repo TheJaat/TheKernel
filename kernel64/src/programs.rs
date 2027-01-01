@@ -285,6 +285,9 @@ pub static SDHCI: &[u8] = program!("sdhci");
 pub static E1000: &[u8] = program!("e1000");
 /// Intel's I219, the chipset's Ethernet (K5).
 pub static I219: &[u8] = program!("i219");
+/// Intel's igb family of gigabit cards: the 82576, and its successors
+/// once each is seen working (igb-1, K308).
+pub static IGB: &[u8] = program!("igb");
 /// Realtek's RTL8111/8168 Ethernet card's driver (K6).
 pub static RTL8168: &[u8] = program!("rtl8168");
 /// The USB bus driver (an xHCI controller and its hubs), and its class
@@ -603,6 +606,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("sdhci", SDHCI),
     ("e1000", E1000),
     ("i219", I219),
+    ("igb", IGB),
     ("rtl8168", RTL8168),
     ("usb", USB),
     ("usbhid", USBHID),
@@ -674,6 +678,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("sdhci", SDHCI),
     ("e1000", E1000),
     ("i219", I219),
+    ("igb", IGB),
     ("rtl8168", RTL8168),
     ("usb", USB),
     ("usbhid", USBHID),

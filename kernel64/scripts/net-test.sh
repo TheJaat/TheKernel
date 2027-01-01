@@ -14,7 +14,8 @@
 #
 # NIC is the card QEMU gives the machine: virtio-net-pci (x86_64's
 # default, driven by `nic`), or an Intel one - e1000 (82540EM, polled)
-# or e1000e (82574L, MSI-X, K79) - driven by `e1000`. On aarch64 the default
+# or e1000e (82574L, MSI-X, K79) - driven by `e1000` - or igb (82576,
+# MSI-X, igb-1) driven by `igb`. On aarch64 the default
 # is a virtio-mmio card; any other is on its PCI Express bus (K167).
 #
 # NONCOHERENT=1 (aarch64, K206): the tree's PCI bridge is not
@@ -33,6 +34,7 @@ HERE=$(dirname "$0")
 if [ "$ARCH" = aarch64 ]; then NIC=${NIC:-virtio-net-device}; else NIC=${NIC:-virtio-net-pci}; fi
 case "$NIC" in
     e1000*) DRIVER=e1000 ;;
+    igb) DRIVER=igb ;;
     *) DRIVER=nic ;;
 esac
 TREE=
@@ -127,6 +129,9 @@ LINK=
 # in D0), the new one takes it back to D0 before it sets it up.
 SLEEP=
 [ "$ARCH" = x86_64 ] && [ "$DRIVER" = e1000 ] && SLEEP=" s e r v i c e spc r e s t a r t spc e 1 0 0 0 ret see:link,up e n e r g y ret see:left,D0"
+# igb (igb-1): the 82576 has power management - D3hot and back, as the
+# 82574L - on both machines (PCI on a PC, PCI Express on virt).
+[ "$DRIVER" = igb ] && SLEEP=" s e r v i c e spc r e s t a r t spc i g b ret see:link,up e n e r g y ret see:left,D0"
 boot "$LOG.alone" "$ours" "$theirs" "$LINK$SLEEP"
 grep -aq '\[niccheck\] nobody answers on this network' "$LOG.alone" || { LOG="$LOG.alone"; fail "with nobody on the wire, niccheck did not say so"; }
 grep -aq 'niccheck.* exited with code 77' "$LOG.alone" || { LOG="$LOG.alone"; fail "with nobody on the wire, niccheck did not end with code 77"; }
@@ -137,7 +142,13 @@ if [ -n "$LINK" ]; then
 fi
 if [ -n "$SLEEP" ]; then
     LOG="$LOG.alone"
-    if [ "$NIC" = e1000e ]; then
+    if [ "$DRIVER" = igb ]; then
+        grep -aq '\[igb\] stopping (SIGTERM): the card quiet, in D3hot$' "$LOG" || fail "the stopped driver did not put the 82576 in D3hot (K83)"
+        grep -aq '\[pci\] .*: D0 -> D3, for its driver$' "$LOG" || fail "the kernel did not say the card went to D3hot"
+        grep -aq '\[igb\] the card was in D3hot - back in D0 (K83)$' "$LOG" || fail "the new driver did not take the card back to D0"
+        grep -aq '\[pci\] .*: D3 -> D0, for its driver$' "$LOG" || fail "the kernel did not say the card came back to D0"
+        grep -aqE '^  [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] now D0: left D0 1 time\(s\); D3hot [0-9]+\.[0-9]{2} s$' "$LOG" || fail "energy did not say the card's time in D3hot (K247)"
+    elif [ "$NIC" = e1000e ]; then
         grep -aq '\[e1000\] stopping (SIGTERM): the card quiet, in D3hot$' "$LOG" || fail "the stopped driver did not put the 82574L in D3hot (K83)"
         grep -aq '\[pci\] .*: D0 -> D3, for its driver$' "$LOG" || fail "the kernel did not say the card went to D3hot"
         grep -aq '\[e1000\] the card was in D3hot - back in D0 (K83)$' "$LOG" || fail "the new driver did not take the card back to D0"
@@ -148,6 +159,6 @@ if [ -n "$SLEEP" ]; then
     else
         grep -aq '\[e1000\] stopping (SIGTERM): the card quiet; it has no power state to go to (NotFound) - left in D0$' "$LOG" || fail "the stopped driver did not say the 82540EM stays in D0 (K83)"
     fi
-    [ "$(grep -ac '\[e1000\] .* at .*: address ..:..:..:..:..:.., link up' "$LOG")" -eq 2 ] || fail "the card was not set up again, link up, after its driver's restart"
+    [ "$(grep -ac "\[$DRIVER\] .* at .*: address ..:..:..:..:..:.., link up" "$LOG")" -eq 2 ] || fail "the card was not set up again, link up, after its driver's restart"
 fi
 exit 0
