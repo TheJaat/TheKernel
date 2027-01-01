@@ -106,13 +106,43 @@ pub fn find_ecam(rsdp: u64) {
     *ECAM.lock() = entries;
 }
 
-/// Whether `range` overlaps the ECAM of any of MCFG's segment-0 entries
-/// (a BAR there is not believed: devices.rs).
+/// The last bus the scan found, a bridge's subordinate numbers included
+/// (`note_buses`); 255 until then.
+static LAST_BUS: core::sync::atomic::AtomicU8 = core::sync::atomic::AtomicU8::new(255);
+
+/// The last bus the scan found: the ECAM a BAR may not overlap ends there
+/// (the ddk-2 final review's S-2). Firmware's MCFG often names more buses
+/// than the chipset decodes (0-255, 256 MiB), and puts real BARs in the
+/// rest - Linux trims MMCONFIG for the same reason - so a device that
+/// worked before ddk-2 keeps its BAR.
+pub fn note_buses(last: u8) {
+    LAST_BUS.store(last, core::sync::atomic::Ordering::Relaxed);
+}
+
+/// The part of an MCFG entry's window the buses found decode.
+fn ecam_decoded(base: u64, first: u8, last: u8) -> core::ops::Range<u64> {
+    let last = last.min(LAST_BUS.load(core::sync::atomic::Ordering::Relaxed));
+    let start = base.saturating_add(u64::from(first) << 20);
+    let end = if last < first { start } else { base.saturating_add((u64::from(last) + 1) << 20) };
+    start..end
+}
+
+/// Whether `range` overlaps the ECAM of any of MCFG's segment-0 entries,
+/// as far as the buses found (a BAR there is not believed: devices.rs).
 pub fn in_ecam(range: &core::ops::Range<u64>) -> bool {
+    ECAM.lock().iter().any(|&(base, first, last)| {
+        let ecam = ecam_decoded(base, first, last);
+        ecam.start < range.end && range.start < ecam.end
+    })
+}
+
+/// Whether `range` lies inside one of MCFG's whole windows: an ECAM
+/// `platform_devices` noted, which `in_ecam` checks, trimmed.
+pub fn is_ecam(range: &core::ops::Range<u64>) -> bool {
     ECAM.lock().iter().any(|&(base, first, last)| {
         let start = base.saturating_add(u64::from(first) << 20);
         let end = base.saturating_add((u64::from(last) + 1) << 20);
-        start < range.end && range.start < end
+        start <= range.start && range.end <= end
     })
 }
 

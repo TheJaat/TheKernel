@@ -1051,17 +1051,26 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
     // And the other way (the code review's B-1): no program takes a
     // function beside a packaged driver's device - its registers,
     // interrupt, DMA memory, bus mastering, a configuration window, its
-    // OpRegion - but that driver itself: the packaged device's firmware,
+    // OpRegion, memory mapped for it (DMA_MAP: the final review's B-1 -
+    // its domain would map it, and the packaged device can send with its
+    // requester ID) - but that driver itself: the packaged device's firmware,
     // which its driver may load, could reach it inside the device or
     // send with its requester ID. The check and the claim are one step
     // under CLAIMS, as DMA_LIMIT's lowering is (code round 2's B1): a
     // sibling claimed before the limit is lowered is seen by the
     // CONFINED `drivers` asks after lowering it; one claimed after sees
     // the device packaged.
-    if matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::DMA_PIECES | op::BUS_MASTER | op::CONFIG_WINDOW | op::OPREGION) {
+    // A function claimed already is not asked again (the final review's
+    // S-1): a claim made before a neighbour became packaged keeps that
+    // neighbour from ever being alone - `drivers`' CONFINED after the
+    // limit, and at every start, refuse its driver - so refusing the
+    // claimant's later asks would only leave its own driver dead.
+    if matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::DMA_PIECES | op::DMA_MAP | op::BUS_MASTER | op::CONFIG_WINDOW | op::OPREGION) {
         if let Bus::Pci(address) = device.bus {
             let _claims = CLAIMS.lock();
-            if let Some(packaged) = crate::devices::packaged_beside(address, process.pid) {
+            if device.claimed() {
+                // Claimed before: nothing to check.
+            } else if let Some(packaged) = crate::devices::packaged_beside(address, process.pid) {
                 kprintln!("[device] {address}: refused to {} ({}) - {packaged}, beside it, is a packaged driver's device", process.name, process.pid);
                 return Err(Error::AccessDenied);
             }

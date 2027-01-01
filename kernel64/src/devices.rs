@@ -196,6 +196,17 @@ pub fn offer(to_init: &Object, framebuffer: Option<u64>) {
     let devices = bus::scan(&mut config);
     let bridges = pci::bridges(&devices);
     *BRIDGES.lock() = bridges.clone();
+    // The last bus found, for the ECAM a BAR may not overlap (ddk-2's
+    // final review, S-2): the functions', and every bridge's subordinate.
+    #[cfg(target_arch = "x86_64")]
+    bus::note_buses(
+        devices
+            .iter()
+            .map(|d| d.address.bus)
+            .chain(bridges.iter().map(|&b| config.read8(b, 0x1A)))
+            .max()
+            .unwrap_or(0),
+    );
     // Each function's extended configuration space mapped, and ACS on
     // wherever a function has it (ddk-2), before any is handed out.
     #[cfg(target_arch = "x86_64")]
@@ -422,8 +433,10 @@ fn believed(device: &pci::Device, index: u8, bar: Bar) -> Option<Bar> {
             kprintln!("[pci] {}: BAR {index} at {base:#x} ({size:#x} bytes) is over the ECAM (ACPI's MCFG): not believed, not given", device.address);
             return None;
         }
+        // (The ECAM as `note_pc` noted it is MCFG's whole window: checked
+        // above, trimmed to the buses found.)
         #[cfg(target_arch = "x86_64")]
-        if let Some(over) = crate::platform_devices::kernel_device(&range) {
+        if let Some(over) = crate::platform_devices::kernel_device(&range).filter(|over| !bus::is_ecam(over)) {
             kprintln!("[pci] {}: BAR {index} at {base:#x} ({size:#x} bytes) is over the kernel's own device at {:#x}-{:#x} (ACPI's: the ECAM, an IOMMU unit, ...): not believed, not given", device.address, over.start, over.end - 1);
             return None;
         }
