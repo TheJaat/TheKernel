@@ -1078,7 +1078,7 @@ said '\[display\] menu: [0-9]+ entries, 2 from /system/apps' "the notes package'
 said '\[display\] menu search "notes": Notes - chosen Notes' "the menu's search did not find the notes package's entry (k275-capi-1)"
 said '\[display\] menu: start notes' "the menu did not start notes from its package's entry (k275-capi-1)"
 said "\\[display\\] window [0-9]+ \"notes\" opened, 520x340 at \\($NOTES_X, $NOTES_Y\\)" "notes' window did not open where expected (K275)"
-said '\[notes\] libtaajui 1\.3' "notes did not start, or not on libtaajui 1.3 (K275, k275-theme-1)"
+said '\[notes\] libtaajui 1\.4' "notes did not start, or not on libtaajui 1.4 (K275, widgets-1)"
 said '\[notes\] window open, 520x340; sketch at \(216, 252\) 296x80' "notes' sketch is not where the test presses it (K275)"
 # The theme by role (k275-theme-1): read through taaj_ui_theme_color
 # from the window - the dark theme's text on its window's colour, as
@@ -1294,6 +1294,75 @@ sys.exit(1 if bad else 0)
 PY
     grep -ao '\[browse\] /www/[a-z/]*index.html: .*' "$LOG" | sed 's/^/  /'
 fi
+
+# The toolkit's elements (widgets-1), on a fresh boot of its own on both
+# machines, by the keys alone: `widgets` opens its window, the drop-down
+# focused. Down chooses orange at once; Enter opens its list - a MENU
+# popup of the display's (K233), pictured - where Down, Down and Enter
+# choose green; Enter opens it again and Escape closes it, the window
+# staying. Tab to the name field: its tooltip shows 600 ms later, in a
+# TOOLTIP popup (pictured); typing sends it away; "Ada" and Enter say
+# what was chosen. Escape then closes the window.
+WIDGETS="$4.widgets"
+W_STEPS="$(keys 'widgets') ret see:[widgets],window see:[widgets],says:,Colour"
+W_STEPS="$W_STEPS down see:[widgets],colour:,orange"
+W_STEPS="$W_STEPS kp_enter see:[app],list,shown,in,a,popup !screendump,$WIDGETS.list.ppm !screendump,$WIDGETS.list-b.ppm"
+W_STEPS="$W_STEPS down down kp_enter see:[widgets],colour:,green"
+W_STEPS="$W_STEPS kp_enter next:[app],list,shown,in,a,popup esc next:[app],list,closed,by,Escape"
+W_STEPS="$W_STEPS tab see:[app],tooltip,shown !screendump,$WIDGETS.tip.ppm !screendump,$WIDGETS.tip-b.ppm"
+W_STEPS="$W_STEPS $(keys 'Ada') kp_enter see:[widgets],ok:,green,for,Ada esc see:[widgets],closed"
+echo "Booting $ARCH again for the toolkit's elements (log: $WIDGETS)..."
+if [ "$ARCH" = aarch64 ]; then
+    SCREEN=1 KEYS="$W_STEPS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 \
+-device ramfb -device virtio-keyboard-device -device virtio-tablet-device" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$WIDGETS" 90
+else
+    DISK="$DISK" SMP=1 KEYS="$W_STEPS" "$HERE/qemu-boot.sh" "$IMAGE" "$WIDGETS" 60
+fi 2> "$WIDGETS.waits"
+cat "$WIDGETS.waits" >&2
+grep -a 'never saw\|did not run\|stall' "$WIDGETS.waits" | grep -av "never saw 'reading [12] keys'\|never saw 'raw: " > "$WIDGETS.waits.bad"
+LOG=$WIDGETS
+[ -s "$WIDGETS.waits.bad" ] && fail "a wait of the typer ran out: $(head -1 "$WIDGETS.waits.bad") (widgets-1)"
+said '\[widgets\] window [0-9]+ open, 420x300' "widgets did not open its window (widgets-1)"
+said '\[widgets\] says: Colour, orange, combo box, 2 of 6' "the drop-down was not said with its label, role and place (widgets-1)"
+said '\[widgets\] colour: orange' "Down did not choose the next item of the drop-down (widgets-1)"
+said '\[display\] popup [0-9]+ \(menu\) of window [0-9]+ opened' "the drop-down's list was not a popup of the display's (widgets-1)"
+said '\[widgets\] colour: green' "Down, Down and Enter in the open list did not choose green (widgets-1)"
+said '\[app\] list closed by Escape' "Escape did not close the open list (widgets-1)"
+# The window stayed: the tooltip and the name came after that Escape.
+esc_at=$(grep -an '\[app\] list closed by Escape' "$LOG" | head -1 | cut -d: -f1)
+ok_at=$(grep -an '\[widgets\] ok: green for Ada' "$LOG" | head -1 | cut -d: -f1)
+[ -n "$ok_at" ] && [ "$ok_at" -gt "$esc_at" ] || fail "Escape in the open list closed the window, not the list (widgets-1)"
+said '\[display\] popup [0-9]+ \(tool tip\) of window [0-9]+ opened' "the name field's tooltip was not a popup of the display's (widgets-1)"
+said '\[widgets\] ok: green for Ada' "the name typed and Enter did not reach widgets (widgets-1)"
+said '\[widgets\] closed' "Escape did not close widgets (widgets-1)"
+# The pictures: the list's popup where the display said it put it, its
+# edge all round one colour (the theme's border), not the colour inside
+# it, and more than one colour within (its lit row, its text); the
+# tooltip's popup the same, its edge round the button's face.
+popup_check() {
+    python3 -I -c '
+import re, sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+width = int(size.split()[0])
+kind = sys.argv[3]
+found = [m for m in re.finditer(rb"\[display\] popup [0-9]+ \(" + kind.encode() + rb"\) of window [0-9]+ opened, ([0-9]+)x([0-9]+) at \((-?[0-9]+), (-?[0-9]+)\)", open(sys.argv[2], "rb").read())]
+w, h, x, y = (int(v) for v in found[-1].groups())
+at = lambda px, py: pixels[3 * (py * width + px):3 * (py * width + px) + 3]
+edge = at(x, y)
+ring = [at(px, y) for px in range(x, x + w)] + [at(px, y + h - 1) for px in range(x, x + w)] + [at(x, py) for py in range(y, y + h)] + [at(x + w - 1, py) for py in range(y, y + h)]
+inside = set(at(px, py) for px in range(x + 1, x + w - 1) for py in range(y + 1, y + h - 1))
+panel = at(x + w // 2, y + h - 2)
+ok = all(p == edge for p in ring) and edge != panel and len(inside) >= 2
+verdict = "ok" if ok else "WRONG"
+print(f"{kind} at ({x}, {y}) {w}x{h}: edge #{edge.hex()}, {len(inside)} colours inside: {verdict}")
+sys.exit(0 if ok else 1)
+' "$1" "$2" "$3"
+}
+popup_check "$WIDGETS.list.ppm" "$LOG" menu || popup_check "$WIDGETS.list-b.ppm" "$LOG" menu || fail "the drop-down's list is not drawn in its popup as the toolkit draws it (widgets-1, $WIDGETS.list.ppm)"
+popup_check "$WIDGETS.tip.ppm" "$LOG" "tool tip" || popup_check "$WIDGETS.tip-b.ppm" "$LOG" "tool tip" || fail "the tooltip is not drawn in its popup (widgets-1, $WIDGETS.tip.ppm)"
+LOG=$4
 
 # term-15: the panes' layout put back at a start on purpose - a third
 # boot on the same disk (x86_64, as the second; Track C's lid-setting-1
