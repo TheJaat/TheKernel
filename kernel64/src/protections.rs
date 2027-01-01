@@ -41,6 +41,15 @@ pub enum Access {
     ReadExecute,
 }
 
+/// Why `set_within` changed nothing (map-limit-1).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Full {
+    /// More ranges than the room the caller gave.
+    Records,
+    /// No room in the heap for the new list.
+    Heap,
+}
+
 /// Why a change of access is refused (jit-1).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refused {
@@ -195,12 +204,26 @@ impl Protections {
 
     /// Gives `range` the access `access`. The caller has asked `check`.
     pub fn set(&mut self, range: Range<u64>, access: Access) {
+        // No limit but the heap's, whose refusal is a panic here: for
+        // the host's tests. The kernel asks `set_within`.
+        self.set_within(range, access, usize::MAX).expect("the heap had room");
+    }
+
+    /// `set`, if the ranges kept after it are at most `room` more than
+    /// now, and the heap has room for the new list (map-limit-1: they
+    /// are records of the kernel's heap, counted with the process's
+    /// regions against abi::MAPPINGS_MAX). If not, nothing changes. A
+    /// change adds at most two: the one range cut in three.
+    pub fn set_within(&mut self, range: Range<u64>, access: Access, room: usize) -> Result<(), Full> {
         if range.is_empty() {
-            return;
+            return Ok(());
         }
-        // What lies outside `range` stays, cut where `range` cuts it.
-        let mut kept: Vec<(Range<u64>, Access)> = Vec::with_capacity(self.changed.len() + 2);
-        for (piece, piece_access) in self.changed.drain(..) {
+        // What lies outside `range` stays, cut where `range` cuts it. A
+        // new list, the old kept until the new one is known to fit.
+        let mut kept: Vec<(Range<u64>, Access)> = Vec::new();
+        kept.try_reserve_exact(self.changed.len() + 2).map_err(|_| Full::Heap)?;
+        for (piece, piece_access) in &self.changed {
+            let (piece, piece_access) = (piece.clone(), *piece_access);
             if piece.end <= range.start || piece.start >= range.end {
                 kept.push((piece, piece_access));
                 continue;
@@ -216,13 +239,24 @@ impl Protections {
             kept.push((range, access));
         }
         kept.sort_by_key(|(piece, _)| piece.start);
-        // Neighbours with the same access become one.
-        for (piece, piece_access) in kept {
-            match self.changed.last_mut() {
-                Some((last, last_access)) if last.end == piece.start && *last_access == piece_access => last.end = piece.end,
-                _ => self.changed.push((piece, piece_access)),
+        // Neighbours with the same access become one - in place: the
+        // list only shrinks.
+        let mut joined: usize = 0;
+        for n in 0..kept.len() {
+            match joined.checked_sub(1).map(|last| (last, kept[last].0.end == kept[n].0.start && kept[last].1 == kept[n].1)) {
+                Some((last, true)) => kept[last].0.end = kept[n].0.end,
+                _ => {
+                    kept.swap(joined, n);
+                    joined += 1;
+                }
             }
         }
+        kept.truncate(joined);
+        if kept.len() > self.changed.len().saturating_add(room) {
+            return Err(Full::Records);
+        }
+        self.changed = kept;
+        Ok(())
     }
 
     /// How many ranges differ from the reservation's own access: what
@@ -296,6 +330,37 @@ mod tests {
         assert_eq!(p.at(0), Access::Read);
         assert_eq!(p.at(9 * P), Access::Read);
         assert_eq!(p.at(10 * P), Access::ReadWrite);
+    }
+
+    /// map-limit-1: a change that would keep more ranges than the room
+    /// given is refused, and nothing changes; one that keeps fewer, or
+    /// as many, is made with no room at all.
+    #[test]
+    fn a_change_past_the_room_is_refused_and_changes_nothing() {
+        let mut p = Protections::new(Access::ReadWrite);
+        assert_eq!(p.set_within(0..10 * P, Access::None, 1), Ok(()));
+        // The middle of it read-only: three ranges where there was one.
+        assert_eq!(p.set_within(3 * P..5 * P, Access::Read, 1), Err(Full::Records), "two more, room for one");
+        assert_eq!(p.changed(), 1, "nothing changed");
+        assert_eq!(p.at(4 * P), Access::None);
+        assert_eq!(p.set_within(3 * P..5 * P, Access::Read, 2), Ok(()));
+        assert_eq!(p.changed(), 3);
+        // Back: fewer ranges, allowed with no room.
+        assert_eq!(p.set_within(3 * P..5 * P, Access::None, 0), Ok(()));
+        assert_eq!(p.changed(), 1);
+        // The same count (the range moved): allowed with no room.
+        assert_eq!(p.set_within(0..10 * P, Access::Read, 0), Ok(()));
+        assert_eq!(p.changed(), 1);
+        assert_eq!(p.set_within(0..2 * P, Access::ReadWrite, 0), Ok(()), "a range cut short, not in two");
+        assert_eq!((p.changed(), p.at(P), p.at(2 * P)), (1, Access::ReadWrite, Access::Read));
+        // A page in the middle of every other: at most two more a change.
+        let mut q = Protections::new(Access::ReadWrite);
+        for n in 0..100 {
+            let before = q.changed();
+            q.set(2 * n * P..(2 * n + 1) * P, Access::None);
+            assert!(q.changed() <= before + 2);
+        }
+        assert_eq!(q.changed(), 100, "a page apart: never joined");
     }
 
     #[test]

@@ -290,6 +290,15 @@ pub struct Process {
     /// Its private mappings of memory objects (K201) now: while none,
     /// a kernel write into the process need not look for them.
     private_mappings: AtomicUsize,
+    /// The ranges its reservations' protections keep apart from their
+    /// own access (MEMORY_PROTECT's record, `Protections::changed`), all
+    /// together (map-limit-1): records of the kernel's heap, as its
+    /// regions are, counted with them against abi::MAPPINGS_MAX
+    /// (`records`). Changed only under `mappings`' lock.
+    pieces: AtomicUsize,
+    /// Told once that it is at abi::MAPPINGS_MAX (map-limit-1): the log
+    /// says so the first time, not at every refusal.
+    said_full: AtomicBool,
     /// The pages it has taken, and may (account.rs). Shared with the
     /// memory objects it made, which give theirs back when they go.
     pub account: Arc<Account>,
@@ -330,6 +339,85 @@ impl Process {
     fn uncharge_own(&self, pages: u64) {
         self.own_pages.fetch_sub(pages, Ordering::AcqRel);
         self.account.uncharge(pages);
+    }
+
+    /// Its page tables, locked (map-limit-1). Let go, whatever tables
+    /// were made under the lock are counted against its account, as its
+    /// own pages: given back when its tables are destroyed, which frees
+    /// them (`Drop`, `reap`). Every use of the tables goes through here,
+    /// so no table is made uncounted.
+    fn tables(&self) -> TablesGuard<'_> {
+        TablesGuard { guard: self.tables.lock(), process: self }
+    }
+
+    /// Its records in the kernel's heap that abi::MAPPINGS_MAX bounds
+    /// (map-limit-1): its regions - mappings, reservations, late images,
+    /// those being unmapped - and its reservations' protection ranges.
+    /// `mappings` is its own, locked.
+    fn records(&self, mappings: &Regions<Mapping>) -> usize {
+        mappings.len() + self.pieces.load(Ordering::Relaxed)
+    }
+
+    /// Room for one more region (map-limit-1), asked before every one is
+    /// made, under `mappings`' lock: OutOfMemory at abi::MAPPINGS_MAX, as
+    /// Linux's mmap gives ENOMEM past vm.max_map_count; and OutOfMemory
+    /// if the list would have to grow into the last quarter of the
+    /// kernel's heap (`mm::with_heap_share`), which is kept for every
+    /// other call - grown, not refused, a full heap panicked the kernel.
+    fn room_for_region(&self, mappings: &mut Regions<Mapping>) -> Result<(), Error> {
+        let records = self.records(mappings);
+        if records >= abi::MAPPINGS_MAX {
+            self.say_full();
+            return Err(Error::OutOfMemory);
+        }
+        match mappings.growth() {
+            None => Ok(()),
+            Some(bytes) => mm::with_heap_share(bytes, || mappings.grow()).filter(|&grown| grown).map(|_| ()).ok_or(Error::OutOfMemory),
+        }
+    }
+
+    /// The first refusal at abi::MAPPINGS_MAX, in the log.
+    fn say_full(&self) {
+        if !self.said_full.swap(true, Ordering::Relaxed) {
+            kprintln!("[process] {} {:?}: a mapping refused - it holds {} regions and protection ranges, the most a program may (MAPPINGS_MAX)", self.pid, self.name, abi::MAPPINGS_MAX);
+        }
+    }
+}
+
+/// A process's page tables, locked (`Process::tables`, map-limit-1):
+/// what they are, and when let go, the tables made meanwhile counted
+/// against the process's account.
+struct TablesGuard<'a> {
+    guard: IrqLockGuard<'a, Option<PageTables>>,
+    process: &'a Process,
+}
+
+impl core::ops::Deref for TablesGuard<'_> {
+    type Target = Option<PageTables>;
+    fn deref(&self) -> &Option<PageTables> {
+        &self.guard
+    }
+}
+
+impl core::ops::DerefMut for TablesGuard<'_> {
+    fn deref_mut(&mut self) -> &mut Option<PageTables> {
+        &mut self.guard
+    }
+}
+
+impl Drop for TablesGuard<'_> {
+    fn drop(&mut self) {
+        // Still under the lock (the guard is dropped after this): a
+        // teardown that takes the tables after this counts them given
+        // back with the rest of `own_pages`, never before they were
+        // counted.
+        if let Some(tables) = self.guard.as_mut() {
+            let made = tables.take_made() as u64;
+            if made > 0 {
+                self.process.own_pages.fetch_add(made, Ordering::AcqRel);
+                self.process.account.charge_forced(made);
+            }
+        }
     }
 }
 
@@ -455,7 +543,7 @@ impl Process {
         // pages already written).
         let mut copied = false;
         let mut written = false;
-        let mut guard = self.tables.lock();
+        let mut guard = self.tables();
         let tables = guard.as_mut().ok_or(Error::BadAddress)?;
         let mut walk = || -> Result<(), Error> {
             let mut at = address;
@@ -968,7 +1056,20 @@ pub fn map_memory(object: &Arc<MemoryObject>, writable: bool, private: bool) -> 
     // 8 MiB of them for 4 GiB in pages of 4 KiB. Only from above the
     // half of the reserve the gate keeps (mm::with_share); refused, with
     // nothing taken, if they would have to come from it.
-    mm::with_share(mapping_tables(object, private), || map_object(&process, object, writable, private)).ok_or(Error::OutOfMemory)?
+    let tables = mapping_tables(object, private);
+    // And they are the process's own (map-limit-1): counted against its
+    // account as they are made (`Process::tables`). So the most they may
+    // take is asked of the account first, and held while they are made:
+    // refused, with nothing taken, if that would pass its limit - one
+    // object mapped again and again is stopped there, not when the
+    // machine has nothing left. The tables made are counted when the
+    // mapping's lock is let go, inside `map_object`; the hold goes after.
+    if !process.account.charge(tables as u64) {
+        return Err(Error::OutOfMemory);
+    }
+    let mapped = mm::with_share(tables, || map_object(&process, object, writable, private)).ok_or(Error::OutOfMemory);
+    process.account.uncharge(tables as u64);
+    mapped?
 }
 
 /// The most frames of page tables mapping `object` may take (k85-half-1,
@@ -1003,6 +1104,7 @@ fn map_object(process: &Arc<Process>, object: &Arc<MemoryObject>, writable: bool
     // as it was here - nothing past it is mapped below.
     let size = object.size();
     let align = if size >= BIG { BIG } else { PAGE_SIZE };
+    process.room_for_region(&mut mappings)?;
     let start = mappings.allocate_aligned(size, align, mapping).ok_or(Error::OutOfMemory)?;
 
     // Never executable: shared memory is data. A page another process
@@ -1018,7 +1120,7 @@ fn map_object(process: &Arc<Process>, object: &Arc<MemoryObject>, writable: bool
     if writable && !private {
         flags |= Flags::WRITABLE;
     }
-    let mut tables = process.tables.lock();
+    let mut tables = process.tables();
     let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
     // A paged object (K88): what is there now, under its pages' lock;
     // each other page on its first touch (`paged_fault`).
@@ -1125,13 +1227,14 @@ pub fn map_ports(ports: core::ops::Range<u32>) -> Result<u64, Error> {
             let zero = crate::arch::pci::ports_page(first_port as u32).ok_or(Error::NotFound)? - first_port;
             let object = Arc::new(MemoryObject::device(zero, ALL, cache));
             let mapping = Mapping::Object(ObjectMapping { object: Arc::clone(&object), writable: true, private: false });
+            process.room_for_region(&mut mappings)?;
             let start = mappings.allocate_aligned(ALL, ALL, mapping).ok_or(Error::OutOfMemory)?;
             *held = Some((start, object));
             start
         }
     };
     let flags = Flags::USER | Flags::WRITABLE | mm::no_execute() | cache;
-    let mut tables = process.tables.lock();
+    let mut tables = process.tables();
     let tables = tables.as_mut().ok_or(Error::InvalidArgument)?;
     mm::with_frames(|frames| {
         for (page, physical) in pages {
@@ -1214,8 +1317,15 @@ fn unmap_memory_of(process: &Arc<Process>, start: u64) -> Result<u64, Error> {
         mm::with_frames(|frames| taken.iter().for_each(|&frame| frames.free(frame)));
         process.uncharge_own(taken.len() as u64);
     }
-    // Only now may the addresses be given out again.
-    process.mappings.lock().remove(range.start);
+    // Only now may the addresses be given out again. Its protection
+    // ranges leave the count with it (map-limit-1), under the same lock.
+    {
+        let mut mappings = process.mappings.lock();
+        mappings.remove(range.start);
+        if let Mapping::Reserved(protections) = &mapping {
+            process.pieces.fetch_sub(protections.changed(), Ordering::Relaxed);
+        }
+    }
     drop(mapping); // an object's last reference, maybe: frees its frames
     Ok(0)
 }
@@ -1246,8 +1356,9 @@ pub fn reserve_memory(size: u64, writable: u64) -> Result<u64, Error> {
     // KiB (bigmem's stacks check, when every reservation from 2 MiB up
     // was aligned).
     let align = if size >= 32 * BIG { BIG } else { PAGE_SIZE };
-    let start = process.mappings.lock().allocate_aligned(size, align, Mapping::Reserved(Protections::new(usual)));
-    start.ok_or(Error::OutOfMemory)
+    let mut mappings = process.mappings.lock();
+    process.room_for_region(&mut mappings)?;
+    mappings.allocate_aligned(size, align, Mapping::Reserved(Protections::new(usual))).ok_or(Error::OutOfMemory)
 }
 
 /// op::ALLOCATE (k262-4): `size` bytes for the debugger in `process`,
@@ -1289,12 +1400,13 @@ pub fn debug_allocate(process: &Arc<Process>, size: u64, access: u64) -> Result<
     }
     let usual = if access & WRITE != 0 { Access::ReadWrite } else { Access::Read };
     let mut mappings = process.mappings.lock();
-    let Some(start) = mappings.allocate_aligned(pages * PAGE_SIZE, PAGE_SIZE, Mapping::Reserved(Protections::new(usual))) else {
+    let room = process.room_for_region(&mut mappings);
+    let Some(start) = room.ok().and_then(|()| mappings.allocate_aligned(pages * PAGE_SIZE, PAGE_SIZE, Mapping::Reserved(Protections::new(usual)))) else {
         drop(mappings);
         give_back(&frames);
         return Err(Error::OutOfMemory);
     };
-    let mut guard = process.tables.lock();
+    let mut guard = process.tables();
     let mut mapped = 0;
     if let Some(tables) = guard.as_mut() {
         for (n, &frame) in frames.iter().enumerate() {
@@ -1375,7 +1487,7 @@ pub fn protect_memory(start: u64, length: u64, access: u64, jit: u64) -> Result<
         // Every big page in the range in pages of 4 KiB first (K91), before
         // anything changes: the walk below changes pages one by one.
         let split = {
-            let mut tables = process.tables.lock();
+            let mut tables = process.tables();
             match tables.as_mut() {
                 Some(tables) => split_big(tables, &(start..start + length), true),
                 None => Err(Error::InvalidArgument),
@@ -1393,7 +1505,32 @@ pub fn protect_memory(start: u64, length: u64, access: u64, jit: u64) -> Result<
             return Err(Error::AccessDenied);
         }
         let writable = protections.any_in(range.clone(), |was| was == Access::ReadWrite);
-        protections.set(range.clone(), access);
+        // Its ranges are records of the kernel's heap (map-limit-1): a
+        // change that would take the process past abi::MAPPINGS_MAX, or
+        // find no room in the heap, is refused - OutOfMemory, as Linux's
+        // mprotect past vm.max_map_count - and nothing changes.
+        let before = protections.changed();
+        let records = mappings.len() + process.pieces.load(Ordering::Relaxed);
+        let room = abi::MAPPINGS_MAX.saturating_sub(records);
+        let Some((_, Mapping::Reserved(protections))) = mappings.find_mut(start) else { unreachable!("checked by begin_walk") };
+        // The new list from the heap's share too (k85-half-1), as the
+        // regions' list grows (`room_for_region`).
+        let bytes = ((before + 2) * core::mem::size_of::<(core::ops::Range<u64>, Access)>()) as u64;
+        let set = mm::with_heap_share(bytes, || protections.set_within(range.clone(), access, room)).unwrap_or(Err(kernel64::protections::Full::Heap));
+        if let Err(refused) = set {
+            protections.end_walk();
+            if refused == kernel64::protections::Full::Records {
+                process.say_full();
+            }
+            return Err(Error::OutOfMemory);
+        }
+        let after = protections.changed();
+        // More or fewer: never both, and never past the room.
+        if after >= before {
+            process.pieces.fetch_add(after - before, Ordering::Relaxed);
+        } else {
+            process.pieces.fetch_sub(before - after, Ordering::Relaxed);
+        }
         (range, writable)
     };
     if access == Access::ReadExecute {
@@ -1562,7 +1699,7 @@ pub fn discard_memory(start: u64, length: u64) -> Result<u64, Error> {
         let mut mappings = begin_walk(&process, start, length)?;
         // A big page only partly given back is split first (K91).
         let split = {
-            let mut tables = process.tables.lock();
+            let mut tables = process.tables();
             match tables.as_mut() {
                 Some(tables) => split_big(tables, &(start..start + length), false),
                 None => Err(Error::InvalidArgument),
@@ -1815,7 +1952,7 @@ fn fault_in_now(address: u64, write: bool) -> Fault {
             crate::threads::yield_now();
             return Fault::Filled;
         }
-        let mut tables = process.tables.lock();
+        let mut tables = process.tables();
         let Some(tables) = tables.as_mut() else { return Fault::NotOurs };
         // Mapped since the fault (cow-race-1): a write's copy of a page
         // still its file's (K87, `own_copy`) takes the page's entry
@@ -1865,7 +2002,7 @@ fn copy_on_write(process: &Process, address: u64) -> Option<Fault> {
     }
     let page = address & !(PAGE_SIZE - 1);
     let copied = {
-        let mut tables = process.tables.lock();
+        let mut tables = process.tables();
         let tables = tables.as_mut()?;
         let translation = tables.translate(VirtAddr::new(page))?;
         if translation.flags.contains(Flags::WRITABLE) {
@@ -1908,7 +2045,7 @@ fn take_out_paged(process: &Arc<Process>, object: &Arc<MemoryObject>, start: u64
         if !maps_paged_at(process, &mappings, object, start, page) {
             return;
         }
-        let mut tables = process.tables.lock();
+        let mut tables = process.tables();
         let Some(tables) = tables.as_mut() else { return };
         match tables.translate(VirtAddr::new(page)) {
             Some(translation) if which(translation.physical.align_down(PAGE_SIZE), translation.flags.contains(Flags::OWNED)) => {
@@ -2000,7 +2137,7 @@ impl Young {
                 if !maps_paged_at(process, &mappings, object, *start, page) {
                     continue;
                 }
-                let mut tables = process.tables.lock();
+                let mut tables = process.tables();
                 let Some(tables) = tables.as_mut() else { continue };
                 match tables.translate(VirtAddr::new(page)) {
                     Some(translation) if translation.physical.align_down(PAGE_SIZE) == frame && !translation.flags.contains(Flags::OWNED) => {
@@ -2064,7 +2201,7 @@ pub fn accessed_in(address: u64) -> bool {
     let Some(process) = current() else { return false };
     let page = address & !(PAGE_SIZE - 1);
     let marked = {
-        let mut tables = process.tables.lock();
+        let mut tables = process.tables();
         tables.as_mut().is_some_and(|tables| tables.mark_accessed(VirtAddr::new(page)))
     };
     if marked {
@@ -2225,7 +2362,7 @@ fn paged_fault(process: &Arc<Process>, address: u64, write: bool) -> Option<Faul
                 Some((range, Mapping::Object(mapping))) if range.start == start && Arc::ptr_eq(&mapping.object, &object) => {}
                 _ => return Some(Fault::NotOurs),
             }
-            let mut tables = process.tables.lock();
+            let mut tables = process.tables();
             let tables = tables.as_mut()?;
             // The page's number comes from the faulting address, which
             // the program chose: masked (K278, in `Pages::touch`), so a
@@ -2234,6 +2371,13 @@ fn paged_fault(process: &Arc<Process>, address: u64, write: bool) -> Option<Faul
             // (`kernel64::memory::paged`, host-tested).
             let zero = mm::zero_frame();
             let found = tables.translate(VirtAddr::new(page)).map(|translation| translation.physical.align_down(PAGE_SIZE));
+            // A paged mapping's tables are made as its pages are touched,
+            // not when it was mapped (map-limit-1): `tables_refused`.
+            if found.is_none() {
+                if let Some(fault) = tables_refused(process, tables, page) {
+                    return Some(fault);
+                }
+            }
             let (touch, done) = paged.with_pages(|pages| {
                 let touch = pages.touch(n, writes, Entry::of(found, zero));
                 let done = match touch {
@@ -2556,7 +2700,7 @@ fn file_fault(process: &Process, address: u64, write: bool) -> Option<Fault> {
             // The locks in their order (mappings, tables, the object's
             // pages), as an eviction takes them (`take_out_paged`).
             let _mappings = process.mappings.lock();
-            let mut tables = process.tables.lock();
+            let mut tables = process.tables();
             let Some(tables) = tables.as_mut() else { return Some(Fault::NotOurs) };
             file_page_now(process, tables, address)?
         };
@@ -2569,6 +2713,19 @@ fn file_fault(process: &Process, address: u64, write: bool) -> Option<Fault> {
             return Some(fault);
         }
     }
+}
+
+/// A touch that would make page tables in a process already past its
+/// limit (map-limit-1): refused, as a touch of reserved memory at its
+/// limit is - OverLimit, which ends a program's touch and fails a system
+/// call's. Its tables are charged as made (`Process::tables`), forced,
+/// so only a touch that adds to them is stopped: one into a table that
+/// is there costs the process nothing, and goes on. Where a page's frame
+/// is charged first (reserved memory, a copy on write), that charge
+/// refuses already; this is for the pages charged to nobody here - the
+/// shared zero page, and a paged object's, which its maker pays for.
+fn tables_refused(process: &Process, tables: &mut PageTables, page: u64) -> Option<Fault> {
+    (process.account.over() && !tables.has_leaf_table(VirtAddr::new(page))).then(|| Fault::OverLimit(process.account.used(), process.account.limit()))
 }
 
 /// Kills the current process for a page it could not have - the fault
@@ -2731,7 +2888,7 @@ fn in_chunks(process: &Process, range: core::ops::Range<u64>, mut each: impl FnM
     let mut page = range.start;
     let mut told = false;
     loop {
-        let mut tables = process.tables.lock();
+        let mut tables = process.tables();
         let Some(tables) = tables.as_mut() else { return told };
         // Declared after the lock: dropped - its pages forgotten - before
         // it, on every way out of this block.
@@ -2892,6 +3049,12 @@ fn fill(process: &Process, mappings: &Regions<Mapping>, tables: &mut PageTables,
     // write gives the page a frame of its own. Not code: the zero page
     // is never run, so code takes a zeroed frame of its own below.
     if !write && !code {
+        // No frame charged for the page - but maybe tables made for it
+        // (map-limit-1): `tables_refused`. Reads of a 64 GiB reservation
+        // a byte every 2 MiB made a table each, never refused (review).
+        if let Some(fault) = tables_refused(process, tables, page) {
+            return fault;
+        }
         let zero = flags.without(Flags::OWNED).without(Flags::WRITABLE);
         if tables.map(VirtAddr::new(page), mm::zero_frame(), PageSize::Size4K, zero, &mut mm::LockedFrames).is_err() {
             return Fault::NoMemory; // no frame left for a page table
@@ -3510,6 +3673,8 @@ fn load_from(
         zero_fill,
         file_pages: FilePages { objects: IrqLock::new(if file_ranges.is_empty() { Vec::new() } else { file_objects }), ranges: file_ranges },
         private_mappings: AtomicUsize::new(0),
+        pieces: AtomicUsize::new(0),
+        said_full: AtomicBool::new(false),
     });
     // Noted as mapping its file's object (J29 part 2), once for each base
     // its file pages are at, before any is mapped: an eviction takes a
@@ -3700,11 +3865,11 @@ pub fn map_image(process: &Arc<Process>, object: &Arc<MemoryObject>) -> Result<u
     let mut image = elf::parse_late(&**object, MAPPING_AREA.end, biases.len()).map_err(|_| Error::NotExecutable)?;
     let span = image.span();
     // 2. Its place.
-    let start = process
-        .mappings
-        .lock()
-        .allocate_aligned(span.end - span.start, image.align, Mapping::Image(Arc::clone(object)))
-        .ok_or(Error::OutOfMemory)?;
+    let start = {
+        let mut mappings = process.mappings.lock();
+        process.room_for_region(&mut mappings)?;
+        mappings.allocate_aligned(span.end - span.start, image.align, Mapping::Image(Arc::clone(object))).ok_or(Error::OutOfMemory)?
+    };
     let give_back_place = || {
         process.mappings.lock().remove(start);
     };
@@ -3734,7 +3899,7 @@ pub fn map_image(process: &Arc<Process>, object: &Arc<MemoryObject>) -> Result<u
     // the check and the record.
     let mapped = {
         let _mappings = process.mappings.lock();
-        let mut tables = process.tables.lock();
+        let mut tables = process.tables();
         let mut images = process.images.lock();
         match tables.as_mut() {
             // Ending: its tables are gone.
@@ -4472,7 +4637,7 @@ impl Process {
 #[cfg_attr(not(any(target_arch = "riscv64", target_arch = "riscv32")), allow(dead_code))]
 pub fn user_leaf(address: u64) -> Option<Flags> {
     let process = current()?;
-    let tables = process.tables.lock();
+    let tables = process.tables();
     tables.as_ref()?.translate(VirtAddr::new(address)).map(|translation| translation.flags)
 }
 
@@ -4669,6 +4834,43 @@ pub fn kill_current(reason: &str) -> ! {
 /// computing in user mode, at the next timer tick - 10 ms at most.
 pub fn kill(target: &Arc<Process>) {
     kill_with(target, abi::STOPPED);
+}
+
+/// A process's lifeline (map-limit-1, K300; PROCESS_LIFELINE): it ends
+/// the process when it is dropped - closed by its holder, closed with
+/// the rest of its holder's handles when the holder ends (crashed,
+/// killed, or exited), or buried with a message nobody read. A starter
+/// holds it for a helper it does not trust, and the helper cannot
+/// outlive the starter: a compromised renderer goes with the viewer
+/// that started it.
+///
+/// A handle whose closing is the signal, not a parent the kernel
+/// watches: nothing here knows who started whom (init starts nearly
+/// everything), and whoever holds the lifeline decides. Made only by a
+/// holder of KILL, who could end the process anyway.
+pub struct Lifeline {
+    process: Arc<Process>,
+}
+
+impl Lifeline {
+    pub fn new(process: Arc<Process>) -> Lifeline {
+        Lifeline { process }
+    }
+}
+
+impl Drop for Lifeline {
+    fn drop(&mut self) {
+        // Dropped where a handle is: never under a handle table's or a
+        // channel's lock (ipc::close, bury, close_all_handles), so the
+        // kill's wake-ups and the log take what they need. An exec's
+        // next self is ended as the process (`kill` follows it).
+        // Not `exit_code`, which waits for an ending process's last step:
+        // this may be that ending (a process holding its own lifeline).
+        if kernel64::exec::end_seen(&self.process).is_none() {
+            kprintln!("[process] {} {:?}: ended - its lifeline was let go (K300)", self.process.pid, self.process.name);
+        }
+        kill(&self.process);
+    }
 }
 
 /// MEMORY_STOP's end (K86): as `kill`, for a program broken off for its
@@ -5336,6 +5538,10 @@ fn user_pages_once<R>(pointer: u64, length: u64, write: bool, pager: bool, work:
                 // as for an address that cannot be read - here, where it
                 // is known, not later by way of a page found missing.
                 Some(Fault::Lost | Fault::PagerGone) => return Err(Refused::Error(Error::BadAddress)),
+                // Its tables would take it further past its limit
+                // (map-limit-1, `tables_refused`): the call fails as
+                // `user_page`'s own OverLimit does.
+                Some(Fault::OverLimit(..)) => return Err(Refused::Error(Error::OutOfMemory)),
                 _ => {}
             }
         }
@@ -5372,7 +5578,7 @@ const FILE_PAGE_TRIES: u32 = 64;
 /// `with_user_pages`' work, with the process's locks held.
 fn user_pages_locked<R>(process: &Arc<Process>, pointer: u64, end: u64, write: bool, shoot: &mut bool, work: impl FnOnce(&[(u64, usize)]) -> R) -> Result<R, Refused> {
     let mappings = process.mappings.lock();
-    let mut tables = process.tables.lock();
+    let mut tables = process.tables();
     let tables = tables.as_mut().ok_or(Error::BadAddress)?;
     let mut pieces = Vec::new();
     let mut address = pointer;
@@ -5485,8 +5691,8 @@ pub fn copy_between(to: &Arc<Process>, into: u64, from: u64, length: u64) -> Res
     let (first, second) = if me.pid < to.pid { (&me, to) } else { (to, &me) };
     let mut shoot = false;
     let copied = {
-        let (first_mappings, mut first_tables) = (first.mappings.lock(), first.tables.lock());
-        let (second_mappings, mut second_tables) = (second.mappings.lock(), second.tables.lock());
+        let (first_mappings, mut first_tables) = (first.mappings.lock(), first.tables());
+        let (second_mappings, mut second_tables) = (second.mappings.lock(), second.tables());
         let (Some(first_tables), Some(second_tables)) = (first_tables.as_mut(), second_tables.as_mut()) else { return Err(Error::BadAddress) };
         let ((my_mappings, my_tables), (to_mappings, to_tables)) = if Arc::ptr_eq(first, &me) {
             ((&first_mappings, first_tables), (&second_mappings, second_tables))

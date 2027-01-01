@@ -9,10 +9,14 @@
 //! told so, and the rest carry on.
 //!
 //! What is counted: the pages a program's file is loaded into, its
-//! stack, every page of reserved memory as it is first touched, and
-//! the memory objects it makes (counted against it for as long as the
-//! object lives, wherever its handle went). Not counted: page tables
-//! and the kernel's own bookkeeping, which are small beside these.
+//! stack, every page of reserved memory as it is first touched, the
+//! memory objects it makes (counted against it for as long as the
+//! object lives, wherever its handle went), and its page tables
+//! (map-limit-1: counted as they are made, given back with the process
+//! - one object mapped again and again took tables, with nothing
+//! counted, until the machine had no memory left). Not counted: the
+//! kernel's own bookkeeping, which is bounded per process instead (its
+//! mappings by abi::MAPPINGS_MAX, its handles, threads, channels).
 //!
 //! The limit can only go down (MEMORY_LIMIT): a program may promise to
 //! use less, never claim more. A new program starts with its parent's
@@ -171,6 +175,23 @@ impl Account {
             .is_ok()
     }
 
+    /// Takes `pages` whether they fit or not (map-limit-1): a process's
+    /// page tables, counted once made - a table is made deep inside a
+    /// mapping or a page fault, and refusing it there would leave the
+    /// work half done. Whoever may make more asks whether the account is
+    /// past its limit first (`over`), so it goes past by at most what
+    /// one call or one fault makes.
+    pub fn charge_forced(&self, pages: u64) {
+        self.used.fetch_add(pages, Ordering::AcqRel);
+    }
+
+    /// Whether more is taken than the limit allows (map-limit-1): a
+    /// forced charge took it there, or the limit was lowered below what
+    /// was taken.
+    pub fn over(&self) -> bool {
+        self.used() > self.limit()
+    }
+
     /// Gives back `pages` taken earlier.
     pub fn uncharge(&self, pages: u64) {
         let before = self.used.fetch_sub(pages, Ordering::AcqRel);
@@ -244,6 +265,24 @@ mod tests {
         account.uncharge(3);
         assert!(account.charge(3));
         assert!(!account.charge(u64::MAX), "no overflow");
+    }
+
+    /// map-limit-1: a forced charge is taken past the limit, and says
+    /// so; a plain charge is then refused until enough is given back.
+    #[test]
+    fn a_forced_charge_goes_past_the_limit_and_says_so() {
+        let account = Account::new(10);
+        assert!(account.charge(9));
+        assert!(!account.over());
+        account.charge_forced(3);
+        assert_eq!(account.used(), 12, "taken whatever the limit");
+        assert!(account.over(), "past its limit");
+        assert!(!account.charge(1), "nothing more until it is given back");
+        account.uncharge(2);
+        assert!(!account.over(), "at its limit is not past it");
+        assert!(!account.charge(1), "but has no room");
+        account.uncharge(1);
+        assert!(account.charge(1));
     }
 
     #[test]
