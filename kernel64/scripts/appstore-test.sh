@@ -217,7 +217,7 @@ said "$A" '\[software\] page liar: Asks for nothing' "liar's page did not show w
 said "$A" "\\[software\\] answered: Refused: liar 1\\.0\\.0: it asks for other than the repository says it does - not installed" "a package asking for more than its details say was not refused"
 never "$A" '\[softwared\] liar 1\.0\.0 in use' "a package asking for more than its details say was put in use"
 never "$A" '^(tally|broken|liar) 1\.0\.0$' "a package removed or refused is in use"
-never "$A" '^ +[0-9]+  (broken|liar)-1\.0\.0\.pkg(\.part)?$' "a refused package's file was left in /packages"
+never "$A" '^ *[0-9]+  (broken|liar)-1\.0\.0\.pkg(\.part)?$' "a refused package's file was left in /packages"
 said "$A" '^packages/lock$' "/etc/private does not hide the packages' lock"
 
 B=$LOG.user
@@ -228,7 +228,7 @@ BOBS=$(text "$B" | sed -n '/user 1001 logged in/,/== bob ==/p')
 echo "$BOBS" | grep -aEq '\[software\] window [0-9]+ open, read-only' || fail "$B: bob's window was not read-only"
 echo "$BOBS" | grep -aEq '\[software\] list: Browse: ' || fail "$B: bob could not browse"
 echo "$BOBS" | grep -aEq '/packages/lock: no such file' || fail "$B: bob saw /packages/lock"
-echo "$BOBS" | grep -aEq '^ +[0-9]+  lock$' && fail "$B: ls /packages showed bob the lock"
+echo "$BOBS" | grep -aEq '^ *[0-9]+  lock$' && fail "$B: ls /packages showed bob the lock"
 text "$B" | sed -n '/user 1000 logged in/,$p' | grep -aEq "\[software\] window [0-9]+ open, an administrator's" || fail "$B: ann's session, an administrator's, did not have software.admin"
 [ -s "$LOG.page.ppm" ] && [ -s "$LOG.updates.ppm" ] || fail "no screenshots"
 echo "appstore: offline, refreshed, a page's permissions in words, installed with its need and started from the menu, updated (asked first, kept), removed, a tampered package refused; a user read-only, the lock hidden from them"
