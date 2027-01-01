@@ -3,7 +3,10 @@
 # mprotect really changing what pages allow, madvise(MADV_DONTNEED) and
 # munmap of part of a mapping giving memory back, a heap that gives
 # freed memory back, and system calls racing a thread that takes their
-# buffer away.
+# buffer away. And (webkit-1) reservations on a boundary asked for, up
+# to 64 GiB on 64 GiB, and pages frozen for good - reserved memory and
+# the program's own .data and .bss - with every way back to more
+# access refused.
 #
 #   usage: pages-test.sh ARCH IMAGE DISK LOG PAGES
 #
@@ -71,4 +74,4 @@ grep -a 'has not answered for' "$WORK" && fail "a service stopped answering duri
 grep -aiE 'panicked at|kernel panic|page fault in kernel|CPU EXCEPTION' "$WORK" && fail "the kernel failed"
 grep -a '"pages" killed' "$WORK" && fail "pages was killed: a fault it should have caught, or out of memory"
 rm -f "$WORK"
-echo "memory for big programs ($ARCH): $CHECKS checks of mprotect, madvise, munmap of part of a mapping, a heap giving memory back, copies racing an unmap, shared file mappings written back, pread and pwrite, and a program's code shared with its sealed file passed"
+echo "memory for big programs ($ARCH): $CHECKS checks of mprotect, madvise, munmap of part of a mapping, a heap giving memory back, copies racing an unmap, shared file mappings written back, pread and pwrite, and a program's code shared with its sealed file, aligned reservations and frozen pages passed"

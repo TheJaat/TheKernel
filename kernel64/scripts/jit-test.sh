@@ -10,7 +10,8 @@
 #               to it faults; PROT_WRITE|PROT_EXEC refused by mprotect
 #               and mmap; shared memory and a file's mappings never code;
 #               a jump into data, or into a page made code untouched,
-#               faults
+#               faults; a frozen page never code, code never frozen
+#               (webkit-1)
 #   jitdeny     jitcheck with no names - no jit handle: every PROT_EXEC
 #               refused, the code written never runs
 #
@@ -58,6 +59,7 @@ grep -aE '^jit(check|deny): .*WRONG' "$LOG.text" && fail "a check was wrong"
 has '^jitcheck: code written at run time ran: 42 and 7$' "the code written was not run, or returned the wrong value"
 has '^jitcheck: code stays code: writable, read-only and none refused, a write faults$' "code did not stay code"
 has '^jitcheck: write-and-run, shared memory and files refused$' "write-and-run, shared memory or a file was made code"
+has '^jitcheck: frozen pages never become code, and code is never frozen$' "a frozen page was made code, or code was frozen (webkit-1)"
 has '^jitcheck: [0-9]+ checks, all passed$' "jitcheck did not pass"
 has '^jitdeny: without the jit handle every PROT_EXEC is refused, and nothing runs$' "PROT_EXEC was not refused without the jit handle"
 has '^jitdeny: [0-9]+ checks, all passed$' "jitdeny did not pass"
