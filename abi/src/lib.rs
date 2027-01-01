@@ -6500,6 +6500,15 @@ pub mod device {
     pub const CONFINED_DMA: u64 = 1;
     pub const CONFINED_INTERRUPTS: u64 = 2;
 
+    /// Lowers the device's DMA budget (DMA_DEVICE_PAGES_MAX) to
+    /// `argument` pages - never raises it - for every holder of it, for
+    /// good (ddk-1): the packaged drivers' manager asks its driver's DMA
+    /// memory, then limits the device to it, so the driver cannot pin
+    /// more of its own. Memory already given is not taken back. Needs
+    /// the handle's DUPLICATE right (the manager's copy has it, its
+    /// driver's not). 22.
+    pub const DMA_LIMIT: u64 = 22;
+
     /// PLATFORM's ask on a PC: the registers, whole pages, and the
     /// interrupt (`route(gsi, level, active_low)`, or `NO_ROUTE`).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -7240,7 +7249,7 @@ pub mod ddk {
     pub const PONG: u8 = 3;
 
     /// Requests: the DDK's own - answered by the library: OK, then the
-    /// driver's name, a 0 byte, and the DDK's version ("0.1").
+    /// DDK's version, VERSION_MAJOR and VERSION_MINOR (two bytes).
     pub const INFO: u8 = 0;
     /// The first op a driver may use for its own requests.
     pub const DRIVER_OPS: u8 = 0x10;

@@ -78,6 +78,11 @@ pub struct Device {
     /// as it goes (`DmaGrant`, k221-rest-1; before, never - a driver that
     /// asked again at each restart ran the budget out).
     dma_pages: Arc<AtomicU64>,
+    /// The most `dma_pages` may reach: op::DMA_DEVICE_PAGES_MAX, or less
+    /// once a holder lowered it (ddk-1, op::DMA_LIMIT: the packaged
+    /// drivers' manager, to what it asked itself - so a third party's
+    /// driver cannot pin more). Only ever lowered.
+    dma_limit: AtomicU64,
     /// A display controller's screens' pages alive now (K232,
     /// DMA_PIECES), at most op::SCREENS_PAGES_MAX: each memory object
     /// gives its pages back when it is freed (`ScreensGrant`), so a
@@ -328,6 +333,7 @@ impl Device {
             coherent,
             interrupts: SpinLock::new(Vec::new()),
             dma_pages: Arc::new(AtomicU64::new(0)),
+            dma_limit: AtomicU64::new(op::DMA_DEVICE_PAGES_MAX),
             screen_pages: Arc::new(AtomicU64::new(0)),
             decoding: AtomicBool::new(false),
             master: SpinLock::new(Weak::new()),
@@ -685,7 +691,7 @@ impl Device {
             return Err(Error::NotFound);
         }
         let before = self.dma_pages.fetch_add(pages, Ordering::AcqRel);
-        if before + pages > op::DMA_DEVICE_PAGES_MAX {
+        if before + pages > op::DMA_DEVICE_PAGES_MAX.min(self.dma_limit.load(Ordering::Acquire)) {
             self.dma_pages.fetch_sub(pages, Ordering::AcqRel);
             return Err(Error::InvalidArgument);
         }
@@ -989,6 +995,13 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
     if matches!(which, op::ROUTE | op::CONFIG_WINDOW) && !process.handles.lock().rights(handle)?.contains(Rights(abi::rights::WRITE)) {
         return Err(Error::AccessDenied);
     }
+    // Lowering the device's DMA budget needs DUPLICATE (ddk-1, the design's
+    // fourth review): the packaged drivers' manager's copy has it, its
+    // driver's copy not - else a driver could lower it to nothing, and the
+    // next declaration's driver could never be given its memory.
+    if which == op::DMA_LIMIT && !process.handles.lock().rights(handle)?.contains(Rights(abi::rights::DUPLICATE)) {
+        return Err(Error::AccessDenied);
+    }
     let insert = |object: Object| process.handles.lock().insert(object, Rights::ALL);
     // Its driver is who asks for its registers or its interrupt: init,
     // which hands it out and keeps its DMA memory, asks for neither.
@@ -1051,6 +1064,12 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         }
         op::COHERENT => Ok(u64::from(device.coherent)),
         op::CONFINED => Ok(confined(&device)),
+        // Lowers the device's DMA budget to `argument` pages, never raises
+        // it (ddk-1; DUPLICATE checked above).
+        op::DMA_LIMIT => {
+            device.dma_limit.fetch_min(argument, Ordering::AcqRel);
+            Ok(0)
+        }
         op::POWER => match device.bus {
             Bus::Pci(_) => crate::devices::set_power(&device, argument),
             // A place in memory has no power states the kernel knows.
