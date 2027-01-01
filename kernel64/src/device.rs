@@ -83,6 +83,11 @@ pub struct Device {
     /// drivers' manager, to what it asked itself - so a third party's
     /// driver cannot pin more). Only ever lowered.
     dma_limit: AtomicU64,
+    /// A program has taken something of it - its BARs, interrupt, DMA
+    /// memory, bus mastering, a configuration window or its OpRegion
+    /// (ddk-2): set under `CLAIMS`, never cleared. A function claimed
+    /// shares no group with a packaged driver's device beside it.
+    claimed: core::sync::atomic::AtomicBool,
     /// A display controller's screens' pages alive now (K232,
     /// DMA_PIECES), at most op::SCREENS_PAGES_MAX: each memory object
     /// gives its pages back when it is freed (`ScreensGrant`), so a
@@ -334,6 +339,7 @@ impl Device {
             interrupts: SpinLock::new(Vec::new()),
             dma_pages: Arc::new(AtomicU64::new(0)),
             dma_limit: AtomicU64::new(op::DMA_DEVICE_PAGES_MAX),
+            claimed: core::sync::atomic::AtomicBool::new(false),
             screen_pages: Arc::new(AtomicU64::new(0)),
             decoding: AtomicBool::new(false),
             master: SpinLock::new(Weak::new()),
@@ -379,6 +385,29 @@ impl Device {
     /// process's id and name, whether or not it still runs.
     pub fn driver(&self) -> Option<(u64, alloc::string::String)> {
         self.driver.lock().clone()
+    }
+
+    /// Whether `drivers` lowered its DMA budget (DMA_LIMIT): a packaged
+    /// driver's device (ddk-2). Only `drivers` holds DUPLICATE on one.
+    pub fn packaged(&self) -> bool {
+        self.dma_limit.load(Ordering::Acquire) < op::DMA_DEVICE_PAGES_MAX
+    }
+
+    /// Whether DMA memory is given to it now (by init or its driver):
+    /// its IOMMU domain maps something.
+    pub fn holds_dma(&self) -> bool {
+        self.dma_pages.load(Ordering::Acquire) > 0
+    }
+
+    /// Its driver's process id alone (no allocation: asked under
+    /// devices.rs's OFFERED lock).
+    pub fn driver_pid(&self) -> Option<u64> {
+        self.driver.lock().as_ref().map(|(pid, _)| *pid)
+    }
+
+    /// Whether a program has taken something of it (`claimed`).
+    pub fn claimed(&self) -> bool {
+        self.claimed.load(Ordering::Acquire)
     }
 
     /// The kind of interrupt it was given, if any.
@@ -927,35 +956,37 @@ fn window_call(process: &crate::process::Process, window: &ConfigWindow, which: 
 /// confirmed: VT-d's only, the PC's only). A device not on PCI has no
 /// requester ID for a unit to know it by: 0.
 ///
-/// Only a device the unit sees alone counts (the ddk-1 design's first
-/// review): one on the root bus - an endpoint of the root complex, with
-/// no switch or bridge below the unit that could carry its writes to a
-/// neighbour's registers peer to peer without the unit seeing them (no
-/// ACS is read or set here), and no bridge to conventional PCI whose
-/// devices share one requester ID and one interrupt source - and a
-/// single-function one, since functions of one device may reach each
-/// other inside it. Any other: 0, whatever the unit does.
+/// Only a device alone in its IOMMU group counts (ddk-1's first review;
+/// ddk-2: kernel64::acs::alone, the rules in docs/design/ddk.md,
+/// "Isolation behind bridges"): on the root bus with one function, or
+/// behind PCI Express ports whose ACS keeps its writes from reaching a
+/// neighbour peer to peer without the unit seeing them, no bridge to
+/// conventional PCI (whose devices share one requester ID) on the way,
+/// and no other function of its device without ACS between them. One
+/// the unit translates but not alone: why, and which function is at
+/// fault, in the bits above (abi::device::confined_not_alone), so
+/// `drivers` can say it; bits 0-1 stay 0.
 fn confined(device: &Device) -> u64 {
     let Bus::Pci(address) = device.bus else { return 0 };
-    if address.bus != 0 {
+    if !crate::iommu::confines(address) {
         return 0;
     }
-    let first = kernel64::pci::Address { function: 0, ..address };
-    // Bit 7 of function 0's header type: a device of several functions.
-    match crate::devices::config_read(first, 0x0E, 1) {
-        Ok(header) if header & 0x80 == 0 => {}
-        _ => return 0,
+    if let Err(not) = crate::devices::alone(address) {
+        return op::confined_not_alone(not.why as u64, not.at.requester());
     }
-    let mut bits = 0;
-    if crate::iommu::confines(address) {
-        bits |= op::CONFINED_DMA;
-    }
+    #[cfg_attr(not(target_arch = "x86_64"), allow(unused_mut))] // (only the PC adds the interrupts bit)
+    let mut bits = op::CONFINED_DMA;
     #[cfg(target_arch = "x86_64")]
     if crate::iommu::remapping_confirmed() {
         bits |= op::CONFINED_INTERRUPTS;
     }
     bits
 }
+
+/// Serialises a claim of a function (its check beside packaged
+/// devices, then `Device::claimed` set) with DMA_LIMIT's lowering
+/// (ddk-2, code round 2's B1).
+static CLAIMS: kernel64::sync::SpinLock<()> = kernel64::sync::SpinLock::new(());
 
 /// call::DEVICE.
 pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Error> {
@@ -1001,6 +1032,41 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
     // next declaration's driver could never be given its memory.
     if which == op::DMA_LIMIT && !process.handles.lock().rights(handle)?.contains(Rights(abi::rights::DUPLICATE)) {
         return Err(Error::AccessDenied);
+    }
+    // A packaged driver's device (its DMA budget lowered by `drivers`,
+    // DMA_LIMIT) is asked again whether it is alone before its DMA may
+    // start (ddk-2, the design's review S2): a reset the kernel did not
+    // make (ACPI's, in power) or one raced with (S1) may have cleared
+    // ACS since `drivers` asked CONFINED. At BUS_MASTER only - once a
+    // start: `alone` reads a few hundred registers behind a switch, too
+    // many for every DMA_MAP (the code review's S-3).
+    if which == op::BUS_MASTER && device.packaged() {
+        if let Bus::Pci(address) = device.bus {
+            if let Err(not) = crate::devices::alone(address) {
+                kprintln!("[device] {address}: bus mastering refused - not alone in its IOMMU group now: {} ({})", not.why.words(), not.at);
+                return Err(Error::AccessDenied);
+            }
+        }
+    }
+    // And the other way (the code review's B-1): no program takes a
+    // function beside a packaged driver's device - its registers,
+    // interrupt, DMA memory, bus mastering, a configuration window, its
+    // OpRegion - but that driver itself: the packaged device's firmware,
+    // which its driver may load, could reach it inside the device or
+    // send with its requester ID. The check and the claim are one step
+    // under CLAIMS, as DMA_LIMIT's lowering is (code round 2's B1): a
+    // sibling claimed before the limit is lowered is seen by the
+    // CONFINED `drivers` asks after lowering it; one claimed after sees
+    // the device packaged.
+    if matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::DMA_PIECES | op::BUS_MASTER | op::CONFIG_WINDOW | op::OPREGION) {
+        if let Bus::Pci(address) = device.bus {
+            let _claims = CLAIMS.lock();
+            if let Some(packaged) = crate::devices::packaged_beside(address, process.pid) {
+                kprintln!("[device] {address}: refused to {} ({}) - {packaged}, beside it, is a packaged driver's device", process.name, process.pid);
+                return Err(Error::AccessDenied);
+            }
+            device.claimed.store(true, Ordering::Release);
+        }
     }
     let insert = |object: Object| process.handles.lock().insert(object, Rights::ALL);
     // Its driver is who asks for its registers or its interrupt: init,
@@ -1067,6 +1133,7 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         // Lowers the device's DMA budget to `argument` pages, never raises
         // it (ddk-1; DUPLICATE checked above).
         op::DMA_LIMIT => {
+            let _claims = CLAIMS.lock();
             device.dma_limit.fetch_min(argument, Ordering::AcqRel);
             Ok(0)
         }

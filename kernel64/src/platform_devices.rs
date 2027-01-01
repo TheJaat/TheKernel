@@ -191,6 +191,38 @@ pub fn bar_lie(range: &Range<u64>) -> Option<&'static str> {
     memory.ram.lie(range, core::slice::from_ref(&memory.kernel), limit)
 }
 
+/// The console's framebuffer, as `note_pc` was given it: among the
+/// kernel's devices for platform asks, but a display's BAR holds it.
+#[cfg(target_arch = "x86_64")]
+static FRAMEBUFFER: SpinLock<Option<Range<u64>>> = SpinLock::new(None);
+
+/// Whether a memory BAR at `range` overlaps a device the kernel drives
+/// or the firmware keeps, as ACPI names them (`note_pc`: the ECAM, the
+/// IOMMU units, the HPET, WDAT's registers) - but the console's
+/// framebuffer (ddk-2, the design review's B3: a device that says its
+/// BAR is over the ECAM or an IOMMU unit's registers would have its
+/// driver given a writable mapping of them - ACS switched off, or the
+/// IOMMU). Which, if one.
+#[cfg(target_arch = "x86_64")]
+pub fn kernel_device(range: &Range<u64>) -> Option<Range<u64>> {
+    // The local APIC's place, whatever the MADT said (its page is noted
+    // in `controllers`; this is every CPU's, fixed by the architecture).
+    const LOCAL_APIC: Range<u64> = 0xFEE0_0000..0xFEF0_0000;
+    let framebuffer = FRAMEBUFFER.lock().clone();
+    let kept = KEPT.lock();
+    // The interrupt controllers and the TPM too (code round 2's S1: a
+    // BAR over the local APIC would give its driver the ICR - IPIs to
+    // every CPU).
+    kept.kernel_devices
+        .iter()
+        .filter(|&device| Some(device) != framebuffer.as_ref())
+        .chain(&kept.controllers)
+        .chain(&kept.tpm)
+        .chain(core::iter::once(&LOCAL_APIC))
+        .find(|device| device.start < range.end && range.start < device.end)
+        .cloned()
+}
+
 /// The largest gap between RAM regions joined over to keep the list
 /// within MEMORY_MAX ranges, if the firmware's map was longer (devices.rs
 /// says it once).
@@ -225,6 +257,7 @@ pub fn note_cut(what: &'static str) {
 /// ask is refused (the third review of platform-dev-1: fail closed).
 #[cfg(target_arch = "x86_64")]
 pub fn note_pc(rsdp: u64, framebuffer: Option<Range<u64>>) {
+    *FRAMEBUFFER.lock() = framebuffer.clone();
     match read_pc(rsdp, framebuffer) {
         Ok(facts) => {
             let mut kept = KEPT.lock();

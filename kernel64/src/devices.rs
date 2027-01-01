@@ -148,7 +148,10 @@ pub fn release(device: &pci::Device) {
     // the caller frees next.
     match pci::quiesce(&mut config, device.address, |ms| crate::arch::delay_us(u64::from(ms) * 1000)) {
         pci::Quiesced::Busy => kprintln!("[pci] {}: still had transactions pending after {} ms", device.address, pci::QUIESCE_POLLS),
-        pci::Quiesced::Reset => kprintln!("[pci] {}: reset (FLR) as it was given back", device.address),
+        pci::Quiesced::Reset => {
+            kprintln!("[pci] {}: reset (FLR) as it was given back", device.address);
+            acs_on(device.address, false);
+        }
         _ => {}
     }
     BARS.lock().retain(|(at, _)| *at != device.address);
@@ -193,6 +196,17 @@ pub fn offer(to_init: &Object, framebuffer: Option<u64>) {
     let devices = bus::scan(&mut config);
     let bridges = pci::bridges(&devices);
     *BRIDGES.lock() = bridges.clone();
+    // Each function's extended configuration space mapped, and ACS on
+    // wherever a function has it (ddk-2), before any is handed out.
+    #[cfg(target_arch = "x86_64")]
+    if crate::iommu::has_units() {
+        let addresses: Vec<Address> = devices.iter().map(|d| d.address).collect();
+        let mapped = bus::map_extended(&addresses);
+        kprintln!("[pci] the extended configuration space of {mapped} of {} functions mapped (ACS)", devices.len());
+    }
+    for d in &devices {
+        acs_on(d.address, true);
+    }
     let mut handed = 0;
     let mut checked = 0;
     for d in &devices {
@@ -401,6 +415,18 @@ fn believed(device: &pci::Device, index: u8, bar: Bar) -> Option<Bar> {
             kprintln!("[pci] {}: BAR {index} at {base:#x} ({size:#x} bytes) is {why}: not believed, not given", device.address);
             return None;
         }
+        // Over the ECAM, as MCFG names it, whether or not `note_pc`
+        // could read every table (the code review's S-2: fail closed).
+        #[cfg(target_arch = "x86_64")]
+        if bus::in_ecam(&range) {
+            kprintln!("[pci] {}: BAR {index} at {base:#x} ({size:#x} bytes) is over the ECAM (ACPI's MCFG): not believed, not given", device.address);
+            return None;
+        }
+        #[cfg(target_arch = "x86_64")]
+        if let Some(over) = crate::platform_devices::kernel_device(&range) {
+            kprintln!("[pci] {}: BAR {index} at {base:#x} ({size:#x} bytes) is over the kernel's own device at {:#x}-{:#x} (ACPI's: the ECAM, an IOMMU unit, ...): not believed, not given", device.address, over.start, over.end - 1);
+            return None;
+        }
     }
     Some(bar)
 }
@@ -529,6 +555,11 @@ pub fn set_power(device: &Device, state: u64) -> Result<u64, Error> {
 
 fn power(address: Address, state: u8) -> Result<u8, Error> {
     let mut config = Config;
+    // Never a bridge's (ddk-2, the review's S2): a port back from D3hot
+    // is reset, its ACS with it, and perhaps what is below it.
+    if config.read8(address, 0x0E) & 0x7F != 0 {
+        return Err(Error::AccessDenied);
+    }
     let pm = pci::power_management(&mut config, address).ok_or(Error::NotFound)?;
     let from = pci::power_state(&mut config, address, &pm);
     if from == state {
@@ -550,6 +581,11 @@ fn power(address: Address, state: u8) -> Result<u8, Error> {
         crate::threads::sleep(wait.div_ceil(10_000) + 1);
     }
     if state == pci::D0 {
+        // Its ACS on again, whatever the function says of No_Soft_Reset
+        // (a device may lie) and whether or not a copy was saved: a reset
+        // on the way back clears it (ddk-2, A2 and the review's S1) - before
+        // `restore_config` can put bus mastering back.
+        acs_on(address, false);
         let saved = {
             let mut asleep = ASLEEP.lock();
             let at = asleep.iter().position(|(at, _)| *at == address);
@@ -562,10 +598,16 @@ fn power(address: Address, state: u8) -> Result<u8, Error> {
             // driver's last handle closing in between switched it off,
             // and this on again).
             match offered(address) {
-                Some(device) => device.with_mastering(|held| {
-                    let master = held && crate::iommu::may_master(address);
-                    pci::restore_config(&mut config, address, &saved, master);
-                }),
+                Some(device) => {
+                    // A packaged driver's device gets it back only if it
+                    // is still alone (ddk-2, the code review's B-1 part
+                    // 3) - asked before the master lock is taken.
+                    let confined = !device.packaged() || alone(address).is_ok();
+                    device.with_mastering(|held| {
+                        let master = held && confined && crate::iommu::may_master(address);
+                        pci::restore_config(&mut config, address, &saved, master);
+                    })
+                }
                 None => pci::restore_config(&mut config, address, &saved, false),
             }
             // Its MSI-X table is in its BAR's memory, which the reset
@@ -834,6 +876,103 @@ pub fn kept(address: Address) -> bool {
 /// The device offered to init at `address`, if any.
 fn offered(address: Address) -> Option<Arc<Device>> {
     OFFERED.lock().iter().find(|(_, device)| matches!(device.bus, Bus::Pci(at) if at == address)).map(|(_, device)| Arc::clone(device))
+}
+
+/// Configuration space with its extended part (ddk-2, kernel64::acs):
+/// the first 256 bytes as `Config` reaches them, the rest through the
+/// ECAM where this CPU's code maps it (the PC's only, so far: elsewhere
+/// it cannot be read, and a function that needs it is not alone).
+struct Full;
+
+impl ConfigSpace for Full {
+    fn read32(&mut self, address: Address, offset: u8) -> u32 {
+        Config.read32(address, offset)
+    }
+    fn write32(&mut self, address: Address, offset: u8, value: u32) {
+        Config.write32(address, offset, value)
+    }
+    fn write8(&mut self, address: Address, offset: u8, value: u8) {
+        Config.write8(address, offset, value)
+    }
+    fn write16(&mut self, address: Address, offset: u8, value: u16) {
+        Config.write16(address, offset, value)
+    }
+}
+
+impl kernel64::acs::Extended for Full {
+    #[cfg(target_arch = "x86_64")]
+    fn read_extended(&mut self, address: Address, offset: u16) -> Option<u32> {
+        bus::read_extended(address, offset)
+    }
+    #[cfg(target_arch = "x86_64")]
+    fn write_extended16(&mut self, address: Address, offset: u16, value: u16) -> bool {
+        bus::write_extended16(address, offset, value)
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    fn read_extended(&mut self, _: Address, _: u16) -> Option<u32> {
+        None
+    }
+    #[cfg(not(target_arch = "x86_64"))]
+    fn write_extended16(&mut self, _: Address, _: u16, _: u16) -> bool {
+        false
+    }
+}
+
+/// Whether the function is alone in its IOMMU group now (ddk-2,
+/// device.rs's CONFINED): kernel64::acs::alone over the boot scan's
+/// bridges and the live registers.
+pub fn alone(address: Address) -> Result<(), kernel64::acs::NotAlone> {
+    // The list copied, its lock let go before the reads.
+    let bridges = BRIDGES.lock().clone();
+    // A sibling is claimed if a program drives it (asked for its BARs or
+    // interrupt) or it masters the bus: a driver that loads its device's
+    // firmware can make it ignore its own ACS (the review's B2), so a
+    // function shares no device with another program's.
+    // So is one whose IOMMU domain maps anything - DMA memory given to
+    // it, or firmware's memory (an RMRR) - which a device sending with
+    // its requester ID would reach (the code review's B-1).
+    let claimed = |function: Address| {
+        offered(function).is_some_and(|device| device.claimed() || device.driver().is_some() || device.holds_dma())
+            || pci::command(&mut Config, function) & pci::COMMAND_BUS_MASTER != 0
+            || crate::iommu::reserves(function)
+    };
+    kernel64::acs::alone(&mut Full, &bridges, address, &claimed)
+}
+
+/// The functions that share a device or a bus with `address` as
+/// kernel64::acs counts siblings - its slot's on bus 0, its bus's
+/// behind a bridge - that are a packaged driver's device (`drivers`
+/// lowered its budget) whose driver is not process `pid`: the first, if
+/// any (ddk-2, the code review's B-1).
+pub fn packaged_beside(address: Address, pid: u64) -> Option<Address> {
+    let offered = OFFERED.lock();
+    offered.iter().find_map(|(_, device)| {
+        let Bus::Pci(at) = device.bus else { return None };
+        let beside = at != address && at.bus == address.bus && (address.bus != 0 || at.device == address.device);
+        (beside && device.packaged() && device.driver_pid().is_none_or(|driver| driver != pid)).then_some(at)
+    })
+}
+
+/// ACS switched on for the function (kernel64::acs::enable), where it
+/// has the capability: at enumeration (`say`: on the log), and again
+/// after a reset the kernel made clears it (back from D3hot, an FLR -
+/// the ddk-2 design's adversarial round, A2), before bus mastering can
+/// be on again. Only on a machine with an IOMMU, as Linux asks for ACS
+/// only with one: without a unit nothing confines the devices anyway.
+fn acs_on(address: Address, say: bool) {
+    if !crate::iommu::has_units() {
+        return;
+    }
+    let Some((before, now)) = kernel64::acs::enable(&mut Full, address) else { return };
+    let lacks = kernel64::acs::ENABLED & !before.capability;
+    if say || now != before.control {
+        kprintln!(
+            "[pci] {address}: ACS {} on{}{}",
+            kernel64::acs::names(now & kernel64::acs::ENABLED),
+            if lacks == 0 { alloc::string::String::new() } else { alloc::format!(" (it has no {})", kernel64::acs::names(lacks)) },
+            if now & before.capability & kernel64::acs::ENABLED != before.capability & kernel64::acs::ENABLED { " - but it did not keep all it was given" } else { "" }
+        );
+    }
 }
 
 /// Switches the function's bus mastering - whether it may read and

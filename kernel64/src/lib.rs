@@ -57,6 +57,7 @@ pub mod nospec;
 pub mod paging;
 pub mod pl011;
 pub mod pci;
+pub mod acs;
 pub mod policy;
 pub mod psci;
 pub mod protections;

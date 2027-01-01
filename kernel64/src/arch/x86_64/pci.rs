@@ -10,7 +10,10 @@
 //! Ports 0xCF8-0xCFF stay the kernel's: a process that could write them
 //! could reprogram any device's BARs, and with them where it does DMA.
 
+use alloc::vec::Vec;
+
 use kernel64::pci::{Address, ConfigSpace};
+use kernel64::sync::SpinLock;
 
 use super::port::{inl, outb, outl, outw};
 use crate::irqlock::IrqLock;
@@ -70,6 +73,111 @@ impl ConfigSpace for Ports {
 
 /// The name devices.rs uses on every CPU.
 pub use self::Ports as Config;
+
+// ---- The extended configuration space (ddk-2) ------------------------
+//
+// ACS (kernel64::acs) is an extended capability, at 0x100 and up, which
+// the ports above do not reach. PCI Express maps every function's 4 KiB
+// into memory - the ECAM, named by ACPI's MCFG. Each function the boot
+// scan found is mapped here, once, at boot (a mapping in a system call
+// would take the MMIO window's lock there); one found later (hot plug,
+// not in 0.x) is not, and reads as unreachable. The ECAM is the
+// kernel's alone: platform_devices refuses it to every process.
+
+/// MCFG's entries for segment 0: (base, first bus, last bus).
+static ECAM: SpinLock<Vec<(u64, u8, u8)>> = SpinLock::new(Vec::new());
+/// Each mapped function's 4 KiB: (the function, its mapped address).
+static EXTENDED: SpinLock<Vec<(Address, u64)>> = SpinLock::new(Vec::new());
+/// The most functions mapped: 1 MiB of the MMIO window.
+const EXTENDED_MAX: usize = 256;
+
+/// ACPI's MCFG read, for `map_extended`. Said on the log.
+pub fn find_ecam(rsdp: u64) {
+    let memory = crate::mm::DirectMap;
+    let Ok(acpi) = kernel64::acpi::Acpi::new(&memory, rsdp) else { return };
+    let mut entries = Vec::new();
+    for table in acpi.find_each(&memory, b"MCFG").into_iter().flatten() {
+        entries.extend(kernel64::acs::mcfg_segment0(&table.bytes));
+    }
+    match entries.first() {
+        Some(&(base, first, last)) => kprintln!("[pci] ECAM at {base:#x}, buses {first:#04x}-{last:#04x} (ACPI's MCFG): the extended configuration space, for ACS"),
+        None => kprintln!("[pci] no ECAM for segment 0 in ACPI's MCFG: no function's extended configuration space (ACS) can be read"),
+    }
+    *ECAM.lock() = entries;
+}
+
+/// Whether `range` overlaps the ECAM of any of MCFG's segment-0 entries
+/// (a BAR there is not believed: devices.rs).
+pub fn in_ecam(range: &core::ops::Range<u64>) -> bool {
+    ECAM.lock().iter().any(|&(base, first, last)| {
+        let start = base.saturating_add(u64::from(first) << 20);
+        let end = base.saturating_add((u64::from(last) + 1) << 20);
+        start < range.end && range.start < end
+    })
+}
+
+/// Maps the 4 KiB of each of `functions` in the ECAM, at boot. How many.
+/// (Plain 32-bit loads and 16-bit stores: Linux forces EAX for AMD
+/// family 10h's MMCONFIG, a quirk of that family's decoder - not met on
+/// what TheTaaJ runs on, and said here in case.)
+pub fn map_extended(functions: &[Address]) -> usize {
+    let entries = ECAM.lock().clone();
+    let mut mapped = Vec::new();
+    for &address in functions.iter().take(EXTENDED_MAX) {
+        let Some(page) = kernel64::acs::ecam_page(&entries, address) else { continue };
+        // Never RAM the firmware's map names (the design review's S5, as
+        // Linux's pci_mmcfg_reserved): an MCFG that lies is not used.
+        let Some(end) = page.checked_add(0x1000) else { continue };
+        if let Some(why) = crate::platform_devices::bar_lie(&(page..end)) {
+            kprintln!("[pci] the ECAM's page for {address} at {page:#x} is {why}: not used");
+            continue;
+        }
+        let Some(virt) = crate::mm::try_map_mmio(page, 0x1000) else { continue };
+        // The same function there as through the ports (its ids and
+        // class), or the ECAM is not this bus's: not used for it.
+        // SAFETY: the page just mapped, uncached; reads have no side
+        // effects in configuration space.
+        let there = unsafe { [0usize, 8].map(|at| ((virt + at as u64) as *const u32).read_volatile()) };
+        if there != [Ports.read32(address, 0), Ports.read32(address, 8)] {
+            kprintln!("[pci] the ECAM at {page:#x} does not show {address} as the ports do: not used for it");
+            continue;
+        }
+        mapped.push((address, virt));
+    }
+    if functions.len() > EXTENDED_MAX {
+        kprintln!("[pci] only the first {EXTENDED_MAX} of {} functions' extended configuration space mapped: the rest are never alone (ACS unread)", functions.len());
+    }
+    let count = mapped.len();
+    *EXTENDED.lock() = mapped;
+    count
+}
+
+/// The mapped register at `offset` (0x100-0xFFC, aligned to `width`).
+fn extended_register(address: Address, offset: u16, width: u16) -> Option<u64> {
+    if !(0x100..0x1000).contains(&offset) || offset % width != 0 {
+        return None;
+    }
+    let base = EXTENDED.lock().iter().find(|(at, _)| *at == address)?.1;
+    Some(base + u64::from(offset))
+}
+
+/// The 32-bit register at `offset` of the function's extended space.
+pub fn read_extended(address: Address, offset: u16) -> Option<u32> {
+    let at = extended_register(address, offset, 4)?;
+    // SAFETY: a register in the function's mapped 4 KiB of the ECAM
+    // (uncached); a configuration read has no side effect.
+    Some(unsafe { (at as *const u32).read_volatile() })
+}
+
+/// The 16 bits at `offset` (even) written alone: a half-word store,
+/// which the ECAM carries with its byte enables.
+pub fn write_extended16(address: Address, offset: u16, value: u16) -> bool {
+    let Some(at) = extended_register(address, offset, 2) else { return false };
+    // SAFETY: as read_extended; the kernel's own ACS setting is the only
+    // writer (kernel64::acs::enable).
+    unsafe { (at as *mut u16).write_volatile(value) };
+    true
+}
 
 /// Every function on every bus.
 pub fn scan(config: &mut Config) -> alloc::vec::Vec<kernel64::pci::Device> {

@@ -325,6 +325,22 @@ fn claimer(units: &[Box<dyn Unit>], address: Address) -> Option<usize> {
     best.map(|(n, _)| n)
 }
 
+/// Whether the firmware reserves memory for function `address` (an
+/// RMRR): mapped one to one and writable in its domain for good - so a
+/// device that can send with its requester ID reaches it (ddk-2, the
+/// code review's B-1: such a sibling is claimed).
+pub fn reserves(address: Address) -> bool {
+    let held = STATE.lock();
+    let Some(state) = held.as_ref() else { return false };
+    claimer(&state.units, address).is_some_and(|n| !state.units[n].reserved(address).is_empty())
+}
+
+/// Whether the machine has IOMMU units (started or not): ACS is then
+/// switched on at enumeration (ddk-2, devices::acs_on).
+pub fn has_units() -> bool {
+    STATE.lock().is_some()
+}
+
 /// Whether any unit translates now: S3 is then refused (k221-rest-2's
 /// eighth review, `arch::suspend::sleep`) - the firmware resets the
 /// units on the wake, and nothing here sets them up again yet, so the
