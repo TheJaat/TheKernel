@@ -333,6 +333,17 @@ steps="$steps $(keys 'display accent amber') ret see:[display],accent,#e8a838"
 steps="$steps $(keys 'display transparency off') ret see:[display],transparency,off"
 for _ in 1 2 3 4 5 6; do steps="$steps !screendump,$LOG.solid.ppm"; done
 steps="$steps $(keys 'display transparency on') ret see:[display],transparency,on"
+# The cursor's and the icons' themes (look-2): the dark cursor at size 2
+# - a black arrow outlined in white, 28 pixels - in a picture (taken
+# again, 0.2 s apart: the last is looked at), the mono icons, then the
+# defaults again (the end's picture checks the plain arrow). Steps
+# match no comma (the keys' tool turns each into a space), and only
+# the display's line, not the shell's answer.
+steps="$steps $(keys 'display cursor dark 2') ret see:[display],themes:,the,cursor,dark,at,size,2"
+for _ in 1 2 3 4 5 6; do steps="$steps !screendump,$LOG.cursor.ppm"; done
+steps="$steps $(keys 'display icons mono') ret see:size,2;,the,icons,mono"
+steps="$steps $(keys 'display cursor thetaaj 1') ret next:[display],themes:,the,cursor,thetaaj,at,size,1"
+steps="$steps $(keys 'display icons thetaaj') ret next:size,1;,the,icons,thetaaj"
 # Theme packs (look-1): the system's Daylight loaded - the light theme,
 # the blue accent, the softer shadow - then a pack that breaks a rule
 # refused whole, the look saved as a pack, and TheTaaJ's put back.
@@ -805,6 +816,29 @@ blue=$(accent_cells "$LOG.accent.ppm" 2b6cb0); blue_before=$(accent_cells "$LOG.
 echo "the accent (look-1): $blue blue pixels, $blue_before before"
 [ "$blue" -ge 300 ] || fail "display accent blue did not draw the start button and the focused title bar blue (look-1): $blue pixels"
 [ "$blue_before" -lt 50 ] || fail "the amber picture already had the blue accent's colour (look-1): $blue_before pixels"
+# The cursor's theme (look-2): in the dark one at size 2 the pure white
+# pixels - nothing else on this screen is pure white (check-pointer.py's
+# rule) - are its outline, where wholly covered (its edges are mixed):
+# a box taller than the plain arrow (19 rows), with pure black inside it
+# (the first run: 39 white in 12x21, 38 black).
+said '\[display\] themes: the cursor dark at size 2; the icons thetaaj' "display cursor dark 2 did not reach the display (look-2)"
+said '\[display\] themes: the cursor dark at size 2; the icons mono' "display icons mono did not reach the display (look-2)"
+said '\[display\] themes: the cursor thetaaj at size 1; the icons thetaaj' "the default cursor and icons did not come back (look-2)"
+python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+width, height = map(int, size.split())
+white = [(i // 3 % width, i // 3 // width) for i in range(0, width * height * 3, 3) if pixels[i:i + 3] == b"\xff\xff\xff"]
+if not white:
+    sys.exit("no cursor outline (pure white) on the screen")
+xs, ys = [x for x, _ in white], [y for _, y in white]
+left, top, right, bottom = min(xs), min(ys), max(xs), max(ys)
+black = sum(1 for y in range(top + 1, bottom) for x in range(left + 1, right) if pixels[(y * width + x) * 3:(y * width + x) * 3 + 3] == b"\0\0\0")
+print("the dark cursor (look-2): %d white outline pixels in %dx%d at (%d, %d), %d black inside" % (len(white), right - left + 1, bottom - top + 1, left, top, black))
+if not (bottom - top + 1 >= 20 and right - left + 1 <= 40 and bottom - top + 1 <= 40 and black >= 20):
+    sys.exit("not the dark cursor at size 2")
+' "$LOG.cursor.ppm" || fail "display cursor dark 2 did not draw the dark cursor at size 2 (look-2, $LOG.cursor.ppm)"
 # The same picture's counter, without the focus beside the terminal
 # (look-1's shadows and corners): its shadow the lighter one, its top
 # corners rounded and anti-aliased (look-check.py says what it found).
@@ -937,15 +971,26 @@ done
 [ $drawn = 1 ] || fail "the notification is not drawn where it should be, in any of three pictures"
 python3 -I -c '
 import sys
+# The pointer is drawn at its size times the zoom, smooth (look-2), not
+# in squares: the squares that are not one colour may be only in one
+# box no bigger than it (the smallest at zoom 2: 40 pixels, 48 with
+# the grid of squares).
 def torn(path):
     data = open(path, "rb").read()
     magic, size, depth, pixels = data.split(b"\n", 3)
     width, height = map(int, size.split())
     row = width * 3
+    box = None
     for y in range(0, height, 2):
         top, under = pixels[y * row:(y + 1) * row], pixels[(y + 1) * row:(y + 2) * row]
-        if top != under or any(top[x:x + 3] != top[x + 3:x + 6] for x in range(0, row, 6)):
-            return "%s: the 2x2 squares starting on row %d are not one colour each" % (path, y)
+        for x in range(0, row, 6):
+            if top[x:x + 6] != under[x:x + 6] or top[x:x + 3] != top[x + 3:x + 6]:
+                at = (x // 3, y)
+                box = (at[0], at[1], at[0], at[1]) if box is None else (min(box[0], at[0]), min(box[1], at[1]), max(box[2], at[0]), max(box[3], at[1]))
+    if box and (box[2] - box[0] + 2 > 48 or box[3] - box[1] + 2 > 48):
+        return "%s: the 2x2 squares from (%d, %d) to (%d, %d) are not one colour each - more than the pointer" % ((path,) + box)
+    if box:
+        print("zoom: %s: squares not one colour only in %dx%d at (%d, %d): the pointer" % (path, box[2] - box[0] + 2, box[3] - box[1] + 2, box[0], box[1]))
     return None
 said = [torn(path) for path in sys.argv[1:]]
 if all(said):
