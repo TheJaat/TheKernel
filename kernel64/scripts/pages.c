@@ -188,8 +188,12 @@ static void discard_checks(void)
     char *inside = m + 4 * MIB + P;
     check(mprotect(inside, P, PROT_READ) == 0 && inside[0] == 'x', "one page inside a big one read-only");
     check(faults(inside, 1) && !faults(inside - P, 1) && !faults(inside + P, 1), "it alone refuses a write");
-    check(mprotect(inside, P, PROT_READ | PROT_WRITE) == 0 && !faults(inside, 1) && used() == touched,
-          "writable again; nothing more counted");
+    /* The split took one page table, now counted (map-limit-1) and kept
+     * until the end: nothing more than that. */
+    check(mprotect(inside, P, PROT_READ | PROT_WRITE) == 0 && !faults(inside, 1) && used() - touched >= 0 &&
+              used() - touched <= P,
+          "writable again; nothing more counted but the split's table");
+    touched = used();
     check(madvise(m + 16 * MIB, 16 * MIB, MADV_DONTNEED) == 0, "16 MiB of it given back");
     check(touched - used() >= 16 * MIB && touched - used() < 17 * MIB, "16 MiB less counted");
     check(all(m + 16 * MIB, 16 * MIB, 0) && all(m + 15 * MIB, MIB, 'x') && all(m + 32 * MIB, MIB, 'x'),
