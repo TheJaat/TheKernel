@@ -143,11 +143,13 @@ fi
 if [ -n "$SLEEP" ]; then
     LOG="$LOG.alone"
     if [ "$DRIVER" = igb ]; then
-        grep -aq '\[igb\] stopping (SIGTERM): the card quiet, in D3hot$' "$LOG" || fail "the stopped driver did not put the 82576 in D3hot (K83)"
-        grep -aq '\[pci\] .*: D0 -> D3, for its driver$' "$LOG" || fail "the kernel did not say the card went to D3hot"
-        grep -aq '\[igb\] the card was in D3hot - back in D0 (K83)$' "$LOG" || fail "the new driver did not take the card back to D0"
-        grep -aq '\[pci\] .*: D3 -> D0, for its driver$' "$LOG" || fail "the kernel did not say the card came back to D0"
-        grep -aqE '^  [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] now D0: left D0 1 time\(s\); D3hot [0-9]+\.[0-9]{2} s$' "$LOG" || fail "energy did not say the card's time in D3hot (K247)"
+        # AArch64's log ends its lines with CR LF: read without the CRs.
+        said() { tr -d '\r' < "$LOG" | grep -aq${3:-} "$1" || fail "$2"; }
+        said '\[igb\] stopping (SIGTERM): the card quiet, in D3hot$' "the stopped driver did not put the 82576 in D3hot (K83)"
+        said '\[pci\] .*: D0 -> D3, for its driver$' "the kernel did not say the card went to D3hot"
+        said '\[igb\] the card was in D3hot - back in D0 (K83)$' "the new driver did not take the card back to D0"
+        said '\[pci\] .*: D3 -> D0, for its driver$' "the kernel did not say the card came back to D0"
+        said '^  [0-9a-f]{2}:[0-9a-f]{2}\.[0-7] now D0: left D0 1 time\(s\); D3hot [0-9]+\.[0-9]{2} s$' "energy did not say the card's time in D3hot (K247)" E
     elif [ "$NIC" = e1000e ]; then
         grep -aq '\[e1000\] stopping (SIGTERM): the card quiet, in D3hot$' "$LOG" || fail "the stopped driver did not put the 82574L in D3hot (K83)"
         grep -aq '\[pci\] .*: D0 -> D3, for its driver$' "$LOG" || fail "the kernel did not say the card went to D3hot"
