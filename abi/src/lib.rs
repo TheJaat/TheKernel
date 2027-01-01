@@ -6635,6 +6635,13 @@ pub mod power {
     pub const BATTERIES: u8 = 7;
     /// The shell's `battery`, on init's power channel.
     pub const ASK_BATTERY: &[u8] = b"battery";
+    /// An installer, on init's power channel (installer-gui-1), with one
+    /// handle: its end of a channel it keeps open while it writes a disk
+    /// and never sends on. init refuses ASK_OFF and ASK_RESET (answered
+    /// "error: an installation is running ...") until that channel's
+    /// other end is closed - the installation ended, or the installer.
+    /// A later one takes the place of the one before. Not answered.
+    pub const ASK_INSTALLING: &[u8] = b"installing";
     /// A program on "power.watch" (K159), passed on by init to power
     /// as it is: one handle, the channel power tells EVENTs on, from now
     /// until it is closed. power first tells the state as it is (one
@@ -7242,7 +7249,8 @@ pub mod block {
     pub const IDENTITY_SIZE_MAX: usize = 1 + 2 * (1 + IDENTITY_TEXT_MAX) + 4;
 
     /// IDENTITY's answer (after the status byte) read: (model, serial,
-    /// logical block size) - None if it is not one.
+    /// logical block size) - None if it is not one. Anything after the
+    /// block size is a later version's addition, passed over.
     pub fn identity_parse(payload: &[u8]) -> Option<(&[u8], &[u8], u32)> {
         let (&model_length, rest) = payload.split_first()?;
         let model_length = usize::from(model_length);
@@ -7252,11 +7260,12 @@ pub mod block {
         let (model, rest) = rest.split_at(model_length);
         let (&serial_length, rest) = rest.split_first()?;
         let serial_length = usize::from(serial_length);
-        if serial_length > IDENTITY_TEXT_MAX || rest.len() != serial_length + 4 {
+        // Bytes after the block size are a later version's, passed over.
+        if serial_length > IDENTITY_TEXT_MAX || rest.len() < serial_length + 4 {
             return None;
         }
         let (serial, size) = rest.split_at(serial_length);
-        Some((model, serial, u32::from_le_bytes(size.try_into().ok()?)))
+        Some((model, serial, u32::from_le_bytes(size[..4].try_into().ok()?)))
     }
 
     /// IDENTITY's answer written into `out` (at least IDENTITY_SIZE_MAX),
@@ -7290,9 +7299,11 @@ pub mod block {
             assert_eq!(n, IDENTITY_SIZE_MAX - IDENTITY_TEXT_MAX);
             assert_eq!(identity_parse(&out[1..n]), Some((&long[..IDENTITY_TEXT_MAX], &b""[..], 4096)));
             // Short, long, lengths past the end: refused, never a panic.
-            for bad in [&[][..], &[3, b'a'], &[41], &[0, 0, 1, 2, 3], &[0, 0, 1, 2, 3, 4, 5], &[0, 41, 0, 0, 0, 0]] {
+            for bad in [&[][..], &[3, b'a'], &[41], &[0, 0, 1, 2, 3], &[0, 41, 0, 0, 0, 0]] {
                 assert_eq!(identity_parse(bad), None, "{bad:?}");
             }
+            // A later version's longer answer: its first part read.
+            assert_eq!(identity_parse(&[0, 0, 0, 2, 0, 0, 9, 9]), Some((&b""[..], &b""[..], 512)));
             for length in 0..80usize {
                 let bytes: [u8; 80] = core::array::from_fn(|i| (i * 7 + length) as u8);
                 let _ = identity_parse(&bytes[..length]);
