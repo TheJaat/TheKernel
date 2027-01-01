@@ -28,8 +28,8 @@
 #   setting set language en     English: the display and Settings as
 #                               before the test
 #
-# Pictures of the screen (the menu in German, Settings in the
-# pseudo-locale) are kept beside the log, for a look.
+# Pictures of the screen (the menu and Settings in German, Settings in
+# the pseudo-locale) are kept beside the log, for a look.
 
 set -u
 ARCH=$1
@@ -53,20 +53,21 @@ said() {
 
 MENU_PPM="$LOG.menu-de.ppm"
 PSEUDO_PPM="$LOG.settings-pseudo.ppm"
-rm -f "$MENU_PPM" "$PSEUDO_PPM"
+SETTINGS_PPM="$LOG.settings-de.ppm"
+rm -f "$MENU_PPM" "$PSEUDO_PPM" "$SETTINGS_PPM"
 
 # Settings opened, its first button pressed (Enter: "asked: Pointer
 # speed ..."), then Shift+Tab four times from it - round to About, then
 # Wallpaper, Voice, Volume and mute - and Enter: the Sound page.
 settings_steps() {
-    echo "$(keys 'settings') spc shift-7 ret next:[settings],window ctrl-j next:asked:,Pointer shift-tab shift-tab shift-tab shift-tab ctrl-j next:[settings],sound: $1 alt-f4 next:[settings],closed"
+    echo "$(keys 'settings') spc shift-7 ret next:[settings],window ctrl-j next:asked:,Pointer pause $1 shift-tab shift-tab shift-tab shift-tab ctrl-j next:[settings],sound: alt-f4 next:[settings],closed"
 }
 
 steps="see:[shell],ready"
 # German.
 steps="$steps $(keys 'setting set language de') ret next:[display],language:,de"
 steps="$steps ctrl-esc next:menu,opened $(keys 'datei') see:\"datei\":,Dateien !screendump,$MENU_PPM backspace backspace backspace backspace backspace $(keys 'files') see:\"files\":,Dateien esc next:menu,closed"
-steps="$steps $(settings_steps '')"
+steps="$steps $(settings_steps "!screendump,$SETTINGS_PPM")"
 steps="$steps $(keys 'terminal') ret next:another,terminal see:LANGUAGE=de $(keys 'exit') ret pause pause"
 # The pseudo-locale.
 steps="$steps $(keys 'setting set language en@pseudo') ret next:[display],language:,en@pseudo"
@@ -97,7 +98,7 @@ said '\[display\] menu search "datei": Dateien - chosen Dateien' "the menu did n
 said '\[display\] menu search "files": Dateien - chosen Dateien' "the menu did not find Dateien by its own name, Files"
 said '\[intl\] settings: de taaj\.mo, [0-9]+ messages, 0 refused' "Settings did not read de's catalogue"
 said '\[settings\] asked: Pointer speed ' "Settings' log was not in English in German (its lines are the tests')"
-said '\[settings\] sound: (Lautstärke: |Keine Lautstärke einstellbar: )' "Settings' Sound page did not say its status in German"
+said '\[settings\] sound: (Lautstärke: |Keine Lautstärke: )' "Settings' Sound page did not say its status in German"
 said '\[shell\] LANGUAGE=de, from the language setting' "a new shell did not export LANGUAGE=de"
 
 # The pseudo-locale: every string the programs looked up was in it.
@@ -118,5 +119,5 @@ said '\[display\] menu search "fm": Files - chosen Files' "the menu did not show
 LAST=$(grep -a '\[settings\] sound: ' "$LOG" | tail -n 1)
 echo "$LAST" | grep -aEq '\[settings\] sound: (Volume: |No volume to set: )' || fail "Settings' Sound page was not in English again: $LAST"
 said '\[shell\] ran "echo lang done"' "the keys did not go back to the shell"
-[ -s "$MENU_PPM" ] && [ -s "$PSEUDO_PPM" ] || fail "no pictures of the screen"
+[ -s "$MENU_PPM" ] && [ -s "$PSEUDO_PPM" ] && [ -s "$SETTINGS_PPM" ] || fail "no pictures of the screen"
 exit 0
