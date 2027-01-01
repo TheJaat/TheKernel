@@ -7241,10 +7241,13 @@ pub mod ddk {
     pub const VERSION_MAJOR: u8 = 0;
     pub const VERSION_MINOR: u8 = 1;
 
-    /// Control: the first message on a driver's standard input, with
-    /// three handles - its device, its DMA memory, its requests' end.
+    /// Control: the first and only message on a driver's standard input,
+    /// with four handles - its device, its DMA memory, its requests' end,
+    /// and its end of the control channel the pings come on (standard
+    /// input is given with RECEIVE only, and cannot carry the answer).
     pub const START: u8 = 1;
-    /// Control: "are you there?" - answered with PONG on the same channel.
+    /// Control: "are you there?", on START's control channel - answered
+    /// with PONG on the same channel.
     pub const PING: u8 = 2;
     pub const PONG: u8 = 3;
 
