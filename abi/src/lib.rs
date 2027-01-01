@@ -6480,6 +6480,26 @@ pub mod device {
     /// a page or a few; anything bigger is not a controller's registers.
     pub const PLATFORM_SIZE_MAX: u64 = 16 << 20;
 
+    /// Whether an IOMMU confines the device now (ddk-1, for the packaged
+    /// drivers' manager, which starts a third party's driver only for a
+    /// device it confines): bit `CONFINED_DMA` - a unit that translates
+    /// claims it and it has a domain of its own, so its DMA reaches only
+    /// what was given to it (its DMA memory, DMA_MAP's mappings) - never
+    /// for a device the firmware reserves memory for (an RMRR); bit
+    /// `CONFINED_INTERRUPTS` - the machine's
+    /// interrupt messages are remapped and the hardware said so (VT-d's
+    /// GSTS.IRES), so it cannot raise another device's vector or the
+    /// kernel's. Both only for a device on the root bus with a single
+    /// function (seen alone: no switch or bridge below the unit, no
+    /// sibling function to reach peer to peer). 0 otherwise, and where
+    /// the kernel cannot say (no unit, one that does
+    /// not translate, a device not on PCI, AMD-Vi's unconfirmed
+    /// remapping, every CPU but the PC's for the interrupts). Changes
+    /// nothing; `argument` and `out` are not used. 21, after PLATFORM.
+    pub const CONFINED: u64 = 21;
+    pub const CONFINED_DMA: u64 = 1;
+    pub const CONFINED_INTERRUPTS: u64 = 2;
+
     /// PLATFORM's ask on a PC: the registers, whole pages, and the
     /// interrupt (`route(gsi, level, active_low)`, or `NO_ROUTE`).
     #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -7187,6 +7207,206 @@ impl MmioDeviceInfo {
             dma_size: u64_at(28),
             interrupt: b[36] != 0,
         })
+    }
+}
+
+/// Packaged drivers (ddk-1, docs/design/ddk.md): a third party's driver,
+/// shipped in a signed package, started by the packaged drivers' manager
+/// (`drivers`) for a device no built-in driver takes. Three channels:
+///
+/// - **control**, the manager's to the driver: the driver's standard
+///   input. The first message is `START` (below); then `PING`s, each
+///   answered with a `PONG` on the same channel. The manager ending
+///   closes it: the driver ends too (the `taaj-ddk` library sees to it).
+/// - **requests**, the clients' to the driver: a message whose first
+///   byte is its op, with one handle, the channel to reply on; the reply
+///   is one message there, its first byte a status. Ops below
+///   `DRIVER_OPS` are the DDK's (`INFO`); a driver's own start there.
+/// - **the manager's own**: `drivers` in the registry for clients
+///   (`OPEN`), `drivers.admin` for the shell (`LIST`, `KILL`, ...).
+///
+/// 0.x: nothing here is promised yet (the DDK is unstable); `VERSION`
+/// is in every START, and a driver refuses another major.
+pub mod ddk {
+    /// The DDK's version (the protocol's, the START message's).
+    pub const VERSION_MAJOR: u8 = 0;
+    pub const VERSION_MINOR: u8 = 1;
+
+    /// Control: the first message on a driver's standard input, with
+    /// three handles - its device, its DMA memory, its requests' end.
+    pub const START: u8 = 1;
+    /// Control: "are you there?" - answered with PONG on the same channel.
+    pub const PING: u8 = 2;
+    pub const PONG: u8 = 3;
+
+    /// Requests: the DDK's own - answered by the library: OK, then the
+    /// driver's name, a 0 byte, and the DDK's version ("0.1").
+    pub const INFO: u8 = 0;
+    /// The first op a driver may use for its own requests.
+    pub const DRIVER_OPS: u8 = 0x10;
+
+    /// Replies' first byte.
+    pub const OK: u8 = 0;
+    pub const UNSUPPORTED: u8 = 1;
+    pub const BAD_REQUEST: u8 = 2;
+    pub const BUSY: u8 = 3;
+    /// The device did not answer within the driver's timeout.
+    pub const DEVICE_HUNG: u8 = 4;
+    /// The device broke its specification (a used entry naming a buffer
+    /// it was not given, a length past the buffer, an index too far
+    /// ahead): the driver resets it.
+    pub const DEVICE_LIED: u8 = 5;
+    /// The device reads as all ones: taken out, or dead.
+    pub const DEVICE_GONE: u8 = 6;
+
+    /// The harness's lies (`drivers.admin`'s LIES; the START's `lies`):
+    /// what the library tells the driver in the device's place. None on
+    /// any real run.
+    pub const LIES_NONE: u8 = 0;
+    /// After each interrupt, the used ring's newest entry names a
+    /// descriptor the driver never gave.
+    pub const LIES_INDEX: u8 = 1;
+    /// ... its length past what the buffer holds.
+    pub const LIES_LENGTH: u8 = 2;
+    /// ... the used index moved more than a ring ahead.
+    pub const LIES_JUMP: u8 = 3;
+    /// Every wait of the interrupt returns at once, with nothing done.
+    pub const LIES_STORM: u8 = 4;
+    /// Every register read is all ones, writes go nowhere: a device
+    /// taken out of its slot.
+    pub const LIES_GONE: u8 = 5;
+    pub const LIES_MAX: u8 = LIES_GONE;
+
+    /// A lie's name, as the harness and the log say it.
+    pub const fn lie_name(lie: u8) -> &'static str {
+        match lie {
+            LIES_NONE => "none",
+            LIES_INDEX => "index",
+            LIES_LENGTH => "length",
+            LIES_JUMP => "jump",
+            LIES_STORM => "storm",
+            LIES_GONE => "gone",
+            _ => "?",
+        }
+    }
+
+    /// A lie by its name.
+    pub fn lie_named(name: &str) -> Option<u8> {
+        (LIES_NONE..=LIES_MAX).find(|&lie| lie_name(lie) == name)
+    }
+
+    /// The longest driver name: as an app's (a-z, 0-9, '-').
+    pub const NAME_MAX: usize = 32;
+    /// A driver's timeout, in seconds: at least 1, at most 10.
+    pub const TIMEOUT_MAX: u8 = 10;
+    /// The harness's request: at most this many bytes.
+    pub const TEST_MAX: usize = 64;
+
+    /// The START message: what a driver is told of its device, after the
+    /// START byte.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Start {
+        pub major: u8,
+        pub minor: u8,
+        /// `LIES_*`: LIES_NONE but under the harness.
+        pub lies: u8,
+        /// Seconds: the longest a request may take when the device answers.
+        pub timeout: u8,
+        pub name: [u8; NAME_MAX],
+        pub name_len: u8,
+        /// The device: where it is, what it is, and its DMA memory's
+        /// physical address and size (`dma_physical`, `dma_size`).
+        pub info: super::PciDeviceInfo,
+    }
+
+    impl Start {
+        pub const SIZE: usize = 1 + 5 + NAME_MAX + super::PciDeviceInfo::SIZE;
+
+        pub fn new(name: &str, timeout: u8, lies: u8, info: super::PciDeviceInfo) -> Option<Start> {
+            if name.is_empty() || name.len() > NAME_MAX {
+                return None;
+            }
+            let mut bytes = [0u8; NAME_MAX];
+            bytes[..name.len()].copy_from_slice(name.as_bytes());
+            Some(Start { major: VERSION_MAJOR, minor: VERSION_MINOR, lies, timeout, name: bytes, name_len: name.len() as u8, info })
+        }
+
+        pub fn name(&self) -> &str {
+            core::str::from_utf8(&self.name[..usize::from(self.name_len).min(NAME_MAX)]).unwrap_or("?")
+        }
+
+        pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+            let mut b = [0u8; Self::SIZE];
+            b[0] = START;
+            b[1..6].copy_from_slice(&[self.major, self.minor, self.lies, self.timeout, self.name_len]);
+            b[6..6 + NAME_MAX].copy_from_slice(&self.name);
+            b[6 + NAME_MAX..].copy_from_slice(&self.info.to_bytes());
+            b
+        }
+
+        /// None for anything that is not a whole START: another length,
+        /// another first byte, a name too long or not UTF-8, a lie or a
+        /// timeout out of range.
+        pub fn from_bytes(b: &[u8]) -> Option<Start> {
+            if b.len() != Self::SIZE || b[0] != START {
+                return None;
+            }
+            let (major, minor, lies, timeout, name_len) = (b[1], b[2], b[3], b[4], b[5]);
+            if usize::from(name_len) > NAME_MAX || name_len == 0 || lies > LIES_MAX || timeout == 0 || timeout > TIMEOUT_MAX {
+                return None;
+            }
+            let mut name = [0u8; NAME_MAX];
+            name.copy_from_slice(&b[6..6 + NAME_MAX]);
+            core::str::from_utf8(&name[..usize::from(name_len)]).ok()?;
+            let info = super::PciDeviceInfo::from_bytes(&b[6 + NAME_MAX..])?;
+            Some(Start { major, minor, lies, timeout, name, name_len, info })
+        }
+    }
+
+    /// The clients' channel (`drivers`): OPEN, then the driver's name. The
+    /// answer: [OK] [timeout] [test's length] [test's bytes], with one
+    /// handle, a send-only end of the driver's requests; or [NOT_FOUND].
+    pub const OPEN: u8 = 1;
+    pub const NOT_FOUND: u8 = 7;
+    /// `drivers.admin`: LIST (the answer: one line a driver, text);
+    /// KILL, RESTART, ESCAPE then a name; LIES then the lie, then a name.
+    /// Each answered [OK] or [NOT_FOUND], then text saying what was done.
+    pub const LIST: u8 = 1;
+    pub const KILL: u8 = 2;
+    pub const RESTART: u8 = 3;
+    pub const LIES: u8 = 4;
+    pub const ESCAPE: u8 = 5;
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_start_reads_back_and_a_bad_one_does_not() {
+            let info = crate::PciDeviceInfo { bus: 0, device: 5, function: 0, vendor_id: 0x1af4, device_id: 0x1044, dma_physical: 0x1234_5000, dma_size: 4 * 4096, class: 0, subclass: 0xff, ..Default::default() };
+            let start = Start::new("vrng", 1, LIES_INDEX, info).unwrap();
+            let bytes = start.to_bytes();
+            let back = Start::from_bytes(&bytes).unwrap();
+            assert_eq!(back, start);
+            assert_eq!(back.name(), "vrng");
+            assert_eq!(back.info.dma_physical, 0x1234_5000);
+            assert!(Start::from_bytes(&bytes[1..]).is_none());
+            for (at, value) in [(0, PING), (3, LIES_MAX + 1), (4, 0), (4, TIMEOUT_MAX + 1), (5, 0), (5, NAME_MAX as u8 + 1), (6, 0xff)] {
+                let mut bad = bytes;
+                bad[at] = value;
+                assert!(Start::from_bytes(&bad).is_none(), "byte {at} = {value}");
+            }
+            assert!(Start::new("", 1, 0, info).is_none());
+            assert!(Start::new(&"x".repeat(NAME_MAX + 1), 1, 0, info).is_none());
+        }
+
+        #[test]
+        fn every_lie_has_a_name_that_reads_back() {
+            for lie in LIES_NONE..=LIES_MAX {
+                assert_eq!(lie_named(lie_name(lie)), Some(lie));
+            }
+            assert_eq!(lie_named("?"), None);
+        }
     }
 }
 
