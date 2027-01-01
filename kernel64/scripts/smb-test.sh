@@ -220,9 +220,10 @@ said "^\[smbfs\] quiet \(//10\.0\.2\.2:$quiet_port/share\) is down: the server d
 said "^\[smbfs\] unmounted box" "smb unmount did not unmount"
 # What ls and the second smb list said, in the order typed (each line
 # the shell runs is in the log as `[shell] line: "..."`).
-LISTED=$(awk '/\[shell\] line: "ls \/mnt\/smb\/box\/share"/ { n++ } n { print }' "$LOG")
+LISTED=$(awk '/\[shell\] line: "ls \/mnt\/smb\/box\/share"/ { n++ } n == 1 { print }' "$LOG" | sed '/\[shell\] ran/q')
 printf '%s\n' "$LISTED" | grep -aEq '(^| )hello\.txt' || fail "ls did not list hello.txt on the share"
 printf '%s\n' "$LISTED" | grep -aEq '(^| )big\.bin' || fail "ls did not list big.bin on the share"
+printf '%s\n' "$LISTED" | grep -aEq '(^| )gone\.txt' || fail "ls did not list gone.txt on the share before rm"
 AFTER=$(awk '/\[shell\] line: "ls \/mnt\/smb\/box\/share"/ { n++ } n == 2 { print }' "$LOG" | sed '/smb mount /q')
 printf '%s\n' "$AFTER" | grep -aEq '(^| )moved\.txt' || fail "ls after the changes did not list moved.txt"
 printf '%s\n' "$AFTER" | grep -aEq '(^| )made/?' || fail "ls after the changes did not list made"
