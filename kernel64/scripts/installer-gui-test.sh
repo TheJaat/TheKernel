@@ -45,8 +45,8 @@ ROOT=$(cd "$HERE/../../.." && pwd)
 TFSTOOL=${TFSTOOL:-$ROOT/tools/tfstool-rs/target/release/tfstool}
 OVMF=${OVMF:?the UEFI firmware}
 SIZE=128M
-ADA=sesame-ada-5
-BEA=sesame-bea-9
+ADA=tulip-river-58
+BEA=amber-stone-31
 
 fail() {
     echo "FAIL: $1 (logs: $LOG.refuse, $LOG.install, $LOG.uefi, $LOG.bios, $LOG.plain)"
@@ -68,7 +68,8 @@ line() { echo "$(keys "$1") ret ~"; }
 # A step of the installer reached: its title in the log after the last key.
 at() { echo "next:[installer],step:,$(echo "$1" | tr ' ' ',')"; }
 shot() { echo "!screendump,$LOG.$1.ppm"; }
-# The installer started from the shell, its window open.
+# The installer started from the shell, its window open (the welcome
+# step, which is not said as a step: only those moved to are).
 start() { echo "$(keys 'installer') spc shift-7 ret next~~:[installer],window"; }
 # The user step filled: the name, the password, it again; Enter is Next.
 user() { echo "$(keys "$1") tab $(keys "$2") tab $(keys "$2") ret"; }
@@ -84,6 +85,7 @@ has_table() { # has_table IMAGE: the first or the backup GPT header
 "$TFSTOOL" get "$DISK" bin/installer > /dev/null 2>&1 || fail "no /bin/installer on the test disk"
 
 # --- 1. Refusals, and a disk failing part way. --------------------------
+rm -f "$LOG".*.ppm
 for n in 1 2 3; do
     rm -f "$LOG.r$n" && head -c "$SIZE" /dev/urandom > "$LOG.r$n" 2>/dev/null \
         && [ "$(stat -c %s "$LOG.r$n")" -eq $((128 << 20)) ] || fail "cannot make disk $n"
@@ -103,7 +105,7 @@ sector = "153600"
 once = "off"
 EOF
 
-refuse="$(start) $(at 'Install TheTaaJ') ret $(at 'Choose the disk') ret $(at 'The first user') $(user ada $ADA)"
+refuse="$(start) ret $(at 'Choose the disk') ret $(at 'The first user') $(user ada $ADA)"
 refuse="$refuse $(at 'Encryption') ret $(at 'Check the password') $(keys $ADA) ret $(at 'Confirm')"
 # The confirmation typed wrong: Install refused, nothing written.
 refuse="$refuse $(keys 'erase disk 2') ret next:[installer],refused: $(shot refused)"
@@ -112,10 +114,10 @@ back="esc $(at 'Check the password') esc $(at 'Encryption') esc $(at 'The first 
 refuse="$refuse $back"
 # Disk 2 to the confirmation, its phrase typed but Enter never pressed:
 # Escape back and out, nothing written.
-refuse="$refuse $(start) $(at 'Install TheTaaJ') ret $(at 'Choose the disk') down next:[installer],chosen:,disk,2 ret $(at 'The first user') $(user ada $ADA)"
+refuse="$refuse $(start) ret $(at 'Choose the disk') down next:[installer],chosen:,disk,2 ret $(at 'The first user') $(user ada $ADA)"
 refuse="$refuse $(at 'Encryption') ret $(at 'Check the password') $(keys $ADA) ret $(at 'Confirm') $(keys 'erase disk 2') $back"
 # Disk 3, confirmed: the install starts, and fails part way.
-refuse="$refuse $(start) $(at 'Install TheTaaJ') ret $(at 'Choose the disk') down down next:[installer],chosen:,disk,3 ret $(at 'The first user') $(user ada $ADA)"
+refuse="$refuse $(start) ret $(at 'Choose the disk') down down next:[installer],chosen:,disk,3 ret $(at 'The first user') $(user ada $ADA)"
 refuse="$refuse $(at 'Encryption') ret $(at 'Check the password') $(keys $ADA) ret $(at 'Confirm') $(keys 'erase disk 3') ret"
 refuse="$refuse next~~:[installer],failed: $(shot failed) ret next:[installer],closed,at ~"
 refuse="$refuse $(keys 'echo == end ==') ret ~"
@@ -143,13 +145,14 @@ rm -f "$LOG.r1" "$LOG.r2" "$LOG.r3"
 TARGET=$LOG.target
 PLAIN=$LOG.plaindisk
 rm -f "$TARGET" "$PLAIN" && truncate -s "$SIZE" "$TARGET" && truncate -s "$SIZE" "$PLAIN" || fail "cannot make the target disks"
-install="$(start) $(shot welcome) $(at 'Install TheTaaJ') ret $(at 'Choose the disk') $(shot disk) ret"
-install="$install $(at 'The first user') $(user ada $ADA) $(at 'Encryption') $(shot encryption) ret"
+install="$(start) $(shot welcome) ret $(at 'Choose the disk') next:[installer],chosen:,disk,1 pause $(shot disk) ret"
+# The user step's picture with its fields filled: the passwords as dots.
+install="$install $(at 'The first user') $(keys ada) tab $(keys $ADA) tab $(keys $ADA) pause $(shot user) ret $(at 'Encryption') $(shot encryption) ret"
 install="$install $(at 'Check the password') $(keys $ADA) ret $(at 'Confirm') $(shot confirm)"
 install="$install $(keys 'erase disk 1') ret $(at 'Installing') $(shot installing) next~~:[installer],done: $(shot done) ret next:[installer],closed,at ~"
 # Plain: Do not encrypt, then its warning acknowledged.
-install="$install $(start) $(at 'Install TheTaaJ') ret $(at 'Choose the disk') down next:[installer],chosen:,disk,2 ret"
-install="$install $(at 'The first user') $(user bea $BEA) $(at 'Encryption') tab ret $(shot plain) tab ret next:[installer],plain,chosen tab ret"
+install="$install $(start) ret $(at 'Choose the disk') down next:[installer],chosen:,disk,2 ret"
+install="$install $(at 'The first user') $(user bea $BEA) $(at 'Encryption') tab ret pause $(shot plainwarn) tab ret next:[installer],plain,chosen tab ret"
 install="$install $(at 'Check the password') $(keys $BEA) ret $(at 'Confirm') $(keys 'erase disk 2') ret next~~:[installer],done: ret next:[installer],closed,at ~"
 install="$install $(keys 'echo == end ==') ret ~"
 echo "Booting x86_64 from the ISO: two installs, encrypted and plain (log: $LOG.install)..."
@@ -212,7 +215,11 @@ has "$LOG.plain" '^plain$' "a file written on the plain install could not be rea
 
 # The passwords: in no log, at any boot.
 for log in "$LOG.refuse" "$LOG.install" "$LOG.uefi" "$LOG.bios" "$LOG.plain"; do
-    hasnt "$log" 'sesame' "a password is in the log"
+    hasnt "$log" 'tulip-river|amber-stone' "a password is in the log"
+done
+# The screenshots, each taken (QEMU's screendump writes the file).
+for picture in refused failed welcome disk user encryption confirm installing done plainwarn; do
+    [ -s "$LOG.$picture.ppm" ] || fail "no screenshot of the $picture step"
 done
 rm -f "$TARGET" "$PLAIN" "$LOG.blkdebug"
 echo "installer: driven by keys, it refused a wrong confirmation and left two cancelled disks as they were, failed part way on a failing disk leaving no table, installed encrypted with a first user and plain after the warning; the encrypted disk booted by UEFI and by BIOS to ada's log-in, which unlocked it, and the plain one to bea's"
