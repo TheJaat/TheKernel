@@ -78,7 +78,7 @@ read -r ours theirs < "$LOG.ports"
 step() {
     echo "$(keys "udpsend 10.0.2.2 9000 $1") ret ~"
 }
-KEYS="$(keys 'tcpecho 7 1') spc shift-7 ret ~ $(keys 'cnet serve 8000 1') spc shift-7 ret ~ \
+KEYS="$(keys 'tcpecho 7 1') spc shift-7 ret ~ $(keys 'cnet serve 8000 1') spc shift-7 ret see~~:8000,is,opened,through \
 $(step closed) \
 $(keys 'netfilter in accept tcp port 8000') ret ~ $(keys 'netfilter in reject tcp port 8001') ret ~ $(step open) \
 $(keys 'tcpsend 10.0.2.2 5000') ret ~ \
