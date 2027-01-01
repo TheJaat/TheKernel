@@ -577,9 +577,11 @@ pub mod call {
     /// will come - a touch of a page not there fails at once, as after
     /// `pager::ORPHAN_WAIT_NS` (the service cannot give the pages again:
     /// the file changed while it was not there, say). Needs WRITE (a
-    /// pager's handle has it). AccessDenied while its pager is still
-    /// there (the channel's other end open): a live pager is never
-    /// replaced.
+    /// pager's handle has it), and for a `pager::FILE` object
+    /// `rights::PAGER` too, as MEMORY_SUPPLY does (memattach-pager-1): a
+    /// program's handle to map the file, WRITE or not, never attaches.
+    /// AccessDenied while its pager is still there (the channel's other
+    /// end open): a live pager is never replaced.
     ///
     /// While its pager is gone and no new one attached, a toucher of a
     /// page not there waits for one, up to `pager::ORPHAN_WAIT_NS` from
@@ -4212,11 +4214,12 @@ pub mod rights {
     /// is granted.
     pub const POWER: u32 = 1 << 8;
     /// A `pager::FILE` object's pager (j79-shared-1): MEMORY_SUPPLY on
-    /// it, every op. **Not in ALL**: only the handle MEMORY_PAGED returns
-    /// for such an object has it, and a copy keeps it only if asked
-    /// for - so a program given a handle to map the file (without it)
-    /// can never answer, lose, read or write the object's pages as its
-    /// pager. Meaningless on any other object.
+    /// it, every op, and MEMORY_ATTACH (memattach-pager-1). **Not in
+    /// ALL**: only the handle MEMORY_PAGED returns for such an object
+    /// has it, and a copy keeps it only if asked for - so a program
+    /// given a handle to map the file (without it) can never answer,
+    /// lose, read or write the object's pages as its pager, nor attach
+    /// itself as one. Meaningless on any other object.
     pub const PAGER: u32 = 1 << 9;
     /// Every right there is: what a duplicate may ask for.
     pub const KNOWN: u32 = ALL | POWER | PAGER;

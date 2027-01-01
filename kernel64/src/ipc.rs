@@ -1653,6 +1653,17 @@ fn pager_side(object: &Object) -> Result<Arc<MemoryObject>, Error> {
 fn pager_of(handle: Handle) -> Result<Arc<MemoryObject>, Error> {
     let process = me()?;
     let handles = process.handles.lock();
+    pager_in(&handles, handle)
+}
+
+/// `pager_of` in a table already locked: MEMORY_SUPPLY's check, and
+/// MEMORY_ATTACH's (memattach-pager-1) - attaching a pager is a pager's
+/// call too. With WRITE alone, a program given a FILE object's handle to
+/// map it writable could make itself the object's pager once the file
+/// service had gone: every other mapping's page not there then asked of
+/// it and never answered, no deadline to end the wait, and every dirty
+/// page sent to it (STORE) and dropped, no one else ever to have it.
+fn pager_in(handles: &kernel64::cap::CapTable<Object>, handle: Handle) -> Result<Arc<MemoryObject>, Error> {
     let object = pager_side(handles.get(handle, Rights(rights::WRITE))?)?;
     if object.pager().is_some_and(|paged| paged.file) && handles.get(handle, Rights(rights::PAGER)).is_err() {
         return Err(Error::AccessDenied);
@@ -2751,12 +2762,13 @@ fn supply_evict(object: &Arc<MemoryObject>, offset: u64) -> Result<u64, Error> {
 /// MEMORY_ATTACH (k88-restart-1): a new pager for a paged object whose
 /// pager is gone, asked through `channel` (an end the caller made, kept
 /// by the object as MEMORY_PAGED's) with `key` in each message - or, with
-/// `channel` 0, word that none will come.
+/// `channel` 0, word that none will come. The rights MEMORY_SUPPLY needs
+/// (`pager_in`): WRITE, and for a FILE object `rights::PAGER` too.
 pub fn memory_attach(handle: Handle, channel: Handle, key: u64) -> Result<u64, Error> {
     let process = me()?;
     let (object, pager) = {
         let handles = process.handles.lock();
-        let object = pager_side(handles.get(handle, Rights(rights::WRITE))?)?;
+        let object = pager_in(&handles, handle)?;
         let pager = match channel {
             0 => None,
             channel => match handles.get(channel, Rights(rights::SEND))? {

@@ -62,6 +62,7 @@ ran=$(grep -anE '^pagerrestart: a toucher waiting for a page its pager never gav
 [ -n "$woke" ] && [ "$woke" -lt "$ran" ] || fail "a toucher waiting for an unanswered page was not woken by its pager's close"
 has '^pagerrestart: its pager gone, a page there was read; one not there failed \(EFAULT\) after [0-9]+ ticks, and at once after that$' "a touch of a page whose pager is gone did not fail after the wait"
 has '^pagerrestart: told no pager will come, a page not there failed at once$' "a touch with no pager to come did not fail at once"
+has '^pagerrestart: a file object.s pager gone, a program.s handle \(WRITE, no PAGER\) was refused MEMORY_ATTACH and MEMORY_SUPPLY; the pager.s handle attached and gave the page$' "a program's handle to a file object (no PAGER) attached as its pager, or the pager's own handle could not (memattach-pager-1)"
 has "^\[fs\] paged objects taken back from the last one: 2 given a new pager, 1 whose file's version is gone \(SIGBUS for a page not read yet\), 0 ended meanwhile$" "the restarted file service did not take back its paged objects"
 # /pagerlate touched pages while fs was gone: the kernel found the pager
 # gone then, after the kill, before fs was back.
