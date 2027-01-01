@@ -89,12 +89,83 @@ impl Access {
     }
 }
 
+/// A range of pages and their access.
+type Piece = (Range<u64>, Access);
+
+/// Ranges a record holds in itself, before it takes memory of the
+/// kernel's heap: a thread stack's guard page is one, a read-only mmap
+/// one, a JIT buffer's code and the rest two or three.
+const INLINE: usize = 3;
+
+/// A short list of pieces, in place while it is short (mem-fast-2): a
+/// reservation's first `mprotect` took an allocation for its record,
+/// and every `mprotect` another for a moment, from the kernel's general
+/// heap, with its lock and interrupts off. Longer, it is a Vec - kept,
+/// once made, so that a list going up and down past INLINE does not
+/// allocate each time. (`set`'s own list of what is kept is one too:
+/// for a record already long, it still takes a Vec for a moment.)
+enum Pieces {
+    Inline { len: u8, items: [Piece; INLINE] },
+    Spilled(Vec<Piece>),
+}
+
+impl Pieces {
+    const EMPTY: Piece = (0..0, Access::None);
+
+    const fn new() -> Pieces {
+        Pieces::Inline { len: 0, items: [Self::EMPTY; INLINE] }
+    }
+
+    fn push(&mut self, piece: Piece) {
+        match self {
+            Pieces::Inline { len, items } if (*len as usize) < INLINE => {
+                items[*len as usize] = piece;
+                *len += 1;
+            }
+            Pieces::Inline { items, .. } => {
+                let mut all = Vec::with_capacity(2 * INLINE);
+                all.extend(items.iter_mut().map(|item| core::mem::replace(item, Self::EMPTY)));
+                all.push(piece);
+                *self = Pieces::Spilled(all);
+            }
+            Pieces::Spilled(all) => all.push(piece),
+        }
+    }
+
+    fn clear(&mut self) {
+        match self {
+            Pieces::Inline { len, .. } => *len = 0,
+            Pieces::Spilled(all) => all.clear(),
+        }
+    }
+}
+
+impl core::ops::Deref for Pieces {
+    type Target = [Piece];
+
+    fn deref(&self) -> &[Piece] {
+        match self {
+            Pieces::Inline { len, items } => &items[..*len as usize],
+            Pieces::Spilled(all) => all,
+        }
+    }
+}
+
+impl core::ops::DerefMut for Pieces {
+    fn deref_mut(&mut self) -> &mut [Piece] {
+        match self {
+            Pieces::Inline { len, items } => &mut items[..*len as usize],
+            Pieces::Spilled(all) => all,
+        }
+    }
+}
+
 pub struct Protections {
     /// The access of every page not in `changed`.
     usual: Access,
     /// Sorted, not overlapping, not touching another of the same
     /// access, and never `usual`.
-    changed: Vec<(Range<u64>, Access)>,
+    changed: Pieces,
     /// The part of the reservation whose pages the kernel is changing
     /// right now - `mprotect` or `MADV_DONTNEED`, a chunk at a time with
     /// its locks let go between (K?-long-unmap) - if any. One at a time:
@@ -106,7 +177,7 @@ pub struct Protections {
 
 impl Protections {
     pub fn new(usual: Access) -> Protections {
-        Protections { usual, changed: Vec::new(), walking: None }
+        Protections { usual, changed: Pieces::new(), walking: None }
     }
 
     /// Marks `range` as being walked. False, and nothing marked, if a
@@ -147,7 +218,7 @@ impl Protections {
     /// The access of every page of `range`, if they all have the same
     /// (K91: a 2 MiB page is filled only where they do).
     pub fn uniform(&self, range: Range<u64>) -> Option<Access> {
-        for (piece, _) in &self.changed {
+        for (piece, _) in self.changed.iter() {
             let overlaps = piece.start < range.end && range.start < piece.end;
             if overlaps && !(piece.start <= range.start && range.end <= piece.end) {
                 return None; // a piece cut by the range: two accesses in it
@@ -162,7 +233,7 @@ impl Protections {
             return false;
         }
         let mut at = range.start;
-        for (piece, access) in &self.changed {
+        for (piece, access) in self.changed.iter() {
             if piece.end <= range.start {
                 continue;
             }
@@ -199,8 +270,9 @@ impl Protections {
             return;
         }
         // What lies outside `range` stays, cut where `range` cuts it.
-        let mut kept: Vec<(Range<u64>, Access)> = Vec::with_capacity(self.changed.len() + 2);
-        for (piece, piece_access) in self.changed.drain(..) {
+        let mut kept = Pieces::new();
+        for (piece, piece_access) in self.changed.iter() {
+            let (piece, piece_access) = (piece.clone(), *piece_access);
             if piece.end <= range.start || piece.start >= range.end {
                 kept.push((piece, piece_access));
                 continue;
@@ -215,9 +287,13 @@ impl Protections {
         if access != self.usual {
             kept.push((range, access));
         }
-        kept.sort_by_key(|(piece, _)| piece.start);
+        // No two start at the same page (none overlap, none is empty):
+        // the order is the same unstable - which sorts in place, with no
+        // memory of the heap's.
+        kept.sort_unstable_by_key(|(piece, _)| piece.start);
+        self.changed.clear();
         // Neighbours with the same access become one.
-        for (piece, piece_access) in kept {
+        for (piece, piece_access) in kept.iter().cloned() {
             match self.changed.last_mut() {
                 Some((last, last_access)) if last.end == piece.start && *last_access == piece_access => last.end = piece.end,
                 _ => self.changed.push((piece, piece_access)),
@@ -392,6 +468,90 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// mem-fast-2: random changes of random ranges, against a list of
+    /// every page's access: `at`, `uniform` and `any_in` answer as it
+    /// does, the record keeps its rules (sorted, apart, neighbours of the
+    /// same access merged, never the usual one) - short in place, long
+    /// in a Vec, and back.
+    #[test]
+    fn random_changes_match_a_page_by_page_record() {
+        let mut seed = 0xD1B5_4A32_D192_ED03u64;
+        let mut next = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        let all = [Access::None, Access::Read, Access::ReadWrite, Access::ReadExecute];
+        const PAGES: u64 = 40;
+        let (mut spilled, mut inline_again) = (false, false);
+        for round in 0..200 {
+            let usual = all[(round % 3) as usize];
+            let mut p = Protections::new(usual);
+            let mut model = [usual; PAGES as usize];
+            let mut this_spilled = false;
+            for _ in 0..60 {
+                let a = next(PAGES + 1);
+                let b = next(PAGES + 1);
+                let range = a.min(b) * P..a.max(b) * P;
+                let access = all[next(4) as usize];
+                p.set(range.clone(), access);
+                for page in a.min(b)..a.max(b) {
+                    model[page as usize] = access;
+                }
+                // The record's rules.
+                let pieces: &[Piece] = &p.changed;
+                for (n, (piece, piece_access)) in pieces.iter().enumerate() {
+                    assert!(piece.start < piece.end && *piece_access != usual, "round {round}: {pieces:?}");
+                    if let Some((next_piece, next_access)) = pieces.get(n + 1) {
+                        assert!(piece.end <= next_piece.start, "sorted and apart: {pieces:?}");
+                        assert!(piece.end < next_piece.start || piece_access != next_access, "merged: {pieces:?}");
+                    }
+                }
+                this_spilled |= matches!(p.changed, Pieces::Spilled(_));
+                inline_again |= this_spilled && matches!(p.changed, Pieces::Inline { .. });
+                spilled |= this_spilled;
+                for page in 0..PAGES {
+                    assert_eq!(p.at(page * P + next(P)), model[page as usize], "round {round}: page {page}");
+                }
+                let a = next(PAGES);
+                let b = a + 1 + next(PAGES - a);
+                let range = a * P..b * P;
+                let same = model[a as usize..b as usize].iter().all(|&x| x == model[a as usize]);
+                assert_eq!(p.uniform(range.clone()), same.then_some(model[a as usize]), "round {round}: {range:#x?}");
+                for which in all {
+                    let any = model[a as usize..b as usize].contains(&which);
+                    assert_eq!(p.any_in(range.clone(), |x| x == which), any, "round {round}: {which:?} in {range:#x?}");
+                }
+            }
+        }
+        assert!(spilled, "a long record was made");
+        assert!(!inline_again, "once spilled, the Vec is kept");
+    }
+
+    /// The short cases take no memory of the heap's: the record and the
+    /// change's own list stay in place.
+    #[test]
+    fn short_records_stay_in_place() {
+        let mut p = Protections::new(Access::ReadWrite);
+        p.set(0..P, Access::None); // a stack's guard
+        assert!(matches!(p.changed, Pieces::Inline { len: 1, .. }));
+        p.set(4 * P..8 * P, Access::Read);
+        p.set(5 * P..6 * P, Access::ReadWrite); // cut in two: three pieces
+        assert!(matches!(p.changed, Pieces::Inline { len: 3, .. }));
+        assert_eq!(p.at(5 * P), Access::ReadWrite);
+        assert_eq!(p.at(6 * P), Access::Read);
+        p.set(0..10 * P, Access::ReadWrite); // all back
+        assert_eq!(p.changed(), 0);
+        p.set(0..P, Access::None);
+        p.set(2 * P..3 * P, Access::Read);
+        p.set(4 * P..5 * P, Access::None);
+        p.set(6 * P..7 * P, Access::Read);
+        assert!(matches!(p.changed, Pieces::Spilled(_)), "a fourth: in a Vec");
+        assert_eq!((p.at(0), p.at(P), p.at(2 * P), p.at(4 * P), p.at(6 * P), p.at(7 * P)),
+                   (Access::None, Access::ReadWrite, Access::Read, Access::None, Access::Read, Access::ReadWrite));
     }
 
     /// `any_in` finds an access in the gaps between changed ranges (the

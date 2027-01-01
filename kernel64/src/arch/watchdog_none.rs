@@ -1,7 +1,8 @@
 //! The hardware watchdog where the kernel has none to drive (K223):
-//! RISC-V and LoongArch. The first layer - a hung CPU found by another
+//! RISC-V, LoongArch, x86 (32-bit), ARMv7, MIPS64, PowerPC64, s390x and
+//! SPARC64. The first layer - a hung CPU found by another
 //! CPU's beat and reported (`kernel/watchdog.rs`) - works here as on
-//! x86; the machine then stays stopped rather than resets. (AArch64's
+//! x86-64; the machine then stays stopped rather than resets. (AArch64's
 //! was this file until k223-arm-1 gave it the SBSA watchdog and
 //! pseudo-NMIs: `arch/aarch64/watchdog.rs`.)
 

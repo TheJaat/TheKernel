@@ -684,7 +684,7 @@ fn handle(vector: u64, frame: &mut Frame) {
                 let fault = if fetch { crate::process::fetch_in(fault_address()) } else { crate::process::fault_in(fault_address(), abort.access == Access::Write) };
                 match fault {
                     crate::process::Fault::Filled => {
-                        crate::signals::on_return(frame);
+                        crate::signals::on_return_filled(frame);
                         return;
                     }
                     crate::process::Fault::NotOurs => {}

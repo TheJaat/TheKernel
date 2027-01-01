@@ -566,6 +566,21 @@ impl Pages {
         }
     }
 
+    /// Fault-around (mem-fast-1): what a read's touch of page `n` by a
+    /// mapping with no entry for it would map, if the page is there -
+    /// its frame, and whether it is a tracked object's clean page (to be
+    /// mapped read-only, so its first write faults and marks it) - and
+    /// nothing changed: no zero page, no ask, no mark. The touch a
+    /// neighbour of a faulting page would take later, taken now
+    /// (`Touch::Map`, `Touch::MapClean`); None for any other page,
+    /// which is left to its own touch.
+    pub fn around(&self, n: u64) -> Option<(PhysAddr, bool)> {
+        match crate::nospec::get(&self.list, n as usize) {
+            Some(&Page::Present(frame)) => Some((frame, self.tracked && !self.is_dirty(n))),
+            _ => None,
+        }
+    }
+
     /// The first write's change (the module's step 1): page `n`, if
     /// Fresh, takes `frame` - zeroed and charged by the caller.
     pub fn begin_fill(&mut self, n: u64, frame: PhysAddr) -> Fill {
@@ -1089,6 +1104,35 @@ mod dirty_tests {
         assert_eq!(pages.touch(3, false, Entry::Empty), Touch::MapClean(PhysAddr::new(0x4000)));
         assert_eq!(pages.touch(3, true, Entry::Other), Touch::Upgrade(PhysAddr::new(0x4000)));
         assert!(pages.is_dirty(3));
+    }
+
+    #[test]
+    fn fault_around_maps_only_pages_there_as_a_read_would_and_changes_nothing() {
+        // A tracked object: clean pages read-only, dirty ones writable.
+        let mut pages = Pages::new_tracked(6, false, true).unwrap();
+        pages[0] = Page::Present(PhysAddr::new(0x1000));
+        pages[1] = Page::Present(PhysAddr::new(0x2000));
+        assert_eq!(pages.touch(1, true, Entry::Empty), Touch::Map(PhysAddr::new(0x2000)));
+        pages[2] = Page::Evicting(PhysAddr::new(0x3000));
+        pages[3] = Page::Asked;
+        let before: Vec<Page> = (0..6).map(|n| pages[n]).collect();
+        assert_eq!(pages.around(0), Some((PhysAddr::new(0x1000), true)));
+        assert_eq!(pages.around(1), Some((PhysAddr::new(0x2000), false)));
+        for n in [2, 3, 4, 5, 6, u64::MAX] {
+            assert_eq!(pages.around(n), None, "page {n}");
+        }
+        assert_eq!((0..6).map(|n| pages[n]).collect::<Vec<_>>(), before);
+        assert!(!pages.is_dirty(0) && pages.is_dirty(1), "no mark made");
+        // The same as a read's touch of an empty entry.
+        assert_eq!(pages.touch(0, false, Entry::Empty), Touch::MapClean(PhysAddr::new(0x1000)));
+        // An untracked ZERO object: a Fresh page is not mapped around
+        // (no zero page shown), a present one writable as its touch.
+        let mut zero = Pages::new_tracked(2, true, false).unwrap();
+        zero[1] = Page::Present(PhysAddr::new(0x5000));
+        assert_eq!(zero.around(0), None);
+        assert!(!zero.shown(), "the zero page is shown only by a touch");
+        assert_eq!(zero.around(1), Some((PhysAddr::new(0x5000), false)));
+        assert_eq!(zero.touch(1, false, Entry::Empty), Touch::Map(PhysAddr::new(0x5000)));
     }
 
     #[test]

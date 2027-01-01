@@ -171,10 +171,10 @@ grep -q '^host: ok: 5 checks; 3 connections from the machine served, 300029 byte
 
 # From the first free port (49152) - or, with the connections spread over
 # several shards (TAAJ_NET_SHARDS, said by net), the first of the next
-# eight free ones whose connection lands on the least-loaded shard (K203's
-# port_for, PORT_TRIES).
+# 32 free ones whose connection lands on the shard asked (net-fast-4's
+# claim_tcp_port, CLAIM_TRIES: 49152 to 49183).
 first_port=49152
-grep -aq 'connections spread over [0-9]* shards' "$LOG" && first_port='4915[2-9]'
+grep -aq 'connections spread over [0-9]* shards' "$LOG" && first_port='49(15[2-9]|1[6-7][0-9]|18[0-3])'
 said "^tcpsend: connected to 10\\.0\\.2\\.2:[0-9]+ from port $first_port" "tcpsend did not connect from the first free port"
 said '^tcpsend: \| hello from taaj' "the line sent to the host did not come back"
 said '^tcpsend: 300000 bytes sent, sum ([0-9a-f]{8})' "tcpsend did not send 300000 bytes"

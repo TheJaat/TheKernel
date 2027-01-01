@@ -92,6 +92,9 @@ ARCH=$1
 IMAGE=$2
 DISK=$3
 LOG=$4
+# The main log, kept: `set -- $ASKS` below takes $4 away, and later boots
+# point LOG at their own (widgets-1, bug 9).
+MAIN_LOG=$LOG
 HERE=$(dirname "$0")
 
 fail() {
@@ -322,6 +325,25 @@ steps="$steps $(keys 'display theme dark') ret next:window,1:,light,theme,off"
 # told (the terminal says it), then grey again.
 steps="$steps $(keys 'display text bgr') ret next:window,1:,subpixel,text,bgr"
 steps="$steps $(keys 'display text grey') ret next:window,1:,subpixel,text,grey"
+# The accent colour (look-1): blue - the start button, the focused
+# title bar - in a picture (taken again, 0.2 s apart, as the light
+# theme's: the last is looked at), then the amber again.
+steps="$steps $(keys 'display accent blue') ret see:[display],accent,#2b6cb0"
+for _ in 1 2 3 4 5 6; do steps="$steps !screendump,$LOG.accent.ppm"; done
+steps="$steps $(keys 'display accent amber') ret see:[display],accent,#e8a838"
+# Transparency (look-1): off - the panel solid - in a picture, then on
+# again. The accent's picture above is the frosted one.
+steps="$steps $(keys 'display transparency off') ret see:[display],transparency,off"
+for _ in 1 2 3 4 5 6; do steps="$steps !screendump,$LOG.solid.ppm"; done
+steps="$steps $(keys 'display transparency on') ret see:[display],transparency,on"
+# Theme packs (look-1): the system's Daylight loaded - the light theme,
+# the blue accent, the softer shadow - then a pack that breaks a rule
+# refused whole, the look saved as a pack, and TheTaaJ's put back.
+steps="$steps $(keys 'setting pack load daylight') ret see:[display],the,shape:,corners,8,shadow,1"
+steps="$steps $(keys 'echo pack = 1 > /tmp/bad.pack') ret $(keys 'echo name = x >> /tmp/bad.pack') ret $(keys 'echo shadow = 9 >> /tmp/bad.pack') ret"
+steps="$steps $(keys 'setting pack load < /tmp/bad.pack') ret"
+steps="$steps $(keys 'setting pack save Day') ret"
+steps="$steps $(keys 'setting pack load thetaaj') ret see:[display],the,shape:,corners,8,shadow,2"
 # Sticky keys' latches (K127, m8-small-1): shown in the panel and said -
 # Shift let go alone latched, again locked, a third time let go; then
 # off again. Mouse keys' speed set to the fastest and back to X's.
@@ -517,6 +539,34 @@ steps="$steps alt-tab next:focus:,window,6 alt-tab next:focus:,window,7,\"termin
 steps="$steps $(keys 'counter fullscreen') spc shift-7 ret see:[counter],full,screen,refused"
 steps="$steps meta_l-f see:covers,the,screen,(Super+F) see:[counter],covers,the,screen !screendump,$LOG.full.ppm"
 steps="$steps ctrl-alt-delete see:no,longer,covers,the,screen,(Ctrl+Alt+Delete) esc next:back,to,the,windows"
+# Files opens a file with a package's program (gaps-1): put-menu-package
+# gives pcounter's package bin/video too (a copy of counter) and the disk
+# /0films/clip.avi; no gui test disk has the system's video. Files from
+# the menu, at the root, its first row 0films/ chosen: Enter goes in
+# (".." and clip.avi), Down and Enter open clip.avi with `video`, found
+# only in /system/bin, checked against its package's signed hash and
+# given "windows" by its package's manifest: its window opens. Before
+# gaps-1 Files said "video did not start: no such program on the disk".
+# In stack-batch-2, with files-launch-1, Files asks the desk to open it
+# and the terminal's shell starts video (J99's /system/bin start), so
+# the line waited for is files-launch-1's "asked the desk to open".
+steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:Files,-,chosen,Files ret see:menu:,start,fileman next:[fileman],window"
+steps="$steps kp_enter next:[fileman],/0films:,2,entries down kp_enter next:[fileman],asked,the,desk,to,open,/0films/clip.avi,with,video next:[counter],window"
+# Files opens a picture in view and a text in edit (files-launch-1):
+# the disk has /0open (the root's second row, after gaps-1's 0films, in
+# stack-batch-2: Down chooses it) with a.png and b.txt
+# (put-open-files). Files from the menu; Enter goes into 0open (".."
+# and the two files); Down and Enter open a.png: Files asks the desk
+# (window request OpenPath), the desk the terminal's shell, which starts
+# view with view's own manifest's rights - its window opens and shows
+# the picture. Before, Files started it itself with no names at all,
+# and no window came. Files may ask because its manifest says `opens`.
+# q ends view; once the display has given the focus back to Files,
+# Down and Enter open b.txt in edit the same way (edit says the path
+# from the root without its '/': "opened 0open/b.txt").
+steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:Files,-,chosen,Files ret see:menu:,start,fileman next:[fileman],window"
+steps="$steps down kp_enter next:[fileman],/0open:,3,entries down kp_enter next:[fileman],asked,the,desk,to,open,/0open/a.png,with,view next:[view],/0open/a.png:"
+steps="$steps q next:[view],closed next:focus:,window down kp_enter next:[fileman],asked,the,desk,to,open,/0open/b.txt,with,edit next:[edit],opened,0open/b.txt:"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -607,6 +657,9 @@ said '\[display\] window 2 resized to 300x150' "counter's window did not take it
 said '\[display\] window 2: its program is asked to close it' "the close box did not ask counter to close"
 said '\[counter\] closed by its close box' "counter did not hear its close box"
 said '\[display\] window 2 closed' "counter's window did not go"
+# Its ghost (look-1): its last picture kept to fade and shrink where it
+# was - made before its memory was let go.
+said '\[display\] window 2 closing: ghost [0-9]+, [0-9]+x[0-9]+' "counter's window closed without its ghost (look-1)"
 said '\[process\] [0-9]+ "counter" exited with code 0' "counter did not end cleanly"
 said '\[shell\] line: "echo done"' "the keys did not go back to the shell after counter closed"
 # Another terminal (K?-more-terminals): its own window and shell, the
@@ -741,6 +794,44 @@ pale=$(light_cells "$LOG.light.ppm"); before=$(light_cells "$LOG.contrast-off.pp
 echo "the terminal's light theme (term-4): $pale pale pixels, $before before"
 [ "$pale" -ge 100000 ] || fail "the light theme did not draw the terminal pale (term-4): $pale pixels"
 [ "$before" -lt 1000 ] || fail "the dark theme's picture has the light theme's background (term-4): $before pixels"
+accent_cells() {
+    python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+print(sum(1 for i in range(0, len(pixels) - 2, 3) if pixels[i:i + 3] == bytes.fromhex(sys.argv[2])))
+' "$1" "$2"
+}
+said '\[display\] accent #2b6cb0 \(blue\), told to [1-9][0-9]* windows' "display accent blue did not reach the display (look-1)"
+said '\[display\] accent #e8a838 \(amber\), told to [1-9][0-9]* windows' "display accent amber did not bring the amber back (look-1)"
+blue=$(accent_cells "$LOG.accent.ppm" 2b6cb0); blue_before=$(accent_cells "$LOG.contrast-off.ppm" 2b6cb0)
+echo "the accent (look-1): $blue blue pixels, $blue_before before"
+[ "$blue" -ge 300 ] || fail "display accent blue did not draw the start button and the focused title bar blue (look-1): $blue pixels"
+[ "$blue_before" -lt 50 ] || fail "the amber picture already had the blue accent's colour (look-1): $blue_before pixels"
+# The same picture's counter, without the focus beside the terminal
+# (look-1's shadows and corners): its shadow the lighter one, its top
+# corners rounded and anti-aliased (look-check.py says what it found).
+python3 -I "$HERE/look-check.py" "$LOG.accent.ppm" || fail "the window without the focus is not drawn as look-1 draws it (look-check.py, $LOG.accent.ppm)"
+# The panel frosted (look-1): made once, the band's colour over the
+# blurred wallpaper - few of its pixels the solid band's exact colour
+# (0e1528, the dark theme's), where transparency off draws many.
+said '\[display\] the panel frosted: [0-9]+x[0-9]+, its colour at [0-9]+ of 255' "the panel was not frosted (look-1)"
+said '\[display\] transparency off' "display transparency off did not reach the display (look-1)"
+said '\[display\] transparency on' "display transparency on did not reach the display (look-1)"
+band_cells() {
+    python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+width, height = map(int, size.split())
+rows = min(height // 12, 40) - 1
+print(sum(1 for y in range(rows) for x in range(width) if pixels[3 * (y * width + x):3 * (y * width + x) + 3] == bytes.fromhex("0e1528")))
+' "$1"
+}
+frosted=$(band_cells "$LOG.accent.ppm"); solid=$(band_cells "$LOG.solid.ppm")
+echo "the panel (look-1): $frosted pixels of the solid band's colour frosted, $solid with transparency off"
+[ "$solid" -ge 10000 ] || fail "transparency off did not draw the panel solid (look-1): $solid pixels of its colour"
+[ "$frosted" -lt $((solid / 4)) ] || fail "the panel was not frosted (look-1): $frosted pixels of the solid colour, $solid solid"
 said '\[term\] window 1: pane 1 closed' "Ctrl+Shift+W did not close the tab's pane (K271)"
 said "\\[term\\] a mouse report for the program: press of button 0 at column [0-9]+, row [0-9]+, xterm's form" "a click did not come to the program as xterm's mouse report (K273)"
 said "\\[term\\] a mouse report for the program: release of button 0 .*xterm's form" "a release did not come to the program as xterm's mouse report (K273)"
@@ -768,8 +859,29 @@ shell_said 'raw: 1b 4f 4d' "the keypad's Enter did not come as ESC O M after ESC
 said '\[term\] window [0-9]+: every move of the pointer asked for' "the terminal did not ask for the pointer's moves for 1003 (term-8)"
 shell_said 'raw: 1b 5b 4d 43' "a move with no button held did not reach the program as a 1003 report (term-8)"
 said '\[term\] window [0-9]+: every move of the pointer no longer asked for' "the terminal did not give the pointer's moves back after 1003 was reset (term-8)"
+said '\[display\] the shape: corners 8 shadow 1' "setting pack load daylight did not reach the display's shadows (look-1)"
+[ "$(grep -ac '\[display\] light theme on' "$LOG")" -ge 2 ] || fail "setting pack load daylight did not turn the light theme on (look-1)"
+# The setting program's own lines: on AArch64 its output goes only to the
+# screen (shell_said, above).
+shell_said 'setting: the pack is refused, nothing changed: line 3: a value out of range' "a pack with shadow = 9 was not refused whole (look-1)"
+shell_said 'name = Day' "setting pack save did not write the look as a pack (look-1)"
+said '\[display\] the shape: corners 8 shadow 2' "setting pack load thetaaj did not bring the shadows back (look-1)"
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] menu search "fm": Files - chosen Files' "typing in the open menu did not search its programs by name or program (K233, ui-polish-1)"
+# Files' Open (files-launch-1): each program asked of the desk, started
+# by the shell with its own rights - its window open, its file read.
+said '\[display\] window [0-9]+ asked to open /0open/a\.png: asked of the terminal.s shell' "Files did not ask the desk to open the picture (files-launch-1)"
+shell_said '\[shell\] the panel asked to open /0open/a\.png' "the shell was not asked to open the picture Files opened (files-launch-1)"
+said '\[view\] /0open/a\.png: [0-9]+x[0-9]+, shown at [0-9]+x[0-9]+ in window [0-9]+' "view did not show the picture Files opened (files-launch-1)"
+said '\[edit\] opened /?0open/b\.txt: [0-9]+ lines, 23 bytes' "edit did not open the text Files opened (files-launch-1)"
+said '\[display\] program door [0-9]+: at most [0-9]+ windows, may cover the screen: no, may ask to open files' "Files' door was not given its manifest's opens (files-launch-1)"
+grep -aq 'asked to open .*refused' "$LOG" && fail "the desk refused Files' open: $(grep -a 'asked to open .*refused' "$LOG" | head -1) (files-launch-1)"
+# stack-batch-2: the shell starts the program Files named (one table,
+# gui::launcher::opener) - a film in video, not edit - and adds each
+# such program to its jobs without panicking (the list was borrowed).
+shell_said '\[shell\] the terminal asked to open /0films/clip\.avi: video started' "the shell did not open the film Files opened in video (stack-batch-2)"
+shell_said '\[shell\] the terminal asked to open /0open/b\.txt: edit started' "the shell did not open the text Files opened in edit (stack-batch-2)"
+grep -aq 'panicked at user/src/bin/shell.rs' "$LOG" && fail "the shell panicked: $(grep -a 'panicked at user/src/bin/shell.rs' "$LOG" | head -1) (stack-batch-2)"
 said '\[display\] menu search "zz": nothing - chosen none' "a search that matches nothing did not say so (K233)"
 # Notes and Package counter, the notes package's entry (k275-capi-1)
 # and pcounter's (j99-system-1), after the system's five - if the menu
@@ -781,10 +893,19 @@ said '\[display\] menu search "zz": nothing - chosen none' "a search that matche
 # clock and calendar), told by the first shell through
 # desktop.installed - by group, then name - then the packages' (both in
 # no group). The shell's own line is in the PC's log only.
+# And Video player (gaps-1): pcounter's package carries bin/video too
+# (put-menu-package), so /system/bin lists it - an optional entry shown
+# for a package's program (ui-polish-1) - from the same read as the
+# packages' entries: with them, or neither. Counted in the menu's line.
+# The shell's own list may name video too: it looks in /system/bin as
+# well (`tell_installed`), so when packages has put pcounter's package
+# at /system before the shell's first look, video is found there - "edit,
+# view, clock, calendar, video, mail", in stack-batch-2's second test64
+# ("[packages] in use at /system" first); alone, the shell looked first.
 if [ "$ARCH" = aarch64 ]; then
-    INSTALLED='edit, view, mail'; OPTIONAL_ROWS='Editor, Pictures, Mail'; MENU_ENTRIES=10; OPTIONAL_COUNT=3
+    INSTALLED='edit, view(, video)?, mail'; OPTIONAL_ROWS='Editor, Pictures(, Video player)?, Mail'; MENU_ENTRIES=11; OPTIONAL_COUNT=4
 else
-    INSTALLED='edit, view, clock, calendar, mail'; OPTIONAL_ROWS='Calendar, Clock, Editor, Pictures, Mail'; MENU_ENTRIES=12; OPTIONAL_COUNT=5
+    INSTALLED='edit, view, clock, calendar(, video)?, mail'; OPTIONAL_ROWS='Calendar, Clock, Editor, Pictures(, Video player)?, Mail'; MENU_ENTRIES=13; OPTIONAL_COUNT=6
 fi
 shell_said "\\[shell\\] the menu.s optional programs: $INSTALLED \\(told\\)" "the shell did not tell the display the optional programs in /bin (ui-polish-1)"
 said "\\[display\\] installed programs \\(from the shell\\): $INSTALLED[[:space:]]*\$" "the display did not take the installed programs from desktop.installed (ui-polish-1)"
@@ -960,7 +1081,7 @@ said '\[display\] menu: [0-9]+ entries, 2 from /system/apps' "the notes package'
 said '\[display\] menu search "notes": Notes - chosen Notes' "the menu's search did not find the notes package's entry (k275-capi-1)"
 said '\[display\] menu: start notes' "the menu did not start notes from its package's entry (k275-capi-1)"
 said "\\[display\\] window [0-9]+ \"notes\" opened, 520x340 at \\($NOTES_X, $NOTES_Y\\)" "notes' window did not open where expected (K275)"
-said '\[notes\] libtaajui 1\.3' "notes did not start, or not on libtaajui 1.3 (K275, k275-theme-1)"
+said '\[notes\] libtaajui 1\.4' "notes did not start, or not on libtaajui 1.4 (K275, widgets-1)"
 said '\[notes\] window open, 520x340; sketch at \(216, 252\) 296x80' "notes' sketch is not where the test presses it (K275)"
 # The theme by role (k275-theme-1): read through taaj_ui_theme_color
 # from the window - the dark theme's text on its window's colour, as
@@ -1176,6 +1297,115 @@ sys.exit(1 if bad else 0)
 PY
     grep -ao '\[browse\] /www/[a-z/]*index.html: .*' "$LOG" | sed 's/^/  /'
 fi
+
+# The toolkit's elements (widgets-1), on a fresh boot of its own on both
+# machines, by the keys alone: `widgets` opens its window, the drop-down
+# focused. Down chooses orange at once; Enter opens its list - a MENU
+# popup of the display's (K233), pictured - where Down, Down and Enter
+# choose green; Enter opens it again and Escape closes it, the window
+# staying. Tab to the name field: its tooltip shows 600 ms later, in a
+# TOOLTIP popup (pictured); typing sends it away; "Ada" and Enter say
+# what was chosen. Ctrl+Tab shows the tabs' second page (the field,
+# hidden, gives the focus to the tabs); Tab reaches its radio buttons,
+# said with their label and state, and Down chooses the next; then the
+# check box (Space checks it). The third page's text area takes two
+# lines; the fourth's scroll area is walked by Tab to its twelfth button,
+# scrolled into sight, and Enter presses it. The fifth: a password field,
+# said as one, whose text never reaches the log, and a split pane's
+# divider, reached by Tab and moved by Right. The sixth: a slider moved
+# by Right, a spin box stepped by Up, a busy bar that moves (reduce
+# motion is off). Ctrl+Page Up back to the
+# first page; Escape then closes the window.
+WIDGETS="$MAIN_LOG.widgets"
+# A see: or next: word's commas stand for spaces: the words waited for
+# hold no comma of their own (the checks below read the whole lines).
+W_STEPS="$(keys 'widgets') ret see:[widgets],window see:[widgets],says:,Colour"
+W_STEPS="$W_STEPS down see:[widgets],colour:,orange"
+W_STEPS="$W_STEPS kp_enter see:[app],list,shown,in,a,popup !screendump,$WIDGETS.list.ppm !screendump,$WIDGETS.list-b.ppm"
+W_STEPS="$W_STEPS down down kp_enter see:[widgets],colour:,green"
+W_STEPS="$W_STEPS kp_enter next:[app],list,shown,in,a,popup esc next:[app],list,closed,by,Escape"
+W_STEPS="$W_STEPS tab see:[app],tooltip,shown !screendump,$WIDGETS.tip.ppm !screendump,$WIDGETS.tip-b.ppm"
+W_STEPS="$W_STEPS $(keys 'Ada') kp_enter see:[widgets],ok:,green,for,Ada"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Adjust tab see:[widgets],says:,Size down see:[widgets],size:,Medium"
+W_STEPS="$W_STEPS tab see:not,checked spc see:[widgets],bold:,on"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Notes tab see:line,1,of,1 $(keys 'hi') kp_enter $(keys 'yo') see:[widgets],notes:,hi|yo"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,List tab see:Item,1 tab tab tab tab tab tab tab tab tab tab tab see:Item,12 kp_enter see:[widgets],item:,12 !screendump,$WIDGETS.list-page.ppm"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Panes tab next:empty $(keys 'q7zx') kp_enter see:[widgets],password:,4,characters"
+W_STEPS="$W_STEPS tab see:and,right right see:[widgets],split: !screendump,$WIDGETS.panes.ppm"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Values tab see:0,to,100 right see:[widgets],volume:,5 tab see:spin,box up see:[widgets],copies:,2 !screendump,$WIDGETS.values.ppm"
+W_STEPS="$W_STEPS ctrl-pgup next:[widgets],page:,Panes ctrl-pgup next:[widgets],page:,List ctrl-pgup next:[widgets],page:,Notes ctrl-pgup next:[widgets],page:,Adjust ctrl-pgup see:[widgets],page:,Choose esc see:[widgets],closed"
+echo "Booting $ARCH again for the toolkit's elements (log: $WIDGETS)..."
+if [ "$ARCH" = aarch64 ]; then
+    SCREEN=1 KEYS="$W_STEPS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 \
+-device ramfb -device virtio-keyboard-device -device virtio-tablet-device" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$WIDGETS" 90
+else
+    DISK="$DISK" SMP=1 KEYS="$W_STEPS" "$HERE/qemu-boot.sh" "$IMAGE" "$WIDGETS" 60
+fi 2> "$WIDGETS.waits"
+cat "$WIDGETS.waits" >&2
+grep -a 'never saw\|did not run\|stall' "$WIDGETS.waits" | grep -av "never saw 'reading [12] keys'\|never saw 'raw: " > "$WIDGETS.waits.bad"
+LOG=$WIDGETS
+[ -s "$WIDGETS.waits.bad" ] && fail "a wait of the typer ran out: $(head -1 "$WIDGETS.waits.bad") (widgets-1)"
+said '\[widgets\] window [0-9]+ open, 560x360' "widgets did not open its window (widgets-1)"
+said '\[widgets\] says: Colour, orange, combo box, 2 of 6' "the drop-down was not said with its label, role and place (widgets-1)"
+said '\[widgets\] colour: orange' "Down did not choose the next item of the drop-down (widgets-1)"
+said '\[display\] popup [0-9]+ \(menu\) of window [0-9]+ opened' "the drop-down's list was not a popup of the display's (widgets-1)"
+said '\[widgets\] colour: green' "Down, Down and Enter in the open list did not choose green (widgets-1)"
+said '\[app\] list closed by Escape' "Escape did not close the open list (widgets-1)"
+# The window stayed: the tooltip and the name came after that Escape.
+esc_at=$(grep -an '\[app\] list closed by Escape' "$LOG" | head -1 | cut -d: -f1)
+ok_at=$(grep -an '\[widgets\] ok: green for Ada' "$LOG" | head -1 | cut -d: -f1)
+[ -n "$ok_at" ] && [ "$ok_at" -gt "$esc_at" ] || fail "Escape in the open list closed the window, not the list (widgets-1)"
+said '\[display\] popup [0-9]+ \(tool tip\) of window [0-9]+ opened' "the name field's tooltip was not a popup of the display's (widgets-1)"
+said '\[widgets\] ok: green for Ada' "the name typed and Enter did not reach widgets (widgets-1)"
+said '\[widgets\] page: Adjust' "Ctrl+Tab did not show the second page of the tabs (widgets-1)"
+said '\[widgets\] says: Size, Small, radio button, checked, 1 of 3' "Tab did not reach the radio buttons on the page shown, or they were not said (widgets-1)"
+said '\[widgets\] size: Medium' "Down did not choose the next radio button (widgets-1)"
+said '\[widgets\] says: Size, Bold, check box, not checked' "Tab did not reach the check box, or it was not said (widgets-1)"
+said '\[widgets\] bold: on' "Space did not check the check box (widgets-1)"
+said '\[widgets\] notes: hi\|yo' "the text area did not take two lines (widgets-1)"
+said '\[widgets\] says: Items, Item 12, button' "Tab did not walk the scroll area to its last button (widgets-1)"
+said '\[widgets\] item: 12' "Enter on the scroll area's last button was not said (widgets-1)"
+said '\[widgets\] says: Password, password field, empty' "Tab did not reach the password field, or it was not said as one (widgets-1)"
+said '\[widgets\] password: 4 characters' "the password typed and Enter did not reach widgets (widgets-1)"
+grep -aq 'q7zx' "$LOG" && fail "the password's text reached the log (widgets-1)"
+said '\[widgets\] says: left and right, split, [0-9]+ percent' "Tab did not reach the split pane's divider, or it was not said (widgets-1)"
+said '\[widgets\] split: [0-9]+' "Right did not move the split pane's divider (widgets-1)"
+said '\[widgets\] busy bar: moving' "widgets did not start its busy bar moving (widgets-1)"
+said '\[widgets\] busy bar: a frame drawn' "the busy bar never drew a frame on the Values page (widgets-1)"
+said '\[widgets\] says: Volume, 0, slider, 0 to 100' "Tab did not reach the slider, or it was not said (widgets-1)"
+said '\[widgets\] volume: 5' "Right did not move the slider a step (widgets-1)"
+said '\[widgets\] says: Copies, 1, spin box, 1 to 99' "Tab did not reach the spin box, or it was not said (widgets-1)"
+said '\[widgets\] copies: 2' "Up did not step the spin box (widgets-1)"
+said '\[widgets\] page: Choose' "Ctrl+Page Up did not show the first page again (widgets-1)"
+said '\[widgets\] closed' "Escape did not close widgets (widgets-1)"
+# The pictures: the list's popup where the display said it put it, its
+# edge all round one colour (the theme's border), not the colour inside
+# it, and more than one colour within (its lit row, its text); the
+# tooltip's popup the same, its edge round the button's face.
+popup_check() {
+    python3 -I -c '
+import re, sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+width = int(size.split()[0])
+kind = sys.argv[3]
+found = [m for m in re.finditer(rb"\[display\] popup [0-9]+ \(" + kind.encode() + rb"\) of window [0-9]+ opened, ([0-9]+)x([0-9]+) at \((-?[0-9]+), (-?[0-9]+)\)", open(sys.argv[2], "rb").read())]
+w, h, x, y = (int(v) for v in found[-1].groups())
+at = lambda px, py: pixels[3 * (py * width + px):3 * (py * width + px) + 3]
+edge = at(x, y)
+ring = [at(px, y) for px in range(x, x + w)] + [at(px, y + h - 1) for px in range(x, x + w)] + [at(x, py) for py in range(y, y + h)] + [at(x + w - 1, py) for py in range(y, y + h)]
+inside = set(at(px, py) for px in range(x + 1, x + w - 1) for py in range(y + 1, y + h - 1))
+panel = at(x + w // 2, y + h - 2)
+ok = all(p == edge for p in ring) and edge != panel and len(inside) >= 2
+verdict = "ok" if ok else "WRONG"
+print(f"{kind} at ({x}, {y}) {w}x{h}: edge #{edge.hex()}, {len(inside)} colours inside: {verdict}")
+sys.exit(0 if ok else 1)
+' "$1" "$2" "$3"
+}
+popup_check "$WIDGETS.list.ppm" "$LOG" menu || popup_check "$WIDGETS.list-b.ppm" "$LOG" menu || fail "the drop-down's list is not drawn in its popup as the toolkit draws it (widgets-1, $WIDGETS.list.ppm)"
+popup_check "$WIDGETS.tip.ppm" "$LOG" "tool tip" || popup_check "$WIDGETS.tip-b.ppm" "$LOG" "tool tip" || fail "the tooltip is not drawn in its popup (widgets-1, $WIDGETS.tip.ppm)"
+LOG=$MAIN_LOG
 
 # term-15: the panes' layout put back at a start on purpose - a third
 # boot on the same disk (x86_64, as the second; Track C's lid-setting-1

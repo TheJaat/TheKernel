@@ -1815,6 +1815,33 @@ pub mod pager {
     /// 0 is placed. A kernel before it answers 0 to both, so a pager that
     /// counts placed pages counts as before.
     pub const NOT_PLACED: u64 = 1;
+    /// MEMORY_SUPPLY's op (mem-fast-3): a run of pages given at once -
+    /// `length` (the fifth word) bytes from `buffer`, whole pages and at
+    /// most RUN_PAGES_MAX, as the pages from `offset` on, each placed as
+    /// an answer (op 0) would place it, their waiters woken once. Any
+    /// paged object's pager. Stops at the first page refused (no memory:
+    /// the rest when asked); answers `run_encode(handled, placed)` - the
+    /// pages handled before it, placed or there already, and how many of
+    /// them were placed - or the refusal itself if it was the first page.
+    /// A kernel before it answers InvalidArgument: the pager gives the
+    /// pages one at a time then.
+    pub const SUPPLY_RUN: u64 = 5;
+    /// SUPPLY_RUN's most pages in one call.
+    pub const RUN_PAGES_MAX: u64 = 64;
+    /// MEMORY_SUPPLY's op (mem-fast-3): whether the page at `offset` has a
+    /// frame - there, or on its way in or out: answers 1, or 0. A pager
+    /// asked for a page it gave in a run a moment ago (the toucher reached
+    /// it while the run was being read) need not read it again; one that
+    /// is not there (dropped since) is read as any.
+    pub const SUPPLY_THERE: u64 = 6;
+    /// SUPPLY_RUN's answer: pages handled in the low 32 bits, placed above.
+    pub fn run_encode(handled: u64, placed: u64) -> u64 {
+        (handled & 0xFFFF_FFFF) | ((placed & 0x7FFF_FFFF) << 32)
+    }
+    /// SUPPLY_RUN's answer read back: (handled, placed).
+    pub fn run_decode(answer: u64) -> (u64, u64) {
+        (answer & 0xFFFF_FFFF, (answer >> 32) & 0x7FFF_FFFF)
+    }
     /// MEMORY_SUPPLY's word for op `op`.
     pub fn supply_word(op: u64) -> u64 {
         op << SUPPLY_OP_SHIFT
@@ -1866,6 +1893,23 @@ pub mod pager {
             assert_eq!(take_decode(take_encode(TAKEN, 3, TAKE_SENT_MASK.wrapping_add(1))).2, 0);
         }
     }
+
+    #[cfg(test)]
+    mod run_tests {
+        use super::*;
+
+        /// mem-fast-3: SUPPLY_RUN's answer, (handled, placed), never an
+        /// error, whatever the counts.
+        #[test]
+        fn a_run_answer_round_trips_and_is_never_an_error() {
+            for (handled, placed) in [(0, 0), (1, 1), (RUN_PAGES_MAX, 3), (RUN_PAGES_MAX, RUN_PAGES_MAX), (u64::from(u32::MAX), 0x7FFF_FFFF)] {
+                let answer = run_encode(handled, placed);
+                assert!((answer as i64) >= 0, "{answer:#x} would read as an error");
+                assert_eq!(crate::decode(answer), Ok(answer));
+                assert_eq!(run_decode(answer), (handled, placed));
+            }
+        }
+    }
     /// A message's bytes before a STORE's page.
     pub const HEADER: usize = 17;
     /// How long a toucher of a paged object whose pager is gone waits
@@ -1887,6 +1931,22 @@ pub mod pager {
     pub fn give_back_word(stores: u16) -> u64 {
         u64::from(stores) + 1
     }
+    /// `give_back_word`'s flag for a page read ahead (swap-readahead-1):
+    /// a neighbour of a page asked for, read with it in one go, nobody
+    /// waiting for it yet. Taken as a give-back is - only if no later
+    /// STORE was sent and the page is not there - but only into a frame
+    /// spare: while memory is short (under the swap level) it is not
+    /// taken and the answer is `NOT_NOW`, so that a guess never has a
+    /// page of anyone sent out to make room for it - nor while its
+    /// program is near its own limit, where it would leave the
+    /// program's next touch refused. Nor are the object's
+    /// pages kept from reclaim for a second after it, as after a page
+    /// given back because the pager could not keep it. A kernel before
+    /// it answers InvalidArgument: the pager reads no more ahead.
+    pub const GIVE_BACK_AHEAD: u64 = 1 << 32;
+    /// A give-back's answer with `GIVE_BACK_AHEAD`: memory short, not
+    /// taken; nothing changed.
+    pub const NOT_NOW: u64 = 2;
 
     /// (kind, key, offset) of a message, if it is one.
     pub fn decode(message: &[u8]) -> Option<(u8, u64, u64)> {
@@ -5438,6 +5498,35 @@ pub mod display {
     /// fast that is. Kept by settingsd in `desktop.access`. From the
     /// settings window or the shell (`display mousekeys speed N`).
     pub const MOUSE_KEYS_SPEED: u8 = 34;
+
+    /// Three bytes follow, red, green and blue (look-1): the accent colour
+    /// - the focused window's title bar and edge, the start button, and
+    /// every window's focus ring and selection, its program told
+    /// (`gui::protocol::Event::Accent`); kept by settingsd as
+    /// `desktop.accent` (`gui::accent`). Any colour: the display works out
+    /// text that reads on it. High contrast, when on, wins. From the
+    /// settings window's Appearance page, `search` or the shell (`display
+    /// accent blue|#rrggbb`). 36: 35 is login-screen-1's FORGET
+    /// (provisional, checked at merge).
+    pub const ACCENT: u8 = 36;
+
+    /// One byte follows, 1 on or 0 off (look-1): transparency - the
+    /// panel and the start menu frosted glass (what lies under them
+    /// blurred, their colour over it at the least opacity that keeps
+    /// their text AA), and windows' own opacity (`OPACITY`) shown; off,
+    /// all of them solid. High contrast turns it off whatever it says.
+    /// Kept by settingsd as `desktop.transparency` (`gui::blur`). From
+    /// Settings' Appearance page or the shell (`display transparency
+    /// on|off`).
+    pub const TRANSPARENCY: u8 = 38;
+
+    /// Two bytes follow (look-1's theme packs): the windows' corners'
+    /// radius, 0 to 8 (`look::RADIUS_MAX`), and the shadows' strength,
+    /// 0 none to 3 (2 as before, `compose::shadow_of`). Kept by
+    /// settingsd as `desktop.shape` (`look::SHAPE_SETTING`). From the
+    /// shell (`display shape CORNERS SHADOW`) or a pack (`setting pack
+    /// load`, which writes the setting).
+    pub const SHAPE: u8 = 37;
 
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
@@ -9520,6 +9609,84 @@ pub mod net {
     pub const GATEWAY_SET: u8 = 22;
     /// GATEWAY_SET's gateway for "the lease's again".
     pub const GATEWAY_FROM_DHCP: [u8; 4] = [255; 4];
+
+    // Connections with fewer hops (net-fast-4). A connection used to
+    // cost the program a request to the service's control thread, which
+    // ordered the shard's thread to make it; then the rings, sent on the
+    // connection's channel, and the program's answer to them - each a
+    // message, and on one CPU a switch. Now, as Linux makes a connect a
+    // single call and SO_REUSEPORT gives each listening thread its own
+    // queue: the program asks a shard's thread straight (TCP_CONNECTOR),
+    // the rings come in the answer, taken for granted as a STREAM_RINGS
+    // answered 2 would; an accepted connection's rings come with it, and
+    // a listener is asked for several connections at once. A service
+    // before these answers BAD_REQUEST to TCP_CONNECTOR, and a program
+    // keeps to the requests above; one before them is served as it was.
+
+    /// `[TCP_CONNECT_RINGED, address (4), port (2)]`: as TCP_CONNECT,
+    /// answered `[OK, port here (2)]` with one handle - the connection's
+    /// rings, memory of STREAM_RING_MEMORY bytes, zeroed, which the
+    /// program maps and uses, and follows grown rings from (as having
+    /// answered `[STREAM_RINGS, 2]`); nothing is sent for them on the
+    /// channel, and no answer to them is waited for. With no handle (no
+    /// memory for rings), the stream is in messages, as one that
+    /// answered 0.
+    pub const TCP_CONNECT_RINGED: u8 = 24;
+    /// `[TCP_CONNECT6_RINGED, address (16), port (2)]`: as
+    /// TCP_CONNECT_RINGED, to an address of either kind.
+    pub const TCP_CONNECT6_RINGED: u8 = 25;
+    /// `[TCP_LISTEN_RINGED, port (2)]`: as TCP_LISTEN, but on its
+    /// channel the program says `[LISTENER_ACCEPT, count]` for `count`
+    /// more connections at once (1 to ACCEPT_AHEAD_MAX; the service
+    /// holds at most ACCEPT_AHEAD_MAX asked for), and each comes with two
+    /// handles: its channel, then its rings (as TCP_CONNECT_RINGED's
+    /// answer) - or one, the channel, in messages.
+    pub const TCP_LISTEN_RINGED: u8 = 26;
+    /// `[TCP_LISTEN6_RINGED, port (2)]`: as TCP_LISTEN_RINGED, the
+    /// connections as TCP_LISTEN6's.
+    pub const TCP_LISTEN6_RINGED: u8 = 27;
+    /// `[TCP_CONNECTOR]`: answered `[OK]` with one handle - a channel to
+    /// one of the service's shards' threads, on which TCP_CONNECT_RINGED
+    /// and TCP_CONNECT6_RINGED go straight to it (with the same handles,
+    /// answered the same way), the control thread not in between. The
+    /// program keeps it for every connection it makes.
+    pub const TCP_CONNECTOR: u8 = 28;
+    /// The most connections a ringed listener is asked for at once.
+    pub const ACCEPT_AHEAD_MAX: u8 = 16;
+
+    /// TCP_CONNECT_RINGED's request, or TCP_CONNECT6_RINGED's for an
+    /// address of 16 bytes: the request and its length.
+    pub fn connect_ringed_encode(to: &[u8], port: u16) -> Option<([u8; 19], usize)> {
+        let mut request = [0u8; 19];
+        let [low, high] = port.to_le_bytes();
+        let op = match to.len() {
+            4 => TCP_CONNECT_RINGED,
+            16 => TCP_CONNECT6_RINGED,
+            _ => return None,
+        };
+        request[0] = op;
+        request[1..1 + to.len()].copy_from_slice(to);
+        request[1 + to.len()..3 + to.len()].copy_from_slice(&[low, high]);
+        Some((request, 3 + to.len()))
+    }
+
+    /// The address (4 or 16 bytes, in a 16 with its length) and port of
+    /// a TCP_CONNECT_RINGED or TCP_CONNECT6_RINGED; None for anything
+    /// else, or port 0.
+    pub fn connect_ringed_decode(request: &[u8]) -> Option<([u8; 16], usize, u16)> {
+        let length = match request.first() {
+            Some(&TCP_CONNECT_RINGED) => 4,
+            Some(&TCP_CONNECT6_RINGED) => 16,
+            _ => return None,
+        };
+        if request.len() != 3 + length {
+            return None;
+        }
+        let port = u16::from_le_bytes([request[1 + length], request[2 + length]]);
+        let mut to = [0u8; 16];
+        to[..length].copy_from_slice(&request[1..1 + length]);
+        (port != 0).then_some((to, length, port))
+    }
     /// Where a route came from, in ROUTES' answer (K209): an interface's
     /// own network, a lease's router, or an admin's (kept over leases).
     pub const ORIGIN_LINK: u8 = 0;
@@ -9955,6 +10122,18 @@ pub mod net {
             assert_eq!(connect_decode(&request), Some(([10, 0, 2, 2], 8080)));
             assert_eq!(connect_decode(&request[..6]), None);
             assert_eq!(connect_decode(&[TCP_CONNECT, 10, 0, 2, 2, 0x90, 0x1F, 0]), None);
+            // net-fast-4's: both kinds of address, port 0 and wrong lengths refused.
+            let (request, length) = connect_ringed_encode(&[10, 0, 2, 2], 8080).unwrap();
+            assert_eq!(&request[..length], &[TCP_CONNECT_RINGED, 10, 0, 2, 2, 0x90, 0x1F]);
+            assert_eq!(connect_ringed_decode(&request[..length]), Some(([10, 0, 2, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0], 4, 8080)));
+            let six = [0xFEu8, 0x80, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 1];
+            let (request, length) = connect_ringed_encode(&six, 22).unwrap();
+            assert_eq!((request[0], length), (TCP_CONNECT6_RINGED, 19));
+            assert_eq!(connect_ringed_decode(&request[..length]), Some((six, 16, 22)));
+            assert_eq!(connect_ringed_decode(&request[..length - 1]), None);
+            assert_eq!(connect_ringed_decode(&[TCP_CONNECT_RINGED, 10, 0, 2, 2, 0, 0]), None);
+            assert_eq!(connect_ringed_decode(&[TCP_CONNECT, 10, 0, 2, 2, 0x90, 0x1F]), None);
+            assert_eq!(connect_ringed_encode(&[1, 2, 3], 1), None);
             assert_eq!(connect_decode(&[TCP_LISTEN, 10, 0, 2, 2, 0x90, 0x1F]), None);
             assert_eq!(connect_decode(&connect_encode([10, 0, 2, 2], 0)), None, "there is no port 0");
             // A stream's message is a whole message: one byte of kind,

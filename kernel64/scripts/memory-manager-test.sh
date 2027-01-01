@@ -65,7 +65,9 @@ for each in one:1 two:1 three:3; do
     [ "$(part "${each%:*}" | grep -acE "$chosen")" = "${each#*:}" ] || fail "part ${each%:*}: memd did not end the program that took the memory, each of them once"
     part "${each%:*}" | grep -aEq '(^| )welcome( |$)' || fail "part ${each%:*}: the shell started no program afterwards"
 done
-part three | grep -aq "memuser: has what the ended ones had, 100 MiB" || fail "part three: an ended program's memory did not come back while the shell held its handle"
+# 64 MiB (memuser.rs's `back`): the grabbers held all there was; 100
+# left no margin on 256 MiB (stack-batch-2: 99 on main, 94-96 with it).
+part three | grep -aq "memuser: has what the ended ones had, 64 MiB" || fail "part three: an ended program's memory did not come back while the shell held its handle"
 # A system call that found no memory waited, and went on: memd ended the
 # quiet holder (not the caller, which asked for far less), and the
 # kernel's own line says the call waited.

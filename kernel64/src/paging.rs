@@ -1711,6 +1711,17 @@ const _: () = assert!(Format::NATIVE.covers(2) == BIG);
 const GIANT: u64 = BIG * (BIG / PAGE_SIZE);
 
 /// One address space: a PML4 and everything under it.
+/// What `PageTables::rewrite_leaves` does with one page's entry.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Leaf {
+    /// Left as it is.
+    Keep,
+    /// Emptied: the page unmapped.
+    Empty,
+    /// The same frame with these flags.
+    Flags(Flags),
+}
+
 pub struct PageTables {
     root: PhysAddr,
     offset: u64,
@@ -2109,6 +2120,19 @@ impl PageTables {
         Ok(())
     }
 
+    /// `map` of a 4 KiB page where no entry is (ipc-fast-2: a fault's
+    /// zero page, in one walk where `translate` and `map` made two):
+    /// Ok(None) if it mapped it; Ok(Some) - what is there - if an entry
+    /// was there already, a page's or a big page's (nothing changed); the
+    /// error of a map that cannot be made otherwise.
+    pub fn map_or_find(&mut self, virt: VirtAddr, phys: PhysAddr, flags: Flags, frames: &mut impl FrameSource) -> Result<Option<Translation>, MapError> {
+        match self.map(virt, phys, PageSize::Size4K, flags, frames) {
+            Ok(()) => Ok(None),
+            Err(MapError::AlreadyMapped | MapError::HugePageInTheWay) => self.translate(virt).map(Some).ok_or(MapError::AlreadyMapped),
+            Err(error) => Err(error),
+        }
+    }
+
     /// The physical address of the table of 4 KiB entries that holds
     /// `virt`'s entry, made - with the tables above it - if it is not
     /// there (k175-8): for a window whose entries the kernel writes
@@ -2179,6 +2203,57 @@ impl PageTables {
         }
         let i = self.index(virt, 1);
         Some((table, i))
+    }
+
+    /// The 4 KiB pages mapped from `virt` (a page's start) up to `end` -
+    /// only those whose entries are in the one last-level table that
+    /// holds `virt`'s - each given to `each` with its address, frame and
+    /// flags, under one walk from the root (mem-fast-3: mprotect and
+    /// munmap walked from the root four times a page, where Linux walks
+    /// each table of entries once). `each` says what becomes of the
+    /// entry (`Leaf`). New flags are made into the entry as `map` makes
+    /// them; ones `map` would refuse (W^X, an address past the
+    /// machine's) leave the entry empty, as an unmap and a refused map
+    /// left it. None if no last-level table holds `virt`'s entry (a
+    /// table above missing, or a big page there): the caller goes page
+    /// by page. Else where the run stopped: `end`, or the table's end.
+    ///
+    /// The caller must make the CPUs forget what changed, as for `unmap`
+    /// - after this returns: an entry is written when `each` has said
+    /// what it becomes, so a flush from inside `each` would come before
+    /// the change.
+    pub fn rewrite_leaves(&mut self, virt: VirtAddr, end: VirtAddr, mut each: impl FnMut(VirtAddr, PhysAddr, Flags) -> Leaf) -> Option<VirtAddr> {
+        let format = self.format;
+        let no_global = self.no_global;
+        let span = format.covers(2);
+        let start = virt.as_u64();
+        let stop = match (start & !(span - 1)).checked_add(span) {
+            Some(table_end) => table_end.min(end.as_u64()),
+            None => end.as_u64(),
+        };
+        let (mut table, first) = self.last_level(virt)?;
+        let mut at = start;
+        let mut i = first;
+        while at < stop && i < table.len() {
+            let entry = table.get(i);
+            if format.is_present(entry) {
+                let frame = PhysAddr::new(format.address(entry));
+                match each(VirtAddr::new(at), frame, format.flags(entry, false)) {
+                    Leaf::Keep => {}
+                    Leaf::Empty => table.set(i, format.empty(1)),
+                    Leaf::Flags(flags) => {
+                        let flags = if no_global { flags.without(Flags::GLOBAL) } else { flags };
+                        match format.leaf_entry(frame, PageSize::Size4K, flags) {
+                            Ok(new) if !format.user_writable_and_executable(new) => table.set(i, new),
+                            _ => table.set(i, format.empty(1)),
+                        }
+                    }
+                }
+            }
+            at += PAGE_SIZE;
+            i += 1;
+        }
+        Some(VirtAddr::new(at))
     }
 
     /// Reclaim's look at the 4 KiB page at `virt` (reclaim-recency-1):
@@ -2322,15 +2397,26 @@ impl PageTables {
         'look: while at < end.as_u64() {
             let mut table = self.table_at(self.root, top);
             for level in (1..=top).rev() {
-                let entry = table.get(self.index(VirtAddr::new(at), level));
-                if !self.format.is_present(entry) {
-                    // Nothing below this entry: on to the next one.
+                let mut entry = table.get(self.index(VirtAddr::new(at), level));
+                while !self.format.is_present(entry) {
+                    // Nothing below this entry: on to the next one - in
+                    // the same table while there is one (mem-fast-2). A
+                    // walk from the root for each absent entry made an
+                    // untouched 1 MiB mapping's unmap, in a 2 MiB whose
+                    // table a neighbour had made, 256 walks of four
+                    // levels: most of an mmap and munmap's cost.
                     let span = self.format.covers(level);
                     match (at & !(span - 1)).checked_add(span) {
                         Some(next) => at = next,
                         None => return None,
                     }
-                    continue 'look;
+                    let i = self.index(VirtAddr::new(at), level);
+                    if at >= end.as_u64() || i == 0 {
+                        // Done, or past this table's last entry: the
+                        // next is found from the root.
+                        continue 'look;
+                    }
+                    entry = table.get(i);
                 }
                 // A page (4 KiB, or a big one), or the table of the
                 // level below.
@@ -2551,6 +2637,58 @@ mod tests {
         }
         let (mut memory, mut tables) = setup_in(4, Format::X86Pae);
         assert_eq!(tables.leaf_table(VirtAddr::new(1 << 32), &mut memory), Err(MapError::OutOfRange));
+    }
+
+    /// mem-fast-3: a run of one table's entries rewritten in one walk -
+    /// kept, emptied or given new flags, each as `each` says; stopped at
+    /// the run's end or the table's; None where a big page or no table
+    /// holds the entry; flags `map` would refuse leave the entry empty.
+    #[test]
+    fn a_tables_entries_are_rewritten_in_one_walk() {
+        for format in [Format::X86_64, Format::AArch64, Format::X86Pae] {
+            let (mut memory, mut tables) = setup_in(64, format);
+            let user = Flags::USER | Flags::NO_EXECUTE;
+            let base = 0x40_0000u64;
+            // Pages 0..8 and 510, 511 of a table, and page 0 of the next.
+            let pages: [u64; 11] = [0, 1, 2, 3, 4, 5, 6, 7, 510, 511, 512];
+            for &n in &pages {
+                tables.map(VirtAddr::new(base + n * PAGE_SIZE), PhysAddr::new(0x10_0000 + n * PAGE_SIZE), PageSize::Size4K, user | Flags::WRITABLE, &mut memory).unwrap();
+            }
+            let mut seen = Vec::new();
+            let stop = tables.rewrite_leaves(VirtAddr::new(base + PAGE_SIZE), VirtAddr::new(base + 1024 * PAGE_SIZE), |at, frame, flags| {
+                let n = (at.as_u64() - base) / PAGE_SIZE;
+                seen.push(n);
+                assert_eq!(frame, PhysAddr::new(0x10_0000 + n * PAGE_SIZE), "{format:?}");
+                assert!(flags.contains(Flags::WRITABLE), "{format:?}");
+                match n {
+                    1 => Leaf::Empty,
+                    2 => Leaf::Flags(user),
+                    // Writable and executable for a program: refused.
+                    3 => Leaf::Flags(Flags::USER | Flags::WRITABLE),
+                    _ => Leaf::Keep,
+                }
+            });
+            assert_eq!(seen, [1, 2, 3, 4, 5, 6, 7, 510, 511], "{format:?}: the present pages of the one table, in order");
+            assert_eq!(stop, Some(VirtAddr::new(base + 512 * PAGE_SIZE)), "{format:?}: stopped at the table's end");
+            assert_eq!(tables.translate(VirtAddr::new(base + PAGE_SIZE)), None, "{format:?}: emptied");
+            let two = tables.translate(VirtAddr::new(base + 2 * PAGE_SIZE)).unwrap();
+            assert!(!two.flags.contains(Flags::WRITABLE) && two.physical == PhysAddr::new(0x10_2000), "{format:?}: read-only now");
+            assert_eq!(tables.translate(VirtAddr::new(base + 3 * PAGE_SIZE)), None, "{format:?}: W+X refused, left empty");
+            assert!(tables.translate(VirtAddr::new(base + 4 * PAGE_SIZE)).unwrap().flags.contains(Flags::WRITABLE), "{format:?}: kept");
+            assert!(tables.translate(VirtAddr::new(base)).is_some(), "{format:?}: before the run, untouched");
+            // The run's own end.
+            let mut count = 0;
+            let stop = tables.rewrite_leaves(VirtAddr::new(base + 4 * PAGE_SIZE), VirtAddr::new(base + 6 * PAGE_SIZE), |_, _, _| {
+                count += 1;
+                Leaf::Keep
+            });
+            assert_eq!((stop, count), (Some(VirtAddr::new(base + 6 * PAGE_SIZE)), 2), "{format:?}");
+            // No table there; a big page there.
+            assert_eq!(tables.rewrite_leaves(VirtAddr::new(0x4000_0000), VirtAddr::new(0x4000_0000 + BIG), |_, _, _| Leaf::Empty), None, "{format:?}");
+            tables.map(VirtAddr::new(0x80_0000), PhysAddr::new(0x20_0000), PageSize::Size2M, user, &mut memory).unwrap();
+            assert_eq!(tables.rewrite_leaves(VirtAddr::new(0x80_0000), VirtAddr::new(0x80_0000 + BIG), |_, _, _| Leaf::Empty), None, "{format:?}");
+            assert!(tables.translate(VirtAddr::new(0x80_0000)).is_some(), "{format:?}: the big page left alone");
+        }
     }
 
     /// The same, writing AArch64 entries.
@@ -3424,6 +3562,71 @@ mod tests {
             let (memory, tables) = setup_in(64, format);
             skipping_finds_what_page_by_page_finds(memory, tables);
         }
+    }
+
+    /// mem-fast-2: absent entries are skipped inside their table, not
+    /// each from the root. Random pages, a few big ones, in a handful of
+    /// tables, and random ranges over them - some starting or ending in
+    /// a table's middle, some crossing tables: `next_present` finds what
+    /// the page-by-page walk finds, in every shape.
+    #[test]
+    fn skipping_inside_a_table_finds_what_page_by_page_finds() {
+        let mut seed = 0x2545_F491_4F6C_DD1Du64;
+        let mut next = move |below: u64| {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed % below
+        };
+        for format in [Format::X86_64, Format::AArch64, Format::X86_64La57, Format::Sv39, Format::Sv48, Format::Sv57, Format::X86Pae, Format::LoongArch, Format::S390x, Format::Radix] {
+            for round in 0..4 {
+                let (mut memory, mut tables) = setup_in(64, format);
+                // 16 MiB at 1 GiB - 4 MiB: eight 2 MiB tables, across
+                // a 1 GiB line (a level-2 table's end).
+                let window = (1u64 << 30) - (4 << 20)..(1u64 << 30) + (12 << 20);
+                let pages = (window.end - window.start) / PAGE_SIZE;
+                for n in 0..(20 + 40 * round) {
+                    let page = window.start + next(pages) * PAGE_SIZE;
+                    let _ = tables.map(VirtAddr::new(page), PhysAddr::new((n + 1) * PAGE_SIZE), PageSize::Size4K, RW, &mut memory);
+                }
+                if round % 2 == 1 {
+                    let big = window.start + next((window.end - window.start) / BIG) * BIG;
+                    let _ = tables.map(VirtAddr::new(big), PhysAddr::new(1 << 30), PageSize::Size2M, RW, &mut memory);
+                }
+                for _ in 0..40 {
+                    let a = window.start + next(pages) * PAGE_SIZE;
+                    let b = window.start + next(pages + 1) * PAGE_SIZE;
+                    let range = a.min(b)..a.max(b);
+                    let (found, _) = mapped_skipping(&tables, range.clone());
+                    assert_eq!(found, mapped_page_by_page(&tables, range.clone()), "{format:?} {range:#x?}");
+                    // And each answer the first mapped page at or after where it starts.
+                    let first = mapped_page_by_page(&tables, range.clone()).first().copied();
+                    let got = tables.next_present(VirtAddr::new(range.start), VirtAddr::new(range.end)).map(|v| v.as_u64());
+                    match (first, got) {
+                        (None, Some(at)) => assert!(tables.translate(VirtAddr::new(at)).is_none(), "{format:?}"),
+                        (Some(f), Some(at)) => assert!(at <= f, "{format:?}: {at:#x} past {f:#x}"),
+                        (Some(f), None) => panic!("{format:?}: {f:#x} missed"),
+                        (None, None) => {}
+                    }
+                }
+            }
+        }
+    }
+
+    /// An untouched mapping's unmap in a 2 MiB whose table exists: no
+    /// page mapped there, one answer (mem-fast-2's mmap and munmap).
+    #[test]
+    fn an_empty_stretch_of_a_present_table_is_one_answer() {
+        let (mut memory, mut tables) = setup(16);
+        tables.map(VirtAddr::new(0x40_0000), PhysAddr::new(PAGE_SIZE), PageSize::Size4K, RW, &mut memory).unwrap();
+        assert_eq!(mapped_skipping(&tables, 0x40_1000..0x50_0000), (Vec::new(), 1));
+        // To the lower half's end (an end past 48 bits wraps round to
+        // the root's first entry, as it always did: callers give a
+        // region's end).
+        assert_eq!(tables.next_present(VirtAddr::new(0x40_1000), VirtAddr::new(1 << 47)), None);
+        tables.map(VirtAddr::new(0x5F_F000), PhysAddr::new(2 * PAGE_SIZE), PageSize::Size4K, RW, &mut memory).unwrap();
+        assert_eq!(tables.next_present(VirtAddr::new(0x40_1000), VirtAddr::new(0x5F_F000)), None);
+        assert_eq!(tables.next_present(VirtAddr::new(0x40_1000), VirtAddr::new(0x60_0000)), Some(VirtAddr::new(0x5F_F000)));
     }
 
     #[test]
