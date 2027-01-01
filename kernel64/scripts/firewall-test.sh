@@ -99,7 +99,9 @@ said "$LOG" 'udpsend: .*firewall-peer: closed ok' "what nobody opened was answer
 said "$LOG" '\[net\] firewall: dropped in tcp 10\.0\.2\.2:40000 > 10\.0\.2\.15:8000 on 0 \(policy\)' "the firewall did not log the SYN it dropped"
 said "$LOG" 'udpsend: .*firewall-peer: open ok' "a rule's port was not opened, or reject did not answer a RST"
 said "$LOG" '^tcpsend: 10\.0\.2\.2:5000: nothing is listening on that port there' "the answer to a connection out (a RST) did not come in"
-grep -aE '^tcpsend: 10\.0\.2\.2:5001' "$LOG" | grep -avq 'nothing is listening' || fail "tcpsend to a port the rules keep it from did not fail at once"
+# (The stack asks the firewall before the SYN: refused at once, as
+# NO_ROUTE - not left waiting for an answer that cannot come.)
+said "$LOG" "^tcpsend: 10\.0\.2\.2:5001: that address is not on this network, and there is no way out of it" "tcpsend to a port the rules keep it from did not fail at once"
 said "$LOG" 'udpsend: .*firewall-peer: out ok' "a connection out went past an out drop rule"
 said "$LOG" 'udpsend: .*firewall-peer: flood ok' "the connection to tcpecho was not made before the flood"
 said "$LOG" '^netfilter: 5 rules; flows [0-9]+ \([0-9]+ opening\) of 4096' "netfilter status did not say the table"

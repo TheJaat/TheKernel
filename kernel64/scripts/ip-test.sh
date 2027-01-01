@@ -164,7 +164,8 @@ grep -q "frames from $card;" "$LOG.wire" || fail "the service says its card is $
 peer udp-host.py "$LOG.ports" "$LOG.host" "$LOG.user"
 read -r echo_port done_port ask_port closed_port < "$LOG.ports"
 echo "Booting it again on QEMU's own network (log: $LOG.user)..."
-boot "$LOG.user" "user,id=n0,hostfwd=udp:127.0.0.1:$echo_port-:7,hostfwd=udp:127.0.0.1:$done_port-:4002" "$(typed "$ask_port" "$closed_port")"
+# (What went over QEMU's network kept, as tcp-test.sh keeps it: LOG.user.pcap.)
+boot "$LOG.user" "user,id=n0,hostfwd=udp:127.0.0.1:$echo_port-:7,hostfwd=udp:127.0.0.1:$done_port-:4002 -object filter-dump,id=dump0,netdev=n0,file=$LOG.user.pcap" "$(typed "$ask_port" "$closed_port")"
 kill -TERM $peer 2>/dev/null
 wait $peer
 cat "$LOG.host" 2>/dev/null
