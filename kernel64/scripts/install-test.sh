@@ -10,7 +10,7 @@
 #              "install.disk.2" (K76: several disks). `install --list`
 #              shows both; `install` alone writes nothing, as there are
 #              two to choose from; `install --disk 1` says what it would
-#              do; then `install --disk 1 --erase-target` writes a GPT,
+#              do; then `install --disk 1 --erase-target --plain` writes a GPT,
 #              an EFI system partition (FAT, the loader and kernel) and
 #              TaajFS with every file - and disk 2 is left as it was
 #   installed  a q35 with UEFI firmware, no CD and no other disk: the
@@ -72,7 +72,7 @@ live="$(step list 'install --list')"
 live="$live $(step choose 'install')"
 live="$live $(step dry 'install --disk 1')"
 # The copy of every file, under emulation, takes a while: wait for it.
-live="$live $(keys 'echo == erase ==') ret ~ $(keys 'install --disk 1 --erase-target') ret see~~:install:,done"
+live="$live $(keys 'echo == erase ==') ret ~ $(keys 'install --disk 1 --erase-target --plain') ret see~~:install:,done"
 live="$live $(step after 'echo written')"
 live="$live $(keys 'echo == end ==') ret ~"
 echo "Booting x86_64 from the ISO with two empty disks, and installing on the first (log: $LOG.live)..."
@@ -104,11 +104,11 @@ has live dry '^install: disk 1, 128 MiB: an EFI system partition of 64 MiB \(the
     "install did not size the second disk's partitions"
 has live dry '^install: nothing written' "install without --erase-target did not stop before writing"
 has live erase '^install: the partition table: EFI system partition 64 MiB, TaajFS 62 MiB$' "install did not write the partition table"
-has live erase '^install: the EFI system partition \(Fat16\): EFI/BOOT/BOOTX64\.EFI, kernel/kernel\.elf, kernel/kernel\.elf\.sig$' "install did not fill the EFI system partition"
+has live erase '^install: the EFI system partition \(Fat16\): kernel/kernel\.elf, kernel/kernel\.elf\.sig, EFI/BOOT/BOOTX64\.EFI$' "install did not fill the EFI system partition"
 has live erase '^install: TaajFS: [0-9]+ files in [0-9]+ directories, [0-9]+ KiB$' "install did not copy the files"
 has live erase '^install: the BIOS loader, before the first partition$' "install did not write the BIOS loader"
 has live erase '^install: done - the machine can boot TheTaaJ from disk 1 \(UEFI or BIOS\)$' "install did not finish, for UEFI and BIOS"
-grep -aE '^install: .* - disk 1 is not usable' "$LOG.live.text" && fail "live: install failed"
+grep -aE '^install: failed:' "$LOG.live.text" && fail "live: install failed"
 # Disk 2 was not chosen: every byte of it still zero.
 cmp -s -n $((48 << 20)) "$OTHER" /dev/zero || fail "disk 2, not chosen, was written"
 
