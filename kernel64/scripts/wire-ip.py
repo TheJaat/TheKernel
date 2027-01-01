@@ -29,7 +29,7 @@ machine's serial output) that it is running:
   - a piece of a cut-up packet that cannot   silence
     be one (28 bytes, more to follow)
   - a datagram to port 9, which nobody has   "port unreachable",
-                                             quoting the datagram
+    (opened to it by a rule, K305)           quoting the datagram
   - then, when `udpecho` says it listens:
     datagrams of 1, 100 and 1018 bytes to    each sent back, from
     port 7                                   port 7, checksum right
@@ -295,7 +295,12 @@ def main():
     def is_echo_reply(identifier):
         return lambda seen: seen[0] == "icmp" and seen[1] == 0 and seen[3][:2] == struct.pack("!H", identifier)
 
-    if wire.wait_for_log(log, b"[net] this machine is"):
+    # Once the machine's firewall lets the datagram to port 9 in (K305:
+    # nobody has that port, so without a rule the policy drops it
+    # silently, and no "port unreachable" comes back): ip-test.sh types
+    # `netfilter in accept udp port 9` first, after the network service
+    # has started.
+    if wire.wait_for_log(log, b"[net] this machine is") and wire.wait_for_log(log, b"netfilter: 3 rules"):
         # Who has 10.0.2.15? (The first frame to the machine goes to
         # everyone: its card's address is what is being asked.)
         wire.send(EVERYONE, ARP, struct.pack("!HHBBH", 1, 0x0800, 6, 4, 1) + ME_MAC + ME + bytes(6) + THEM)

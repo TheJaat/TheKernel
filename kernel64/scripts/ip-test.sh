@@ -57,8 +57,13 @@ keys() {
 # typed PORT CLOSED: everything the test types. PORT is where the
 # datagram to the router goes; CLOSED a port nobody has there (K34: its
 # ICMP error should reach udpsend).
+#
+# First, the firewall (K305) told to let datagrams to port 9 in: nobody
+# has it, and the router made by hand checks that the machine answers
+# "port unreachable" - without a rule the policy drops them silently.
+# The router waits for netfilter's line before it asks anything.
 typed() {
-    echo "$(keys 'udpecho') spc shift-7 ret $(keys 'ping 10.0.2.2 2') ret ~ $(keys "udpsend 10.0.2.2 $1 hello from taaj") ret ~" \
+    echo "$(keys 'netfilter in accept udp port 9') ret ~ $(keys 'udpecho') spc shift-7 ret $(keys 'ping 10.0.2.2 2') ret ~ $(keys "udpsend 10.0.2.2 $1 hello from taaj") ret ~" \
          "$(keys "udpsend 10.0.2.2 $2 anyone") ret ~" \
          "$(keys 'ping 10.0.2.99 1') ret ~ $(keys 'udpecho 4002 1') ret ~~ $(keys 'netinfo') ret ~" \
          "$(keys 'udpecho 7 1') ret ~ $(keys 'udpecho 4002 0') ret ~" \
