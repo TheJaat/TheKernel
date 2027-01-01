@@ -209,13 +209,32 @@ said '^smb checked\s*$' "the last line did not run: something hung"
 
 # The server gone mid-read: cp failed (the mount down), and the ls after
 # it failed at once.
-said "^proxy cut: 1048576 bytes from the server, then closed" "the cut proxy never cut"
+# (The proxies' own words are in their logs, not the machine's.)
+grep -aq '^proxy cut: 1048576 bytes from the server, then closed' "$LOG.cut" || fail "the cut proxy never cut"
+grep -aq '^proxy quiet: 1048576 bytes from the server, then silence' "$LOG.quiet" || fail "the quiet proxy never went silent"
 said "^\[smbfs\] cut \(//10\.0\.2\.2:$cut_port/share\) is down: the server closed the connection" "smbfs did not take the mount down when the server went"
 grep -aEq '^cp: .*cut\.bin|^cp: .*/mnt/smb/cut/share/big\.bin' "$LOG" || fail "cp did not fail when the server went"
 said "^ls: .*/mnt/smb/cut/share" "ls of a mount that is down did not fail"
 # The server silent: the exchange's 8 s, then down.
 said "^\[smbfs\] quiet \(//10\.0\.2\.2:$quiet_port/share\) is down: the server did not answer in time" "smbfs did not give up on a silent server"
 said "^\[smbfs\] unmounted box" "smb unmount did not unmount"
+# What ls and the second smb list said, in the order typed (each line
+# the shell runs is in the log as `[shell] line: "..."`).
+LISTED=$(awk '/\[shell\] line: "ls \/mnt\/smb\/box\/share"/ { n++ } n { print }' "$LOG")
+printf '%s\n' "$LISTED" | grep -aEq '(^| )hello\.txt' || fail "ls did not list hello.txt on the share"
+printf '%s\n' "$LISTED" | grep -aEq '(^| )big\.bin' || fail "ls did not list big.bin on the share"
+AFTER=$(awk '/\[shell\] line: "ls \/mnt\/smb\/box\/share"/ { n++ } n == 2 { print }' "$LOG" | sed '/smb mount /q')
+printf '%s\n' "$AFTER" | grep -aEq '(^| )moved\.txt' || fail "ls after the changes did not list moved.txt"
+printf '%s\n' "$AFTER" | grep -aEq '(^| )made/?' || fail "ls after the changes did not list made"
+! printf '%s\n' "$AFTER" | grep -aEq '(^| )gone\.txt' || fail "ls after rm still listed gone.txt"
+said "^cut  //10\.0\.2\.2:$cut_port/share  as $user  SMB 3\.1\.1, .*  down: the server closed the connection" "smb list did not say cut is down, and why"
+said "^quiet  //10\.0\.2\.2:$quiet_port/share  as $user  SMB 3\.1\.1, .*  down: the server did not answer in time" "smb list did not say quiet is down, and why"
+# The last ls /mnt/smb: the mounts left, box gone.
+LAST=$(awk '/\[shell\] line: "ls \/mnt\/smb"/ { n = 1; next } /smb checked/ { n = 0 } n { print }' "$LOG")
+for name in sec cut quiet; do
+    printf '%s\n' "$LAST" | grep -aEq "(^| )$name/?" || fail "ls /mnt/smb did not list $name"
+done
+! printf '%s\n' "$LAST" | grep -aEq '(^| )box/?' || fail "ls /mnt/smb still listed box after smb unmount"
 
 # On the host: what the machine wrote, renamed, made and removed.
 share_dir="$WORK/samba/share"
