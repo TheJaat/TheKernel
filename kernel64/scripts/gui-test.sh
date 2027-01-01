@@ -1315,7 +1315,10 @@ W_STEPS="$W_STEPS kp_enter next:[app],list,shown,in,a,popup esc next:[app],list,
 W_STEPS="$W_STEPS tab see:[app],tooltip,shown !screendump,$WIDGETS.tip.ppm !screendump,$WIDGETS.tip-b.ppm"
 W_STEPS="$W_STEPS $(keys 'Ada') kp_enter see:[widgets],ok:,green,for,Ada"
 W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Adjust tab see:[widgets],says:,Size down see:[widgets],size:,Medium"
-W_STEPS="$W_STEPS ctrl-pgup see:[widgets],page:,Choose esc see:[widgets],closed"
+W_STEPS="$W_STEPS tab see:[widgets],says:,Size,,Bold,,check,box,,not,checked spc see:[widgets],bold:,on"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Notes tab see:[widgets],says:,Notes,,blank,,text $(keys 'hi') kp_enter $(keys 'yo') see:[widgets],notes:,hi|yo"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,List tab see:[widgets],says:,Items,,Item,1,,button tab tab tab tab tab tab tab tab tab tab tab see:[widgets],says:,Items,,Item,12,,button kp_enter see:[widgets],item:,12 !screendump,$WIDGETS.list-page.ppm"
+W_STEPS="$W_STEPS ctrl-pgup next:[widgets],page:,Notes ctrl-pgup next:[widgets],page:,Adjust ctrl-pgup see:[widgets],page:,Choose esc see:[widgets],closed"
 echo "Booting $ARCH again for the toolkit's elements (log: $WIDGETS)..."
 if [ "$ARCH" = aarch64 ]; then
     SCREEN=1 KEYS="$W_STEPS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 \
@@ -1343,6 +1346,11 @@ said '\[widgets\] ok: green for Ada' "the name typed and Enter did not reach wid
 said '\[widgets\] page: Adjust' "Ctrl+Tab did not show the second page of the tabs (widgets-1)"
 said '\[widgets\] says: Size, Small, radio button, checked, 1 of 3' "Tab did not reach the radio buttons on the page shown, or they were not said (widgets-1)"
 said '\[widgets\] size: Medium' "Down did not choose the next radio button (widgets-1)"
+said '\[widgets\] says: Size, Bold, check box, not checked' "Tab did not reach the check box, or it was not said (widgets-1)"
+said '\[widgets\] bold: on' "Space did not check the check box (widgets-1)"
+said '\[widgets\] notes: hi\|yo' "the text area did not take two lines (widgets-1)"
+said '\[widgets\] says: Items, Item 12, button' "Tab did not walk the scroll area to its last button (widgets-1)"
+said '\[widgets\] item: 12' "Enter on the scroll area's last button was not said (widgets-1)"
 said '\[widgets\] page: Choose' "Ctrl+Page Up did not show the first page again (widgets-1)"
 said '\[widgets\] closed' "Escape did not close widgets (widgets-1)"
 # The pictures: the list's popup where the display said it put it, its
