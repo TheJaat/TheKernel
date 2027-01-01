@@ -275,7 +275,7 @@ fn mappings() {
     let _ = run();
     threads::yield_now();
     assert_eq!(mm::unused_frames(), frames, "mapflood leaked frames");
-    kprintln!("[selftest] mappings: mapflood refused at its limit with OutOfMemory; the machine's free memory fell by {} KiB while it ran, its account said at most {} KiB (page tables counted); 10,000 maps and unmaps grew nothing; reads of reserved memory that made tables refused at its limit; nothing leaked", fell as u64 * kib, charged * kib);
+    kprintln!("[selftest] mappings: mapflood's mappings counted and refused at its limit (OutOfMemory); the machine's free memory fell by {} KiB while it ran, its account said at most {} KiB (page tables counted); 10,000 maps and unmaps grew nothing; reads of reserved memory that made tables refused at its limit; nothing leaked", fell as u64 * kib, charged * kib);
 }
 
 /// K300 (map-limit-1): a starter's lifeline of its child ends the child
