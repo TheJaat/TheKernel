@@ -254,7 +254,7 @@ if ! grep -aEq '^tcp +[0-9]+ segments in, [0-9]+ sent again, 0 answered "no such
     python3 -I "$HERE/tcp-resets.py" "$LOG.pcap"
     fail "netinfo did not count the segments, or the machine answered \"no such connection\" (packets: $LOG.pcap)"
 fi
-said '^tlsget: TLS 1\.3 with taaj\.test, (Aes128Gcm|ChaCha20Poly1305); its certificate checked' "tlsget did not make a TLS connection with s_server, or did not check its certificate (K37; s_server: $LOG.tls)"
+said '^tlsget: TLS 1\.3 with taaj\.test, (TLS_AES_128_GCM_SHA256|TLS_CHACHA20_POLY1305_SHA256); its certificate checked' "tlsget did not make a TLS connection with s_server, or did not check its certificate (K37; s_server: $LOG.tls)"
 said '^HTTP/1\.0 200 ok' "tlsget did not get s_server's page (K37)"
 said '^tlsget: [0-9]+ bytes, and the server closed it in order' "tlsget's connection did not end in order (K37)"
 said '^\[net\] asked to end \(K59' "netsurvive did not have the network service end (K59)"
