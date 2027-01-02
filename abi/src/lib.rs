@@ -9277,6 +9277,10 @@ pub mod net {
     pub const NOT_ALLOWED: u8 = 10;
     /// No route is set for that network and prefix (K209).
     pub const NO_SUCH_ROUTE: u8 = 11;
+    /// A connection's address at this end is no longer this machine's
+    /// (dhcp-renew-1): its lease ended, or was renewed with another
+    /// address. C's ECONNABORTED.
+    pub const ADDRESS_GONE: u8 = 12;
 
     pub fn describe(status: u8) -> &'static str {
         match status {
@@ -9291,6 +9295,7 @@ pub mod net {
             RESET => "the other side cut the connection off",
             NOT_ALLOWED => "only a program given net.admin may do that (a port below 1024, the filter, or the routes)",
             NO_SUCH_ROUTE => "no route is set for that network",
+            ADDRESS_GONE => "this machine's address changed: the connection was on the old one",
             _ => "the network service did not understand",
         }
     }
