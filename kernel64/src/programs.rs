@@ -391,6 +391,17 @@ pub use pc::*;
 #[cfg(target_arch = "x86")]
 pub static GS: &[u8] = program!("gs");
 
+/// One memory object mapped again and again (map-limit-1): its page
+/// tables are counted against it, and stop it at its limit - the
+/// self-test's `mappings`. On the 64-bit ports whose boots are tested
+/// on every change of the kernel (x86_64, AArch64, RISC-V).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+pub static MAPFLOOD: &[u8] = program!("mapflood");
+/// A program tied to its starter by a lifeline (map-limit-1, K300): the
+/// self-test's `lifelines`, on the same three.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+pub static TETHER: &[u8] = program!("tether");
+
 /// Code made at run time behind the jit handle (jit-1), checked by the
 /// kernel's own self-test where the boots have no disk of C programs
 /// for jitcheck (ports-32-jit-1: selftest's `jit`; ports-64-jit-1: the

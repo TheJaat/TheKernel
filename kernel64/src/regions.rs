@@ -119,6 +119,10 @@ impl<T> Regions<T> {
             return None;
         }
         let start = self.fit(size, align, self.base).or_else(|| self.fit(size, align, self.area.start))?;
+        // Room for the node asked of the heap, not assumed (map-limit-1,
+        // on mem-fast-2's tree since mak-hand-1): `push` growing the list
+        // into a full heap would panic. Asked before anything changes.
+        self.nodes.try_reserve(1).ok()?;
         let end = start + size;
         // The room below it is from its neighbour's guard; the room below
         // its neighbour above is now from its own guard.
@@ -133,6 +137,20 @@ impl<T> Regions<T> {
             self.set_gap(self.root, above, above - (end + PAGE));
         }
         Some(start)
+    }
+
+    /// The bytes the list would ask the heap for to hold one more
+    /// region, if it must grow for it (map-limit-1): the kernel asks
+    /// whether the heap can spare them (`grow`) before it does. At most
+    /// twice what it holds now, the way a `Vec` grows, and a new block
+    /// beside the old while it is copied.
+    pub fn growth(&self) -> Option<u64> {
+        (self.nodes.len() == self.nodes.capacity()).then(|| (self.nodes.capacity().max(4) * 2 * core::mem::size_of::<Node<T>>()) as u64)
+    }
+
+    /// Room for one more region, taken now; false if the heap had none.
+    pub fn grow(&mut self) -> bool {
+        self.nodes.try_reserve(1).is_ok()
     }
 
     /// The first place at or after `from` with room for `size` bytes and
@@ -784,6 +802,25 @@ mod tests {
         r.remove(a);
         assert_eq!(r.find(a), None, "removed");
         assert_eq!(r.find(b).map(|x| *x.1), Some('b'));
+    }
+
+    /// map-limit-1: the list says when it must grow, and by at most
+    /// twice what it holds; grown, it has room and says nothing.
+    #[test]
+    fn the_list_says_when_it_must_grow() {
+        let mut r: Regions<u64> = Regions::new(AREA);
+        let entry = core::mem::size_of::<Node<u64>>() as u64;
+        assert_eq!(r.growth(), Some(8 * entry), "empty: room for four asked, at most eight");
+        assert!(r.grow());
+        assert_eq!(r.growth(), None, "room for one now");
+        for n in 0..20 {
+            if let Some(bytes) = r.growth() {
+                assert!(bytes <= 2 * 2 * core::cmp::max(r.len() as u64, 4) * entry, "at most twice what it holds");
+                assert!(r.grow());
+            }
+            assert!(r.allocate(PAGE, n).is_some());
+        }
+        assert_eq!(r.len(), 20);
     }
 
     #[test]

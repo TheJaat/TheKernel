@@ -147,6 +147,11 @@ pub enum Object {
     /// A process's next self, ready for PROCESS_EXEC (J57). Held, until
     /// the exec takes it; dropped, the exec is given up.
     Prepared(Arc<process::Prepared>),
+    /// A process's lifeline (map-limit-1, K300, PROCESS_LIFELINE): the
+    /// process is ended when this is dropped - closed, its holder ended,
+    /// or buried unread in a message. Held, never read.
+    #[allow(dead_code)]
+    Lifeline(Arc<process::Lifeline>),
 }
 
 /// A handle in flight: the object and the rights it travels with.
@@ -2355,6 +2360,25 @@ pub fn kill(handle: Handle) -> Result<u64, Error> {
     };
     process::kill(&target);
     Ok(0)
+}
+
+/// PROCESS_LIFELINE (map-limit-1, K300): a lifeline of the process
+/// `handle` names, which needs KILL - whoever can end it may tie its
+/// life to a handle, and gains nothing else. TRANSFER only, never
+/// DUPLICATE: one holder, whose closing (or end) ends the process.
+pub fn lifeline(handle: Handle) -> Result<u64, Error> {
+    let me = me()?;
+    let mut handles = me.handles.lock();
+    let target = match handles.get(handle, Rights(rights::KILL))? {
+        Object::Process(target) => Arc::clone(target),
+        _ => return Err(Error::WrongType),
+    };
+    // Room first: a lifeline refused by `insert` would be dropped there,
+    // under this lock, and end the process - made only where it is kept.
+    if handles.room() == 0 {
+        return Err(Error::TooManyHandles);
+    }
+    handles.insert(Object::Lifeline(Arc::new(process::Lifeline::new(target))), Rights(rights::TRANSFER))
 }
 
 /// clock(PROCESS_CPU_OF, process) (J122): the CPU time of the process

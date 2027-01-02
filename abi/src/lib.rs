@@ -1172,6 +1172,20 @@ pub mod call {
     /// every program, holding only what CLOCK tells anyone. NotFound if
     /// the kernel has none (no memory for it at boot): CLOCK then. 117.
     pub const TIME_PAGE: u64 = 117;
+    /// process_lifeline(process) -> handle (map-limit-1, K300): a
+    /// lifeline of the process `process` names, which needs KILL - the
+    /// process is ended (as PROCESS_KILL ends it) when the lifeline is
+    /// closed: by its holder, or with the rest of its holder's handles
+    /// when the holder ends, crashed or killed; or dropped unread in a
+    /// message. A program that starts a helper it does not trust - a
+    /// renderer of untrusted files - holds its lifeline, and the helper
+    /// cannot outlive it (Linux's PR_SET_PDEATHSIG, a job object closed
+    /// with KILL_ON_JOB_CLOSE). TRANSFER only: one holder at a time, and
+    /// no copy to keep the process alive elsewhere; handed on, the new
+    /// holder's end ends it. Opt-in: a process without one is not
+    /// changed. Nothing else is done with it. 119: 118 is held on a
+    /// branch not yet merged.
+    pub const PROCESS_LIFELINE: u64 = 119;
     /// job_terminal(handle, op, value) (K45, k45-k253-1, k45-2): a job's
     /// place at its terminal, which its shell keeps on the job's group of
     /// processes - `job_terminal`'s module says each op. SET and SIGNAL
@@ -4092,6 +4106,17 @@ pub mod init {
     /// off before the program starts.
     pub const CARRY_CODE: u16 = 1 << 14;
 
+    /// In `flags`, not a startup flag (map-limit-1, K300): the program is
+    /// to end with its asker. init makes its lifeline (PROCESS_LIFELINE)
+    /// before it answers, and sends it after the process's handle: "ok"
+    /// with two handles. Only with a reply channel of the asker's own
+    /// (REPLY) - the lifeline goes back there and nowhere else - and
+    /// never with EXEC, which starts no new program. If the asker is
+    /// gone before it reads the answer, the lifeline is buried with it,
+    /// unread, and the program ended: there is no moment in which it
+    /// runs untied. init takes the flag off before the program starts.
+    pub const ENDS_WITH_ASKER: u16 = 1 << 13;
+
     /// The rights of the process handle init answers a start with when it
     /// handed build-code (k261-cargo-2's third review): KILL - to wait
     /// for it, end it, signal it and set when it runs, all a parent does
@@ -4141,7 +4166,8 @@ pub mod init {
     /// among the sessions'. Two bytes since GROUP moved here from
     /// `kind`, which has no bit left for it: the startup flags' bits 8
     /// to 15 are where any later request bit of this sort goes: SHELL
-    /// (bit 15) and CARRY_CODE (bit 14) are two, never startup flags.
+    /// (bit 15), CARRY_CODE (bit 14) and ENDS_WITH_ASKER (bit 13) are
+    /// three, never startup flags.
     /// startup::CODE (bit 12) is never asked for: init alone hands it.
     pub struct Run<'a> {
         pub kind: u8,
@@ -4167,6 +4193,12 @@ pub mod init {
         /// Whether build-code is asked for (CARRY_CODE in `flags`).
         pub fn carries_code(&self) -> bool {
             self.flags & CARRY_CODE != 0
+        }
+
+        /// Whether the program is to end with its asker (ENDS_WITH_ASKER
+        /// in `flags`, K300): its lifeline sent back with it.
+        pub fn ends_with_asker(&self) -> bool {
+            self.flags & ENDS_WITH_ASKER != 0
         }
 
         /// Whether it is to start stopped, for the asker to debug (STOPPED).
@@ -4721,6 +4753,19 @@ mod page_size_tests {
 
 /// Most handles one process may hold.
 pub const HANDLES_MAX: usize = 1024;
+
+/// Most records of its memory one process may hold in the kernel
+/// (map-limit-1): its regions - every mapping of a memory object, every
+/// reservation (MEMORY_RESERVE, a thread's stack, a heap's arena), every
+/// late image - and the ranges MEMORY_PROTECT keeps apart in its
+/// reservations. Each is a record in the kernel's heap; with no bound, a
+/// program holding one memory object mapped it until the heap, or the
+/// machine's memory in page tables, was gone. Past it MEMORY_MAP,
+/// MEMORY_RESERVE, PROCESS_MAP_IMAGE and a MEMORY_PROTECT that would
+/// split a range more are refused with OutOfMemory, as Linux's mmap and
+/// mprotect give ENOMEM past vm.max_map_count (65530). The busiest
+/// programs measured held far fewer (the journal entry's table).
+pub const MAPPINGS_MAX: usize = 65536;
 
 /// Why a system call failed.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -11225,6 +11270,26 @@ mod tests {
         assert!(Run::decode(&out[..n]).is_none());
     }
 
+
+    /// ENDS_WITH_ASKER (map-limit-1, K300): a bit of `flags` no startup
+    /// flag and no other request bit has; it decodes, alone and beside
+    /// the others.
+    #[test]
+    fn ends_with_asker_is_a_bit_of_its_own() {
+        use super::init::*;
+        use super::startup;
+        let taken = startup::HANDLES | startup::KEYBOARD | startup::SCREEN | startup::LOG | startup::GROUP | startup::ERROR_ELSEWHERE | startup::EXEC;
+        assert_eq!(u64::from(ENDS_WITH_ASKER) & taken, 0);
+        assert_eq!(ENDS_WITH_ASKER & (SHELL | CARRY_CODE), 0);
+        for flags in [ENDS_WITH_ASKER, ENDS_WITH_ASKER | SHELL | CARRY_CODE | startup::GROUP as u16, SHELL] {
+            let run = Run { kind: IMAGE | REPLY, flags, name: "pdfrender", directory: "", file: "/bin/pdfrender", arguments: b"" };
+            let mut out = [0u8; 64];
+            let n = run.encode(&mut out).unwrap();
+            let back = Run::decode(&out[..n]).expect("decodes");
+            assert_eq!(back.ends_with_asker(), flags & ENDS_WITH_ASKER != 0);
+            assert_eq!(back.for_shell(), flags & SHELL != 0);
+        }
+    }
 
     /// SHELL (night-c1) is a bit of `flags` that no startup flag has: it
     /// decodes, and is read beside GROUP, the other bit past the first

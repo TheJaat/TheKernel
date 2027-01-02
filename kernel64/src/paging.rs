@@ -1733,6 +1733,13 @@ pub struct PageTables {
     /// Every mapping made is tagged with the address space, whatever
     /// its flags ask (K94, AArch64): `set_no_global`.
     no_global: bool,
+    /// Frames of tables made below the root since `take_made` last
+    /// looked (map-limit-1): a process's tables are its own memory, and
+    /// counted against its account - with nothing counting them, one
+    /// memory object mapped again and again took the machine's memory
+    /// for nothing. Atomic only because `next_table` is `&self`; every
+    /// change is made under whatever lock guards the tables.
+    made: core::sync::atomic::AtomicUsize,
 }
 
 impl PageTables {
@@ -1753,7 +1760,7 @@ impl PageTables {
     pub unsafe fn new_in(frames: &mut impl FrameSource, offset: u64, format: Format) -> Option<PageTables> {
         let top = format.levels();
         let root = frames.allocate_block_of(format.table_order(top))?;
-        let tables = PageTables { root, offset, format, shadow: None, no_global: false };
+        let tables = PageTables { root, offset, format, shadow: None, no_global: false, made: core::sync::atomic::AtomicUsize::new(0) };
         tables.table_at(root, top).fill(format.empty(top));
         Some(tables)
     }
@@ -1766,7 +1773,7 @@ impl PageTables {
     /// table of which is at `its address + offset`; and as for `new`.
     /// Nothing else may change the tree while this value exists.
     pub unsafe fn adopt(root: PhysAddr, offset: u64, format: Format) -> PageTables {
-        PageTables { root, offset, format, shadow: None, no_global: false }
+        PageTables { root, offset, format, shadow: None, no_global: false, made: core::sync::atomic::AtomicUsize::new(0) }
     }
 
     /// A new address space for a process: an empty lower half, and the
@@ -2033,10 +2040,21 @@ impl PageTables {
             return Ok(PhysAddr::new(self.format.address(entry)));
         }
 
-        let frame = frames.allocate_block_of(self.format.table_order(level - 1)).ok_or(MapError::OutOfFrames)?;
+        let order = self.format.table_order(level - 1);
+        let frame = frames.allocate_block_of(order).ok_or(MapError::OutOfFrames)?;
+        self.made.fetch_add(1 << order, core::sync::atomic::Ordering::Relaxed);
         self.table_at(frame, level - 1).fill(self.format.empty(level - 1));
         table.set(i, self.format.table_entry(frame, user, level));
         Ok(frame)
+    }
+
+    /// The frames of tables made below the root since the last call
+    /// (map-limit-1), and from now on counted afresh: each is in these
+    /// tables until `destroy`, which frees them. The root and K94's
+    /// second root are not counted: they are the address space's own,
+    /// made with it.
+    pub fn take_made(&mut self) -> usize {
+        self.made.swap(0, core::sync::atomic::Ordering::Relaxed)
     }
 
     /// Whether `map` takes big pages here: always, but on s390x without
@@ -2317,6 +2335,18 @@ impl PageTables {
         Some((table, i))
     }
 
+    /// Whether a page at `virt` would be mapped into a table that is
+    /// there already (map-limit-1): the 2 MiB window's entry is a table
+    /// of 4 KiB pages. False where `map` would have to make a table -
+    /// which a process past its limit is refused.
+    pub fn has_leaf_table(&mut self, virt: VirtAddr) -> bool {
+        let format = self.format;
+        self.window(virt).is_some_and(|(table, i)| {
+            let entry = table.get(i);
+            format.is_present(entry) && format.is_table(entry)
+        })
+    }
+
     /// Whether nothing at all is mapped in the 2 MiB window `virt` is in
     /// (K91): no 2 MiB page, and no table of 4 KiB ones.
     pub fn window_is_empty(&mut self, virt: VirtAddr) -> bool {
@@ -2348,6 +2378,7 @@ impl PageTables {
             return Err(MapError::WritableAndExecutable);
         }
         let frame = frames.allocate_block_of(format.table_order(1)).ok_or(MapError::OutOfFrames)?;
+        self.made.fetch_add(1 << format.table_order(1), core::sync::atomic::Ordering::Relaxed);
         let mut small = self.table_at(frame, 1);
         for n in 0..small.len() {
             small.set(n, format.leaf_entry(PhysAddr::new(first + n as u64 * PAGE_SIZE), PageSize::Size4K, flags)?);

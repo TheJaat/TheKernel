@@ -176,6 +176,7 @@ fn dispatch_inner(number: u64, args: &mut [u64; 6], returning_args: bool) -> u64
             call::CLOCK if args[0] == abi::clock::PROCESS_CPU_OF => ipc::process_cpu(args[1]),
             call::CLOCK => crate::clock::read(args[0]),
             call::TIME_PAGE => crate::timepage::handle(),
+            call::PROCESS_LIFELINE => ipc::lifeline(args[0]),
             call::CLOCK_SET => ipc::clock_set(args[0], args[1], args[2]),
             call::SIGNAL_SETUP => process::signal_setup(args[0], args[1], args[2], args[3]),
             call::SIGNAL_SEND => ipc::signal(args[0], args[1]),
@@ -360,6 +361,8 @@ fn allocates(number: u64) -> bool {
             | call::PROCESS_IMAGE
             // A handle in the caller's table (spawn-fast-1).
             | call::TIME_PAGE
+            // A lifeline and its handle (map-limit-1).
+            | call::PROCESS_LIFELINE
             | call::THREAD_CREATE
             | call::MEMORY_CREATE
             // A paged object's lists and a composed object's frames are
@@ -368,6 +371,9 @@ fn allocates(number: u64) -> bool {
             | call::MEMORY_COMPOSE
             | call::MEMORY_MAP
             | call::MEMORY_RESERVE
+            // A reservation's list of protections is made anew at every
+            // change (map-limit-1): the kernel's heap, left out before.
+            | call::MEMORY_PROTECT
             | call::DEVICE
             | call::MEMORY_PRESSURE
             | call::MEMORY_MANAGER

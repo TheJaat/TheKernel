@@ -92,6 +92,10 @@ pub fn user() {
         kprintln!("[selftest] speculation: branch guesses dropped {} times between programs (K110)", crate::arch::spec::DROPPED.load(Relaxed));
     }
     aslr();
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+    mappings();
+    #[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+    lifelines();
     #[cfg(any(
         target_arch = "x86",
         target_arch = "arm",
@@ -229,6 +233,135 @@ fn jit() {
     kprintln!(
         "[selftest] jit: {tables} ({:?}); jitrun with the jit handle ran code written at run time, from read-write and from read-only, and it stayed code; without it every READ_EXECUTE refused; {how}; nothing leaked",
         Format::native()
+    );
+}
+
+/// map-limit-1: a program with no handle at all maps one memory object
+/// of its own again and again (mapflood). Each mapping's page tables
+/// are the kernel's memory, taken for it: counted against it now, they
+/// stop it at its limit - with OutOfMemory, the machine's memory falling
+/// by no more than its account says. Then unmapped, and a page mapped
+/// and unmapped 10,000 times: its account does not grow. Twice, and
+/// nothing may be left.
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+fn mappings() {
+    use crate::{process, programs};
+    let run = || {
+        threads::yield_now();
+        let before = mm::unused_frames();
+        let (flood, thread) = process::spawn("mapflood", programs::MAPFLOOD, Vec::new()).expect("loading mapflood");
+        // The most the machine lost, and the most its account said,
+        // while it ran: read every time it lets this CPU go.
+        let (mut lowest, mut charged) = (before, 0);
+        while flood.exit_code().is_none() {
+            lowest = lowest.min(mm::unused_frames());
+            charged = charged.max(flood.account.used());
+            threads::yield_now();
+        }
+        threads::join(thread);
+        (flood.exit_code(), before - lowest, charged)
+    };
+    let (code, fell, charged) = run();
+    let kib = kernel64::memory::addr::PAGE_SIZE / 1024;
+    assert_eq!(code, Some(0), "mapflood's checks failed (the code is the failed check's: mapflood.rs)");
+    // What the machine lost is what its account said, but for what no
+    // account counts: its thread's kernel stack, its handle table, the
+    // pages of the kernel's heap its records took (8 MiB is far more).
+    // Before map-limit-1 it lost 147924 KiB for 16460 KiB counted.
+    let slack = (8 << 20) / kernel64::memory::addr::PAGE_SIZE;
+    assert!(
+        fell as u64 <= charged + slack,
+        "mapflood took {} KiB of the machine's memory, its account said {} KiB: page tables not counted",
+        fell as u64 * kib,
+        charged * kib
+    );
+    threads::yield_now();
+    let frames = mm::unused_frames();
+    let _ = run();
+    threads::yield_now();
+    assert_eq!(mm::unused_frames(), frames, "mapflood leaked frames");
+    kprintln!("[selftest] mappings: mapflood's mappings counted and refused at its limit (OutOfMemory); the machine's free memory fell by {} KiB while it ran, its account said at most {} KiB (page tables counted); 10,000 maps and unmaps grew nothing; reads of reserved memory that made tables refused at its limit; nothing leaked", fell as u64 * kib, charged * kib);
+}
+
+/// K300 (map-limit-1): a starter's lifeline of its child ends the child
+/// when the starter ends - killed, or crashed - or closes it; a child it
+/// holds no lifeline of runs on. tether starts two copies of itself from
+/// its own file, "tied" (a lifeline made) and "loose" (none), each of
+/// which only waits; here it is killed, then crashes, then closes the
+/// lifeline itself (and checks that, and the refusals, on its own).
+#[cfg(any(target_arch = "x86_64", target_arch = "aarch64", target_arch = "riscv64"))]
+fn lifelines() {
+    use crate::ipc::{self, Object};
+    use crate::memory_object::MemoryObject;
+    use crate::{process, programs};
+    use kernel64::cap::Rights;
+    let page = kernel64::memory::addr::PAGE_SIZE as usize;
+    // tether's own file, as a memory object it may start programs from.
+    let image = MemoryObject::new(programs::TETHER.len().div_ceil(page) as u64).expect("memory for tether's file");
+    for (n, &frame) in image.frames().iter().enumerate() {
+        let part = &programs::TETHER[n * page..programs::TETHER.len().min((n + 1) * page)];
+        // SAFETY: a frame of the new object, nobody else's yet; a page,
+        // of which `part` fills at most all.
+        mm::with_page(frame, |there| unsafe { core::ptr::copy_nonoverlapping(part.as_ptr(), there, part.len()) });
+    }
+    let image = Arc::new(image);
+    // Up to 5 seconds for what a test waits for: a kill takes effect at
+    // the next tick, a process's end soon after.
+    let until = |done: &dyn Fn() -> bool| {
+        (0..500).any(|_| {
+            let now = done();
+            if !now {
+                threads::sleep(1);
+            }
+            now
+        }) || done()
+    };
+    for mode in ["killed", "crashed", "closed"] {
+        let (tx, rx) = ipc::channel();
+        // Arguments are words each ended by a zero (abi::arguments).
+        let word: Vec<u8> = mode.bytes().chain([0]).collect();
+        ipc::kernel_send(&tx, &word, Vec::new()).expect("sending the mode");
+        drop(tx);
+        let loaded = process::load("tether", programs::TETHER).expect("loading tether");
+        let handles = alloc::vec![
+            (rx, Rights::ALL),
+            (Object::Launcher, Rights(abi::rights::TRANSFER)),
+            (Object::Memory(Arc::clone(&image)), Rights(abi::rights::READ | abi::rights::TRANSFER)),
+        ];
+        let starter = Arc::clone(&loaded);
+        let thread = process::start(&loaded, handles, abi::startup::ARGUMENTS);
+        drop(loaded);
+        if mode == "closed" {
+            threads::join(thread);
+            assert_eq!(starter.exit_code(), Some(0), "tether closed: its checks failed (the code is the failed check's: tether.rs)");
+            continue;
+        }
+        // Its two children, once both are there: "loose" is started
+        // after the lifeline of "tied" is made.
+        let child = |name: &str| process::all().into_iter().find(|p| p.name == name && p.pid > starter.pid);
+        let mut found = None;
+        let started = until(&|| child("loose").is_some() || starter.exit_code().is_some());
+        if started {
+            found = child("tied").zip(child("loose"));
+        }
+        let Some((tied, loose)) = found else {
+            panic!("tether {mode}: its children were not both started (it ended with {:?})", starter.exit_code());
+        };
+        if mode == "killed" {
+            process::kill(&starter);
+        }
+        threads::join(thread);
+        let wanted = if mode == "killed" { abi::STOPPED } else { abi::KILLED };
+        assert_eq!(starter.exit_code(), Some(wanted), "tether {mode}: not ended as asked");
+        assert!(until(&|| tied.exit_code().is_some()), "tether {mode}: tied ran on after its starter ended");
+        assert_eq!(tied.exit_code(), Some(abi::STOPPED), "tether {mode}: tied not ended by its lifeline");
+        threads::sleep(2);
+        assert_eq!(loose.exit_code(), None, "tether {mode}: loose, with no lifeline, ended with its starter");
+        process::kill(&loose);
+        assert!(until(&|| loose.exit_code().is_some()), "tether {mode}: loose not ended by a kill");
+    }
+    kprintln!(
+        "[selftest] lifelines: a starter killed, and one crashed, took the child it held a lifeline of with it (K300); the child it held none of ran on; closing a lifeline ended its child; a lifeline refused without KILL, of no process, and copied"
     );
 }
 
