@@ -92,6 +92,9 @@ ARCH=$1
 IMAGE=$2
 DISK=$3
 LOG=$4
+# The main log, kept: `set -- $ASKS` below takes $4 away, and later boots
+# point LOG at their own (widgets-1, bug 9).
+MAIN_LOG=$LOG
 HERE=$(dirname "$0")
 
 fail() {
@@ -1123,7 +1126,7 @@ said '\[display\] menu: [0-9]+ entries, 2 from /system/apps' "the notes package'
 said '\[display\] menu search "notes": Notes - chosen Notes' "the menu's search did not find the notes package's entry (k275-capi-1)"
 said '\[display\] menu: start notes' "the menu did not start notes from its package's entry (k275-capi-1)"
 said "\\[display\\] window [0-9]+ \"notes\" opened, 520x340 at \\($NOTES_X, $NOTES_Y\\)" "notes' window did not open where expected (K275)"
-said '\[notes\] libtaajui 1\.3' "notes did not start, or not on libtaajui 1.3 (K275, k275-theme-1)"
+said '\[notes\] libtaajui 1\.4' "notes did not start, or not on libtaajui 1.4 (K275, widgets-1)"
 said '\[notes\] window open, 520x340; sketch at \(216, 252\) 296x80' "notes' sketch is not where the test presses it (K275)"
 # The theme by role (k275-theme-1): read through taaj_ui_theme_color
 # from the window - the dark theme's text on its window's colour, as
@@ -1339,6 +1342,126 @@ sys.exit(1 if bad else 0)
 PY
     grep -ao '\[browse\] /www/[a-z/]*index.html: .*' "$LOG" | sed 's/^/  /'
 fi
+
+# The toolkit's elements (widgets-1), on a fresh boot of its own on both
+# machines, by the keys alone: `widgets` opens its window, the drop-down
+# focused. Down chooses orange at once; Enter opens its list - a MENU
+# popup of the display's (K233), pictured - where Down, Down and Enter
+# choose green; Enter opens it again and Escape closes it, the window
+# staying. Tab to the name field: its tooltip shows 600 ms later, in a
+# TOOLTIP popup (pictured); typing sends it away; "Ada" and Enter say
+# what was chosen. Ctrl+Tab shows the tabs' second page (the field,
+# hidden, gives the focus to the tabs); Tab reaches its radio buttons,
+# said with their label and state, and Down chooses the next; then the
+# check box (Space checks it). The third page's text area takes two
+# lines; the fourth's scroll area is walked by Tab to its twelfth button,
+# scrolled into sight, and Enter presses it. The fifth: a password field,
+# said as one, whose text never reaches the log, and a split pane's
+# divider, reached by Tab and moved by Right. The sixth: a slider moved
+# by Right, a spin box stepped by Up, a busy bar that moves (reduce
+# motion is off), a toolbar whose third button (Right, Right, Enter)
+# sets the volume to 100. The seventh: a date picker on today, said with
+# its weekday, moved a day by Right; a colour picker, said with the
+# accent palette's name, whose Right chooses the next swatch (blue).
+# Ctrl+Page Up back to the first page; Escape then closes the window.
+WIDGETS="$MAIN_LOG.widgets"
+# A see: or next: word's commas stand for spaces: the words waited for
+# hold no comma of their own (the checks below read the whole lines).
+W_STEPS="$(keys 'widgets') ret see:[widgets],window see:[widgets],says:,Colour"
+W_STEPS="$W_STEPS down see:[widgets],colour:,orange"
+W_STEPS="$W_STEPS kp_enter see:[app],list,shown,in,a,popup !screendump,$WIDGETS.list.ppm !screendump,$WIDGETS.list-b.ppm"
+W_STEPS="$W_STEPS down down kp_enter see:[widgets],colour:,green"
+W_STEPS="$W_STEPS kp_enter next:[app],list,shown,in,a,popup esc next:[app],list,closed,by,Escape"
+W_STEPS="$W_STEPS tab see:[app],tooltip,shown !screendump,$WIDGETS.tip.ppm !screendump,$WIDGETS.tip-b.ppm"
+W_STEPS="$W_STEPS $(keys 'Ada') kp_enter see:[widgets],ok:,green,for,Ada"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Adjust tab see:[widgets],says:,Size down see:[widgets],size:,Medium"
+W_STEPS="$W_STEPS tab see:not,checked spc see:[widgets],bold:,on"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Notes tab see:line,1,of,1 $(keys 'hi') kp_enter $(keys 'yo') see:[widgets],notes:,hi|yo"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,List tab see:Item,1 tab tab tab tab tab tab tab tab tab tab tab see:Item,12 kp_enter see:[widgets],item:,12 !screendump,$WIDGETS.list-page.ppm"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Panes tab next:empty $(keys 'q7zx') kp_enter see:[widgets],password:,4,characters"
+W_STEPS="$W_STEPS tab see:and,right right see:[widgets],split: !screendump,$WIDGETS.panes.ppm"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Values tab see:0,to,100 right see:[widgets],volume:,5 tab see:spin,box up see:[widgets],copies:,2 tab see:toolbar,button right right kp_enter see:[widgets],toolbar:,Full see:[widgets],volume:,100 !screendump,$WIDGETS.values.ppm"
+W_STEPS="$W_STEPS ctrl-tab see:[widgets],page:,Pick tab see:date,picker right see:[widgets],date: tab see:colour,picker right see:[widgets],picked,colour: !screendump,$WIDGETS.pick.ppm"
+W_STEPS="$W_STEPS ctrl-pgup next:[widgets],page:,Values ctrl-pgup next:[widgets],page:,Panes ctrl-pgup next:[widgets],page:,List ctrl-pgup next:[widgets],page:,Notes ctrl-pgup next:[widgets],page:,Adjust ctrl-pgup see:[widgets],page:,Choose esc see:[widgets],closed"
+echo "Booting $ARCH again for the toolkit's elements (log: $WIDGETS)..."
+if [ "$ARCH" = aarch64 ]; then
+    SCREEN=1 KEYS="$W_STEPS" QEMU_ARGS="-drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 \
+-device ramfb -device virtio-keyboard-device -device virtio-tablet-device" \
+        "$HERE/aarch64-boot.sh" "$IMAGE" "$WIDGETS" 90
+else
+    DISK="$DISK" SMP=1 KEYS="$W_STEPS" "$HERE/qemu-boot.sh" "$IMAGE" "$WIDGETS" 60
+fi 2> "$WIDGETS.waits"
+cat "$WIDGETS.waits" >&2
+grep -a 'never saw\|did not run\|stall' "$WIDGETS.waits" | grep -av "never saw 'reading [12] keys'\|never saw 'raw: " > "$WIDGETS.waits.bad"
+LOG=$WIDGETS
+[ -s "$WIDGETS.waits.bad" ] && fail "a wait of the typer ran out: $(head -1 "$WIDGETS.waits.bad") (widgets-1)"
+said '\[widgets\] window [0-9]+ open, 640x360' "widgets did not open its window (widgets-1)"
+said '\[widgets\] says: Colour, orange, combo box, 2 of 6' "the drop-down was not said with its label, role and place (widgets-1)"
+said '\[widgets\] colour: orange' "Down did not choose the next item of the drop-down (widgets-1)"
+said '\[display\] popup [0-9]+ \(menu\) of window [0-9]+ opened' "the drop-down's list was not a popup of the display's (widgets-1)"
+said '\[widgets\] colour: green' "Down, Down and Enter in the open list did not choose green (widgets-1)"
+said '\[app\] list closed by Escape' "Escape did not close the open list (widgets-1)"
+# The window stayed: the tooltip and the name came after that Escape.
+esc_at=$(grep -an '\[app\] list closed by Escape' "$LOG" | head -1 | cut -d: -f1)
+ok_at=$(grep -an '\[widgets\] ok: green for Ada' "$LOG" | head -1 | cut -d: -f1)
+[ -n "$ok_at" ] && [ "$ok_at" -gt "$esc_at" ] || fail "Escape in the open list closed the window, not the list (widgets-1)"
+said '\[display\] popup [0-9]+ \(tool tip\) of window [0-9]+ opened' "the name field's tooltip was not a popup of the display's (widgets-1)"
+said '\[widgets\] ok: green for Ada' "the name typed and Enter did not reach widgets (widgets-1)"
+said '\[widgets\] page: Adjust' "Ctrl+Tab did not show the second page of the tabs (widgets-1)"
+said '\[widgets\] says: Size, Small, radio button, checked, 1 of 3' "Tab did not reach the radio buttons on the page shown, or they were not said (widgets-1)"
+said '\[widgets\] size: Medium' "Down did not choose the next radio button (widgets-1)"
+said '\[widgets\] says: Size, Bold, check box, not checked' "Tab did not reach the check box, or it was not said (widgets-1)"
+said '\[widgets\] bold: on' "Space did not check the check box (widgets-1)"
+said '\[widgets\] notes: hi\|yo' "the text area did not take two lines (widgets-1)"
+said '\[widgets\] says: Items, Item 12, button' "Tab did not walk the scroll area to its last button (widgets-1)"
+said '\[widgets\] item: 12' "Enter on the scroll area's last button was not said (widgets-1)"
+said '\[widgets\] says: Password, password field, empty' "Tab did not reach the password field, or it was not said as one (widgets-1)"
+said '\[widgets\] password: 4 characters' "the password typed and Enter did not reach widgets (widgets-1)"
+grep -aq 'q7zx' "$LOG" && fail "the password's text reached the log (widgets-1)"
+said '\[widgets\] says: left and right, split, [0-9]+ percent' "Tab did not reach the split pane's divider, or it was not said (widgets-1)"
+said '\[widgets\] split: [0-9]+' "Right did not move the split pane's divider (widgets-1)"
+said '\[widgets\] busy bar: moving' "widgets did not start its busy bar moving (widgets-1)"
+said '\[widgets\] busy bar: a frame drawn' "the busy bar never drew a frame on the Values page (widgets-1)"
+said '\[widgets\] says: Volume, 0, slider, 0 to 100' "Tab did not reach the slider, or it was not said (widgets-1)"
+said '\[widgets\] volume: 5' "Right did not move the slider a step (widgets-1)"
+said '\[widgets\] says: Copies, 1, spin box, 1 to 99' "Tab did not reach the spin box, or it was not said (widgets-1)"
+said '\[widgets\] copies: 2' "Up did not step the spin box (widgets-1)"
+said '\[widgets\] says: (.*, )?Mute, toolbar button, 1 of 3' "Tab did not reach the toolbar, or it was not said (widgets-1)"
+said '\[widgets\] toolbar: Full' "Right, Right and Enter did not press the toolbar's third button (widgets-1)"
+said '\[widgets\] volume: 100' "the toolbar's button did not set the volume (widgets-1)"
+said '\[widgets\] says: Date, [0-9]{4}-[0-9]{2}-[0-9]{2}, [A-Z][a-z]+day, date picker' "Tab did not reach the date picker, or it was not said (widgets-1)"
+said '\[widgets\] date: [0-9]{4}-[0-9]{2}-[0-9]{2}' "Right did not move the date picker a day (widgets-1)"
+said '\[widgets\] says: Colour, #e8a838, amber, colour picker' "Tab did not reach the colour picker, or it was not said (widgets-1)"
+said '\[widgets\] picked colour: #2b6cb0' "Right did not choose the colour picker's next swatch (widgets-1)"
+said '\[widgets\] page: Choose' "Ctrl+Page Up did not show the first page again (widgets-1)"
+said '\[widgets\] closed' "Escape did not close widgets (widgets-1)"
+# The pictures: the list's popup where the display said it put it, its
+# edge all round one colour (the theme's border), not the colour inside
+# it, and more than one colour within (its lit row, its text); the
+# tooltip's popup the same, its edge round the button's face.
+popup_check() {
+    python3 -I -c '
+import re, sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+width = int(size.split()[0])
+kind = sys.argv[3]
+found = [m for m in re.finditer(rb"\[display\] popup [0-9]+ \(" + kind.encode() + rb"\) of window [0-9]+ opened, ([0-9]+)x([0-9]+) at \((-?[0-9]+), (-?[0-9]+)\)", open(sys.argv[2], "rb").read())]
+w, h, x, y = (int(v) for v in found[-1].groups())
+at = lambda px, py: pixels[3 * (py * width + px):3 * (py * width + px) + 3]
+edge = at(x, y)
+ring = [at(px, y) for px in range(x, x + w)] + [at(px, y + h - 1) for px in range(x, x + w)] + [at(x, py) for py in range(y, y + h)] + [at(x + w - 1, py) for py in range(y, y + h)]
+inside = set(at(px, py) for px in range(x + 1, x + w - 1) for py in range(y + 1, y + h - 1))
+panel = at(x + w // 2, y + h - 2)
+ok = all(p == edge for p in ring) and edge != panel and len(inside) >= 2
+verdict = "ok" if ok else "WRONG"
+print(f"{kind} at ({x}, {y}) {w}x{h}: edge #{edge.hex()}, {len(inside)} colours inside: {verdict}")
+sys.exit(0 if ok else 1)
+' "$1" "$2" "$3"
+}
+popup_check "$WIDGETS.list.ppm" "$LOG" menu || popup_check "$WIDGETS.list-b.ppm" "$LOG" menu || fail "the drop-down's list is not drawn in its popup as the toolkit draws it (widgets-1, $WIDGETS.list.ppm)"
+popup_check "$WIDGETS.tip.ppm" "$LOG" "tool tip" || popup_check "$WIDGETS.tip-b.ppm" "$LOG" "tool tip" || fail "the tooltip is not drawn in its popup (widgets-1, $WIDGETS.tip.ppm)"
+LOG=$MAIN_LOG
 
 # term-15: the panes' layout put back at a start on purpose - a third
 # boot on the same disk (x86_64, as the second; Track C's lid-setting-1
