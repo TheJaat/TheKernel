@@ -58,8 +58,10 @@ if grep -aq "KERNEL PANIC\|CPU EXCEPTION\|KERNEL HUNG" "$LOG"; then
     fail "the kernel stopped"
 fi
 grep -aq "portrace: FAILED" "$LOG" && { grep -a "portrace:" "$LOG" | head; fail "portrace failed"; }
-# The start line may come right after the shell's prompt, on its line.
-said "^(taaj:[^ ]*> )?portrace: $ROUNDS rounds a binder" "portrace did not start"
+# The first line may come right after the shell's prompt, on its line.
+# QUIET_END (speed-read-1): its close queues the key, wakes nobody.
+said "^(taaj:[^ ]*> )?portrace: quiet ok" "QUIET_END not as it should be"
+said "^portrace: $ROUNDS rounds a binder" "portrace did not start"
 said "^portrace: [0-9]+ ports closed, [1-9][0-9]* messages sent" "portrace did not finish"
 said "^portrace: done" "portrace did not finish clean"
 # The shell's "ran" line anywhere on a line (test-robust-1): it comes

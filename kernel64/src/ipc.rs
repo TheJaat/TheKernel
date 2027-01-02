@@ -36,6 +36,7 @@ use abi::{rights, Error};
 use kernel64::account::{self, Account};
 use kernel64::cap::{Handle, Rights};
 use kernel64::channel::{peer, Bytes, Channel, Message};
+use kernel64::portwhat::{Event, Tell};
 
 use crate::interrupts::LineHold;
 use crate::memory_object::MemoryObject;
@@ -253,9 +254,17 @@ struct Watch {
 }
 
 impl Shared {
-    /// A message at `end`, or its peer gone: who waits, and the ports.
+    /// A message at `end` (the kernel's own): who waits, and the ports.
     fn readable_now(&self, end: usize) {
         self.readable_lending(end, None);
+    }
+
+    /// `end`'s peer closed: who waits to receive there woken, the ports
+    /// told - a QUIET_END binding's key queued without waking anyone
+    /// (speed-read-1, `kernel64::portwhat`).
+    fn readable_closed(&self, end: usize) {
+        self.readable[end].wake_all_lending(None);
+        self.tell_ports_of(end, Event::PeerClosed, Placement::Plain);
     }
 
     /// `readable_now`, whoever waits to receive at `end` lent `priority`
@@ -333,8 +342,16 @@ impl Shared {
     }
 
     /// `tell_ports`, each port's first waiter woken as `placement` says
-    /// (ipc-direct-1).
+    /// (ipc-direct-1). READY: a message (a peer's close is
+    /// `readable_closed`'s); WRITABLE: room, or the peer closed.
     fn tell_ports_placed(&self, end: usize, what: u64, placement: Placement) {
+        let event = if what == abi::wait::WRITABLE { Event::Room } else { Event::Message };
+        self.tell_ports_of(end, event, placement);
+    }
+
+    /// The ports bound at `end` told of `event`, each as its binding's
+    /// `what` says (`portwhat::tell`).
+    fn tell_ports_of(&self, end: usize, event: Event, placement: Placement) {
         // The ports to tell are gathered under `watches` and told after
         // it is let go (deadlock-1). A watch holds its port weakly, so
         // telling one takes a strong reference for the while; if the
@@ -350,7 +367,7 @@ impl Shared {
         // port bound to B while telling B drops one bound to A. So no
         // port is posted to or dropped while a channel's `watches` is
         // held. The Vec is made only when a port is to be told.
-        let ports: Vec<(Arc<Port>, u64)> = {
+        let ports: Vec<(Arc<Port>, u64, Tell)> = {
             let mut watches = self.watches.lock();
             if watches.is_empty() {
                 return;
@@ -360,12 +377,17 @@ impl Shared {
             watches.retain(|watch| watch.port.strong_count() > 0);
             watches
                 .iter()
-                .filter(|w| w.end == end && w.what == what)
-                .filter_map(|w| w.port.upgrade().map(|port| (port, w.key)))
+                .filter(|w| w.end == end)
+                .map(|w| (w, kernel64::portwhat::tell(w.what, event)))
+                .filter(|(_, tell)| *tell != Tell::No)
+                .filter_map(|(w, tell)| w.port.upgrade().map(|port| (port, w.key, tell)))
                 .collect()
         };
-        for (port, key) in ports {
-            port.post(key, placement);
+        for (port, key, tell) in ports {
+            match tell {
+                Tell::Quiet => port.post_quiet(key),
+                _ => port.post(key, placement),
+            }
         }
     }
 }
@@ -492,7 +514,7 @@ impl Drop for ChannelEnd {
         drop(waiting);
         let ends: usize = unread.iter().map(|m| ends_in(&m.handles)).sum();
         self.shared.carried.fetch_sub(ends, Ordering::Relaxed);
-        self.shared.readable_now(peer(self.end));
+        self.shared.readable_closed(peer(self.end));
         // A send to a closed end fails at once: no longer a wait.
         self.shared.writable_now(peer(self.end));
         bury(unread);
@@ -4623,6 +4645,13 @@ impl Port {
         }
     }
 
+    /// `post`, nobody woken (QUIET_END's close, speed-read-1): the key
+    /// waits in the queue for the waiter's next wait - which finds it
+    /// there at once, `has_pending` - or for a post that wakes.
+    fn post_quiet(&self, key: u64) {
+        self.state.lock().post(key);
+    }
+
     fn has_pending(&self) -> bool {
         self.state.lock().has_pending()
     }
@@ -4647,7 +4676,7 @@ impl Port {
             (binding.end.clone(), binding.what, binding.handle)
         };
         let end = weak.upgrade();
-        let needed = if what == abi::wait::WRITABLE { rights::SEND } else { rights::RECEIVE };
+        let needed = kernel64::portwhat::right_for(what).unwrap_or(rights::RECEIVE);
         let held = || process.handles.lock().get(handle, Rights(needed)).and_then(Object::channel).map(Arc::as_ptr);
         match kernel64::portreply::rearm(end.as_ref().map(Arc::as_ptr), held) {
             kernel64::portreply::Rearm::Arm => {}
@@ -4679,11 +4708,12 @@ impl Port {
         Ok(())
     }
 
-    /// The end `key` is bound READY to and the handle it was bound with,
-    /// if it is (port_reply_receive's take).
+    /// The end `key` is bound READY (or QUIET_END, a READY that wakes
+    /// nobody for a close) to and the handle it was bound with, if it is
+    /// (port_reply_receive's take).
     fn bound_ready(&self, key: u64) -> Option<(Arc<ChannelEnd>, Handle)> {
         let state = self.state.lock();
-        let binding = state.get(key).filter(|binding| binding.what == abi::wait::READY)?;
+        let binding = state.get(key).filter(|binding| kernel64::portwhat::as_ready(binding.what))?;
         Some((binding.end.upgrade()?, binding.handle))
     }
 
@@ -4814,10 +4844,8 @@ pub fn port_bind(port: Handle, handle: Handle, key: u64, what: u64) -> Result<u6
         }
         return Ok(0);
     }
-    let needed = match what {
-        abi::wait::READY => rights::RECEIVE,
-        abi::wait::WRITABLE => rights::SEND,
-        _ => return Err(Error::InvalidArgument),
+    let Some(needed) = kernel64::portwhat::right_for(what) else {
+        return Err(Error::InvalidArgument);
     };
     let end = match me()?.handles.lock().get(handle, Rights(needed))? {
         Object::Channel(end) => Arc::clone(end),

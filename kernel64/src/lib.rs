@@ -87,6 +87,7 @@ pub mod waits;
 pub mod waitnote;
 pub mod portreply;
 pub mod portkeys;
+pub mod portwhat;
 pub mod amdvi;
 pub mod iotables;
 pub mod irqtime;
