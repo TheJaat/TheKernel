@@ -106,7 +106,11 @@ python3 -I -c 'import os, sys; os.closerange(3, os.sysconf("SC_OPEN_MAX")); os.e
 ' helper "$LOG" "$LOG.lldbscript" "$LOG.lldb" "$LLDB" &
 helper=$!
 
-KEYS="$(keys 'debugserver --from 10.0.2.2 1234 debugee') ret see~~:debugserver:,debugee,exited,with,code ~ \
+# The firewall (K305) lets nothing in to a port a plain "net" program
+# listens on without a rule: `netfilter in accept tcp port 1234` first
+# (K305 review B4). Each test has its own disk, so the kept rule is
+# this test's alone.
+KEYS="$(keys 'netfilter in accept tcp port 1234') ret ~ $(keys 'debugserver --from 10.0.2.2 1234 debugee') ret see~~:debugserver:,debugee,exited,with,code ~ \
 $(keys 'echo debugger checked') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:1234"
 echo "Booting $ARCH for debugserver, lldb on the host (log: $LOG)..."

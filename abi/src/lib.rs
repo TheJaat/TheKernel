@@ -9665,6 +9665,10 @@ pub mod net {
     pub const NOT_ALLOWED: u8 = 10;
     /// No route is set for that network and prefix (K209).
     pub const NO_SUCH_ROUTE: u8 = 11;
+    /// A connection's address at this end is no longer this machine's
+    /// (dhcp-renew-1): its lease ended, or was renewed with another
+    /// address. C's ECONNABORTED.
+    pub const ADDRESS_GONE: u8 = 12;
 
     pub fn describe(status: u8) -> &'static str {
         match status {
@@ -9679,6 +9683,7 @@ pub mod net {
             RESET => "the other side cut the connection off",
             NOT_ALLOWED => "only a program given net.admin may do that (a port below 1024, the filter, or the routes)",
             NO_SUCH_ROUTE => "no route is set for that network",
+            ADDRESS_GONE => "this machine's address changed: the connection was on the old one",
             _ => "the network service did not understand",
         }
     }
@@ -9921,6 +9926,43 @@ pub mod net {
     /// GATEWAY_SET's gateway for "the lease's again".
     pub const GATEWAY_FROM_DHCP: [u8; 4] = [255; 4];
 
+    // An interface's address by hand (settings-net-1, the Settings app's
+    // Network page and `route address`): the network service's
+    // `net::addressing` holds each interface's, and a trial's timer.
+
+    /// `[ADDRESS_SET, interface (1), mode (1: ADDRESSING_*), address (4),
+    /// prefix (1), router (4), name server (4), trial (2: seconds, low
+    /// byte first)]`, net.admin's: interface `interface`'s IPv4 from now
+    /// on - set by hand (ADDRESSING_MANUAL; the router and name server
+    /// 0.0.0.0 for none), or DHCP's again (ADDRESSING_DHCP; the rest
+    /// ignored, DHCP asked). With `trial` 1 to TRIAL_MAX_SECONDS, what
+    /// was there before is put back by the service itself when the
+    /// trial ends, unless ADDRESS_CONFIRM keeps it first; 0: for good.
+    /// Answer: `[OK]`, NOT_ALLOWED, BAD_REQUEST (no such interface, a
+    /// setting no machine can have - `net::addressing::Manual::check` -
+    /// a trial too long), or IN_USE (a trial is running on it).
+    pub const ADDRESS_SET: u8 = 32;
+    /// `[ADDRESS_CONFIRM, interface (1), keep (1)]`, net.admin's: the
+    /// trial on the interface kept (1) or undone now (0). Answer:
+    /// `[OK]`, NOT_ALLOWED, BAD_REQUEST, or TIMED_OUT - no trial is
+    /// running: it ran out and was undone (or there never was one).
+    pub const ADDRESS_CONFIRM: u8 = 33;
+    /// `[ADDRESSING]`: how each interface has its address. Answer: `[OK,
+    /// then each interface: Addressing::SIZE bytes]`, in INTERFACES'
+    /// order.
+    pub const ADDRESSING: u8 = 34;
+    pub const ADDRESSING_DHCP: u8 = 0;
+    pub const ADDRESSING_MANUAL: u8 = 1;
+    /// What an interface's card is, in ADDRESSING's answer: one found at
+    /// start ("nic", "nic.2"), a USB adapter, the Wi-Fi station.
+    pub const CARD_FIXED: u8 = 0;
+    pub const CARD_USB: u8 = 1;
+    pub const CARD_WIFI: u8 = 2;
+    /// The longest trial: five minutes (`net::addressing`'s).
+    pub const TRIAL_MAX_SECONDS: u16 = 300;
+    /// ADDRESS_SET's request, whole.
+    pub const ADDRESS_SET_SIZE: usize = 18;
+
     // Connections with fewer hops (net-fast-4). A connection used to
     // cost the program a request to the service's control thread, which
     // ordered the shard's thread to make it; then the rings, sent on the
@@ -9998,6 +10040,48 @@ pub mod net {
         to[..length].copy_from_slice(&request[1..1 + length]);
         (port != 0).then_some((to, length, port))
     }
+
+    /// The stateful firewall (K305, docs/design/firewall.md; its rules'
+    /// and flows' bytes are `net::firewall`'s `Rule::to_bytes` and
+    /// `FlowView::to_bytes`). 35-39 are left for the branches in flight.
+    ///
+    /// `[FIREWALL_SET, policy (1), rules...]`, net.admin's: the rules and
+    /// policy from now on, each rule FIREWALL_RULE_SIZE bytes, at most
+    /// FIREWALL_RULES_MAX. The policy byte: the listener policy (0
+    /// closed, 1 admin, 2 all), bit 7 set to log the policy's drops.
+    /// Answer: `[OK]`, NOT_ALLOWED, NO_ROOM (too many rules) or
+    /// BAD_REQUEST (a rule that does not check: a limit on a drop, ports
+    /// without tcp or udp, bits past a prefix, a range backwards).
+    pub const FIREWALL_SET: u8 = 40;
+    /// `[FIREWALL_GET]`: the rules in force. Answer: `[OK, policy (1),
+    /// count (1), the rules (FIREWALL_RULE_SIZE each), each rule's
+    /// count of packets it decided (u64 LE each)]`.
+    pub const FIREWALL_GET: u8 = 41;
+    /// `[FIREWALL_STATUS]`: the firewall's counts. Answer: `[OK, then
+    /// FIREWALL_COUNTS u64 LE]`: flows made in, made out; dropped by the
+    /// policy, by a rule, as invalid, by a rule's limit, for want of
+    /// room; rejects answered; flows evicted; flows now; of them opening.
+    pub const FIREWALL_STATUS: u8 = 42;
+    /// `[FIREWALL_FLOWS, from (u32 LE)]`, net.admin's: the flows from
+    /// place `from` of the table. Answer: `[OK, next (u32 LE, 0: no more),
+    /// the flows (FIREWALL_FLOW_SIZE each)]`, as many as fit; NOT_ALLOWED
+    /// on "net" (everyone's connections are not every program's to see).
+    pub const FIREWALL_FLOWS: u8 = 43;
+    /// `[KEEP_READY]`, net.admin's (net-keep-1): whether the service has
+    /// read /etc/network, the interfaces kept across a boot. Answer:
+    /// `[OK]`; `[TIMED_OUT]` while it has not (it tries once more then,
+    /// briefly); `[UNREACHABLE]` if it gave up (the file service not
+    /// answering for two minutes: read again only when the network
+    /// service starts again); NOT_ALLOWED on "net". A program keeping
+    /// an interface's setting asks first: before the file is read, the
+    /// service's view is not yet the file's.
+    pub const KEEP_READY: u8 = 44;
+    pub const FIREWALL_RULE_SIZE: usize = 56;
+    pub const FIREWALL_RULES_MAX: usize = 64;
+    pub const FIREWALL_FLOW_SIZE: usize = 56;
+    pub const FIREWALL_COUNTS: usize = 11;
+    /// How many flows one FIREWALL_FLOWS answer carries at most.
+    pub const FIREWALL_FLOWS_AT_ONCE: usize = 256;
     /// Where a route came from, in ROUTES' answer (K209): an interface's
     /// own network, a lease's router, or an admin's (kept over leases).
     pub const ORIGIN_LINK: u8 = 0;
@@ -10092,6 +10176,52 @@ pub mod net {
                 return None;
             }
             Some(Route { network: bytes[0..4].try_into().ok()?, prefix: bytes[4], via: bytes[5..9].try_into().ok()?, interface: bytes[9], kind: bytes[10], origin: bytes[11] })
+        }
+    }
+    /// One interface, in ADDRESSING's answer (settings-net-1).
+    #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+    pub struct Addressing {
+        /// ADDRESSING_DHCP or ADDRESSING_MANUAL.
+        pub mode: u8,
+        /// CARD_FIXED, CARD_USB or CARD_WIFI.
+        pub card: u8,
+        /// Seconds left of a trial (ADDRESS_SET), 0 for none.
+        pub trial_left: u16,
+        /// Its name server: the one set by hand, or its lease's; all
+        /// zeros for none.
+        pub name_server: [u8; 4],
+        /// Its last lease's server and length in seconds (DHCP's only;
+        /// all zeros for none).
+        pub lease_server: [u8; 4],
+        pub lease_seconds: u32,
+    }
+
+    impl Addressing {
+        pub const SIZE: usize = 16;
+
+        pub fn to_bytes(&self) -> [u8; Self::SIZE] {
+            let mut out = [0u8; Self::SIZE];
+            out[0] = self.mode;
+            out[1] = self.card;
+            out[2..4].copy_from_slice(&self.trial_left.to_le_bytes());
+            out[4..8].copy_from_slice(&self.name_server);
+            out[8..12].copy_from_slice(&self.lease_server);
+            out[12..16].copy_from_slice(&self.lease_seconds.to_le_bytes());
+            out
+        }
+
+        pub fn from_bytes(bytes: &[u8]) -> Option<Addressing> {
+            if bytes.len() != Self::SIZE || bytes[0] > ADDRESSING_MANUAL || bytes[1] > CARD_WIFI {
+                return None;
+            }
+            Some(Addressing {
+                mode: bytes[0],
+                card: bytes[1],
+                trial_left: u16::from_le_bytes([bytes[2], bytes[3]]),
+                name_server: bytes[4..8].try_into().ok()?,
+                lease_server: bytes[8..12].try_into().ok()?,
+                lease_seconds: u32::from_le_bytes(bytes[12..16].try_into().ok()?),
+            })
         }
     }
     /// An address's state, in INFO6's answer.

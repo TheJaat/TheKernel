@@ -57,8 +57,13 @@ keys() {
 # typed PORT CLOSED: everything the test types. PORT is where the
 # datagram to the router goes; CLOSED a port nobody has there (K34: its
 # ICMP error should reach udpsend).
+#
+# First, the firewall (K305) told to let datagrams to port 9 in: nobody
+# has it, and the router made by hand checks that the machine answers
+# "port unreachable" - without a rule the policy drops them silently.
+# The router waits for netfilter's line before it asks anything.
 typed() {
-    echo "$(keys 'udpecho') spc shift-7 ret $(keys 'ping 10.0.2.2 2') ret ~ $(keys "udpsend 10.0.2.2 $1 hello from taaj") ret ~" \
+    echo "$(keys 'netfilter in accept udp port 9') ret ~ $(keys 'udpecho') spc shift-7 ret $(keys 'ping 10.0.2.2 2') ret ~ $(keys "udpsend 10.0.2.2 $1 hello from taaj") ret ~" \
          "$(keys "udpsend 10.0.2.2 $2 anyone") ret ~" \
          "$(keys 'ping 10.0.2.99 1') ret ~ $(keys 'udpecho 4002 1') ret ~~ $(keys 'netinfo') ret ~" \
          "$(keys 'udpecho 7 1') ret ~ $(keys 'udpecho 4002 0') ret ~" \
@@ -159,7 +164,8 @@ grep -q "frames from $card;" "$LOG.wire" || fail "the service says its card is $
 peer udp-host.py "$LOG.ports" "$LOG.host" "$LOG.user"
 read -r echo_port done_port ask_port closed_port < "$LOG.ports"
 echo "Booting it again on QEMU's own network (log: $LOG.user)..."
-boot "$LOG.user" "user,id=n0,hostfwd=udp:127.0.0.1:$echo_port-:7,hostfwd=udp:127.0.0.1:$done_port-:4002" "$(typed "$ask_port" "$closed_port")"
+# (What went over QEMU's network kept, as tcp-test.sh keeps it: LOG.user.pcap.)
+boot "$LOG.user" "user,id=n0,hostfwd=udp:127.0.0.1:$echo_port-:7,hostfwd=udp:127.0.0.1:$done_port-:4002 -object filter-dump,id=dump0,netdev=n0,file=$LOG.user.pcap" "$(typed "$ask_port" "$closed_port")"
 kill -TERM $peer 2>/dev/null
 wait $peer
 cat "$LOG.host" 2>/dev/null
