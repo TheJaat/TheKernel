@@ -1154,7 +1154,7 @@ pub mod call {
     /// calls; 110, 111 and 114 free in this stack.)
     /// (CPU_POWER, 116, k157-cpu-power-1.)
     /// (TIME_PAGE, 117, spawn-fast-1: the highest now.)
-    pub const LAST: u64 = TIME_PAGE;
+    pub const LAST: u64 = PROCESS_LIFELINE;
     /// cpu_power(handle, op, cpu, value, out) (K157, k157-cpu-power-1):
     /// the CPUs' power policy's levers - the longest idle-state exit
     /// latency an idle CPU may take, and each CPU's speed floor, ceiling
