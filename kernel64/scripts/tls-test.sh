@@ -118,7 +118,11 @@ python3 -I -c 'import os, sys; os.closerange(3, os.sysconf("SC_OPEN_MAX")); os.e
 ' helper "$LOG" "$CERTS" "$https_port" &
 servers="$servers $!"
 
-KEYS="$(keys 'tlsserve 8443 2 ec-leaf.pk8.der ec-leaf.der ec-intermediate.der') ret see~~:tlsserve:,2,connections,served ~ \
+# The firewall (K305) lets nothing in to a port a plain "net" program
+# listens on without a rule: `netfilter in accept tcp port 8443` first
+# (K305 review B4). Each test has its own disk, so the kept rule is
+# this test's alone.
+KEYS="$(keys 'netfilter in accept tcp port 8443') ret ~ $(keys 'tlsserve 8443 2 ec-leaf.pk8.der ec-leaf.der ec-intermediate.der') ret see~~:tlsserve:,2,connections,served ~ \
 $(keys "tlsget 10.0.2.2 $rsa_port taaj.test rsa-root.der") ret ~~ \
 $(keys "tlsget 10.0.2.2 $ec_port taaj.test ec-root.der") ret ~~ \
 $(keys "tlsget 10.0.2.2 $ec384_port taaj.test ec-root.der") ret ~~ \

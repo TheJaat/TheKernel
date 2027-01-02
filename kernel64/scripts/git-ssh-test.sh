@@ -209,6 +209,11 @@ peer=$!
 
 steps="$(keys 'source /g/run') ret see~~:step:,cloned see~~:step:,pushed see~~:step:,fetched see~~:all,done ~"
 steps="$steps $(keys 'git init -q --bare --initial-branch=main /srv.git') ret ~"
+# The firewall (K305) lets nothing in to a port a plain "net" program
+# listens on without a rule: `netfilter in accept tcp port 2222` first
+# (K305 review B4). Each test has its own disk, so the kept rule is
+# this test's alone.
+steps="$steps $(keys 'netfilter in accept tcp port 2222') ret ~"
 steps="$steps $(keys 'sshd -h /hostkey -a /authorized_keys -n 4') ret see~~:sshd:,listening see~~:sshd:,4,connections,served ~"
 steps="$steps $(keys 'echo == end ==') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$fwd-:2222"

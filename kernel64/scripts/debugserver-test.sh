@@ -108,9 +108,13 @@ python3 -I -c 'import os, sys; os.closerange(3, os.sysconf("SC_OPEN_MAX")); os.e
 ' helper "$LOG" "$LOG.gdbscript" "$LOG.gdb" &
 helper=$!
 
+# The firewall (K305) lets nothing in to a port a plain "net" program
+# listens on without a rule: `netfilter in accept tcp port 1234` first
+# (K305 review B4). Each test has its own disk, so the kept rule is
+# this test's alone.
 # debug's run first, so that the first "to stderr" is its program's.
 KEYS="$(keys 'debug debugee') ret see:debugee:,to,stderr $(keys 'quit') ret ~ \
-$(keys 'debugserver --from 10.0.2.2 1234 debugee') ret see~~:debugserver:,debugee,exited,with,code ~ \
+$(keys 'netfilter in accept tcp port 1234') ret ~ $(keys 'debugserver --from 10.0.2.2 1234 debugee') ret see~~:debugserver:,debugee,exited,with,code ~ \
 $(keys 'debugee') ret ~ $(keys 'echo debugger checked') ret ~"
 echo "Booting x86_64 for debugserver, gdb on the host (log: $LOG)..."
 DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:$port-:1234 -device virtio-net-pci,netdev=n0" \

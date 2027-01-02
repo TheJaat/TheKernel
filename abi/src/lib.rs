@@ -9647,6 +9647,39 @@ pub mod net {
         to[..length].copy_from_slice(&request[1..1 + length]);
         (port != 0).then_some((to, length, port))
     }
+
+    /// The stateful firewall (K305, docs/design/firewall.md; its rules'
+    /// and flows' bytes are `net::firewall`'s `Rule::to_bytes` and
+    /// `FlowView::to_bytes`). 35-39 are left for the branches in flight.
+    ///
+    /// `[FIREWALL_SET, policy (1), rules...]`, net.admin's: the rules and
+    /// policy from now on, each rule FIREWALL_RULE_SIZE bytes, at most
+    /// FIREWALL_RULES_MAX. The policy byte: the listener policy (0
+    /// closed, 1 admin, 2 all), bit 7 set to log the policy's drops.
+    /// Answer: `[OK]`, NOT_ALLOWED, NO_ROOM (too many rules) or
+    /// BAD_REQUEST (a rule that does not check: a limit on a drop, ports
+    /// without tcp or udp, bits past a prefix, a range backwards).
+    pub const FIREWALL_SET: u8 = 40;
+    /// `[FIREWALL_GET]`: the rules in force. Answer: `[OK, policy (1),
+    /// count (1), the rules (FIREWALL_RULE_SIZE each), each rule's
+    /// count of packets it decided (u64 LE each)]`.
+    pub const FIREWALL_GET: u8 = 41;
+    /// `[FIREWALL_STATUS]`: the firewall's counts. Answer: `[OK, then
+    /// FIREWALL_COUNTS u64 LE]`: flows made in, made out; dropped by the
+    /// policy, by a rule, as invalid, by a rule's limit, for want of
+    /// room; rejects answered; flows evicted; flows now; of them opening.
+    pub const FIREWALL_STATUS: u8 = 42;
+    /// `[FIREWALL_FLOWS, from (u32 LE)]`, net.admin's: the flows from
+    /// place `from` of the table. Answer: `[OK, next (u32 LE, 0: no more),
+    /// the flows (FIREWALL_FLOW_SIZE each)]`, as many as fit; NOT_ALLOWED
+    /// on "net" (everyone's connections are not every program's to see).
+    pub const FIREWALL_FLOWS: u8 = 43;
+    pub const FIREWALL_RULE_SIZE: usize = 56;
+    pub const FIREWALL_RULES_MAX: usize = 64;
+    pub const FIREWALL_FLOW_SIZE: usize = 56;
+    pub const FIREWALL_COUNTS: usize = 11;
+    /// How many flows one FIREWALL_FLOWS answer carries at most.
+    pub const FIREWALL_FLOWS_AT_ONCE: usize = 256;
     /// Where a route came from, in ROUTES' answer (K209): an interface's
     /// own network, a lease's router, or an admin's (kept over leases).
     pub const ORIGIN_LINK: u8 = 0;
