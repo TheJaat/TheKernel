@@ -892,13 +892,13 @@ extern "C" fn kernel_main(device_tree: u64, entered_at: u64, loaded_at: u64, mmu
 /// Whether netcons kept the card at `registers` for debugging (K225,
 /// k225-rest-1) - never handed to init. Only AArch64 and RISC-V 64 build
 /// netcons among `start_init`'s CPUs; on the others (K175's ARMv7 and
-/// RV32, MIPS64, SPARC64) the kernel keeps no card. (k225-rest-1 called
+/// RV32, LoongArch64, MIPS64, SPARC64) the kernel keeps no card. (k225-rest-1 called
 /// netcons from `start_init` itself, which those CPUs build too.)
 #[cfg(any(target_arch = "aarch64", target_arch = "riscv64"))]
 fn netcons_kept(registers: u64) -> bool {
     netcons::kept_place(registers)
 }
-#[cfg(any(target_arch = "riscv32", target_arch = "arm", target_arch = "mips64", target_arch = "sparc64"))]
+#[cfg(any(target_arch = "riscv32", target_arch = "arm", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64"))]
 fn netcons_kept(_registers: u64) -> bool {
     false
 }
@@ -928,7 +928,9 @@ fn netcons_kept(_registers: u64) -> bool {
 /// (k173-4): Malta's 16550 (on the i8259 pair's line 4), no screen, no
 /// power handle yet; on SPARC64 (k173-5) sun4u's 16550, on the PCI
 /// bridge's line 0x2B. RV32 and ARMv7-A (K175) as RISC-V 64 and AArch64.
-#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm", target_arch = "mips64", target_arch = "sparc64"))]
+/// LoongArch64 (k170-loong-1): `virt`'s 16550 on the PCH-PIC's line 2,
+/// no screen, no power handle yet.
+#[cfg(any(target_arch = "aarch64", target_arch = "riscv64", target_arch = "riscv32", target_arch = "arm", target_arch = "loongarch64", target_arch = "mips64", target_arch = "sparc64"))]
 pub(crate) fn start_init(
     machine: &kernel64::devicetree::Machine,
     screen: Option<(abi::FramebufferInfo, memory_object::MemoryObject)>,

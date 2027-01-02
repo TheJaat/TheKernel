@@ -1,21 +1,25 @@
 //! The kernel's start on LoongArch64 (K170): `kernel_main`, called by
 //! arch/loongarch64/entry.rs with the UEFI system table QEMU made, the
-//! CPU's id, and where the image was loaded.
+//! CPU's id, where the image was loaded, and the command line QEMU gave
+//! in a1.
 //!
-//! The same steps as RISC-V's (boot_riscv64.rs), as far as this first
-//! step goes: the tree, the console, exceptions, memory, the
-//! self-tests, the timer, threads. Then the machine is switched off (QEMU's
-//! GED, arch/loongarch64/smp.rs): no programs or device interrupts yet.
+//! The same steps as RISC-V's (boot_riscv64.rs), as far as the port has
+//! come: the tree, the console, exceptions, memory, the self-tests, the
+//! timer and the devices' lines (the PCH-PIC and EIOINTC), threads, and
+//! the programs' checks (user mode, IPC, files, kill). Then init, which
+//! starts the serial port's driver and the shell (k170-loong-1) - or,
+//! with `noinit` on the command line (`-append`, the checks' boots), the
+//! machine is switched off (QEMU's GED, arch/loongarch64/smp.rs).
 
 use kernel64::bootinfo::{MemoryRegion, MEMORY_RESERVED, MEMORY_USABLE};
-use kernel64::devicetree::{Machine, Tree};
+use kernel64::devicetree::{CommandLine, Machine, Tree};
 use kernel64::loongarch64::{KERNEL_WINDOW, TEXT_OFFSET};
 use kernel64::memory::addr::PhysAddr;
 
 use crate::{arch, interrupts, logtap, mm, selftest, threads};
 
 #[no_mangle]
-extern "C" fn kernel_main(system_table: u64, cpu: u64, loaded_at: u64) -> ! {
+extern "C" fn kernel_main(system_table: u64, cpu: u64, loaded_at: u64, command_line: u64) -> ! {
     arch::mmu::set_load_address(loaded_at);
     arch::smp::set_boot_hart(cpu);
 
@@ -105,11 +109,23 @@ extern "C" fn kernel_main(system_table: u64, cpu: u64, loaded_at: u64) -> ! {
 
     // The low window is gone: read the tree again, through the direct map.
     let tree = arch::device_tree(device_tree).map(Tree::new);
-    let machine = match &tree {
+    let mut machine = match &tree {
         Some(Ok(tree)) => Machine::read(tree),
         _ => Machine::default(),
     };
     assert_eq!(machine.nodes, nodes, "the device tree reads differently through the direct map");
+    // QEMU's `-append` (k170-loong-1): in a1, not in the tree - QEMU
+    // 10.2's `virt` writes no `bootargs`. The tree's wins if it has one
+    // (a firmware that writes it).
+    if machine.command_line.get().is_none() {
+        match qemu_command_line(command_line, loaded_at.min(TEXT_OFFSET)) {
+            Some(line) => {
+                kprintln!("[boot] command line (QEMU's, from a1): {}", kernel64::netdebug::masked(line));
+                machine.command_line = CommandLine::new(line);
+            }
+            None => kprintln!("[boot] no command line (a1 is {command_line:#x})"),
+        }
+    }
     if let Some(Ok(tree)) = &tree {
         let last = device_tree + u64::from(tree.header.total_size) - 1;
         let kept = mm::with_frames(|frames| ![device_tree, last].iter().any(|&byte| frames.is_free(PhysAddr::new(byte))));
@@ -123,9 +139,12 @@ extern "C" fn kernel_main(system_table: u64, cpu: u64, loaded_at: u64) -> ! {
 
     kprintln!();
     // SAFETY: once, on the only CPU running, interrupts still masked.
-    match unsafe { arch::init_interrupts(&machine) } {
+    let threads_run = match unsafe { arch::init_interrupts(&machine) } {
         Some(found) => {
-            kprintln!("[irq] {}: no device lines yet", arch::interrupt_controller().name());
+            match found.device_lines {
+                Some(lines) => kprintln!("[irq] {}: {lines} device lines, all masked, taken on HWI1", arch::interrupt_controller().name()),
+                None => kprintln!("[irq] {}: no PCH-PIC in the tree - no device lines", arch::interrupt_controller().name()),
+            }
             kprintln!("[timer] the constant timer: counts at {} Hz, {} ticks a second", found.timer_hz, interrupts::HZ);
             crate::report_irq();
             // The clock from the counter, and the generator seeded (K25):
@@ -145,9 +164,24 @@ extern "C" fn kernel_main(system_table: u64, cpu: u64, loaded_at: u64) -> ! {
             selftest::threads();
             arch::smp::release();
             selftest::wakeups();
+
+            // The port contract's step 6 (k170-loong-1): programs - the
+            // user checks, the same as every CPU's
+            // (`programs::USER_CHECK`), with regs and ctls, the C
+            // library's thread-locals; then IPC, files and kill, as
+            // every CPU's boot runs them.
+            kprintln!();
+            selftest::user();
+            selftest::ipc();
+            selftest::files();
+            selftest::kill();
+            true
         }
-        None => kprintln!("[irq] the CPU gives no counter rate: no timer, no threads"),
-    }
+        None => {
+            kprintln!("[irq] the CPU gives no counter rate: no timer, no threads");
+            false
+        }
+    };
 
     #[cfg(feature = "fault-page")]
     {
@@ -185,10 +219,44 @@ extern "C" fn kernel_main(system_table: u64, cpu: u64, loaded_at: u64) -> ! {
         kprintln!("[test] FAILED: the fault did not happen");
     }
 
+    // Then init, and what it starts - the serial port's driver for a
+    // terminal, the shell - as on RISC-V (k170-loong-1). No devices
+    // are handed over yet: QEMU's `virt` has its disks and network
+    // cards on PCI, whose lines are the next step's.
+    let noinit = machine.command_line.get().is_some_and(|line| line.split_ascii_whitespace().any(|word| word == "noinit"));
+    if threads_run && !noinit && crate::start_init(&machine, None, alloc::vec::Vec::new(), None) {
+        crate::idle()
+    }
     kprintln!();
-    kprintln!("[kernel] LoongArch: the first step's checks done; no programs can run on this machine yet");
+    if noinit {
+        kprintln!("[kernel] LoongArch: the checks done; no init (the command line says noinit)");
+    } else {
+        kprintln!("[kernel] LoongArch: the checks done; init could not be started");
+    }
     kprintln!("[kernel] switching the machine off");
     arch::smp::system_power(false)
+}
+
+/// The command line QEMU gave in a1, if `physical` is below the image -
+/// low memory mm::init kept out of the allocator - and holds a string
+/// ending in a NUL within QEMU's `COMMAND_LINE_SIZE` (512) bytes. Empty
+/// is none. A longer one is cut by `CommandLine::new`, as the tree's.
+///
+/// QEMU 10.2 (hw/loongarch/boot.c, `init_boot_rom`) writes its boot
+/// data at physical 0: the command line first, so a1 is 0 - an address,
+/// not "none" - then the system table a2 names.
+fn qemu_command_line(physical: u64, below: u64) -> Option<&'static str> {
+    use kernel64::memory::addr::{phys_to_virt, PhysAddr};
+    if physical >= below {
+        return None;
+    }
+    const QEMU_COMMAND_LINE_SIZE: u64 = 512;
+    let length = QEMU_COMMAND_LINE_SIZE.min(below - physical) as usize;
+    // SAFETY: low memory below the image, kept out of the allocator and
+    // mapped by the direct map; only read, up to `below`.
+    let bytes = unsafe { core::slice::from_raw_parts(phys_to_virt(PhysAddr::new(physical)).as_ptr::<u8>(), length) };
+    let end = bytes.iter().position(|&b| b == 0)?;
+    core::str::from_utf8(&bytes[..end]).ok().filter(|line| !line.is_empty())
 }
 
 fn report_machine(address: u64, tree: &Tree, machine: &Machine) {

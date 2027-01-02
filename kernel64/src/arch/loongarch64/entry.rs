@@ -20,7 +20,7 @@
 //!   3. turns paging on, the low addresses kept through a direct-map
 //!      window (DMW0, segment 0: an address is its physical address),
 //!      jumps to the high addresses, sets a stack;
-//!   4. calls `kernel_main(system_table, cpu, loaded_at)`.
+//!   4. calls `kernel_main(system_table, cpu, loaded_at, command_line)`.
 //!
 //! Until step 3 every address is physical and found relative to the
 //! instruction using it (`la.pcrel`: `pcalau12i` and `addi.d`).
@@ -81,9 +81,11 @@ global_asm!(
     .global _start
 _start:
     // Keep what QEMU gave: s0 = the system table, s1 = where the image
-    // is (its first byte is this instruction).
+    // is (its first byte is this instruction), s2 = the command line
+    // (k170-loong-1: QEMU 10.2's tree has no `bootargs`).
     move        $s0, $a2
     la.pcrel    $s1, _start
+    move        $s2, $a1
     // Interrupts off, whatever was left (CRMD.IE).
     li.d        $t0, {ie}
     csrxchg     $zero, $t0, {crmd}
@@ -187,6 +189,7 @@ _start:
     move        $a0, $s0
     csrrd       $a1, {cpuid}
     move        $a2, $s1
+    move        $a3, $s2
     bl          kernel_main
 .Lhang:
     idle        0

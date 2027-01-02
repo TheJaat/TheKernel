@@ -595,6 +595,9 @@ pub struct Machine<'a> {
     /// What only a RISC-V machine's tree says (K169): its timer's rate,
     /// its interrupt controller (a PLIC), its CPUs' extensions.
     pub riscv: Riscv,
+    /// What only a LoongArch machine's tree says (K170, k170-loong-1):
+    /// the controller its devices' lines come in through.
+    pub loongarch: LoongArch,
     /// The command line (`/chosen`, `bootargs`): what the loader's menu
     /// chose (K133), or QEMU's `-append`. Copied, not borrowed: init is
     /// told it after the tree's memory may be another's.
@@ -828,6 +831,25 @@ pub struct InterruptController {
     /// The per-CPU part: in version 2 the "CPU interface", in version
     /// 3 the "redistributors".
     pub per_cpu: Range,
+}
+
+/// What a LoongArch machine's tree says that no other's does (K170).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct LoongArch {
+    /// The bridge chip's interrupt controller ("loongson,pch-pic-1.0",
+    /// Loongson's 7A and QEMU `virt`'s): up to 64 device lines (its ID
+    /// register says; `virt` has 32), each sent on as a vector of the
+    /// CPU's EIOINTC (which is reached through the IOCSRs, not a range
+    /// of the tree). The devices' `interrupts` are its line numbers.
+    pub pch_pic: Option<PchPic>,
+}
+
+/// A PCH-PIC: its registers, and the first EIOINTC vector its lines
+/// are sent as (`loongson,pic-base-vec`; line n is that plus n).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PchPic {
+    pub registers: Range,
+    pub base_vector: u32,
 }
 
 /// What a RISC-V machine's tree says that no other's does (K169).
@@ -1147,6 +1169,13 @@ impl<'a> Machine<'a> {
             if node.is_compatible("google,goldfish-rtc") && node.direct && machine.riscv.rtc.is_none() {
                 machine.riscv.rtc = node.reg().next().filter(|range| range.size > 0);
             }
+            if node.is_compatible("loongson,pch-pic-1.0") && node.direct && machine.loongarch.pch_pic.is_none() {
+                machine.loongarch.pch_pic = node
+                    .reg()
+                    .next()
+                    .filter(|range| range.size > 0)
+                    .map(|registers| PchPic { registers, base_vector: node.number("loongson,pic-base-vec").unwrap_or(0) });
+            }
 
             if node.is_compatible("arm,psci") || node.is_compatible("arm,psci-0.2") || node.is_compatible("arm,psci-1.0") {
                 machine.firmware_call = match node.text("method") {
@@ -1445,6 +1474,11 @@ pub const KERNELS_COMPATIBLE: &[&str] = &[
     "riscv,aplic",
     "riscv,clint0",
     "sifive,clint0",
+    "loongson,pch-pic-1.0",
+    "loongson,pch-msi-1.0",
+    "loongson,ls2k2000-eiointc",
+    "loongson,ls2k0500-eiointc",
+    "loongson,cpu-interrupt-controller",
     "pci-host-ecam-generic",
     "arm,armv8-timer",
     "arm,armv7-timer",
@@ -2749,6 +2783,56 @@ pub(crate) mod tests {
     fn errors_say_what_was_found() {
         let text = format!("{}", Error::NotADeviceTree { found: 0x1234 });
         assert_eq!(text, "not a device tree: it begins 0x00001234, not 0xd00dfeed");
+    }
+
+    /// A LoongArch machine as QEMU's `virt` describes one (K170,
+    /// k170-loong-1): the 16550 at 0x1fe001e0 on the PCH-PIC's line 2, a
+    /// level (Linux's IRQ_TYPE_LEVEL_HIGH, 4), the PCH-PIC with its
+    /// vector base, and no other controller the kernel reads from the
+    /// tree. A second PCH-PIC is not taken (the first wins), and a
+    /// PCH-PIC with no registers is none.
+    #[test]
+    fn a_loongarch_machine() {
+        let tree = |second_base: u32, size: u32| {
+            Builder::new()
+                .begin("")
+                .cells("#address-cells", &[2])
+                .cells("#size-cells", &[2])
+                .begin("chosen")
+                .text("stdout-path", &["/serial@1fe001e0"])
+                .end()
+                .begin("platic@10000000")
+                .text("compatible", &["loongson,pch-pic-1.0"])
+                .cells("reg", &[0, 0x1000_0000, 0, size])
+                .cells("interrupt-controller", &[])
+                .cells("#interrupt-cells", &[2])
+                .cells("loongson,pic-base-vec", &[0])
+                .end()
+                .begin("platic@20000000")
+                .text("compatible", &["loongson,pch-pic-1.0"])
+                .cells("reg", &[0, 0x2000_0000, 0, 0x400])
+                .cells("loongson,pic-base-vec", &[second_base])
+                .end()
+                .begin("serial@1fe001e0")
+                .text("compatible", &["ns16550a"])
+                .cells("reg", &[0, 0x1fe0_01e0, 0, 0x100])
+                .cells("clock-frequency", &[100_000_000])
+                .cells("interrupts", &[2, 4])
+                .end()
+                .end()
+                .blob()
+        };
+        let blob = tree(64, 0x400);
+        let machine = Machine::read(&Tree::new(&blob).unwrap());
+        assert_eq!(machine.loongarch.pch_pic, Some(PchPic { registers: Range { start: 0x1000_0000, size: 0x400 }, base_vector: 0 }));
+        let serial = machine.serial.unwrap();
+        assert_eq!((serial.registers.start, serial.interrupt, serial.chosen, serial.ns16550), (0x1fe0_01e0, Some((2, false)), true, true));
+        // The first PCH-PIC has no registers: it is none, and the second,
+        // with a base of its own, is taken instead.
+        let blob = tree(64, 0);
+        let machine = Machine::read(&Tree::new(&blob).unwrap());
+        assert_eq!(machine.loongarch.pch_pic, Some(PchPic { registers: Range { start: 0x2000_0000, size: 0x400 }, base_vector: 64 }));
+        assert!(KERNELS_COMPATIBLE.contains(&"loongson,pch-pic-1.0"), "the controller is the kernel's, never a platform device");
     }
 
     /// A RISC-V machine as QEMU's `virt` describes one (K169): two CPUs,

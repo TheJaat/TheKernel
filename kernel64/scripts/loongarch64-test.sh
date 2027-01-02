@@ -9,13 +9,20 @@
 # starts it with the MMU off (hw/loongarch/boot.c) - no firmware, no
 # flat image. OUT is where the logs go.
 #
-# The kernel runs its first step's checks - exceptions, its own page
-# tables and TLB refill, the constant timer, threads, on one CPU - and
-# switches the machine off (QEMU's GED), which ends QEMU.
+# The kernel runs its checks - exceptions, its own page tables and TLB
+# refill, the constant timer, threads, on one CPU; since k170-loong-1
+# the programs' own (user mode, regs, ctls for the C library's
+# thread-locals, jitrun, regscheck, IPC, files, kill) - and, told
+# `noinit`, switches the machine off (QEMU's GED), which ends QEMU. The
+# `init` boot goes on to init and the shell, and is typed at.
 #
 # The boots:
 #   plain     the virt machine as QEMU makes it (one la464 CPU)
 #   smp2      two CPUs: the second is left asleep, and says so
+#   init      no `noinit`: init starts, with the serial port's driver
+#             (its line through the PCH-PIC and EIOINTC) and the shell;
+#             the shell's own commands are typed and answered (no disk
+#             yet, so no program from /bin: see the journal's Not done)
 #   fault-page, fault-null, fault-stack, fault-rodata, fault-nx
 #             kernels built to fault on purpose (as riscv64-test's): each
 #             fault must be caught by the exception entry and reported -
@@ -47,7 +54,15 @@ EXPECT='Hello from TheTaaJ!
 [selftest] interrupts: 5 taken with a known value in each of 26 registers, none changed
 [selftest] interrupts masked for 35 ms: no tick arrived
 [selftest] threads: sleep(5) took
-[kernel] LoongArch: the first step'"'"'s checks done
+[hello] hello from user mode! I am process
+running at privilege level 3
+[regs] at the start: 28 registers zero, the stack pointer a multiple of 16
+[regs] 25 registers and the stack pointer, through system calls and timer interrupts for 5 ticks: none changed
+[selftest] user: hello exited 42, spin, heapcheck, regs, ctls and regscheck exited 0, peek, cli and memro were killed; 18 processes, nothing leaked
+[selftest] ipc: echo service and client - rights, transfer, backpressure, crash isolation; 0 channels left
+[selftest] files: fs and fscheck, twice - every check passed, 0 channels and no frames left
+[selftest] kill: spinning, yielding, sleeping, waiting and not yet started - each stopped within 3 ticks; nothing leaked
+[kernel] LoongArch: the checks done; no init (the command line says noinit)
 [kernel] switching the machine off'
 
 failed=0
@@ -110,8 +125,68 @@ CHECK
     echo "loongarch64-test: $name passed"
 }
 
-boot plain
-boot smp2 -smp 2
+boot plain -append noinit
+boot smp2 -smp 2 -append noinit
+
+# init (k170-loong-1): no `noinit`, so after its checks the kernel
+# starts init, which starts the serial port's driver (the 16550, on the
+# PCH-PIC's line 2) and the shell. Commands are typed at the prompt,
+# through QEMU's serial line, and their answers must come back: the
+# shell's own echo and ps (the process list, the serial driver in it) -
+# both the shell's own commands, as programs from /bin need a disk,
+# which LoongArch has not yet (PCI); then QEMU is stopped - the
+# system runs until it is told otherwise, and nothing here may tell it.
+init_boot() {
+    log=$OUT/init.log
+    rm -f "$log" "$log.text"
+    keys=$OUT/init.keys
+    rm -f "$keys"
+    mkfifo "$keys"
+    qemu-system-loongarch64 -M virt -m 512M -nographic -no-reboot -kernel "$ELF" < "$keys" > "$log" 2>&1 &
+    qemu=$!
+    exec 3> "$keys"
+    waited=0
+    until grep -aq "taaj:/> " "$log" 2>/dev/null || [ $waited -ge 300 ]; do
+        sleep 1
+        waited=$((waited + 1))
+    done
+    sleep 2
+    say() {
+        printf '%s\r' "$1" >&3
+        waited=0
+        until grep -aq "$2" "$log" 2>/dev/null || [ $waited -ge 30 ]; do
+            sleep 1
+            waited=$((waited + 1))
+        done
+    }
+    say 'echo loongarch says hello' '^loongarch says hello'
+    # A command that asks the kernel (the process list): the services
+    # and the serial driver, each a LoongArch program in user mode.
+    say 'ps' 'processes, [0-9]* threads'
+    exec 3>&-
+    kill $qemu 2>/dev/null || true
+    wait $qemu 2>/dev/null || true
+    rm -f "$keys"
+    tr -d '\r' < "$log" > "$log.text"
+    for want in "[irq] PCH-PIC and EIOINTC: 32 device lines, all masked, taken on HWI1" \
+        "[kernel] serial port at 0x1fe001e0, interrupt 2 (level): handed to init, for a driver" \
+        "[kernel] idle - the services take it from here" \
+        "[serial] serial port ready: keys in, text out" \
+        "taaj:/> "; do
+        grep -qF "$want" "$log.text" || { echo "loongarch64-test: init: missing: $want - see $log"; failed=1; return; }
+    done
+    grep -q "^loongarch says hello" "$log.text" || { echo "loongarch64-test: init: the shell did not answer what was typed - see $log"; failed=1; return; }
+    grep -Eq "^ +[0-9]+  serial +running" "$log.text" || { echo "loongarch64-test: init: ps did not list the serial driver - see $log"; failed=1; return; }
+    for bad in "panicked" " in the kernel at " "unexpected interrupt"; do
+        if grep -qF "$bad" "$log.text"; then
+            echo "loongarch64-test: init: the kernel says \"$bad\" - see $log"
+            failed=1
+            return
+        fi
+    done
+    echo "loongarch64-test: init passed"
+}
+init_boot
 
 # A fault kernel: built with the feature, booted until its report is
 # complete (the backtrace's last line, or the overflow's one), then
