@@ -163,6 +163,12 @@ case $CONTROLLER in
         ARGS="$ARGS -global ICH9-LPC.disable_s3=0 -vga none -device virtio-gpu-pci,disable-legacy=on,iommu_platform=on -audiodev wav,id=snd0,path=$LOG.wav -device intel-hda -device hda-output,audiodev=snd0"
         ;;
 esac
+# NET_CARD=igb (igb-1, K308): the card is Intel's 82576 instead, QEMU's
+# own left out - its rings, buffers and MSI-X messages through VT-d.
+if [ "${NET_CARD:-}" = igb ]; then
+    NET=igb
+    ARGS="$ARGS -nic none -netdev user,id=n0 -device igb,netdev=n0"
+fi
 ARGS="$ARGS -device edu,dma_mask=0xffffffff"
 # The log's virtio console (qemu-boot.sh's, K280) behind the IOMMU too,
 # on every machine (k221-rest-2): modern only, its DMA translated
@@ -219,6 +225,8 @@ logged '\[edu\] measured \(median of 64\): DMA_MAP [0-9]+ ns and its close [0-9]
 # QEMU's DHCP server - frames out of and into the card's DMA memory.
 if [ "$NET" = nic ]; then
     logged '\[nic\] virtio network card at [0-9a-f:.]+, the modern interface: ' "the virtio network card (iommu_platform=on) did not start behind the IOMMU"
+elif [ "$NET" = igb ]; then
+    logged '\[igb\] Intel 82576 at .*: address ..:..:..:..:..:.., link up' "the 82576 did not start behind the IOMMU"
 else
     logged '\[e1000\] .* at .*: address ..:..:..:..:..:.., link up' "the e1000e did not start behind the IOMMU"
 fi

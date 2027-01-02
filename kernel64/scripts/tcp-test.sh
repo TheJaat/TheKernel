@@ -75,7 +75,7 @@ DISK=$3
 LOG=$4
 HERE=$(dirname "$0")
 # NIC (x86_64 only): the card, as for net-test.sh - virtio-net-pci, or
-# e1000 or e1000e (driven by `e1000`).
+# e1000 or e1000e (driven by `e1000`), or igb (the 82576, `igb`).
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"

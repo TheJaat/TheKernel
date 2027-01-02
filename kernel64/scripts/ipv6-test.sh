@@ -4,7 +4,7 @@
 #   usage: ipv6-test.sh ARCH IMAGE DISK LOG
 #
 # ARCH, IMAGE and DISK as for net-test.sh; NIC (x86_64 only) the card:
-# virtio-net-pci, or e1000 or e1000e (whose filter has to be told the
+# virtio-net-pci, or e1000, e1000e or igb (whose filter has to be told the
 # groups IPv6 speaks to). QEMU's "user" network is a router for IPv6:
 # it advertises fec0::/64, and fec0::2 is this host, whose ::1 is
 # ipv6-host.py's (its verdict in LOG.host). Typed at the machine's shell:
