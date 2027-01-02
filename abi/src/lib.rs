@@ -5541,6 +5541,16 @@ pub mod display {
     /// load`, which writes the setting).
     pub const SHAPE: u8 = 37;
 
+    /// Three bytes follow (look-2, `docs/design/look.md` §6): the
+    /// cursor's theme (0 thetaaj, 1 dark), its size (1 to 4) and the
+    /// icons' theme (0 thetaaj, 1 mono) - 255 in any leaves that part as
+    /// it is (`gui::cursor::LEAVE`). Kept by settingsd as
+    /// `desktop.themes`. From the shell (`display cursor THEME [SIZE]`,
+    /// `display icons THEME`). 39: provisional, the next free on
+    /// 2027-01-01 in TheKernel's branches as last fetched (checked at
+    /// merge).
+    pub const THEMES: u8 = 39;
+
     /// The columns and rows in an answer to SIZE; None if it is not one.
     pub fn size_of_answer(answer: &[u8]) -> Option<(u16, u16)> {
         match *answer {
