@@ -67,11 +67,15 @@ has '^disk: the driver will answer nothing for 3 s$' "blk did not take the stall
 has '\[init\] blk has not answered for 2 s - stopping it' "init did not stop the silent driver"
 has '\[init\] blk ended with code -1001 - restarting it' "init did not start another driver"
 # The stall came in the middle: some files acked before it, some after.
-before=$(sed -n '1,/has not answered for 2 s/p' "$LOG.text" | grep -ac '^killcheck: acked t')
-after=$(sed -n '/blk ended with code -1001/,$p' "$LOG.text" | grep -ac '^killcheck: acked t')
+# killcheck's lines anywhere on a line (test-robust-1): it runs in the
+# background, and its lines can follow the prompt or a key typed
+# meanwhile ("taaj:/> killcheck: acked t0", "dkillcheck: acked t27" in
+# AArch64 logs). Typed text never holds "killcheck: ", the colon too.
+before=$(sed -n '1,/has not answered for 2 s/p' "$LOG.text" | grep -ac 'killcheck: acked t')
+after=$(sed -n '/blk ended with code -1001/,$p' "$LOG.text" | grep -ac 'killcheck: acked t')
 [ "$before" -ge 20 ] && [ "$after" -ge 1 ] || fail "the stall was not in the middle of the writing ($before acked before, $after after)"
-has "^killcheck: wrote $N of $N files of 8192 bytes, each with its time, [0-9]+ tries again\$" "killcheck did not write and time every file"
-has "^killcheck: $N files of t, all as written, each with its time\$" "a file, or its time, was not as written after the driver was replaced"
+has "killcheck: wrote $N of $N files of 8192 bytes, each with its time, [0-9]+ tries again\$" "killcheck did not write and time every file"
+has "killcheck: $N files of t, all as written, each with its time\$" "a file, or its time, was not as written after the driver was replaced"
 grep -a "^killcheck: t[0-9]*.s time is" "$LOG.text" | head -3
 
 # On the medium: the volume healthy, every file as written.
@@ -79,5 +83,5 @@ grep -a "^killcheck: t[0-9]*.s time is" "$LOG.text" | head -3
 for n in 0 1 19 20 21 75 200 $((LAST - 1)) $LAST; do
     "$TFSTOOL" get "$DISK" "t$n" 2>/dev/null | head -1 | grep -aq "^killcheck file t$n\$" || fail "t$n is not on the medium as written"
 done
-retried=$(grep -a "^killcheck: wrote $N" "$LOG.text" | sed 's/.*, \([0-9]*\) tries again/\1/')
+retried=$(grep -a "killcheck: wrote $N" "$LOG.text" | sed 's/.*, \([0-9]*\) tries again/\1/')
 echo "$ARCH: $N files written and timed with the disk's driver stopped as hung in the middle ($before acked before, $after after, $retried tries again); every file and its time as written, here and on the medium"

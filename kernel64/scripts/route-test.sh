@@ -46,7 +46,10 @@ has() { # has PATTERN WHY
 
 has '^== end ==$' "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
-has '^\[init\] started: .* card2 ' "init did not start the second card's driver"
+# init's line anywhere on a line (test-robust-1): it says what it started
+# after the shell, whose prompt and the keys typed share AArch64's serial
+# line ("ec" before "[init] started: ...", aarch64-pci-test.sh's round 4).
+has '\[init\] started: .* card2 ' "init did not start the second card's driver"
 has '\[net\] this machine is 10\.0\.2\.15/24 on card ' "the first card did not get its address"
 has '\[net\] and 192\.168\.7\.15/24 on a second card ..:..:..:..:..:.., with its router at 192\.168\.7\.2$' \
     "the second card did not get an address of its own network from its DHCP server"

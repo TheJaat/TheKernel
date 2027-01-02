@@ -70,8 +70,10 @@ boot() {
 }
 # keyd's lines are its own process's, written while the shell writes
 # its prompt: one can come after "taaj:/> " on the same line (the
-# night of 2026-12-04, twice on AArch64). They may follow a prompt.
-PROMPT='(taaj:[^>]*> )?'
+# night of 2026-12-04, twice on AArch64) - or inside a line being typed,
+# "wi[keyd] ready: locked; no ring yet ..." (fsbench64's and live64's
+# AArch64 logs). So they are found anywhere on a line, by keyd's own
+# "[keyd] " (test-robust-1; it was "^" and an optional prompt).
 
 has() { # has FILE PATTERN WHY
     grep -aEq "$2" "$1.text" || fail "$3"
@@ -91,10 +93,10 @@ boot "$LOG.first" "see:[shell],ready see:[keyd],ready $(keys 'keycheck') ret see
 $(keys 'keyring list') ret ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.first"
 has "$LOG.first" '^== end ==$' "the first boot's steps did not all run"
-has "$LOG.first" '^'"$PROMPT"'\[keyd\] ready: locked; no ring yet \(the first unlock makes one\)$' "keyd did not start on a disk with no ring"
-has "$LOG.first" '^'"$PROMPT"'\[keyd\] unlocked: a new ring made$' "the first unlock did not make the ring"
-has "$LOG.first" '^'"$PROMPT"'\[keyd\] a wrong passphrase \(1 in a row\)$' "a wrong passphrase was not refused"
-has "$LOG.first" '^'"$PROMPT"'\[keyd\] locked: [0-9]+ channels to kept keys closed$' "lock did not close the kept keys' channels"
+has "$LOG.first" '\[keyd\] ready: locked; no ring yet \(the first unlock makes one\)$' "keyd did not start on a disk with no ring"
+has "$LOG.first" '\[keyd\] unlocked: a new ring made$' "the first unlock did not make the ring"
+has "$LOG.first" '\[keyd\] a wrong passphrase \(1 in a row\)$' "a wrong passphrase was not refused"
+has "$LOG.first" '\[keyd\] locked: [0-9]+ channels to kept keys closed$' "lock did not close the kept keys' channels"
 has "$LOG.first" '^\[keycheck\] [0-9]+ checks, all passed$' "keycheck's checks did not all pass"
 has "$LOG.first" '^keycheck$' "keyring list did not list the kept key"
 
@@ -135,7 +137,7 @@ $(keys 'keyring sign keycheck TheTaaJ package 1 < /unsigned.pkg > /sealed.pkg') 
 $(keys 'keyring list') ret ~ $(keys 'echo == end ==') ret ~"
 stopped "$LOG.second"
 has "$LOG.second" '^== end ==$' "the second boot's steps did not all run"
-has "$LOG.second" '^'"$PROMPT"'\[keyd\] ready: locked; a ring in /var/keys$' "keyd did not find the ring on the disk"
+has "$LOG.second" '\[keyd\] ready: locked; a ring in /var/keys$' "keyd did not find the ring on the disk"
 [ "$(grep -ac '^keyring: locked$' "$LOG.second.text")" -ge 2 ] || fail "keyring state did not say locked, at the boot and after keyd was restarted"
 has "$LOG.second" '^\[keycheck\] kept: keycheck opened from the disk.s ring, [0-9]+ checks, all passed$' "the kept key did not open after a restart"
 has "$LOG.second" '^keyring: give it from a file \(keyring unlock < FILE\), or say .keyring unlock shown.$' "keyring unlock took a passphrase typed at the keyboard"

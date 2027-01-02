@@ -62,5 +62,8 @@ grep -aq "portrace: FAILED" "$LOG" && { grep -a "portrace:" "$LOG" | head; fail 
 said "^(taaj:[^ ]*> )?portrace: $ROUNDS rounds a binder" "portrace did not start"
 said "^portrace: [0-9]+ ports closed, [1-9][0-9]* messages sent" "portrace did not finish"
 said "^portrace: done" "portrace did not finish clean"
-said '^\[shell\] ran "echo still here"' "the shell did not answer after portrace"
+# The shell's "ran" line anywhere on a line (test-robust-1): it comes
+# through the log after the shell has written its next prompt, and on
+# AArch64's serial line often on it ("taaj:/> [shell] ran ...").
+said '\[shell\] ran "echo still here"' "the shell did not answer after portrace"
 grep -aE "^portrace: [0-9]+ ports closed" "$LOG"

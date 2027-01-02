@@ -105,7 +105,11 @@ ATS=$(($(grep -c 'check(' "$HERE/at.c") - 1))
 grep -aq "^at: $ATS checks, all passed$" "$WORK" || fail "the $ATS checks in at.c did not all pass"
 TMPS=$(($(grep -c 'check(' "$HERE/tmp.c") - 1))
 grep -aq "^tmp: $TMPS checks, all passed$" "$WORK" || fail "the $TMPS checks in tmp.c did not all pass"
-grep -aq '^\[init\] started: .* fs tmp ' "$WORK" || fail "init did not start /tmp's file service"
+# init's and proc's lines anywhere on a line (test-robust-1): init says
+# what it started after starting the shell, whose prompt and the keys
+# typed share AArch64's serial line ("ec" before "[init] started: ...",
+# aarch64-pci-test.sh's round 4).
+grep -aq '\[init\] started: .* fs tmp ' "$WORK" || fail "init did not start /tmp's file service"
 grep -aq '^tmp-says-hello$' "$WORK" || fail "the shell's /tmp: tmptest show /tmp/s did not print what echo put there"
 # /tmp is in memory: the disk has none of it, not even the directory.
 "$TFSTOOL" ls "$DISK" tmp > /dev/null 2>&1 && fail "/tmp's files went to the disk"
@@ -118,7 +122,7 @@ grep -aq '^dev-hidden$' "$WORK" && fail "echo dev-hidden > /dev/null printed it"
 grep -aq '^dev-after$' "$WORK" || fail "the shell did not go on after > /dev/null"
 PROCS=$(($(grep -c 'check(' "$HERE/proc.c") - 1))
 grep -aq "^proc: $PROCS checks, all passed$" "$WORK" || fail "the $PROCS checks in proc.c did not all pass"
-grep -aq '^\[proc\] ready: ' "$WORK" || fail "init did not start /proc's service"
+grep -aq '\[proc\] ready: ' "$WORK" || fail "init did not start /proc's service"
 grep -aq '^proc: written to /proc/self/fd/1$' "$WORK" || fail "what proctest wrote to /proc/self/fd/1 did not appear"
 # The shell's cat /proc/uptime: a line of two numbers, after the marker.
 sed -n '/^== proc ==$/,$p' "$WORK" | grep -aqE '^[0-9]+\.[0-9][0-9] [0-9]+\.[0-9][0-9]$' || fail "the shell's cat /proc/uptime did not print two numbers"

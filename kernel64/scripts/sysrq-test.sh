@@ -89,7 +89,9 @@ said="4 CPUs and $(grep -ac '^\[dump\]   thread ' "$LOG.text") threads reported;
 if [ -n "$A64_IMAGE" ]; then
     tr -d '\r' < "$LOG.a64" > "$LOG.a64.text"
     grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.a64.text" && fail "the kernel stopped (AArch64)"
-    grep -aEq '^\[hid\] Ctrl\+Alt\+SysRq: the kernel.s state' "$LOG.a64.text" || fail "hid did not take Ctrl+Alt+SysRq (log: $LOG.a64)"
+    # hid's and the shell's lines anywhere on a line (test-robust-1): the
+    # AArch64 serial line has the shell's prompt, and they can follow it.
+    grep -aEq '\[hid\] Ctrl\+Alt\+SysRq: the kernel.s state' "$LOG.a64.text" || fail "hid did not take Ctrl+Alt+SysRq (log: $LOG.a64)"
     [ "$(grep -ac '^\[dump\] the kernel.s state, asked from CPU [0-1] (Ctrl+Alt+SysRq): 2 CPUs' "$LOG.a64.text")" = 1 ] || fail "the virtio keyboard's Ctrl+Alt+SysRq did not dump once (log: $LOG.a64)"
     # With a screen, what the shell prints is in its window, not on the
     # serial line: the shell's own line that it ran is the proof.
@@ -100,7 +102,7 @@ if [ -n "$A64_IMAGE" ]; then
     grep -aEq '^\[dump\]   thread [0-9]+ "[^"]*" of hid \(process [0-9]+\): ' "$LOG.a64.text" || fail "hid is not listed (log: $LOG.a64)"
     [ "$(listed_in_order "$LOG.a64.text")" = yes ] || fail "AArch64's threads were not listed once each, in order (log: $LOG.a64)"
     grep -aEq '^\[dump\] done$' "$LOG.a64.text" || fail "AArch64's dump did not finish (log: $LOG.a64)"
-    grep -aEq '^\[shell\] ran "echo == end =="$' "$LOG.a64.text" || fail "AArch64 did not go on after the dump (log: $LOG.a64)"
+    grep -aEq '\[shell\] ran "echo == end =="$' "$LOG.a64.text" || fail "AArch64 did not go on after the dump (log: $LOG.a64)"
     said="$said; and AArch64's virtio keyboard's"
 fi
 echo "sysrq-test: $said"

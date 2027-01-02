@@ -86,9 +86,12 @@ else
 fi
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.shell" && fail "the machine faulted (log: $LOG.shell)"
 grep -aEq '^== end ==' "$LOG.shell" || fail "the shell's steps did not all run (log: $LOG.shell)"
-grep -aEq '^\[shell\] ls is not signed \(.*\): started with no names from its manifest' "$LOG.shell" \
+# The shell's lines anywhere on a line (test-robust-1): they reach the
+# serial line through the log, and on AArch64 can follow the prompt or
+# land in the keys typed next, as "[shell] ran ..." does.
+grep -aEq '\[shell\] ls is not signed \(.*\): started with no names from its manifest' "$LOG.shell" \
     || fail "the shell ran a /bin/ls that is not as signed with its manifest's names (log: $LOG.shell)"
-grep -aEq '^\[shell\] cat is not signed' "$LOG.shell" && fail "the shell took the signed cat for unsigned (log: $LOG.shell)"
+grep -aEq '\[shell\] cat is not signed' "$LOG.shell" && fail "the shell took the signed cat for unsigned (log: $LOG.shell)"
 LSRUN=$(sed -n '/line: "ls \/welcome"/,/line: "cat \/welcome"/p' "$LOG.shell")
 echo "$LSRUN" | grep -aq '^Hello from the host' && fail "the unsigned /bin/ls read the disk (log: $LOG.shell)"
 sed -n '/line: "cat \/welcome"/,$p' "$LOG.shell" | grep -aq 'Hello from the host' || fail "the signed cat could not read /welcome (log: $LOG.shell)"
@@ -114,7 +117,7 @@ part() { # part FROM TO: the log between two markers' lines
 }
 part unchecked trusted | grep -aq '^Hello from the host' || fail "with no key trusted, ls did not run with its names (log: $LOG.later)"
 part unchecked trusted | grep -aq 'is not signed' && fail "with no key trusted, ls was called unsigned (log: $LOG.later)"
-part trusted untrusted | grep -aEq '^\[shell\] ls is not signed \(.*\): started with no names' \
+part trusted untrusted | grep -aEq '\[shell\] ls is not signed \(.*\): started with no names' \
     || fail "a key trusted while the shell ran was not seen: the unsigned ls kept its names (log: $LOG.later)"
 part trusted untrusted | grep -aq '^Hello from the host' && fail "the unsigned ls read the disk after a key was trusted (log: $LOG.later)"
 part untrusted end | grep -aq '^Hello from the host' || fail "the key taken away again was not seen (log: $LOG.later)"

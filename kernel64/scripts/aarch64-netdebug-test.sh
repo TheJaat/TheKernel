@@ -86,7 +86,11 @@ boot() {
     # the limit (UEFI firmware takes its time under TCG).
     append="-append $LINE"
     [ -z "${UEFI:-}" ] || append=
-    UNTIL='^\[net\] this machine is' \
+    # (Unanchored, as each serial check of it below: the shell's prompt
+    # is on this same serial line, and the line can follow it - or land
+    # inside a typed line, "tcpsend 10.0.2.[net] this machine is ..." in
+    # AArch64's tcp log. test-robust-1.)
+    UNTIL='\[net\] this machine is' \
         QEMU_ARGS="$append -drive file=$DISK,if=none,format=raw,id=d0 -device virtio-blk-device,drive=d0 -netdev user,id=debug${DEBUG_NET:+,$DEBUG_NET} -device ${DEBUG_CARD:-e1000},netdev=debug -netdev user,id=n0 -device virtio-net-device,netdev=n0 $*" \
         "$HERE/aarch64-boot.sh" "${BOOT_IMAGE:-$IMAGE}" "$log" "${SECONDS_LIMIT:-60}" > "$log.out" 2>&1
     sleep 2
@@ -109,8 +113,10 @@ serial boot '\[netdebug\] [0-9a-f:.]+ 82540EM kept by the kernel, [0-9a-f:]{17} 
 serial boot '\[pci\] [0-9a-f:.]+: kept by the kernel' "the card was not kept from init"
 # The network service goes on, on the other card - and no user-space
 # driver was given the kernel's.
-serial boot '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the virtio card"
-grep -aE '^\[e1000\] ' "$LOG.boot.text" && fail "boot: a user-space driver was given the kernel's card"
+serial boot '\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the virtio card"
+# (Anywhere on a line, test-robust-1: a driver's line after the prompt
+# must not hide from this.)
+grep -aE '\[e1000\] ' "$LOG.boot.text" && fail "boot: a user-space driver was given the kernel's card"
 host boot '^\[netdebug\] .* kept by the kernel' "the card's own line did not reach the host"
 # Every kernel line after the card's, in the serial log, is also the
 # host's (netdebug-test.sh's comparison, its exceptions the same: the
@@ -140,7 +146,7 @@ serial noncoherent '\[netdebug\] [0-9a-f:.]+ 82540EM: the PCI bus does not see t
 grep -aE '\[netdebug\] [0-9a-f]+:[0-9a-f.]+ .* kept by the kernel' "$LOG.noncoherent.text" && fail "noncoherent: the kernel kept the PCI card all the same"
 grep -aE '\[pci\] [0-9a-f:.]+: kept by the kernel' "$LOG.noncoherent.text" && fail "noncoherent: a PCI function was kept from init"
 serial noncoherent '\[netdebug\] 0x[0-9a-f]+ virtio-net \(mmio, legacy\) kept by the kernel' "the kernel did not go on to the virtio-mmio card ($(grep -a '\[netdebug\]' "$LOG.noncoherent.text" | tail -1))"
-serial noncoherent '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address"
+serial noncoherent '\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address"
 host noncoherent '^\[netdebug\] .* virtio-net \(mmio, legacy\) kept by the kernel' "the virtio-mmio card's line did not reach the host"
 
 # 3. A virtio card on the PCI bus kept instead.
@@ -149,7 +155,7 @@ DEBUG_CARD=virtio-net-pci boot virtio
 stopped virtio
 grep -aE '^\[pci\] .* 1af4:10(00|41) ' "$LOG.virtio.text" > /dev/null || fail "virtio: no virtio network card on the PCI bus"
 serial virtio '\[netdebug\] [0-9a-f:.]+ virtio-net \(modern\) kept by the kernel, [0-9a-f:]{17} at 10\.0\.2\.15: the log goes to 10\.0\.2\.2:'"$PORT"' too' "the kernel did not take the virtio card"
-serial virtio '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the virtio-mmio card"
+serial virtio '\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the virtio-mmio card"
 host virtio '^\[netdebug\] .* kept by the kernel' "the card's own line did not reach the host"
 host virtio '^\[net\] this machine is' "the network service's line did not reach the host"
 early_virtio=$(python3 -I "$HERE/netdebug-early.py" "$LOG.virtio.text" "$LOG.virtio.host.text") || fail "virtio: $early_virtio"
@@ -168,7 +174,7 @@ mmio() {
     kept=$(sed -n 's/^\[netdebug\] \(0x[0-9a-f]*\) virtio-net (mmio.*/\1/p' "$LOG.$name.text" | head -1)
     serial "$name" "^\\[virtio\\] $kept: kept by the kernel for debugging over the network, not handed to init" "the kept card's place was handed to init all the same"
     serial "$name" '^\[virtio\] [0-9]+ of [0-9]+ devices handed to init' "the devices were not handed to init"
-    serial "$name" '^\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the other card"
+    serial "$name" '\[net\] this machine is [0-9.]+/[0-9]+ on card ' "the network service got no address on the other card"
     grep -aE '^\[pci\] [0-9a-f:.]+: kept by the kernel' "$LOG.$name.text" && fail "$name: a PCI function was kept"
     host "$name" '^\[netdebug\] .* kept by the kernel' "the card's own line did not reach the host"
     host "$name" '^\[net\] this machine is' "the network service's line did not reach the host"
@@ -211,7 +217,7 @@ if [ -n "$GDB_IMAGE" ]; then
     serial gdb '^\[gdb\] waiting for gdb over the network' "the kernel did not wait for gdb over the network"
     grep -aq 'gdb-client: detached' "$LOG.gdb.client" || fail "gdb: the scripted gdb failed: $(grep -a 'FAIL' "$LOG.gdb.client" | head -1) (all: $LOG.gdb.client)"
     serial gdb '^\[gdb\] going on$' "the kernel did not go on after gdb"
-    serial gdb '^\[net\] this machine is' "the boot did not finish after gdb detached"
+    serial gdb '\[net\] this machine is' "the boot did not finish after gdb detached"
     host gdb '^\[gdb\] going on' "the log after gdb did not reach the host"
     # The token (k225-rest-2's third review): hidden, and in no log.
     serial gdb "command line +.*,token=\(hidden\)" "the kernel's command line line did not hide the token"

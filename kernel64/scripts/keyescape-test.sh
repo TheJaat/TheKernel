@@ -61,5 +61,8 @@ fi
 grep -aE "^keyescape: (seed|the|a child|init)" "$LOG" | head -10
 said "^keyescape: $CHILDREN children, $ROUNDS rounds each, seeds $SEED to [0-9]+, odd ones with the ring locked" "keyescape did not start (or found no passphrase)"
 said "^keyescape: done - $CHILDREN programs with keyring \([1-9][0-9]* with the ring locked\), [0-9]+ probes \([0-9]+ answered Ok, [0-9]+ refused, at most [0-9]+ keys held by one\), 0 escapes, 0 odd" "keyescape did not finish clean"
-said '^\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
+# The shell's "ran" line anywhere on a line (test-robust-1): it comes
+# through the log after the shell has written its next prompt, and on
+# AArch64's serial line often on it ("taaj:/> [shell] ran ...").
+said '\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
 grep -aE "^keyescape: done" "$LOG"

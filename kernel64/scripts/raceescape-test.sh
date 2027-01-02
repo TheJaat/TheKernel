@@ -73,5 +73,8 @@ said "^raceescape: $ROUNDS rounds, seed $SEEN([^0-9]|$)" "raceescape did not sta
 said "^raceescape: waits: [1-9][0-9]* timed out, [1-9][0-9]* refused, [1-9][0-9]* pages given back" "the waits probe did not see the race both ways"
 said "^raceescape: robust: [1-9][0-9]* marked, [1-9][0-9]* kept, [1-9][0-9]* pages given back" "the robust probe did not see the race both ways"
 said "^raceescape: done - 2 probes, 0 escapes, 0 odd" "raceescape did not finish clean"
-said '^\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
+# The shell's "ran" line anywhere on a line (test-robust-1): it comes
+# through the log after the shell has written its next prompt, and on
+# AArch64's serial line often on it ("taaj:/> [shell] ran ...").
+said '\[shell\] ran "echo still here"' "the shell did not answer after the fuzzer"
 grep -aE "^raceescape: (waits|robust|done)" "$LOG"

@@ -123,8 +123,10 @@ has rust '^threadcheck: classes and budgets, all passed$' "threadcheck: the clas
 has rust "^threadcheck: a server.s time is charged to its client.s budget, all passed\$" "threadcheck: a server's time was not charged to its client (K98)"
 # K100: the two programs' counts over the tenths of a second both ran
 # whole (the first and last of their overlap left out): about the same,
-# not 3 to 1.
-shared=$(part share | grep -a '^threadcheck share [13]: from [0-9]*:' | awk '
+# not 3 to 1. Each line from its own "threadcheck share" on (grep -o,
+# test-robust-1): "share 3" runs in the background, so on AArch64 its
+# line can follow the shell's prompt; cut there, awk's fields stay right.
+shared=$(part share | grep -aoE 'threadcheck share [13]: from [0-9]+:.*' | awk '
     { n = $3; sub(":", "", n); first = $5; sub(":", "", first)
       for (i = 6; i <= NF; i++) count[n, first + i - 6] = $i
       lo[n] = first; hi[n] = first + NF - 7 }

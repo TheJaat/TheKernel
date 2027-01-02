@@ -129,7 +129,14 @@ $(keys 'echo == end ==') ret ~" tpm
 stopped "$LOG.first"
 has "$LOG.first" '^== end ==$' "the first boot's steps did not all run"
 has "$LOG.first" '^keyring: unlocked \(a new ring, made with this passphrase\)$' "the ring was not made"
-has "$LOG.first" 'measured the kernel into the TPM: PCR 9 is [0-9a-f]{64}' "the first boot's loader did not measure the kernel into PCR 9 (a UEFI start by TheTaaJBoot, with the TPM)"
+# The loader's line ("  measured the kernel into the TPM: PCR 9 is
+# <64 hex>"), as tpm-update-test.sh's pcr9 reads it: OVMF writes it to
+# both its consoles, COM1 and qemu-boot.sh's virtio console, and the two
+# copies cut each other anywhere - "measured  measured the kernel into
+# the TPM: PCR 9 is  the kernel into ... PCR 9 is 47e6..." (batch1b's
+# tpmupdate64 planted and crb.undefined boots, no whole line in either).
+# A value is still needed: 64 hex digits after "PCR ... is" (test-robust-1).
+grep -aoE 'PCR ([^ ]* )*is +[0-9a-f]{64}' "$LOG.first.text" | grep -q . || fail "the first boot's loader did not measure the kernel into PCR 9 (a UEFI start by TheTaaJBoot, with the TPM)"
 has "$LOG.first" '^keyring: the master key sealed to the TPM \(PCRs 0, 4, 7, 9, and its counter\)' "keyring tpm seal did not seal: $(grep -a '^keyring: ' "$LOG.first.text" | sed -n 3p)"
 has "$LOG.first" '^'"$PROMPT"'\[keyd\] the ring.s master key sealed to the TPM \(PCRs 0, 4, 7, 9, and the TPM.s counter: every copy sealed before no longer unseals\)$' "keyd did not say it sealed the master key"
 has "$LOG.first" '^keyring: unlocked by the TPM$' "the TPM's copy did not unlock the ring: $(grep -a '^keyring: ' "$LOG.first.text" | tail -2 | head -1)"

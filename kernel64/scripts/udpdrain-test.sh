@@ -46,10 +46,15 @@ grep -aE "^udpdrain: " "$LOG"
 # A service that sat on a socket (waiting for a message that never
 # comes) is stopped by init after its pings go unanswered, and started
 # again with its sockets: udpdrain would then pass, late. Not allowed.
-! grep -aq '^\[init\] net has not answered' "$LOG" || fail "the network service stopped answering (waiting on a quiet socket?)"
+# (Anywhere on a line, test-robust-1: init's line can follow the shell's
+# prompt on AArch64's serial line, and must not hide there.)
+! grep -aq '\[init\] net has not answered' "$LOG" || fail "the network service stopped answering (waiting on a quiet socket?)"
 ! grep -aq "^udpdrain: FAILED" "$LOG" || fail "udpdrain failed"
 said "^udpdrain: rate - $COUNT sent in [0-9]+ us .*, [1-9][0-9]* delivered" "no send rate"
 said "^udpdrain: fair - two sockets sending [0-9]+ ticks: [1-9][0-9]* and [1-9][0-9]* sent, [1-9][0-9]* and [1-9][0-9]* delivered" "no fairness"
 said "^udpdrain: drain - [0-9]+ queued, the socket closed: its port free again" "the closed socket's port was not freed"
 said "^udpdrain: done" "udpdrain did not finish"
-said '^\[shell\] ran "echo still here"' "the shell did not answer after udpdrain"
+# The shell's "ran" line anywhere on a line (test-robust-1): it comes
+# through the log after the shell has written its next prompt, and on
+# AArch64's serial line often on it ("taaj:/> [shell] ran ...").
+said '\[shell\] ran "echo still here"' "the shell did not answer after udpdrain"

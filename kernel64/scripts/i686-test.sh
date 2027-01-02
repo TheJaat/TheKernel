@@ -192,9 +192,10 @@ disk_boot() {
         waited=$((waited + 1))
     done
     # The address before the commands: net's line comes a little after
-    # the prompt.
+    # the prompt - on its line, then ("taaj:/> [net] ..."): looked for
+    # anywhere, or this waited its 30 s each time (test-robust-1).
     waited=0
-    until grep -aq "^\[net\] this machine is " "$log" 2>/dev/null || [ $waited -ge 30 ]; do
+    until grep -aq "\[net\] this machine is " "$log" 2>/dev/null || [ $waited -ge 30 ]; do
         sleep 1
         waited=$((waited + 1))
     done
