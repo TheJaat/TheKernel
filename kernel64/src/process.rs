@@ -6024,32 +6024,6 @@ pub fn copy_between(to: &Arc<Process>, into: u64, from: u64, length: u64) -> Res
         Ok(count)
     };
     let copied = {
-<<<<<<< HEAD
-=======
-        let (first_mappings, mut first_tables) = (first.mappings.lock(), first.tables());
-        let (second_mappings, mut second_tables) = (second.mappings.lock(), second.tables());
-        let (Some(first_tables), Some(second_tables)) = (first_tables.as_mut(), second_tables.as_mut()) else { return Err(Error::BadAddress) };
-        let ((my_mappings, my_tables), (to_mappings, to_tables)) = if Arc::ptr_eq(first, &me) {
-            ((&first_mappings, first_tables), (&second_mappings, second_tables))
-        } else {
-            ((&second_mappings, second_tables), (&first_mappings, first_tables))
-        };
-        // Each range's pieces, on the stack: nothing is allocated with
-        // the locks held.
-        let mut sources = [(0u64, 0usize); BETWEEN_PAGES];
-        let mut targets = [(0u64, 0usize); BETWEEN_PAGES];
-        let pieces = |process: &Arc<Process>, mappings: &Regions<Mapping>, tables: &mut PageTables, start: u64, end: u64, write: bool, out: &mut [(u64, usize); BETWEEN_PAGES], shoot: &mut bool| -> Result<usize, Error> {
-            let (mut address, mut count) = (start, 0);
-            while address < end {
-                let physical = user_page(process, mappings, tables, address, write, shoot).map_err(Refused::error)?;
-                let chunk = (PAGE_SIZE - address % PAGE_SIZE).min(end - address);
-                *out.get_mut(count).ok_or(Error::InvalidArgument)? = (physical, chunk as usize);
-                count += 1;
-                address += chunk;
-            }
-            Ok(count)
-        };
->>>>>>> 5ecb0c0baf0a9c11d8415232fba70a01d441505f
         let mut no_shoot = false;
         // Both ranges' pages, every lock they need held until the copy
         // below is done (`held`, `held_two`: dropped after it). Each is
