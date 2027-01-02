@@ -1168,9 +1168,8 @@ pub mod call {
     /// (CPU_POWER, 116, k157-cpu-power-1.)
     /// (TIME_PAGE, 117, spawn-fast-1.)
     /// (MEMORY_INFO, 118, webkit-1.)
-    /// (PROCESS_LIFELINE, 119, map-limit-1: the highest now. map-limit-1
-    /// left LAST at TIME_PAGE, which this file's own test refuses;
-    /// raised when mak-hand-1 put it with webkit-1.)
+    /// (PROCESS_LIFELINE, 119, map-limit-1: the highest now;
+    /// map-limit-1's bug 8, raised in mak-hand-1 too.)
     pub const LAST: u64 = PROCESS_LIFELINE;
     /// cpu_power(handle, op, cpu, value, out) (K157, k157-cpu-power-1):
     /// the CPUs' power policy's levers - the longest idle-state exit
