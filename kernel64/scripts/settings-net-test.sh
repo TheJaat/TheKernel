@@ -132,6 +132,8 @@ said "^\[settings\] network: Not kept in time: interface 0 wired, up: $ESCAPED/2
 [ "$(grep -ac '^\[net\] interface 0 is 10\.0\.2\.50/24 by hand' "$LOG.text")" -eq 2 ] || fail "the address by hand was not set twice"
 said "^\[net\] interface 0's new address kept" "the network service did not keep the address"
 said '^\[settings\] network: Kept: Interface 0: 10\.0\.2\.50/24 by hand' "the page did not say the address was kept"
+# ... and kept in /etc/network too, across a boot (net-keep-1).
+said '^\[settings\] network: Kept: Interface 0: 10\.0\.2\.50/24 by hand.*; also after a restart' "the page's Keep did not keep the address in /etc/network"
 
 # Wi-Fi.
 said '^\[settings\] wifi: not connected' "the Wi-Fi view did not show wlan's state"
