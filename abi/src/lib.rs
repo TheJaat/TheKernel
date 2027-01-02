@@ -9679,6 +9679,15 @@ pub mod net {
     /// the flows (FIREWALL_FLOW_SIZE each)]`, as many as fit; NOT_ALLOWED
     /// on "net" (everyone's connections are not every program's to see).
     pub const FIREWALL_FLOWS: u8 = 43;
+    /// `[KEEP_READY]`, net.admin's (net-keep-1): whether the service has
+    /// read /etc/network, the interfaces kept across a boot. Answer:
+    /// `[OK]`; `[TIMED_OUT]` while it has not (it tries once more then,
+    /// briefly); `[UNREACHABLE]` if it gave up (the file service not
+    /// answering for two minutes: read again only when the network
+    /// service starts again); NOT_ALLOWED on "net". A program keeping
+    /// an interface's setting asks first: before the file is read, the
+    /// service's view is not yet the file's.
+    pub const KEEP_READY: u8 = 44;
     pub const FIREWALL_RULE_SIZE: usize = 56;
     pub const FIREWALL_RULES_MAX: usize = 64;
     pub const FIREWALL_FLOW_SIZE: usize = 56;
