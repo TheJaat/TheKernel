@@ -6513,16 +6513,71 @@ pub mod device {
     /// `CONFINED_INTERRUPTS` - the machine's
     /// interrupt messages are remapped and the hardware said so (VT-d's
     /// GSTS.IRES), so it cannot raise another device's vector or the
-    /// kernel's. Both only for a device on the root bus with a single
-    /// function (seen alone: no switch or bridge below the unit, no
-    /// sibling function to reach peer to peer). 0 otherwise, and where
-    /// the kernel cannot say (no unit, one that does
-    /// not translate, a device not on PCI, AMD-Vi's unconfirmed
+    /// kernel's. Both only for a device alone in its IOMMU group (ddk-2,
+    /// docs/design/ddk.md "Isolation behind bridges"): on the root bus
+    /// with a single function, as in ddk-1, or behind PCI Express root
+    /// ports and switches whose every downstream-facing port has ACS SV,
+    /// RR, CR and UF on (and every other function on the path's buses is
+    /// such a port), no bridge to conventional PCI on the way, and no
+    /// other function beside it unless each has ACS RR and CR on and none
+    /// is a bridge or another program's (driven, mastering, or with DMA
+    /// memory or an RMRR). A
+    /// device the IOMMU translates but that is not alone: bits 0-1 are
+    /// 0, bits 8-15 say why (`CONFINED_WHY_*`, `confined_why`) and bits
+    /// 16-31 name the function at fault by its requester ID
+    /// (`confined_at`). 0 where the kernel cannot say or the IOMMU does
+    /// not translate it (no unit, one that
+    /// does not translate, a device not on PCI, AMD-Vi's unconfirmed
     /// remapping, every CPU but the PC's for the interrupts). Changes
     /// nothing; `argument` and `out` are not used. 21, after PLATFORM.
     pub const CONFINED: u64 = 21;
     pub const CONFINED_DMA: u64 = 1;
     pub const CONFINED_INTERRUPTS: u64 = 2;
+    /// Why a device is not alone (CONFINED's bits 8-15; kernel64::acs::Why).
+    pub const CONFINED_WHY_NOT_ON_ROOT: u64 = 1;
+    pub const CONFINED_WHY_CONVENTIONAL_BRIDGE: u64 = 2;
+    pub const CONFINED_WHY_NO_ACS: u64 = 3;
+    pub const CONFINED_WHY_ACS_OFF: u64 = 4;
+    pub const CONFINED_WHY_SHARED: u64 = 5;
+    pub const CONFINED_WHY_PHANTOM: u64 = 6;
+    pub const CONFINED_WHY_NO_EXTENDED: u64 = 7;
+    pub const CONFINED_WHY_NOT_EXPRESS: u64 = 8;
+    pub const CONFINED_WHY_NOT_ENDPOINT: u64 = 9;
+    pub const CONFINED_WHY_VIRTUAL_FUNCTIONS: u64 = 10;
+
+    /// CONFINED's answer for a device not alone: `why`, and the function
+    /// at fault's requester ID.
+    pub const fn confined_not_alone(why: u64, at: u16) -> u64 {
+        (why & 0xFF) << 8 | (at as u64) << 16
+    }
+
+    /// Why CONFINED's device is not alone (a `CONFINED_WHY_*`), or 0.
+    pub const fn confined_why(bits: u64) -> u64 {
+        (bits >> 8) & 0xFF
+    }
+
+    /// The requester ID (bus << 8 | device << 3 | function) of the
+    /// function CONFINED's answer blames.
+    pub const fn confined_at(bits: u64) -> u16 {
+        (bits >> 16) as u16
+    }
+
+    /// A `CONFINED_WHY_*` in words, for a log line.
+    pub const fn confined_words(why: u64) -> &'static str {
+        match why {
+            CONFINED_WHY_NOT_ON_ROOT => "its bridges do not lead to the root complex",
+            CONFINED_WHY_CONVENTIONAL_BRIDGE => "behind a bridge to conventional PCI",
+            CONFINED_WHY_NO_ACS => "a port or function on its way without the ACS it needs",
+            CONFINED_WHY_ACS_OFF => "a port whose ACS is not on",
+            CONFINED_WHY_SHARED => "it shares its IOMMU group with another function",
+            CONFINED_WHY_PHANTOM => "phantom functions are on",
+            CONFINED_WHY_NO_EXTENDED => "its extended configuration space (ACS) cannot be read",
+            CONFINED_WHY_NOT_EXPRESS => "behind a PCI Express port but not PCI Express",
+            CONFINED_WHY_NOT_ENDPOINT => "it is not an endpoint (a bridge's or a port's registers)",
+            CONFINED_WHY_VIRTUAL_FUNCTIONS => "SR-IOV's virtual functions are on",
+            _ => "not alone in its IOMMU group",
+        }
+    }
 
     /// Lowers the device's DMA budget (DMA_DEVICE_PAGES_MAX) to
     /// `argument` pages - never raises it - for every holder of it, for

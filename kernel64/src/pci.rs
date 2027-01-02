@@ -960,7 +960,10 @@ pub fn quiesce(config: &mut impl ConfigSpace, address: Address, mut wait_ms: imp
     let find = |id: u8| list.iter().find(|&&(at_id, _)| at_id == id).map(|&(_, at)| at);
     // (Transactions Pending's register and bit, whether it may reset, and
     // how.)
-    let (pending_at, pending_bit, can_reset, reset_at, reset_bit, express) = if let Some(express) = find(CAPABILITY_EXPRESS) {
+    // An Express capability too close to the end for its registers (it
+    // runs to +0x3C) is not believed: its offsets would wrap, and an
+    // overflow panics in the kernel (ddk-2's code review, S-1).
+    let (pending_at, pending_bit, can_reset, reset_at, reset_bit, express) = if let Some(express) = find(CAPABILITY_EXPRESS).filter(|&at| at <= 0xFF - 0x3C) {
         (express + 10, 1u16 << 5, config.read32(address, express + 4) & (1 << 28) != 0, express + 8, 1u16 << 15, Some(express))
     } else if let Some(af) = find(CAPABILITY_AF) {
         let has = config.read8(address, af + 3);

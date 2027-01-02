@@ -1633,6 +1633,12 @@ fn start_init(info: &BootInfo) {
         message.extend_from_slice(&record);
         ipc::kernel_send(&to_init, &message, alloc::vec![]).expect("a new channel has room");
     }
+    // The ECAM, for the functions' extended configuration space (ACS,
+    // ddk-2): read before the scan maps it.
+    arch::pci::find_ecam(info.acpi_rsdp);
+    // The devices ACPI names as the kernel's, before the BARs are sized:
+    // a BAR over one is not believed (ddk-2, the design review's B3).
+    platform_devices::note_pc(info.acpi_rsdp, info.framebuffer().map(|fb| fb.address..fb.address.saturating_add(u64::from(fb.pitch) * u64::from(fb.height))));
     devices::offer(&to_init, info.framebuffer().map(|fb| fb.address));
     // Every function has its domain: translation on (K27). From here a
     // device reaches its own DMA memory, as init asks for it, and what
@@ -1651,7 +1657,6 @@ fn start_init(info: &BootInfo) {
     if runtime.len() >= efi::REGIONS_MAX {
         platform_devices::note_cut("the firmware's runtime regions were cut short");
     }
-    platform_devices::note_pc(info.acpi_rsdp, info.framebuffer().map(|fb| fb.address..fb.address.saturating_add(u64::from(fb.pitch) * u64::from(fb.height))));
     platform_devices::offer(&to_init);
     logtap::offer(&to_init);
     tracing::offer(&to_init);
