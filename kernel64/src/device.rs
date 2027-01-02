@@ -78,6 +78,11 @@ pub struct Device {
     /// as it goes (`DmaGrant`, k221-rest-1; before, never - a driver that
     /// asked again at each restart ran the budget out).
     dma_pages: Arc<AtomicU64>,
+    /// The most `dma_pages` may reach: op::DMA_DEVICE_PAGES_MAX, or less
+    /// once a holder lowered it (ddk-1, op::DMA_LIMIT: the packaged
+    /// drivers' manager, to what it asked itself - so a third party's
+    /// driver cannot pin more). Only ever lowered.
+    dma_limit: AtomicU64,
     /// A display controller's screens' pages alive now (K232,
     /// DMA_PIECES), at most op::SCREENS_PAGES_MAX: each memory object
     /// gives its pages back when it is freed (`ScreensGrant`), so a
@@ -328,6 +333,7 @@ impl Device {
             coherent,
             interrupts: SpinLock::new(Vec::new()),
             dma_pages: Arc::new(AtomicU64::new(0)),
+            dma_limit: AtomicU64::new(op::DMA_DEVICE_PAGES_MAX),
             screen_pages: Arc::new(AtomicU64::new(0)),
             decoding: AtomicBool::new(false),
             master: SpinLock::new(Weak::new()),
@@ -685,7 +691,7 @@ impl Device {
             return Err(Error::NotFound);
         }
         let before = self.dma_pages.fetch_add(pages, Ordering::AcqRel);
-        if before + pages > op::DMA_DEVICE_PAGES_MAX {
+        if before + pages > op::DMA_DEVICE_PAGES_MAX.min(self.dma_limit.load(Ordering::Acquire)) {
             self.dma_pages.fetch_sub(pages, Ordering::AcqRel);
             return Err(Error::InvalidArgument);
         }
@@ -915,6 +921,42 @@ fn window_call(process: &crate::process::Process, window: &ConfigWindow, which: 
     }
 }
 
+/// abi::device::CONFINED (ddk-1): whether an IOMMU confines `device`
+/// now - its DMA (a translating unit claims it, and it has a domain),
+/// and the machine's interrupt messages (remapped, as the hardware
+/// confirmed: VT-d's only, the PC's only). A device not on PCI has no
+/// requester ID for a unit to know it by: 0.
+///
+/// Only a device the unit sees alone counts (the ddk-1 design's first
+/// review): one on the root bus - an endpoint of the root complex, with
+/// no switch or bridge below the unit that could carry its writes to a
+/// neighbour's registers peer to peer without the unit seeing them (no
+/// ACS is read or set here), and no bridge to conventional PCI whose
+/// devices share one requester ID and one interrupt source - and a
+/// single-function one, since functions of one device may reach each
+/// other inside it. Any other: 0, whatever the unit does.
+fn confined(device: &Device) -> u64 {
+    let Bus::Pci(address) = device.bus else { return 0 };
+    if address.bus != 0 {
+        return 0;
+    }
+    let first = kernel64::pci::Address { function: 0, ..address };
+    // Bit 7 of function 0's header type: a device of several functions.
+    match crate::devices::config_read(first, 0x0E, 1) {
+        Ok(header) if header & 0x80 == 0 => {}
+        _ => return 0,
+    }
+    let mut bits = 0;
+    if crate::iommu::confines(address) {
+        bits |= op::CONFINED_DMA;
+    }
+    #[cfg(target_arch = "x86_64")]
+    if crate::iommu::remapping_confirmed() {
+        bits |= op::CONFINED_INTERRUPTS;
+    }
+    bits
+}
+
 /// call::DEVICE.
 pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Error> {
     let process = crate::process::current().ok_or(Error::InvalidHandle)?;
@@ -940,6 +982,25 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
         && matches!(which, op::BAR | op::INTERRUPT | op::DMA | op::BUS_MASTER | op::DMA_MAP | op::DMA_PIECES | op::CONFIG_WINDOW | op::OPREGION)
     {
         return Err(Error::TooManyHandles);
+    }
+    // The two ops that reach past the device's own registers - which
+    // line its pin is wired to (a GSI named there is shared with that
+    // line's devices), and a writable window on its configuration space
+    // - need the handle's WRITE right (ddk-1). init's own handles have
+    // it, and usb's (`grant usb$n.device write`: EHCI's hand-off from the
+    // firmware writes through a window); every other driver's is granted
+    // with no rights (`grant NAME.device none`), hid's and i2chid's
+    // copies are made without it, and a packaged driver's copy, through
+    // the packaged drivers' manager, never has it.
+    if matches!(which, op::ROUTE | op::CONFIG_WINDOW) && !process.handles.lock().rights(handle)?.contains(Rights(abi::rights::WRITE)) {
+        return Err(Error::AccessDenied);
+    }
+    // Lowering the device's DMA budget needs DUPLICATE (ddk-1, the design's
+    // fourth review): the packaged drivers' manager's copy has it, its
+    // driver's copy not - else a driver could lower it to nothing, and the
+    // next declaration's driver could never be given its memory.
+    if which == op::DMA_LIMIT && !process.handles.lock().rights(handle)?.contains(Rights(abi::rights::DUPLICATE)) {
+        return Err(Error::AccessDenied);
     }
     let insert = |object: Object| process.handles.lock().insert(object, Rights::ALL);
     // Its driver is who asks for its registers or its interrupt: init,
@@ -1002,6 +1063,13 @@ pub fn call(handle: u64, which: u64, argument: u64, out: u64) -> Result<u64, Err
             insert(Object::DmaMapping(Arc::new(mapping)))
         }
         op::COHERENT => Ok(u64::from(device.coherent)),
+        op::CONFINED => Ok(confined(&device)),
+        // Lowers the device's DMA budget to `argument` pages, never raises
+        // it (ddk-1; DUPLICATE checked above).
+        op::DMA_LIMIT => {
+            device.dma_limit.fetch_min(argument, Ordering::AcqRel);
+            Ok(0)
+        }
         op::POWER => match device.bus {
             Bus::Pci(_) => crate::devices::set_power(&device, argument),
             // A place in memory has no power states the kernel knows.

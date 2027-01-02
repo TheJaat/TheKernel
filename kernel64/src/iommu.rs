@@ -1017,6 +1017,27 @@ pub fn may_master(address: Address) -> bool {
     held.as_ref().is_none_or(|state| may_master_in(state, address))
 }
 
+/// Whether function `address`'s DMA is confined now (ddk-1,
+/// abi::device::CONFINED): translation was asked for (`enable` ran), the
+/// unit that claims it translates, and the function has a domain on that
+/// unit - so what it reaches is what its tables hold. A unit that broke
+/// later (a flush not confirmed) still confines: its devices keep to
+/// their tables, though nothing new is mapped through it. False with no
+/// unit, for a function none claims, and before `enable` - and for a
+/// function the firmware reserves memory for (an RMRR: mapped one to one
+/// and writable for good, the ddk design's second review - so a driver
+/// could write firmware's memory through it; Linux's VFIO refuses such
+/// a device too).
+pub fn confines(address: Address) -> bool {
+    let held = STATE.lock();
+    let Some(state) = held.as_ref() else { return false };
+    if !state.enabled {
+        return false;
+    }
+    let Some(n) = claimer(&state.units, address) else { return false };
+    state.units[n].translating() && state.units[n].reserved(address).is_empty() && state.domains.iter().any(|domain| domain.address == address && domain.unit == n)
+}
+
 /// `may_master`, the state held.
 fn may_master_in(state: &State, address: Address) -> bool {
     if !state.enabled {

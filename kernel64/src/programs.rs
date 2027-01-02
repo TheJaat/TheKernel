@@ -356,6 +356,11 @@ pub static PL061: &[u8] = program!("pl061");
 /// interrupt pin, on the platform devices power was granted.
 #[cfg(target_arch = "x86_64")]
 pub static GPIO: &[u8] = program!("gpio");
+/// The packaged drivers' manager (ddk-1): a signed package's driver for
+/// a device no row of the device table takes, started only where an
+/// IOMMU confines the device - the PC's VT-d in 0.x.
+#[cfg(target_arch = "x86_64")]
+pub static DRIVERS: &[u8] = program!("drivers");
 /// The virtio console's driver (K280): where logd writes the system's
 /// log under a hypervisor, a batch of lines a VM exit, instead of COM1.
 /// The PC's `virtio-serial-pci` and AArch64's `virtio-serial-device`.
@@ -652,6 +657,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("bochs", BOCHS),
     ("igfx", IGFX),
     ("i2chid", I2CHID),
+    ("drivers", DRIVERS),
     ("tpmd", TPMD),
     ("audio", AUDIO),
     ("mixer", MIXER),
