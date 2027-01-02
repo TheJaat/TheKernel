@@ -57,10 +57,12 @@ SETTINGS_PPM="$LOG.settings-de.ppm"
 rm -f "$MENU_PPM" "$PSEUDO_PPM" "$SETTINGS_PPM"
 
 # Settings opened, its first button pressed (Enter: "asked: Pointer
-# speed ..."), then Shift+Tab four times from it - round to About, then
-# Wallpaper, Voice, Volume and mute - and Enter: the Sound page.
+# speed ..."), then Shift+Tab six times from it - round to About, then
+# Network, Appearance, Wallpaper, Voice, Volume and mute - and Enter:
+# the Sound page. (Six since mak-hand-1: settings-net-1's Network and
+# look-1's Appearance buttons are in the rows after Sound.)
 settings_steps() {
-    echo "$(keys 'settings') spc shift-7 ret next:[settings],window ctrl-j next:asked:,Pointer pause $1 shift-tab shift-tab shift-tab shift-tab ctrl-j next:[settings],sound: alt-f4 next:[settings],closed"
+    echo "$(keys 'settings') spc shift-7 ret next:[settings],window ctrl-j next:asked:,Pointer pause $1 shift-tab shift-tab shift-tab shift-tab shift-tab shift-tab ctrl-j next:[settings],sound: alt-f4 next:[settings],closed"
 }
 
 steps="see:[shell],ready"
