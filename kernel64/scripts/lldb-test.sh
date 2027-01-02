@@ -16,9 +16,15 @@
 #
 # Typed at the machine's shell:
 #
-#   debugserver --from 10.0.2.2 1234 debugee
+#   debugserver --from 10.0.2.2 1234 debugee | cat
 #
-# and when it waits, lldb on the host, in batch mode (-b):
+# debugserver takes only a connection whose first line is the session's
+# secret (debug-auth-1), written only to an output that is not the
+# screen: here a pipe into cat, on purpose, so that the log carries it
+# for this test to read (on AArch64 too, whose terminal is serial). The
+# secret goes into a file only this user may read, and lldb connects
+# through TheTaaJ's tools/debug-connect.py (DEBUG_CONNECT), which sends
+# it first. When debugserver waits, lldb on the host, in batch mode (-b):
 #
 #   target create, gdb-remote             stopped at the program's entry
 #   register read pc                      that entry
@@ -41,19 +47,23 @@ LOG=$4
 DEBUGEE=$5
 HERE=$(dirname "$0")
 LLDB=${LLDB:-lldb}
+# The host's side of debugserver's secret (debug-auth-1), TheTaaJ's.
+DEBUG_CONNECT=${DEBUG_CONNECT:-$HERE/../../../tools/debug-connect.py}
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
     exit 1
 }
 
-# keys WORDS: a command line as the names of the keys that type it.
+# keys WORDS: a command line as the names of the keys that type it
+# (key-names.py: the "|" of debug-auth-1's pipe too).
 keys() {
-    echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/-/minus/g' -e 's/_/spc/g' -e 's/\./dot/g'
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
 }
 
 command -v "$LLDB" > /dev/null || fail "this test needs lldb on the host (sudo apt install lldb, or LLDB=PATH)"
 [ -f "$DEBUGEE" ] || fail "no $DEBUGEE"
+[ -f "$DEBUG_CONNECT" ] || fail "no $DEBUG_CONNECT (TheTaaJ's tools/debug-connect.py)"
 
 line() { # the line of debugee.c whose comment says TEXT
     grep -n "$1" "$HERE/debugee.c" | head -1 | cut -d: -f1
@@ -67,12 +77,15 @@ PC=rip
 [ "$ARCH" = aarch64 ] && PC=pc
 
 port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-cat > "$LOG.lldbscript" <<LLDB
+# Before the connection (debug-connect.py's --then: it is made between
+# the two) and after it.
+cat > "$LOG.lldbfirst" <<LLDB
 settings set auto-confirm true
 settings set use-color false
 log enable -f $LOG.packets gdb-remote packets
 target create $DEBUGEE
-gdb-remote 127.0.0.1:$port
+LLDB
+cat > "$LOG.lldbscript" <<LLDB
 register read pc
 breakpoint set -n square
 continue
@@ -85,14 +98,14 @@ finish
 continue
 LLDB
 
-rm -f "$LOG" "$LOG.lldb" "$LOG.packets"
+rm -f "$LOG" "$LOG.lldb" "$LOG.packets" "$LOG.secret"
 # The lldb session, once debugserver says it waits - started with every
 # descriptor above 2 closed (run under flock, this shell holds the test
 # lock's), and stopped by the trap however this script ends.
 helper=""
 trap 'kill -TERM $helper 2>/dev/null' EXIT INT TERM
 python3 -I -c 'import os, sys; os.closerange(3, os.sysconf("SC_OPEN_MAX")); os.execvp(sys.argv[1], sys.argv[1:])' sh -c '
-    log=$1 script=$2 out=$3 lldb=$4
+    log=$1 script=$2 out=$3 lldb=$4 first=$5 connect=$6 port=$7 secret=$8
     ticks=0
     until grep -aq "waiting for gdb on port" "$log" 2>/dev/null || [ $ticks -ge 3000 ]; do
         sleep 0.1
@@ -102,11 +115,16 @@ python3 -I -c 'import os, sys; os.closerange(3, os.sysconf("SC_OPEN_MAX")); os.e
         LD_LIBRARY_PATH=$LLDB_LIBRARY_PATH
         export LD_LIBRARY_PATH
     fi
-    exec timeout 120 "$lldb" -b --no-lldbinit -s "$script" > "$out" 2>&1 < /dev/null
-' helper "$LOG" "$LOG.lldbscript" "$LOG.lldb" "$LLDB" &
+    # The secret from debugserver'"'"'s line in the log, into a file of
+    # mode 0600; debug-connect.py runs $LLDB.
+    (umask 077 && tr -d "\r" < "$log" | sed -n "s/.*debugserver: the secret for this session: \([0-9a-f]*\)\$/\1/p" | head -1 > "$secret")
+    LLDB=$lldb
+    export LLDB
+    exec timeout 120 python3 -I "$connect" --secret-file "$secret" --lldb 127.0.0.1 "$port" -b --no-lldbinit -s "$first" --then -s "$script" > "$out" 2>&1 < /dev/null
+' helper "$LOG" "$LOG.lldbscript" "$LOG.lldb" "$LLDB" "$LOG.lldbfirst" "$DEBUG_CONNECT" "$port" "$LOG.secret" &
 helper=$!
 
-KEYS="$(keys 'debugserver --from 10.0.2.2 1234 debugee') ret see~~:debugserver:,debugee,exited,with,code ~ \
+KEYS="$(keys 'debugserver --from 10.0.2.2 1234 debugee | cat') ret see~~:debugserver:,debugee,exited,with,code ~ \
 $(keys 'echo debugger checked') ret ~"
 NETDEV="user,id=n0,hostfwd=tcp:127.0.0.1:$port-:1234"
 echo "Booting $ARCH for debugserver, lldb on the host (log: $LOG)..."
@@ -135,7 +153,9 @@ AT=$(tr -d '\r' < "$LOG" | sed -n 's/.*debugserver: debugee (pid [0-9]*) stopped
 [ -n "$AT" ] || fail "debugserver did not start the program stopped at its entry"
 [ $(( (AT - ENTRY) % 4096 )) -eq 0 ] || fail "the program's entry $AT is not its ELF's $ENTRY moved by whole pages"
 said "debugserver: debugee \(pid [0-9]+\) stopped at its entry $AT; waiting for gdb on port 1234" "$LOG" "debugserver did not start the program stopped at its entry"
-said "debugserver: gdb connected" "$LOG" "lldb did not connect through the forwarded port"
+said "debugserver: the secret for this session: [0-9a-f]{32}" "$LOG" "debugserver did not write the session's secret to its pipe"
+said "debugserver: gdb connected" "$LOG" "lldb did not connect through the forwarded port, with the secret"
+grep -aq "refused: \(no secret\|wrong secret\)" "$LOG" && fail "debugserver refused the client's secret: $(grep -a 'refused:' "$LOG" | head -1)"
 said "$PC = 0x0*${AT#0x} +debugee\`_start" "$LOG.lldb" "lldb did not find the program at its entry ($AT, named _start)"
 said "^Breakpoint 1: where = debugee\`square .* at debugee\.c:$SQUARE_LINE" "$LOG.lldb" "lldb did not put a breakpoint at square's first line ($SQUARE_LINE)"
 said "stop reason = breakpoint 1\.1" "$LOG.lldb" "the program did not stop at the breakpoint"

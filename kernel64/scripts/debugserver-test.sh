@@ -12,11 +12,17 @@
 #
 #   debug debugee, then quit     started by debug (taaj::start): its
 #                                three lines on the screen
-#   debugserver --from 10.0.2.2 1234 debugee
+#   debugserver --from 10.0.2.2 1234 debugee | cat
 #   debugee                      itself, from the shell: the same lines
 #
 # 10.0.2.2 is the host, as QEMU's user network shows it: the only one
-# debugserver lets in. When debugserver says it waits, gdb on the host:
+# debugserver lets in - and then only a connection whose first line is
+# the session's secret (debug-auth-1), which debugserver writes only to
+# an output that is not the screen: here a pipe into cat, on purpose, so
+# that the log (cat's screen) carries it for this test to read. The
+# secret goes into a file only this user may read, and gdb on the host
+# connects through TheTaaJ's tools/debug-connect.py (DEBUG_CONNECT),
+# which sends it first. When debugserver says it waits, gdb:
 #
 #   target remote, info registers rip     stopped at the program's entry
 #                                         (debug-server-2: started stopped)
@@ -38,19 +44,23 @@ DISK=$2
 LOG=$3
 DEBUGEE=$4
 HERE=$(dirname "$0")
+# The host's side of debugserver's secret (debug-auth-1), TheTaaJ's.
+DEBUG_CONNECT=${DEBUG_CONNECT:-$HERE/../../../tools/debug-connect.py}
 
 fail() {
     echo "FAIL: $1 (log: $LOG)"
     exit 1
 }
 
-# keys WORDS: a command line as the names of the keys that type it.
+# keys WORDS: a command line as the names of the keys that type it
+# (key-names.py: the "|" of debug-auth-1's pipe too).
 keys() {
-    echo "$1" | sed -e 's/ /_/g' -e 's/./& /g' -e 's/-/minus/g' -e 's/_/spc/g' -e 's/\./dot/g'
+    python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"
 }
 
 command -v gdb > /dev/null || fail "this test needs gdb on the host (sudo apt install gdb)"
 [ -f "$DEBUGEE" ] || fail "no $DEBUGEE"
+[ -f "$DEBUG_CONNECT" ] || fail "no $DEBUG_CONNECT (TheTaaJ's tools/debug-connect.py)"
 
 line() { # the line of debugee.c whose comment says TEXT
     grep -n "$1" "$HERE/debugee.c" | head -1 | cut -d: -f1
@@ -64,12 +74,15 @@ TWICE_LINE=$(line "twice's")
 ENTRY=$(readelf -h "$DEBUGEE" | awk '/Entry point address/ {print $4}')
 
 port=$(python3 -I -c 'import socket; s = socket.socket(); s.bind(("127.0.0.1", 0)); print(s.getsockname()[1])')
-cat > "$LOG.gdbscript" <<GDB
+# Before the connection (debug-connect.py's --then: the target is made
+# between the two) and after it.
+cat > "$LOG.gdbfirst" <<GDB
 set pagination off
 set confirm off
 set width 0
 file $DEBUGEE
-target remote 127.0.0.1:$port
+GDB
+cat > "$LOG.gdbscript" <<GDB
 info registers rip
 break main
 continue
@@ -91,26 +104,28 @@ info registers rip
 continue
 GDB
 
-rm -f "$LOG" "$LOG.gdb"
+rm -f "$LOG" "$LOG.gdb" "$LOG.secret"
 # The gdb session, once debugserver says it waits - started with every
 # descriptor above 2 closed (run under flock, this shell holds the test
 # lock's), and stopped by the trap however this script ends.
 helper=""
 trap 'kill -TERM $helper 2>/dev/null' EXIT INT TERM
+# The secret from debugserver's line in the log, into a file of mode 0600.
 python3 -I -c 'import os, sys; os.closerange(3, os.sysconf("SC_OPEN_MAX")); os.execvp(sys.argv[1], sys.argv[1:])' sh -c '
-    log=$1 script=$2 out=$3
+    log=$1 first=$2 script=$3 out=$4 connect=$5 port=$6 secret=$7
     ticks=0
     until grep -aq "waiting for gdb on port" "$log" 2>/dev/null || [ $ticks -ge 3000 ]; do
         sleep 0.1
         ticks=$((ticks + 1))
     done
-    exec timeout 120 gdb -batch -nx -x "$script" > "$out" 2>&1 < /dev/null
-' helper "$LOG" "$LOG.gdbscript" "$LOG.gdb" &
+    (umask 077 && tr -d "\r" < "$log" | sed -n "s/.*debugserver: the secret for this session: \([0-9a-f]*\)\$/\1/p" | head -1 > "$secret")
+    exec timeout 120 python3 -I "$connect" --secret-file "$secret" --gdb 127.0.0.1 "$port" -batch -nx -x "$first" --then -x "$script" > "$out" 2>&1 < /dev/null
+' helper "$LOG" "$LOG.gdbfirst" "$LOG.gdbscript" "$LOG.gdb" "$DEBUG_CONNECT" "$port" "$LOG.secret" &
 helper=$!
 
 # debug's run first, so that the first "to stderr" is its program's.
 KEYS="$(keys 'debug debugee') ret see:debugee:,to,stderr $(keys 'quit') ret ~ \
-$(keys 'debugserver --from 10.0.2.2 1234 debugee') ret see~~:debugserver:,debugee,exited,with,code ~ \
+$(keys 'debugserver --from 10.0.2.2 1234 debugee | cat') ret see~~:debugserver:,debugee,exited,with,code ~ \
 $(keys 'debugee') ret ~ $(keys 'echo debugger checked') ret ~"
 echo "Booting x86_64 for debugserver, gdb on the host (log: $LOG)..."
 DISK="$DISK" SMP=1 KEYS="$KEYS" QEMU_ARGS="-netdev user,id=n0,hostfwd=tcp:127.0.0.1:$port-:1234 -device virtio-net-pci,netdev=n0" \
@@ -123,7 +138,9 @@ said() {
     grep -aEq "$1" "$2" || { echo "--- gdb said:"; cat "$LOG.gdb" 2>/dev/null; fail "$3"; }
 }
 said "^debugserver: debugee \(pid [0-9]+\) stopped (at its entry|at) 0x[0-9a-f]+; waiting for gdb on port 1234" "$LOG" "debugserver did not start the program stopped"
-said "^debugserver: gdb connected" "$LOG" "gdb did not connect through the forwarded port"
+said "^debugserver: the secret for this session: [0-9a-f]{32}$" "$LOG" "debugserver did not write the session's secret to its pipe"
+said "^debugserver: gdb connected" "$LOG" "gdb did not connect through the forwarded port, with the secret"
+grep -aq "refused: \(no secret\|wrong secret\)" "$LOG" && fail "debugserver refused the client's secret: $(grep -a 'refused:' "$LOG" | head -1)"
 said "^Breakpoint 1, main \(\) at .*debugee\.c:$MAIN_LINE" "$LOG.gdb" "gdb did not stop at main's first line ($MAIN_LINE)"
 said "^square \(n=6\) at .*debugee\.c:$SQUARE_LINE" "$LOG.gdb" "step did not go into square, at its first line ($SQUARE_LINE), with n = 6"
 said '^\$1 = 6$' "$LOG.gdb" "print n did not say 6"
