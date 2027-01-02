@@ -258,6 +258,10 @@ pub static SSHD: &[u8] = program!("sshd");
 /// administrator asks (`service start wireguard`), or at each boot once
 /// kept on - the tunnel as a card, "nic.wg", for the network service.
 pub static WIREGUARD: &[u8] = program!("wireguard");
+/// SMB shares as files (smb-1, K302): /mnt/smb/NAME/SHARE, mounted by
+/// the `smb` command on smb.admin. Holds the network service and
+/// nothing of the disk.
+pub static SMBFS: &[u8] = program!("smbfs");
 pub static SHELL: &[u8] = program!("shell");
 pub static REGISTRY: &[u8] = program!("registry");
 /// Switches the machine off and resets it, when init asks: ACPI's ports
@@ -639,6 +643,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("logind", LOGIND),
     ("sshd", SSHD),
     ("wireguard", WIREGUARD),
+    ("smbfs", SMBFS),
     ("fs", FS),
     ("mnt", MNT),
     ("dev", DEV),
@@ -713,6 +718,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("logind", LOGIND),
     ("sshd", SSHD),
     ("wireguard", WIREGUARD),
+    ("smbfs", SMBFS),
     ("fs", FS),
     ("mnt", MNT),
     ("dev", DEV),
