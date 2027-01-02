@@ -2309,6 +2309,15 @@ fn zero_page_read(process: &Process, tables: &mut PageTables, address: u64, foun
         return ZeroRead::NotTried;
     }
     let page = address & !(PAGE_SIZE - 1);
+    // The tables this read would make, refused over the account as in
+    // `fill` (map-limit-1, K299): this way is taken first by every read
+    // fault, so without it reads of a reservation a byte every 2 MiB
+    // made a table each, never refused - the case map-limit-1's review
+    // found. (mak-hand-1: ipc-fast-2 added this way, map-limit-1 the
+    // check in `fill`; the independent review found the gap.)
+    if let Some(fault) = tables_refused(process, tables, page) {
+        return ZeroRead::Done(fault);
+    }
     let zero = access.page_flags(mm::no_execute()).without(Flags::OWNED).without(Flags::WRITABLE);
     match tables.map_or_find(VirtAddr::new(page), mm::zero_frame(), zero, &mut mm::LockedFrames) {
         Ok(None) => {
