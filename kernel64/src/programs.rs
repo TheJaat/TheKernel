@@ -254,6 +254,10 @@ pub static LOGIND: &[u8] = program!("logind");
 /// on (sshd-boot-1), with the network and logind's name only. A
 /// user's own sshd (sshd-2's) is the same program, from the disk.
 pub static SSHD: &[u8] = program!("sshd");
+/// WireGuard's tunnels (wireguard-1): a service init starts when an
+/// administrator asks (`service start wireguard`), or at each boot once
+/// kept on - the tunnel as a card, "nic.wg", for the network service.
+pub static WIREGUARD: &[u8] = program!("wireguard");
 pub static SHELL: &[u8] = program!("shell");
 pub static REGISTRY: &[u8] = program!("registry");
 /// Switches the machine off and resets it, when init asks: ACPI's ports
@@ -631,6 +635,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("keyd", KEYD),
     ("logind", LOGIND),
     ("sshd", SSHD),
+    ("wireguard", WIREGUARD),
     ("fs", FS),
     ("mnt", MNT),
     ("dev", DEV),
@@ -703,6 +708,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("keyd", KEYD),
     ("logind", LOGIND),
     ("sshd", SSHD),
+    ("wireguard", WIREGUARD),
     ("fs", FS),
     ("mnt", MNT),
     ("dev", DEV),

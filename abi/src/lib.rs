@@ -9954,10 +9954,14 @@ pub mod net {
     pub const ADDRESSING_DHCP: u8 = 0;
     pub const ADDRESSING_MANUAL: u8 = 1;
     /// What an interface's card is, in ADDRESSING's answer: one found at
-    /// start ("nic", "nic.2"), a USB adapter, the Wi-Fi station.
+    /// start ("nic", "nic.2"), a USB adapter, the Wi-Fi station, the
+    /// WireGuard tunnel (wireguard-1's "nic.wg"; CARD_TUNNEL added when
+    /// settings-net-1 and wireguard-1 were put together, mak-hand-1: the
+    /// tunnel was said as CARD_WIFI).
     pub const CARD_FIXED: u8 = 0;
     pub const CARD_USB: u8 = 1;
     pub const CARD_WIFI: u8 = 2;
+    pub const CARD_TUNNEL: u8 = 3;
     /// The longest trial: five minutes (`net::addressing`'s).
     pub const TRIAL_MAX_SECONDS: u16 = 300;
     /// ADDRESS_SET's request, whole.
@@ -10183,7 +10187,7 @@ pub mod net {
     pub struct Addressing {
         /// ADDRESSING_DHCP or ADDRESSING_MANUAL.
         pub mode: u8,
-        /// CARD_FIXED, CARD_USB or CARD_WIFI.
+        /// CARD_FIXED, CARD_USB, CARD_WIFI or CARD_TUNNEL.
         pub card: u8,
         /// Seconds left of a trial (ADDRESS_SET), 0 for none.
         pub trial_left: u16,
@@ -10211,7 +10215,7 @@ pub mod net {
         }
 
         pub fn from_bytes(bytes: &[u8]) -> Option<Addressing> {
-            if bytes.len() != Self::SIZE || bytes[0] > ADDRESSING_MANUAL || bytes[1] > CARD_WIFI {
+            if bytes.len() != Self::SIZE || bytes[0] > ADDRESSING_MANUAL || bytes[1] > CARD_TUNNEL {
                 return None;
             }
             Some(Addressing {
