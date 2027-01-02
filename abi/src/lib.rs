@@ -6747,6 +6747,13 @@ pub mod power {
     pub const BATTERIES: u8 = 7;
     /// The shell's `battery`, on init's power channel.
     pub const ASK_BATTERY: &[u8] = b"battery";
+    /// An installer, on init's power channel (installer-gui-1), with one
+    /// handle: its end of a channel it keeps open while it writes a disk
+    /// and never sends on. init refuses ASK_OFF and ASK_RESET (answered
+    /// "error: an installation is running ...") until that channel's
+    /// other end is closed - the installation ended, or the installer.
+    /// A later one takes the place of the one before. Not answered.
+    pub const ASK_INSTALLING: &[u8] = b"installing";
     /// A program on "power.watch" (K159), passed on by init to power
     /// as it is: one handle, the channel power tells EVENTs on, from now
     /// until it is closed. power first tells the state as it is (one
@@ -7335,6 +7342,86 @@ pub mod block {
     /// Only on the channel that may write. In flight with others as a
     /// WRITE_MANY is; the crash and fail tests count it as a write.
     pub const WRITE_MANY_FUA: u8 = 13;
+    /// No payload (the request is the one byte). Since the protocol's
+    /// version 5 (installer-gui-1): what the disk says it is, for the
+    /// installer to show a person which disk is which, and to tell apart
+    /// two disks of one model by their serial numbers. The answer, after
+    /// the status byte: the model's length (u8, at most IDENTITY_TEXT_MAX)
+    /// and its bytes; the serial number's length and bytes; the disk's
+    /// own logical block size in bytes (u32 LE: 512, or 4096 for a 4Kn
+    /// disk the driver serves as 512-byte sectors). The texts are the
+    /// disk's, trimmed of padding, printable ASCII or left empty: a
+    /// client still treats them as untrusted. UNSUPPORTED from a driver
+    /// that knows nothing of its disk (virtio's blk); BAD_REQUEST from one
+    /// older than version 5. On either channel: it never touches the disk.
+    pub const IDENTITY: u8 = 14;
+    /// The longest model or serial number IDENTITY carries.
+    pub const IDENTITY_TEXT_MAX: usize = 40;
+    /// IDENTITY's longest answer: the status, two texts, the block size.
+    pub const IDENTITY_SIZE_MAX: usize = 1 + 2 * (1 + IDENTITY_TEXT_MAX) + 4;
+
+    /// IDENTITY's answer (after the status byte) read: (model, serial,
+    /// logical block size) - None if it is not one. Anything after the
+    /// block size is a later version's addition, passed over.
+    pub fn identity_parse(payload: &[u8]) -> Option<(&[u8], &[u8], u32)> {
+        let (&model_length, rest) = payload.split_first()?;
+        let model_length = usize::from(model_length);
+        if model_length > IDENTITY_TEXT_MAX || rest.len() < model_length {
+            return None;
+        }
+        let (model, rest) = rest.split_at(model_length);
+        let (&serial_length, rest) = rest.split_first()?;
+        let serial_length = usize::from(serial_length);
+        // Bytes after the block size are a later version's, passed over.
+        if serial_length > IDENTITY_TEXT_MAX || rest.len() < serial_length + 4 {
+            return None;
+        }
+        let (serial, size) = rest.split_at(serial_length);
+        Some((model, serial, u32::from_le_bytes(size[..4].try_into().ok()?)))
+    }
+
+    /// IDENTITY's answer written into `out` (at least IDENTITY_SIZE_MAX),
+    /// status first: its length. Texts longer than IDENTITY_TEXT_MAX are
+    /// cut, and any that is not printable ASCII sent empty.
+    pub fn identity_answer(out: &mut [u8], model: &[u8], serial: &[u8], logical: u32) -> usize {
+        let text = |t: &[u8]| -> usize { if t.iter().all(|b| (0x20..0x7F).contains(b)) { t.len().min(IDENTITY_TEXT_MAX) } else { 0 } };
+        let (m, s) = (text(model), text(serial));
+        out[0] = OK;
+        out[1] = m as u8;
+        out[2..2 + m].copy_from_slice(&model[..m]);
+        out[2 + m] = s as u8;
+        out[3 + m..3 + m + s].copy_from_slice(&serial[..s]);
+        out[3 + m + s..7 + m + s].copy_from_slice(&logical.to_le_bytes());
+        7 + m + s
+    }
+
+    #[cfg(test)]
+    mod identity_tests {
+        use super::*;
+
+        #[test]
+        fn an_identity_answer_reads_back_and_a_bad_one_does_not() {
+            let mut out = [0u8; IDENTITY_SIZE_MAX];
+            let n = identity_answer(&mut out, b"QEMU NVMe Ctrl", b"taaj0009", 512);
+            assert_eq!(out[0], OK);
+            assert_eq!(identity_parse(&out[1..n]), Some((&b"QEMU NVMe Ctrl"[..], &b"taaj0009"[..], 512)));
+            // Too long: cut; not text: empty.
+            let long = [b'x'; 60];
+            let n = identity_answer(&mut out, &long, b"\x01bad", 4096);
+            assert_eq!(n, IDENTITY_SIZE_MAX - IDENTITY_TEXT_MAX);
+            assert_eq!(identity_parse(&out[1..n]), Some((&long[..IDENTITY_TEXT_MAX], &b""[..], 4096)));
+            // Short, long, lengths past the end: refused, never a panic.
+            for bad in [&[][..], &[3, b'a'], &[41], &[0, 0, 1, 2, 3], &[0, 41, 0, 0, 0, 0]] {
+                assert_eq!(identity_parse(bad), None, "{bad:?}");
+            }
+            // A later version's longer answer: its first part read.
+            assert_eq!(identity_parse(&[0, 0, 0, 2, 0, 0, 9, 9]), Some((&b""[..], &b""[..], 512)));
+            for length in 0..80usize {
+                let bytes: [u8; 80] = core::array::from_fn(|i| (i * 7 + length) as u8);
+                let _ = identity_parse(&bytes[..length]);
+            }
+        }
+    }
     pub const DISCARD_REQUEST_SIZE: usize = 1 + 8 + 4;
 
     /// A DISCARD request.

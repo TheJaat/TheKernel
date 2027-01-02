@@ -14,7 +14,7 @@
 # one took longer than the watchdog waits for the file service.
 #
 #   live    started from the stick: the stick's files, both disks shown
-#           to the installer, and `install --disk 2 --erase-target`;
+#           to the installer, and `install --disk 2 --erase-target --plain`;
 #           then the installed files at /mnt/disk.2, only to be read
 #   second  the stick out: started from the second disk, not the first
 #   beside  started from the stick again, the installed disk beside it,
@@ -76,7 +76,7 @@ for machine in live second beside kept; do
 done
 
 echo "Booting x86_64 from a USB stick beside two disks, and installing on the second (log: $LOG.live)..."
-LIVE="$(typed 'install --list' 'echo stick > marker' 'cat /mnt/disk.2/marker') $(keys 'install --disk 2 --erase-target') ret see~~:install:,done $(typed 'cat /mnt/disk.2/marker' 'echo == end ==')"
+LIVE="$(typed 'install --list' 'echo stick > marker' 'cat /mnt/disk.2/marker') $(keys 'install --disk 2 --erase-target --plain') ret see~~:install:,done $(typed 'cat /mnt/disk.2/marker' 'echo == end ==')"
 boot live "$LIVE" "$TARGET" 1 "$LOG.stick" 0
 ended live
 logged live '^\[init\] not started from an internal disk: the system.s disk is the USB stick' "init did not see that it was started from the stick"
