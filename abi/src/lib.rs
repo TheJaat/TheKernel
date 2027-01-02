@@ -3899,8 +3899,9 @@ pub mod settings {
 
 /// The audit log (K113): what was done with power - a program started
 /// with powers, a service stopped or started, the machine switched off,
-/// names granted. RECORD (on "audit.in", which only init and the
-/// registry hold) is one byte and a line of text, unanswered. READ (on
+/// names granted, a publisher's key trusted or no longer (publishers-1).
+/// RECORD (on "audit.in", which only init, the registry and the packages
+/// service hold) is one byte and a line of text, unanswered. READ (on
 /// "audit", which only the `audit` program is given) is one byte and a
 /// record's number, 8 bytes little-endian, with a channel for the answer:
 /// OK and the records from that number on, each `NUMBER TICKS TEXT`, a
