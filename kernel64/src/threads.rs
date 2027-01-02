@@ -1649,6 +1649,30 @@ pub fn way_back_work() -> bool {
     thread.context.is_some() || thread.process.as_ref().is_some_and(|process| process.must_stop())
 }
 
+/// Whether a page fault's way back to its program has nothing to do
+/// (ipc-fast-2, `signals::on_return_filled`): what `signals::on_return`
+/// looks at, each looked at once with interrupts off, as a system call's
+/// way back does (`way_back_work`, `quick_call`) - a debugger's wants
+/// (`debug::quiet_here`), job control's stop, a scheduling context's
+/// budget, a kill or an exec (`way_back_work`), a signal this thread may
+/// take. Nearly always nothing: `on_return` asked each of those itself,
+/// a process's `Arc` cloned and its debugging's lock taken for some -
+/// 100 ns of a 640 ns fault (the ipc-fast-2 journal). Anything asked
+/// after this look comes with an interrupt, whose own way back
+/// (`on_return`) takes it, as for anything asked after `on_return`'s
+/// looks before.
+pub fn fault_way_back_quiet() -> bool {
+    let were_enabled = arch::disable_interrupts();
+    let quiet = crate::debug::quiet_here() && !way_back_work() && {
+        // SAFETY: as in `charge`: the running thread's record lives while
+        // it runs, and with interrupts off it runs here until this ends.
+        let thread = unsafe { &*here() };
+        thread.process.as_ref().is_some_and(|process| !process.job_stopped() && (thread.refuses_signals || !process.has_signals_pending()))
+    };
+    arch::restore_interrupts(were_enabled);
+    quiet
+}
+
 /// A system call answered on the way in (spawn-fast-1's second round):
 /// `number` if it only reads the running thread's own, never waits and
 /// never allocates - PROCESS_ID, TICKS - and nothing is waiting for the

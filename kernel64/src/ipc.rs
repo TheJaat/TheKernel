@@ -959,8 +959,10 @@ fn send_carrying(
         let waiting = state.waiting[to]
             .as_mut()
             .filter(|w| !w.busy && w.delivered.is_none() && length <= w.capacity && numbers.len() <= w.handle_capacity as usize)?;
-        // A thread of this same process: `copy_between` copies only
-        // between two, so queued at once.
+        // A thread of this same process: queued at once. Its bytes
+        // `copy_between` would copy (ipc-fast-2), but the handles would
+        // move within one table, which the two tables' locks below
+        // (the sender's, then the receiver's tried) cannot take twice.
         if Arc::ptr_eq(&waiting.process, &process) {
             return None;
         }
@@ -2662,6 +2664,12 @@ pub fn memory_paged(size: u64, channel: Handle, key: u64, flags: u64, right: Han
     handle
 }
 
+/// A page read ahead (abi::pager::GIVE_BACK_AHEAD) is not taken unless
+/// its program keeps this much of its own limit free after it: a
+/// sixteenth, and at least AHEAD_ROOM_LEAST pages.
+const AHEAD_ROOM_PART: u64 = 16;
+const AHEAD_ROOM_LEAST: u64 = 64;
+
 /// MEMORY_SUPPLY (K88): the pager's answer, a page from its memory - or,
 /// with an op in the fourth word's top byte, a FILE object's pager's
 /// other work (j79-shared-1): `supply_write`, `supply_take_dirty`,
@@ -2675,6 +2683,14 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64, le
         abi::pager::SUPPLY_TAKE_DIRTY if paged.file => return supply_take_dirty(&object, offset, page),
         abi::pager::SUPPLY_EVICT if paged.file => return supply_evict(&object, offset),
         abi::pager::SUPPLY_GROW if paged.file => return paged.grow(offset.div_ceil(kernel64::memory::addr::PAGE_SIZE)).map(|()| 0),
+        abi::pager::SUPPLY_RUN => return supply_run(&object, offset, page, length),
+        abi::pager::SUPPLY_THERE => {
+            let size = kernel64::memory::addr::PAGE_SIZE;
+            if !offset.is_multiple_of(size) || offset / size >= paged.pages() {
+                return Err(Error::InvalidArgument);
+            }
+            return Ok(u64::from(paged.there(offset / size)));
+        }
         _ => return Err(Error::InvalidArgument),
     }
     let size = kernel64::memory::addr::PAGE_SIZE;
@@ -2689,9 +2705,28 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64, le
         return Ok(0);
     }
     let bytes = process::copy_from_user(page, size)?;
+    // A page read ahead (swap-readahead-1, abi::pager::GIVE_BACK_AHEAD):
+    // a guess, taken only into a spare frame - never room made for it.
+    let ahead = given_back & abi::pager::GIVE_BACK_AHEAD != 0;
+    let given_back = given_back & !abi::pager::GIVE_BACK_AHEAD;
+    if ahead && given_back == 0 {
+        return Err(Error::InvalidArgument);
+    }
+    // Nor into the last of its program's own memory (the review of
+    // swap-readahead-1): there it would leave the program's next touch
+    // refused, and the program ended, for pages nobody asked for.
+    let near_limit = |account: &Arc<Account>| {
+        let limit = account.limit();
+        account.used().saturating_add((limit / AHEAD_ROOM_PART).max(AHEAD_ROOM_LEAST)) > limit
+    };
+    if ahead && (crate::reclaim::short() || object.account().is_some_and(near_limit)) {
+        return Ok(abi::pager::NOT_NOW);
+    }
     // Room first, if memory is short: pages of other paged objects
     // given back (K89), so that this one has a frame.
-    crate::reclaim::make_room();
+    if !ahead {
+        crate::reclaim::make_room();
+    }
     // A page given back unasked (K288, abi::pager::give_back_word): the
     // fourth word is the pager's count of the page's STOREs, plus one.
     // 0 Taken, 1 Stale. A pager older than K288 passes 0: an answer.
@@ -2701,7 +2736,11 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64, le
             crate::memory_object::GiveBack::Taken => {
                 // The pager keeps nothing now: its pages are not sent to
                 // it for a second (`Paged::held_until`, swap-limits-1).
-                paged.hold(crate::interrupts::ticks() + abi::TICKS_PER_SECOND);
+                // Not for a page read ahead: a guess must not keep the
+                // object's other pages from reclaim.
+                if !ahead {
+                    paged.hold(crate::interrupts::ticks() + abi::TICKS_PER_SECOND);
+                }
                 Ok(0)
             }
             crate::memory_object::GiveBack::Stale => Ok(1),
@@ -2714,6 +2753,30 @@ pub fn memory_supply(handle: Handle, offset: u64, page: u64, given_back: u64, le
         true => Ok(0),
         false => Ok(abi::pager::NOT_PLACED),
     }
+}
+
+/// MEMORY_SUPPLY's SUPPLY_RUN (mem-fast-3): `length` bytes, whole pages
+/// and at most `abi::pager::RUN_PAGES_MAX` of them, from `buffer` given
+/// as the pages from `offset` on - one call and one `make_room` for a
+/// pager's whole read-ahead, where a page a call cost 5 to 7 us
+/// (fs-bulk-1). Answers `abi::pager::run_encode`. Copied in a page at a
+/// time, as a single answer is (the review): one copy of the whole run
+/// asked the kernel's heap for up to RUN_PAGES_MAX pages at once, and a
+/// refusal then - likeliest when memory is short, when pages are asked
+/// for - left the asked page Asked, its toucher waiting for an answer
+/// that would not come.
+fn supply_run(object: &Arc<MemoryObject>, offset: u64, buffer: u64, length: u64) -> Result<u64, Error> {
+    let paged = object.pager().ok_or(Error::InvalidArgument)?;
+    let size = kernel64::memory::addr::PAGE_SIZE;
+    if !offset.is_multiple_of(size) || length == 0 || !length.is_multiple_of(size) || length / size > abi::pager::RUN_PAGES_MAX {
+        return Err(Error::InvalidArgument);
+    }
+    crate::reclaim::make_room();
+    // `buffer + n * size` cannot overflow: the run stops at the first
+    // page whose copy fails, and page n - 1 copied ends at or below
+    // USER_END (`user_copy_length`).
+    let (handled, placed) = paged.supply_run(offset / size, length / size, |n| process::copy_from_user(buffer + n * size, size), object.account())?;
+    Ok(abi::pager::run_encode(handled, placed))
 }
 
 /// MEMORY_SUPPLY's SUPPLY_WRITE (j79-shared-1): the pager of a FILE

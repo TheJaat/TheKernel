@@ -937,7 +937,7 @@ extern "C" fn exception_handler(frame: &mut InterruptFrame) {
             let fault = if fetch { crate::process::fetch_in(read_cr2()) } else { crate::process::fault_in(read_cr2(), written) };
             match fault {
                 crate::process::Fault::Filled => {
-                    crate::signals::on_return(frame);
+                    crate::signals::on_return_filled(frame);
                     return;
                 }
                 crate::process::Fault::NotOurs => {}

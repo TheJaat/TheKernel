@@ -132,6 +132,20 @@ static STEPPING: AtomicUsize = AtomicUsize::new(0);
 static ARMED: AtomicUsize = AtomicUsize::new(0);
 static LOADED: [AtomicU64; MAX_CPUS] = [const { AtomicU64::new(0) }; MAX_CPUS];
 
+/// Whether no debugger can want anything of a thread's way back to its
+/// program on this CPU (ipc-fast-2, `signals::on_return_filled`): no
+/// process is debugged (every stop is asked of an attached one -
+/// `attach` comes first in `call`, `stop_at_entry`, and `breakpoint`
+/// asks `attached`), no step is under way, no slot set anywhere, and
+/// this CPU's debug registers hold nothing - `checkpoint` and
+/// `after_return` would then both do nothing.
+pub fn quiet_here() -> bool {
+    ATTACHED.load(Ordering::Acquire) == 0
+        && STEPPING.load(Ordering::Acquire) == 0
+        && ARMED.load(Ordering::Acquire) == 0
+        && LOADED[crate::arch::cpu()].load(Ordering::Relaxed) == 0
+}
+
 /// Whether a step is under way anywhere (STEPPING): with none, a system
 /// call's way back has nothing of a debugger's to do - `after_syscall` and
 /// `steps_from` read only STEPPING too - and `threads::quick_call` may

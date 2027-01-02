@@ -638,10 +638,13 @@ job fault-page fault page "forcing a page fault" "0x25: data abort" \
     "kernel read at 0xffffffff00000000: not mapped \(the level 1 table has no entry\)"
 # The two below break the rules of the kernel's own image, as its own
 # page tables state them: a constant is written to, a variable is run.
+# Anywhere in the image's 256 MiB from 0xffffffff80000000
+# (stack-batch-2): the Image, programs and all, passed 16 MiB (16792801
+# bytes), and its data with it (0xffffffff81007620, 0xffffffff81071428).
 job fault-rodata fault rodata "writing to read-only data" "0x25: data abort" \
-    "kernel write at 0xffffffff80[0-9a-f]{6}: protection violation \(at level 3\)"
+    "kernel write at 0xffffffff8[0-9a-f]{7}: protection violation \(at level 3\)"
 job fault-nx fault nx "executing data" "0x21: instruction abort" \
-    "kernel instruction fetch at 0xffffffff80[0-9a-f]{6}: protection violation \(at level 3\)"
+    "kernel instruction fetch at 0xffffffff8[0-9a-f]{7}: protection violation \(at level 3\)"
 
 # platform-dev-1: QEMU virt's PL061 (its pin 3 the power key, a
 # gpio-keys node) is a device-tree node no virtio driver takes: init
@@ -666,7 +669,8 @@ UNTIL="\[pl061\] pin 3 fired" QEMU_ARGS="-qmp unix:$OUT/pl061.qmp,server,nowait"
 \[pl061\] waiting on line 39 for its pins
 \[pl061\] pin 3 fired" job pl061 pl061_boot pl061 1 512 1 2 hvc
 
-job fault-stack overflow stack "overflowing the boot stack" "the boot stack" "0xffffffff80[0-9a-f]+0[0-9a-f]{3}"
+# The boot stack is in the image too (0xffffffff810a0f90 in stack-batch-2).
+job fault-stack overflow stack "overflowing the boot stack" "the boot stack" "0xffffffff8[0-9a-f]+0[0-9a-f]{3}"
 job fault-thread-stack overflow thread-stack "overflowing a thread's stack" "a thread's stack" "0xffffd800[0-9a-f]+0[0-9a-f]{3}"
 
 # ---- the reports ------------------------------------------------------

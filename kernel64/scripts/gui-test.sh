@@ -322,6 +322,25 @@ steps="$steps $(keys 'display theme dark') ret next:window,1:,light,theme,off"
 # told (the terminal says it), then grey again.
 steps="$steps $(keys 'display text bgr') ret next:window,1:,subpixel,text,bgr"
 steps="$steps $(keys 'display text grey') ret next:window,1:,subpixel,text,grey"
+# The accent colour (look-1): blue - the start button, the focused
+# title bar - in a picture (taken again, 0.2 s apart, as the light
+# theme's: the last is looked at), then the amber again.
+steps="$steps $(keys 'display accent blue') ret see:[display],accent,#2b6cb0"
+for _ in 1 2 3 4 5 6; do steps="$steps !screendump,$LOG.accent.ppm"; done
+steps="$steps $(keys 'display accent amber') ret see:[display],accent,#e8a838"
+# Transparency (look-1): off - the panel solid - in a picture, then on
+# again. The accent's picture above is the frosted one.
+steps="$steps $(keys 'display transparency off') ret see:[display],transparency,off"
+for _ in 1 2 3 4 5 6; do steps="$steps !screendump,$LOG.solid.ppm"; done
+steps="$steps $(keys 'display transparency on') ret see:[display],transparency,on"
+# Theme packs (look-1): the system's Daylight loaded - the light theme,
+# the blue accent, the softer shadow - then a pack that breaks a rule
+# refused whole, the look saved as a pack, and TheTaaJ's put back.
+steps="$steps $(keys 'setting pack load daylight') ret see:[display],the,shape:,corners,8,shadow,1"
+steps="$steps $(keys 'echo pack = 1 > /tmp/bad.pack') ret $(keys 'echo name = x >> /tmp/bad.pack') ret $(keys 'echo shadow = 9 >> /tmp/bad.pack') ret"
+steps="$steps $(keys 'setting pack load < /tmp/bad.pack') ret"
+steps="$steps $(keys 'setting pack save Day') ret"
+steps="$steps $(keys 'setting pack load thetaaj') ret see:[display],the,shape:,corners,8,shadow,2"
 # Sticky keys' latches (K127, m8-small-1): shown in the panel and said -
 # Shift let go alone latched, again locked, a third time let go; then
 # off again. Mouse keys' speed set to the fastest and back to X's.
@@ -517,6 +536,34 @@ steps="$steps alt-tab next:focus:,window,6 alt-tab next:focus:,window,7,\"termin
 steps="$steps $(keys 'counter fullscreen') spc shift-7 ret see:[counter],full,screen,refused"
 steps="$steps meta_l-f see:covers,the,screen,(Super+F) see:[counter],covers,the,screen !screendump,$LOG.full.ppm"
 steps="$steps ctrl-alt-delete see:no,longer,covers,the,screen,(Ctrl+Alt+Delete) esc next:back,to,the,windows"
+# Files opens a file with a package's program (gaps-1): put-menu-package
+# gives pcounter's package bin/video too (a copy of counter) and the disk
+# /0films/clip.avi; no gui test disk has the system's video. Files from
+# the menu, at the root, its first row 0films/ chosen: Enter goes in
+# (".." and clip.avi), Down and Enter open clip.avi with `video`, found
+# only in /system/bin, checked against its package's signed hash and
+# given "windows" by its package's manifest: its window opens. Before
+# gaps-1 Files said "video did not start: no such program on the disk".
+# In stack-batch-2, with files-launch-1, Files asks the desk to open it
+# and the terminal's shell starts video (J99's /system/bin start), so
+# the line waited for is files-launch-1's "asked the desk to open".
+steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:Files,-,chosen,Files ret see:menu:,start,fileman next:[fileman],window"
+steps="$steps kp_enter next:[fileman],/0films:,2,entries down kp_enter next:[fileman],asked,the,desk,to,open,/0films/clip.avi,with,video next:[counter],window"
+# Files opens a picture in view and a text in edit (files-launch-1):
+# the disk has /0open (the root's second row, after gaps-1's 0films, in
+# stack-batch-2: Down chooses it) with a.png and b.txt
+# (put-open-files). Files from the menu; Enter goes into 0open (".."
+# and the two files); Down and Enter open a.png: Files asks the desk
+# (window request OpenPath), the desk the terminal's shell, which starts
+# view with view's own manifest's rights - its window opens and shows
+# the picture. Before, Files started it itself with no names at all,
+# and no window came. Files may ask because its manifest says `opens`.
+# q ends view; once the display has given the focus back to Files,
+# Down and Enter open b.txt in edit the same way (edit says the path
+# from the root without its '/': "opened 0open/b.txt").
+steps="$steps ctrl-esc see:menu,opened $(keys 'fm') see:Files,-,chosen,Files ret see:menu:,start,fileman next:[fileman],window"
+steps="$steps down kp_enter next:[fileman],/0open:,3,entries down kp_enter next:[fileman],asked,the,desk,to,open,/0open/a.png,with,view next:[view],/0open/a.png:"
+steps="$steps q next:[view],closed next:focus:,window down kp_enter next:[fileman],asked,the,desk,to,open,/0open/b.txt,with,edit next:[edit],opened,0open/b.txt:"
 
 echo "Booting $ARCH to open, click, type into, drag and close windows (log: $LOG)..."
 if [ "$ARCH" = aarch64 ]; then
@@ -607,6 +654,9 @@ said '\[display\] window 2 resized to 300x150' "counter's window did not take it
 said '\[display\] window 2: its program is asked to close it' "the close box did not ask counter to close"
 said '\[counter\] closed by its close box' "counter did not hear its close box"
 said '\[display\] window 2 closed' "counter's window did not go"
+# Its ghost (look-1): its last picture kept to fade and shrink where it
+# was - made before its memory was let go.
+said '\[display\] window 2 closing: ghost [0-9]+, [0-9]+x[0-9]+' "counter's window closed without its ghost (look-1)"
 said '\[process\] [0-9]+ "counter" exited with code 0' "counter did not end cleanly"
 said '\[shell\] line: "echo done"' "the keys did not go back to the shell after counter closed"
 # Another terminal (K?-more-terminals): its own window and shell, the
@@ -741,6 +791,44 @@ pale=$(light_cells "$LOG.light.ppm"); before=$(light_cells "$LOG.contrast-off.pp
 echo "the terminal's light theme (term-4): $pale pale pixels, $before before"
 [ "$pale" -ge 100000 ] || fail "the light theme did not draw the terminal pale (term-4): $pale pixels"
 [ "$before" -lt 1000 ] || fail "the dark theme's picture has the light theme's background (term-4): $before pixels"
+accent_cells() {
+    python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+print(sum(1 for i in range(0, len(pixels) - 2, 3) if pixels[i:i + 3] == bytes.fromhex(sys.argv[2])))
+' "$1" "$2"
+}
+said '\[display\] accent #2b6cb0 \(blue\), told to [1-9][0-9]* windows' "display accent blue did not reach the display (look-1)"
+said '\[display\] accent #e8a838 \(amber\), told to [1-9][0-9]* windows' "display accent amber did not bring the amber back (look-1)"
+blue=$(accent_cells "$LOG.accent.ppm" 2b6cb0); blue_before=$(accent_cells "$LOG.contrast-off.ppm" 2b6cb0)
+echo "the accent (look-1): $blue blue pixels, $blue_before before"
+[ "$blue" -ge 300 ] || fail "display accent blue did not draw the start button and the focused title bar blue (look-1): $blue pixels"
+[ "$blue_before" -lt 50 ] || fail "the amber picture already had the blue accent's colour (look-1): $blue_before pixels"
+# The same picture's counter, without the focus beside the terminal
+# (look-1's shadows and corners): its shadow the lighter one, its top
+# corners rounded and anti-aliased (look-check.py says what it found).
+python3 -I "$HERE/look-check.py" "$LOG.accent.ppm" || fail "the window without the focus is not drawn as look-1 draws it (look-check.py, $LOG.accent.ppm)"
+# The panel frosted (look-1): made once, the band's colour over the
+# blurred wallpaper - few of its pixels the solid band's exact colour
+# (0e1528, the dark theme's), where transparency off draws many.
+said '\[display\] the panel frosted: [0-9]+x[0-9]+, its colour at [0-9]+ of 255' "the panel was not frosted (look-1)"
+said '\[display\] transparency off' "display transparency off did not reach the display (look-1)"
+said '\[display\] transparency on' "display transparency on did not reach the display (look-1)"
+band_cells() {
+    python3 -I -c '
+import sys
+data = open(sys.argv[1], "rb").read()
+magic, size, depth, pixels = data.split(b"\n", 3)
+width, height = map(int, size.split())
+rows = min(height // 12, 40) - 1
+print(sum(1 for y in range(rows) for x in range(width) if pixels[3 * (y * width + x):3 * (y * width + x) + 3] == bytes.fromhex("0e1528")))
+' "$1"
+}
+frosted=$(band_cells "$LOG.accent.ppm"); solid=$(band_cells "$LOG.solid.ppm")
+echo "the panel (look-1): $frosted pixels of the solid band's colour frosted, $solid with transparency off"
+[ "$solid" -ge 10000 ] || fail "transparency off did not draw the panel solid (look-1): $solid pixels of its colour"
+[ "$frosted" -lt $((solid / 4)) ] || fail "the panel was not frosted (look-1): $frosted pixels of the solid colour, $solid solid"
 said '\[term\] window 1: pane 1 closed' "Ctrl+Shift+W did not close the tab's pane (K271)"
 said "\\[term\\] a mouse report for the program: press of button 0 at column [0-9]+, row [0-9]+, xterm's form" "a click did not come to the program as xterm's mouse report (K273)"
 said "\\[term\\] a mouse report for the program: release of button 0 .*xterm's form" "a release did not come to the program as xterm's mouse report (K273)"
@@ -768,8 +856,29 @@ shell_said 'raw: 1b 4f 4d' "the keypad's Enter did not come as ESC O M after ESC
 said '\[term\] window [0-9]+: every move of the pointer asked for' "the terminal did not ask for the pointer's moves for 1003 (term-8)"
 shell_said 'raw: 1b 5b 4d 43' "a move with no button held did not reach the program as a 1003 report (term-8)"
 said '\[term\] window [0-9]+: every move of the pointer no longer asked for' "the terminal did not give the pointer's moves back after 1003 was reset (term-8)"
+said '\[display\] the shape: corners 8 shadow 1' "setting pack load daylight did not reach the display's shadows (look-1)"
+[ "$(grep -ac '\[display\] light theme on' "$LOG")" -ge 2 ] || fail "setting pack load daylight did not turn the light theme on (look-1)"
+# The setting program's own lines: on AArch64 its output goes only to the
+# screen (shell_said, above).
+shell_said 'setting: the pack is refused, nothing changed: line 3: a value out of range' "a pack with shadow = 9 was not refused whole (look-1)"
+shell_said 'name = Day' "setting pack save did not write the look as a pack (look-1)"
+said '\[display\] the shape: corners 8 shadow 2' "setting pack load thetaaj did not bring the shadows back (look-1)"
 said '\[display\] high contrast on' "display contrast on did nothing"
 said '\[display\] menu search "fm": Files - chosen Files' "typing in the open menu did not search its programs by name or program (K233, ui-polish-1)"
+# Files' Open (files-launch-1): each program asked of the desk, started
+# by the shell with its own rights - its window open, its file read.
+said '\[display\] window [0-9]+ asked to open /0open/a\.png: asked of the terminal.s shell' "Files did not ask the desk to open the picture (files-launch-1)"
+shell_said '\[shell\] the panel asked to open /0open/a\.png' "the shell was not asked to open the picture Files opened (files-launch-1)"
+said '\[view\] /0open/a\.png: [0-9]+x[0-9]+, shown at [0-9]+x[0-9]+ in window [0-9]+' "view did not show the picture Files opened (files-launch-1)"
+said '\[edit\] opened /?0open/b\.txt: [0-9]+ lines, 23 bytes' "edit did not open the text Files opened (files-launch-1)"
+said '\[display\] program door [0-9]+: at most [0-9]+ windows, may cover the screen: no, may ask to open files' "Files' door was not given its manifest's opens (files-launch-1)"
+grep -aq 'asked to open .*refused' "$LOG" && fail "the desk refused Files' open: $(grep -a 'asked to open .*refused' "$LOG" | head -1) (files-launch-1)"
+# stack-batch-2: the shell starts the program Files named (one table,
+# gui::launcher::opener) - a film in video, not edit - and adds each
+# such program to its jobs without panicking (the list was borrowed).
+shell_said '\[shell\] the terminal asked to open /0films/clip\.avi: video started' "the shell did not open the film Files opened in video (stack-batch-2)"
+shell_said '\[shell\] the terminal asked to open /0open/b\.txt: edit started' "the shell did not open the text Files opened in edit (stack-batch-2)"
+grep -aq 'panicked at user/src/bin/shell.rs' "$LOG" && fail "the shell panicked: $(grep -a 'panicked at user/src/bin/shell.rs' "$LOG" | head -1) (stack-batch-2)"
 said '\[display\] menu search "zz": nothing - chosen none' "a search that matches nothing did not say so (K233)"
 # Notes and Package counter, the notes package's entry (k275-capi-1)
 # and pcounter's (j99-system-1), after the system's five - if the menu
@@ -781,10 +890,19 @@ said '\[display\] menu search "zz": nothing - chosen none' "a search that matche
 # clock and calendar), told by the first shell through
 # desktop.installed - by group, then name - then the packages' (both in
 # no group). The shell's own line is in the PC's log only.
+# And Video player (gaps-1): pcounter's package carries bin/video too
+# (put-menu-package), so /system/bin lists it - an optional entry shown
+# for a package's program (ui-polish-1) - from the same read as the
+# packages' entries: with them, or neither. Counted in the menu's line.
+# The shell's own list may name video too: it looks in /system/bin as
+# well (`tell_installed`), so when packages has put pcounter's package
+# at /system before the shell's first look, video is found there - "edit,
+# view, clock, calendar, video, mail", in stack-batch-2's second test64
+# ("[packages] in use at /system" first); alone, the shell looked first.
 if [ "$ARCH" = aarch64 ]; then
-    INSTALLED='edit, view, mail'; OPTIONAL_ROWS='Editor, Pictures, Mail'; MENU_ENTRIES=10; OPTIONAL_COUNT=3
+    INSTALLED='edit, view(, video)?, mail'; OPTIONAL_ROWS='Editor, Pictures(, Video player)?, Mail'; MENU_ENTRIES=11; OPTIONAL_COUNT=4
 else
-    INSTALLED='edit, view, clock, calendar, mail'; OPTIONAL_ROWS='Calendar, Clock, Editor, Pictures, Mail'; MENU_ENTRIES=12; OPTIONAL_COUNT=5
+    INSTALLED='edit, view, clock, calendar(, video)?, mail'; OPTIONAL_ROWS='Calendar, Clock, Editor, Pictures(, Video player)?, Mail'; MENU_ENTRIES=13; OPTIONAL_COUNT=6
 fi
 shell_said "\\[shell\\] the menu.s optional programs: $INSTALLED \\(told\\)" "the shell did not tell the display the optional programs in /bin (ui-polish-1)"
 said "\\[display\\] installed programs \\(from the shell\\): $INSTALLED[[:space:]]*\$" "the display did not take the installed programs from desktop.installed (ui-polish-1)"

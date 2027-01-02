@@ -136,6 +136,17 @@ pub fn return_from(frame: &mut impl UserFrame, pointer: u64) {
     }
 }
 
+/// `on_return` after a page fault the kernel filled (ipc-fast-2): with
+/// nothing to do on the way back (`threads::fault_way_back_quiet`), it
+/// goes back at once - as a system call does, its way back looked at
+/// once (`threads::way_back_work`).
+pub fn on_return_filled(frame: &mut impl UserFrame) {
+    if crate::threads::fault_way_back_quiet() {
+        return;
+    }
+    on_return(frame);
+}
+
 /// What every return to user mode does: the process ends there if it
 /// was asked to; otherwise a caught signal is delivered there.
 pub fn on_return(frame: &mut impl UserFrame) {
