@@ -345,6 +345,9 @@ pub static MIXER: &[u8] = program!("mixer");
 /// The volume kept across boots (K237): settingsd's audio.volume put on
 /// the mixer.
 pub static VOLUMED: &[u8] = program!("volumed");
+/// Multicast DNS and DNS-SD (mdns-1): `.local` names and the services on
+/// the link; this machine announced only with mdns.announce=yes.
+pub static MDNSD: &[u8] = program!("mdnsd");
 /// The CPUs' power policy (K157, k157-cpu-power-1): the idle limit and
 /// the speed limits from the power profile, on the cpu-power handle.
 pub static CPUPOWER: &[u8] = program!("cpupower");
@@ -667,6 +670,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("audio", AUDIO),
     ("mixer", MIXER),
     ("volumed", VOLUMED),
+    ("mdnsd", MDNSD),
     ("cpupower", CPUPOWER),
     ("edu", EDU),
     ("gpio", GPIO),
@@ -739,6 +743,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("audio", AUDIO),
     ("mixer", MIXER),
     ("volumed", VOLUMED),
+    ("mdnsd", MDNSD),
     ("cpupower", CPUPOWER),
     ("edu", EDU),
     ("pl061", PL061),
