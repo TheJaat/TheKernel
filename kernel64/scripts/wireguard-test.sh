@@ -23,6 +23,13 @@
 # Typed at the machine's shell:
 #
 #   service start wireguard         started when asked
+#   netfilter in accept udp port 51820   the tunnel's port open: since
+#                                   firewall-1, nothing from outside
+#                                   reaches a port opened through "net"
+#                                   (mak-hand-1: without it, wg0 moved
+#                                   to 51822 and wg1's handshake were
+#                                   dropped by the firewall, not
+#                                   followed and dropped by wireguard)
 #   wg import good good.conf        refused: the keyring is locked
 #   keyring unlock < /pass          the system ring made
 #   wg import good good.conf ...    the three kept (their keys sealed)
@@ -182,6 +189,7 @@ k() {
 
 # (see: takes a pattern: "ready:" alone, not the service's "[wireguard]".)
 KEYS="$(k 'service start wireguard') ret see:ready:,no,tunnel,up ~ \
+$(k 'netfilter in accept udp port 51820') ret ~ \
 $(k 'wg import good good.conf') ret ~ $(k 'keyring unlock < /pass') ret see~~:keyring:,unlocked $(k 'rm /pass') ret ~ \
 $(k 'wg import good good.conf') ret ~ $(k 'wg import wrong wrong.conf') ret ~ $(k 'wg import all all.conf') ret ~ \
 $(k 'wg up good') ret ~~ $(k 'ping 10.99.0.1 3') ret ~~ \
