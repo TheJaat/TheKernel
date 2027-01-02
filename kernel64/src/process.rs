@@ -35,7 +35,7 @@ use kernel64::cap::{CapTable, Rights};
 use kernel64::elf::{self, ElfError};
 use kernel64::memory::filepages::{FilePage, FileRanges};
 use kernel64::ioports::PortBitmap;
-use kernel64::protections::{Access, Protections};
+use kernel64::protections::{Access, FreezeRefused, FrozenImage, Protections};
 use kernel64::regions::Regions;
 use kernel64::memory::addr::{phys_to_virt, PhysAddr, VirtAddr, PAGE_SIZE};
 use kernel64::paging::{Flags, PageSize, PageTables, Translation};
@@ -282,6 +282,19 @@ pub struct Process {
     /// (`fill`; spawn-4), as the stack - but charged, all of it, when it
     /// was loaded, so a touch never meets the limit. Fixed then.
     zero_fill: Vec<core::ops::Range<u64>>,
+    /// Its writable image pages (webkit-1): the pages of its writable
+    /// segments that are not RELRO - its .data and .bss, what
+    /// MEMORY_PROTECT may freeze. Sorted, neighbours joined. Fixed when
+    /// it is loaded.
+    data: Vec<core::ops::Range<u64>>,
+    /// Which of them are frozen (webkit-1, `abi::access::FROZEN`):
+    /// every path that gives one of them access - a first touch, a
+    /// write's copy or upgrade, a debugger's page - asks here first.
+    /// A lock of its own, taken last: under `mappings` and `tables`,
+    /// never holding another. Changed under `mappings` (so a fill,
+    /// which holds it, sees one state), and before the page tables
+    /// are made to agree. A new record (a start, an exec) has none.
+    frozen: IrqLock<FrozenImage>,
     /// Its read-only pages that are its file's, if it was started from a
     /// clean paged object (J29 part 2): mapped at their first touch
     /// (`file_fault`), read from the file only then. Fixed when it is
@@ -566,6 +579,11 @@ impl Process {
                     if !(self.stack.contains(&at) || self.zero_fill.iter().any(|range| range.contains(&at))) {
                         return Err(Error::BadAddress);
                     }
+                    // Frozen out of reach (webkit-1): the debugger is refused
+                    // it, as any page the program cannot read.
+                    if frozen_image(self, at) == Some(Access::FrozenNone) {
+                        return Err(Error::BadAddress);
+                    }
                     if !write {
                         let done = (at - address) as usize;
                         bytes[done..done + chunk].fill(0);
@@ -590,8 +608,11 @@ impl Process {
                         return Err(Error::AccessDenied);
                     }
                     let mut flags = translation.flags;
-                    if self.cow.iter().any(|range| range.contains(&at)) {
-                        flags |= Flags::WRITABLE; // its own now: K87's copy, made early
+                    // Its own now: K87's copy, made early - writable, unless
+                    // the page is frozen (webkit-1): the debugger writes the
+                    // bytes, the program still may not.
+                    if self.cow.iter().any(|range| range.contains(&at)) && frozen_image(self, at).is_none() {
+                        flags |= Flags::WRITABLE;
                     }
                     // The copy's frame, at the same place in the page.
                     let frame = self.own_copy(tables, at, translation.physical, flags)?;
@@ -649,10 +670,18 @@ impl Process {
     }
 
     /// Gives the page at `at` - of the stack or .bss, never touched - a
-    /// zeroed frame of its own, writable: for the debugger's write.
+    /// zeroed frame of its own, writable: for the debugger's write. A
+    /// frozen page of .bss (webkit-1) gets it read-only - the debugger
+    /// writes through the kernel, and the program still may not - and
+    /// one frozen out of reach is refused, as the debugger is refused
+    /// any page the program cannot read.
     fn zeroed_page(&self, tables: &mut PageTables, at: u64) -> Result<(), Error> {
         // .bss was charged at load; a stack page is charged now.
         let prepaid = self.zero_fill.iter().any(|range| range.contains(&at));
+        let frozen = if prepaid { frozen_image(self, at) } else { None };
+        if frozen == Some(Access::FrozenNone) {
+            return Err(Error::BadAddress);
+        }
         if !prepaid && !self.account.charge(1) {
             return Err(Error::OutOfMemory);
         }
@@ -667,7 +696,10 @@ impl Process {
         };
         // A fresh frame, perhaps high memory (k175-8).
         mm::zero_page(frame);
-        let flags = Flags::USER | Flags::OWNED | Flags::WRITABLE | mm::no_execute();
+        let flags = match frozen {
+            Some(_) => Flags::USER | Flags::OWNED | mm::no_execute(),
+            None => Flags::USER | Flags::OWNED | Flags::WRITABLE | mm::no_execute(),
+        };
         if tables.map(VirtAddr::new(at & !(PAGE_SIZE - 1)), frame, PageSize::Size4K, flags, &mut mm::LockedFrames).is_err() {
             mm::with_frames(|frames| frames.free(frame));
             uncharge();
@@ -1288,6 +1320,11 @@ fn unmap_memory_of(process: &Arc<Process>, start: u64) -> Result<u64, Error> {
             // A late image stays (shlib-8): dlclose unloads nothing, and
             // code other code points into must not go from under it.
             Some((range, Mapping::Image(_))) if range.start == start => return Err(Error::AccessDenied),
+            // A reservation with a frozen page stays (webkit-1): unmapped,
+            // its addresses could be given to a new reservation, writable,
+            // and the frozen bytes' place written after all - by a program
+            // that reserves until it lands there. Its end ends it.
+            Some((range, Mapping::Reserved(protections))) if range.start == start && protections.any_frozen() => return Err(Error::AccessDenied),
             Some((range, value)) if range.start == start && !matches!(value, Mapping::Leaving) => {
                 break (range.clone(), core::mem::replace(value, Mapping::Leaving));
             }
@@ -1356,13 +1393,10 @@ fn unmap_memory_of(process: &Arc<Process>, start: u64) -> Result<u64, Error> {
 }
 
 /// MEMORY_RESERVE: `size` bytes of address space in the current process,
-/// nothing in them yet; returns where.
-pub fn reserve_memory(size: u64, writable: u64) -> Result<u64, Error> {
-    let writable = match writable {
-        0 => false,
-        1 => true,
-        _ => return Err(Error::InvalidArgument),
-    };
+/// nothing in them yet; returns where. `flags` (`abi::reserve`): whether
+/// writable, and the alignment asked for, if any (webkit-1).
+pub fn reserve_memory(size: u64, flags: u64) -> Result<u64, Error> {
+    let abi::reserve::Reserve { writable, align: asked } = abi::reserve::decode(flags).ok_or(Error::InvalidArgument)?;
     if size == 0 || size > abi::RESERVE_MAX {
         return Err(Error::InvalidArgument);
     }
@@ -1380,7 +1414,17 @@ pub fn reserve_memory(size: u64, writable: u64) -> Result<u64, Error> {
     // push took a whole big page - 60 threads' stacks 120 MiB, not 388
     // KiB (bigmem's stacks check, when every reservation from 2 MiB up
     // was aligned).
-    let align = if size >= 32 * BIG { BIG } else { PAGE_SIZE };
+    let usual_align = if size >= 32 * BIG { BIG } else { PAGE_SIZE };
+    // An alignment asked for (webkit-1: the Gigacage's 64 GiB) is at
+    // least that - and a page, whatever the page size (AArch64's 16 and
+    // 64 KiB). One the mapping area cannot hold at all - the 32-bit
+    // layouts' 768 MiB, or a size and alignment past RISC-V's 160 GiB -
+    // is the caller's mistake, not a full address space.
+    let align = asked.max(usual_align);
+    if !abi::reserve::fits(&MAPPING_AREA, size, align, PAGE_SIZE) {
+        return Err(Error::InvalidArgument);
+    }
+    // Under the bound of regions (map-limit-1), as every region made.
     let mut mappings = process.mappings.lock();
     process.room_for_region(&mut mappings)?;
     mappings.allocate_aligned(size, align, Mapping::Reserved(Protections::new(usual))).ok_or(Error::OutOfMemory)
@@ -1501,12 +1545,21 @@ fn reserved_range(mappings: &Regions<Mapping>, start: u64, length: u64) -> Resul
 /// through an old translation another CPU still holds. The range is
 /// marked as walked through both steps, so a fault there, another
 /// MEMORY_PROTECT of it or its unmapping waits for the end.
+///
+/// Frozen (webkit-1, `abi::access::FROZEN`): as any other access for a
+/// reservation, under `Protections::check`'s one-way rule; and the
+/// program's own writable image pages too (`freeze_image`).
 pub fn protect_memory(start: u64, length: u64, access: u64, jit: u64) -> Result<u64, Error> {
     let access = Access::from_abi(access).ok_or(Error::InvalidArgument)?;
     if access == Access::ReadExecute && !crate::ipc::holds_jit(jit) {
         return Err(Error::AccessDenied);
     }
     let process = current().ok_or(Error::InvalidArgument)?;
+    if access.is_frozen() {
+        if let Some(done) = freeze_image(&process, start, length, access) {
+            return done;
+        }
+    }
     let (range, writable) = {
         let mut mappings = begin_walk(&process, start, length)?;
         // Every big page in the range in pages of 4 KiB first (K91), before
@@ -1525,6 +1578,7 @@ pub fn protect_memory(start: u64, length: u64, access: u64, jit: u64) -> Result<
         }
         let range = start..start + length;
         // Code stays code; code only from what could be read (jit-1).
+        // Frozen stays frozen, never more (webkit-1).
         if protections.check(range.clone(), access).is_err() {
             protections.end_walk();
             return Err(Error::AccessDenied);
@@ -1596,6 +1650,83 @@ pub fn protect_memory(start: u64, length: u64, access: u64, jit: u64) -> Result<
         mmu::code_written_on_others();
     }
     Ok(0)
+}
+
+/// MEMORY_PROTECT with FROZEN of the program's own image (webkit-1):
+/// whole pages of its writable segments (`Process::data`) made
+/// read-only or out of reach for good. None if `start..start+length`
+/// is not in them - the caller then takes it as a reservation's (and
+/// anything else stays BadAddress there); InvalidArgument for pages not
+/// whole.
+///
+/// The range is recorded first, under the mappings' lock - a fill holds
+/// it, so none is half way - and from then on every path that gives an
+/// image page access asks the record: `fill` (a first touch of .bss,
+/// and the upgrade of a page present read-only, `written_at_last`),
+/// `copy_on_write` (a page still the sealed file's), the debugger's
+/// `zeroed_page` and `own_copy`. Then each page already there is made
+/// read-only or out of reach in the tables, as the record says at that
+/// moment - so two freezes at once end as the later record says - and
+/// every CPU the process may be on forgets the old entries before the
+/// call returns (tlb.rs). A page's frame stays what it was: the
+/// program's own (OWNED), or its sealed file's (K87), which stays the
+/// file's.
+fn freeze_image(process: &Arc<Process>, start: u64, length: u64, access: Access) -> Option<Result<u64, Error>> {
+    let end = start.checked_add(length)?;
+    let inside = process.data.iter().any(|data| data.start <= start && start < data.end);
+    if !inside {
+        return None;
+    }
+    if !start.is_multiple_of(PAGE_SIZE) || !length.is_multiple_of(PAGE_SIZE) || length == 0 {
+        return Some(Err(Error::InvalidArgument));
+    }
+    // All of it in one run of writable pages: not past .bss's end into
+    // whatever lies after, nor over a RELRO page between two runs.
+    if !process.data.iter().any(|data| data.start <= start && end <= data.end) {
+        return Some(Err(Error::BadAddress));
+    }
+    let range = start..end;
+    {
+        let _mappings = process.mappings.lock();
+        let recorded = process.frozen.lock().freeze(range.clone(), access);
+        match recorded {
+            Ok(()) => {}
+            Err(FreezeRefused::Widening) => return Some(Err(Error::AccessDenied)),
+            Err(FreezeRefused::TooMany) => return Some(Err(Error::OutOfMemory)),
+        }
+    }
+    let told = in_chunks(process, range.clone(), |tables, at, forget| {
+        if let Some(translation) = tables.translate(VirtAddr::new(at)) {
+            // Asked again, with the tables' lock held: a freeze to less
+            // that came between recorded its access, and it wins.
+            let now = process.frozen.lock().at(at).unwrap_or(access);
+            let mut flags = translation.flags.without(Flags::WRITABLE);
+            if now == Access::FrozenNone {
+                flags = flags.without(Flags::USER);
+            }
+            if flags != translation.flags {
+                let frame = translation.physical.align_down(PAGE_SIZE);
+                tables.unmap(VirtAddr::new(at));
+                forget.page(at);
+                // Its tables are there (it was mapped): this takes no
+                // frame and cannot fail.
+                let _ = tables.map(VirtAddr::new(at), frame, PageSize::Size4K, flags, &mut mm::LockedFrames);
+                mmu::commit_mappings();
+            }
+        }
+        at + PAGE_SIZE
+    });
+    if told {
+        crate::tlb::shootdown(process, range);
+    }
+    Some(Ok(0))
+}
+
+/// Whether `address`, a page of the program's own image, is frozen, and
+/// how (webkit-1): what `fill` and the others ask before they give it
+/// access.
+fn frozen_image(process: &Process, address: u64) -> Option<Access> {
+    process.frozen.lock().at(address)
 }
 
 /// The pages of `range` already touched get the flags of `access` - a
@@ -1777,6 +1908,14 @@ pub fn discard_memory(start: u64, length: u64) -> Result<u64, Error> {
     }
     let range = {
         let mut mappings = begin_walk(&process, start, length)?;
+        // Frozen pages keep their bytes (webkit-1): given back, they
+        // would read as zeros - a write by another name.
+        if let Some((_, Mapping::Reserved(protections))) = mappings.find_mut(start) {
+            if protections.any_in(start..start + length, Access::is_frozen) {
+                protections.end_walk();
+                return Err(Error::AccessDenied);
+            }
+        }
         // A big page only partly given back is split first (K91).
         let split = {
             let mut tables = process.tables();
@@ -2129,7 +2268,15 @@ fn fill_access(process: &Process, address: u64, found_mapping: FoundMapping) -> 
         return None;
     }
     let prepaid = process.zero_fill.iter().any(|range| range.contains(&address));
-    let access = if prepaid || process.stack.contains(&address) {
+    // .bss frozen (webkit-1; put in mem-fast-2's fill_access by
+    // mak-hand-1, so fill and ipc-fast-2's zero-page read both ask it):
+    // read-only or out of reach, whether never touched, mapped to the
+    // zero page, or written before it was frozen - asked before a page
+    // present read-only is made writable (`written_at_last`), which
+    // would otherwise undo the freeze at the next write.
+    let access = if prepaid {
+        frozen_image(process, address).unwrap_or(Access::ReadWrite)
+    } else if process.stack.contains(&address) {
         Access::ReadWrite
     } else {
         match found_mapping {
@@ -2184,11 +2331,18 @@ fn copy_on_write(process: &Process, address: u64) -> Option<Fault> {
     // The mappings' lock is held through the copy, so that the mapping
     // cannot be unmapped under it.
     let mappings = process.mappings.lock();
-    let ours = process.cow.iter().any(|range| range.contains(&address))
+    let image = process.cow.iter().any(|range| range.contains(&address));
+    let ours = image
         || (process.private_mappings.load(Ordering::Relaxed) > 0
             && matches!(mappings.find(address), Some((_, Mapping::Object(ObjectMapping { private: true, .. })))));
     if !ours {
         return None;
+    }
+    // A frozen page of .data still the sealed file's (webkit-1): never
+    // copied to be written. The write is the program's fault; a system
+    // call's is refused when it finds the page read-only (`user_page`).
+    if image && frozen_image(process, address).is_some() {
+        return Some(Fault::NotOurs);
     }
     let page = address & !(PAGE_SIZE - 1);
     let copied = {
@@ -3761,6 +3915,7 @@ fn load_from(
     let mut next_planned = 0usize;
     let mut cow: Vec<core::ops::Range<u64>> = Vec::new();
     let mut zero_fill: Vec<core::ops::Range<u64>> = Vec::new();
+    let mut data: Vec<core::ops::Range<u64>> = Vec::new();
     let loaded = mm::with_frames(|frames| -> Result<(), LoadError> {
         // A page at `virt`: zeroed, then `bytes` of the file from
         // `from` written at `at` in it.
@@ -3867,6 +4022,15 @@ fn load_from(
                 // copy-on-write either: a file page stays the sealed
                 // object's. (.bss, filled later, is never RELRO.)
                 let flags = if image.read_only_after_relocation(page) { flags.without(Flags::WRITABLE) } else { flags };
+                // What MEMORY_PROTECT may freeze (webkit-1): a writable
+                // page, never code (W^X: no segment is both), not RELRO.
+                if flags.contains(Flags::WRITABLE) && !segment.executable {
+                    match data.last_mut() {
+                        Some(last) if last.end == page => last.end += PAGE_SIZE,
+                        Some(last) if last.end > page => {} // a page two segments share: there already
+                        _ => data.push(page..page + PAGE_SIZE),
+                    }
+                }
                 match image.page(segment, page) {
                     // .bss (spawn-4): charged above, filled later. The
                     // first touch fills it, as a stack page (`fill`): the
@@ -3987,6 +4151,8 @@ fn load_from(
         images: IrqLock::new(alloc::vec![Placed { bias, object: shared.cloned() }]),
         cow,
         zero_fill,
+        data,
+        frozen: IrqLock::new(FrozenImage::new()),
         file_pages: FilePages { objects: IrqLock::new(if file_ranges.is_empty() { Vec::new() } else { file_objects }), ranges: file_ranges },
         private_mappings: AtomicUsize::new(0),
         pieces: AtomicUsize::new(0),

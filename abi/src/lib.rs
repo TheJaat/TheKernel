@@ -229,15 +229,20 @@ pub mod call {
     /// futex_wake(address, count) - wakes up to `count` threads waiting
     /// at `address`, in the order they began to wait; returns how many.
     pub const FUTEX_WAKE: u64 = 30;
-    /// memory_reserve(size, writable) - reserves `size` bytes (rounded
+    /// memory_reserve(size, flags) - reserves `size` bytes (rounded
     /// up to whole pages, at most RESERVE_MAX) of this process's address
     /// space, at an address the kernel chooses; returns it. No memory is
     /// taken yet: each page gets a zeroed frame the first time it is
     /// touched - by the program, or by a system call reading or writing
     /// it - and is counted against the process's limit then (see
     /// MEMORY_LIMIT). A page past the limit, or past what the machine
-    /// has, ends the process ("out of memory"). `writable` is 0 or 1;
-    /// never executable. Like a mapping, it has an unmapped page on
+    /// has, ends the process ("out of memory"). `flags` (`reserve`,
+    /// webkit-1; before it 0 or 1 alone): bit 0 writable - never
+    /// executable - and bits 8-15 the log2 of the alignment the start
+    /// must have, 0 for the kernel's own choice; `reserve::decode` is
+    /// the rule. InvalidArgument for any other bit or value, and for an
+    /// alignment or size this CPU's mapping area cannot hold
+    /// (`reserve::fits`). Like a mapping, it has an unmapped page on
     /// each side, and MEMORY_UNMAP gives it back, every page it took.
     pub const MEMORY_RESERVE: u64 = 31;
     /// memory_limit(bytes) - lowers this process's memory limit to
@@ -349,6 +354,14 @@ pub mod call {
     /// until it is given access again. `start` and `length` whole pages,
     /// all in one reservation: InvalidArgument if not aligned,
     /// BadAddress if not reserved memory. mprotect.
+    ///
+    /// Frozen (webkit-1, `access::FROZEN` with NONE or READ): the pages
+    /// are read-only, or out of reach, for good - see `access::FROZEN`
+    /// for the rule. With the flag the call also takes whole pages of
+    /// the writable segments of the program the process was started
+    /// from (its `.data` and `.bss`, not its RELRO pages); without it
+    /// those stay BadAddress. Any other value of `access` is
+    /// InvalidArgument.
     pub const MEMORY_PROTECT: u64 = 43;
     /// memory_discard(start, length) - gives back the pages of
     /// `start..start+length` in this process's reserved memory: their
@@ -1153,8 +1166,12 @@ pub mod call {
     /// JOB_TERMINAL, 108 SCHED_GROUP_WEIGHT, 112 and 113 K251's register
     /// calls; 110, 111 and 114 free in this stack.)
     /// (CPU_POWER, 116, k157-cpu-power-1.)
-    /// (TIME_PAGE, 117, spawn-fast-1: the highest now.)
-    pub const LAST: u64 = TIME_PAGE;
+    /// (TIME_PAGE, 117, spawn-fast-1.)
+    /// (MEMORY_INFO, 118, webkit-1.)
+    /// (PROCESS_LIFELINE, 119, map-limit-1: the highest now. map-limit-1
+    /// left LAST at TIME_PAGE, which this file's own test refuses;
+    /// raised when mak-hand-1 put it with webkit-1.)
+    pub const LAST: u64 = PROCESS_LIFELINE;
     /// cpu_power(handle, op, cpu, value, out) (K157, k157-cpu-power-1):
     /// the CPUs' power policy's levers - the longest idle-state exit
     /// latency an idle CPU may take, and each CPU's speed floor, ceiling
@@ -1172,6 +1189,20 @@ pub mod call {
     /// every program, holding only what CLOCK tells anyone. NotFound if
     /// the kernel has none (no memory for it at boot): CLOCK then. 117.
     pub const TIME_PAGE: u64 = 117;
+    /// memory_info(handle) -> word (webkit-1): what a memory object is,
+    /// and its size - for a program handed someone else's object, before
+    /// it maps and touches it. A touch of a paged object's page waits on
+    /// its pager, which may be the very program that handed it over, and
+    /// may never answer or answer "lost" (MEMORY_SUPPLY's page 0, which
+    /// ends the toucher). Only `memory_info::PLAIN` memory can never make
+    /// a touch wait on another program. The word is the size in bytes
+    /// with the kind in its low bits (`memory_info::kind`,
+    /// `memory_info::size`): every object is whole pages, and no page is
+    /// smaller than PAGE_SIZE_MIN. Needs no right, as MEMORY_SIZE does
+    /// not; a pager's own handle to its object is answered too (PeerClosed
+    /// once the object is gone). WrongType for a handle to anything else.
+    /// MEMORY_SIZE stays as it is. 118.
+    pub const MEMORY_INFO: u64 = 118;
     /// process_lifeline(process) -> handle (map-limit-1, K300): a
     /// lifeline of the process `process` names, which needs KILL - the
     /// process is ended (as PROCESS_KILL ends it) when the lifeline is
@@ -1183,8 +1214,8 @@ pub mod call {
     /// with KILL_ON_JOB_CLOSE). TRANSFER only: one holder at a time, and
     /// no copy to keep the process alive elsewhere; handed on, the new
     /// holder's end ends it. Opt-in: a process without one is not
-    /// changed. Nothing else is done with it. 119: 118 is held on a
-    /// branch not yet merged.
+    /// changed. Nothing else is done with it. 119: 118 is webkit-1's
+    /// MEMORY_INFO (both in mak-hand-1).
     pub const PROCESS_LIFELINE: u64 = 119;
     /// job_terminal(handle, op, value) (K45, k45-k253-1, k45-2): a job's
     /// place at its terminal, which its shell keeps on the job's group of
@@ -2045,6 +2076,115 @@ pub mod memory_map {
     }
 }
 
+/// MEMORY_INFO's answer (webkit-1): an object's kind and size in one
+/// word.
+pub mod memory_info {
+    /// Plain memory: RAM frames, made by MEMORY_CREATE (or composed of
+    /// sealed plain memory, whose frames are its parts'). A touch never
+    /// waits on another program. The only kind a program may map from
+    /// someone it does not trust. Not sealed for that: the sender may
+    /// still write it while the receiver reads, so a receiver copies
+    /// before it checks.
+    pub const PLAIN: u64 = 1;
+    /// A paged object (MEMORY_PAGED), or an alias of a clean one: its
+    /// pages come from a pager, which may be any program.
+    pub const PAGED: u64 = 2;
+    /// A mixed object (imaged's images): some pages a clean pager's.
+    pub const MIXED: u64 = 3;
+    /// A device's memory: not RAM, and not the kernel's to free.
+    pub const DEVICE: u64 = 4;
+    /// DMA memory: RAM a device may write whatever the mappings say, so
+    /// it cannot be sealed. Also the GPU's screens and the kernel's own
+    /// contiguous pages (the time page).
+    pub const DMA: u64 = 5;
+
+    /// The bits of the word that hold the kind: below the smallest page,
+    /// which every size is a multiple of.
+    pub const KIND_MASK: u64 = crate::PAGE_SIZE_MIN - 1;
+
+    /// The kind of an object that is `paged` (or an alias of a paged
+    /// object), `mixed`, whose frames are its own (`owned`, not a
+    /// device's), and `sealable` (plain memory: the kernel seals nothing
+    /// else). A pager comes first: an alias is owned and sealable, and
+    /// still waits on its pager.
+    pub fn kind_of(paged: bool, mixed: bool, owned: bool, sealable: bool) -> u64 {
+        if mixed {
+            MIXED
+        } else if paged {
+            PAGED
+        } else if !owned {
+            DEVICE
+        } else if !sealable {
+            DMA
+        } else {
+            PLAIN
+        }
+    }
+
+    /// MEMORY_INFO's word for an object of `kind` and `size` bytes. None
+    /// for a size that is not whole small pages, or a kind that does not
+    /// fit: never sent.
+    pub fn word(kind: u64, size: u64) -> Option<u64> {
+        (size & KIND_MASK == 0 && kind != 0 && kind <= KIND_MASK).then_some(size | kind)
+    }
+
+    /// The kind in MEMORY_INFO's word.
+    pub fn kind(word: u64) -> u64 {
+        word & KIND_MASK
+    }
+
+    /// The size, in bytes, in MEMORY_INFO's word.
+    pub fn size(word: u64) -> u64 {
+        word & !KIND_MASK
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn kinds() {
+            // MEMORY_CREATE's object, and a composed one.
+            assert_eq!(kind_of(false, false, true, true), PLAIN);
+            // MEMORY_PAGED's, and an alias of a clean one (owned and
+            // sealable, but its pages are a pager's).
+            assert_eq!(kind_of(true, false, true, false), PAGED);
+            assert_eq!(kind_of(true, false, true, true), PAGED);
+            assert_eq!(kind_of(true, false, false, false), PAGED);
+            // A mixed object is never PAGED or PLAIN.
+            assert_eq!(kind_of(false, true, true, true), MIXED);
+            assert_eq!(kind_of(true, true, true, false), MIXED);
+            assert_eq!(kind_of(false, false, false, false), DEVICE);
+            assert_eq!(kind_of(false, false, false, true), DEVICE);
+            assert_eq!(kind_of(false, false, true, false), DMA);
+            // PLAIN only when nothing else holds.
+            for bits in 0..16u8 {
+                let (p, m, o, s) = (bits & 1 != 0, bits & 2 != 0, bits & 4 != 0, bits & 8 != 0);
+                assert_eq!(kind_of(p, m, o, s) == PLAIN, !p && !m && o && s, "{bits:04b}");
+            }
+        }
+
+        #[test]
+        fn words() {
+            for kind in [PLAIN, PAGED, MIXED, DEVICE, DMA] {
+                for size in [4096u64, 8192, 64 << 10, 4 << 30] {
+                    let w = word(kind, size).unwrap();
+                    assert_eq!((super::kind(w), super::size(w)), (kind, size));
+                }
+            }
+            // Every kind fits the mask, and differs.
+            let all = [PLAIN, PAGED, MIXED, DEVICE, DMA];
+            assert!(all.iter().all(|&k| k != 0 && k <= KIND_MASK));
+            assert!(all.iter().enumerate().all(|(i, a)| all[i + 1..].iter().all(|b| a != b)));
+            assert_eq!(word(PLAIN, 4097), None);
+            assert_eq!(word(PLAIN, 100), None);
+            assert_eq!(word(0, 4096), None);
+            assert_eq!(word(KIND_MASK + 1, 4096), None);
+            assert_eq!(KIND_MASK, 0xFFF);
+        }
+    }
+}
+
 /// MEMORY_READ's choice of how to read an object (loader-safe-1).
 pub mod memory_read {
     use crate::Error;
@@ -2586,6 +2726,210 @@ pub mod access {
     /// running (a fetch there faults): only what the program wrote
     /// before is code.
     pub const READ_EXECUTE: u64 = 3;
+    /// Frozen (webkit-1): added to NONE or READ - and to nothing else -
+    /// it makes the pages out of reach, or read-only, for good: what
+    /// Linux and Darwin do to JavaScriptCore's configuration once it is
+    /// set up (WTF's `permanentlyFreezePages`). One way, as code is: a
+    /// frozen page may afterwards only be frozen again with the same
+    /// access or less (READ|FROZEN to NONE|FROZEN); anything else asked
+    /// for it - the same access without FROZEN, READ_WRITE, READ for a
+    /// page frozen out of reach, READ_EXECUTE with or without the jit
+    /// handle - is AccessDenied, and so is freezing a page that is
+    /// code. A reservation holding a frozen page cannot be unmapped or
+    /// have its pages discarded (MEMORY_UNMAP, MEMORY_DISCARD:
+    /// AccessDenied): its address space is never handed out again while
+    /// the process lives. Pages already touched keep their bytes. A
+    /// program's writable image pages may be frozen too (MEMORY_PROTECT
+    /// says which), at most `FROZEN_IMAGE_MAX` ranges of them
+    /// (OutOfMemory past it; ranges side by side with the same access
+    /// count as one). A debugger (debug's WRITE) may still write a
+    /// frozen page's bytes, as it writes code: the page's access does
+    /// not change.
+    pub const FROZEN: u64 = 1 << 8;
+    /// The most separate frozen ranges of a program's image.
+    pub const FROZEN_IMAGE_MAX: usize = 16;
+
+    /// Whether `access` is one MEMORY_PROTECT takes: one of the four, or
+    /// NONE or READ with FROZEN.
+    pub const fn valid(access: u64) -> bool {
+        matches!(access, NONE | READ | READ_WRITE | READ_EXECUTE) || access == NONE | FROZEN || access == READ | FROZEN
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn frozen_goes_only_with_none_or_read() {
+            for access in [NONE, READ, READ_WRITE, READ_EXECUTE, FROZEN, READ | FROZEN] {
+                assert!(valid(access), "{access:#x}");
+            }
+            for access in [4, READ_WRITE | FROZEN, READ_EXECUTE | FROZEN, FROZEN << 1, FROZEN | 4, 1 << 63, u64::MAX] {
+                assert!(!valid(access), "{access:#x}");
+            }
+            assert_eq!(FROZEN, 0x100, "the bit agreed with the other lane (mailbox 713)");
+        }
+    }
+}
+
+/// MEMORY_RESERVE's `flags` (webkit-1): bit 0 writable, bits 8-15 the
+/// log2 of the alignment (`ALIGN_SHIFT`), 0 there for the kernel's own
+/// choice - a page, or 2 MiB for a reservation of 64 MiB or more (big
+/// pages). An alignment asked for is at least that choice: a smaller
+/// one still gets it. Every other bit is InvalidArgument, as is an
+/// alignment below a page of 4 KiB (log2 12) or above 64 GiB (log2
+/// 36). Before webkit-1 the argument was `writable`, 0 or 1: those two
+/// values mean what they meant, and an older kernel refuses the rest.
+pub mod reserve {
+    /// Readable and writable; without it, read-only.
+    pub const WRITABLE: u64 = 1;
+    /// Where the alignment's log2 starts.
+    pub const ALIGN_SHIFT: u32 = 8;
+    /// The alignment's bits.
+    pub const ALIGN_MASK: u64 = 0xFF << ALIGN_SHIFT;
+    /// The smallest alignment that may be asked for, as a log2: 4 KiB.
+    pub const ALIGN_LOG2_MIN: u32 = 12;
+    /// The largest, as a log2: 64 GiB, RESERVE_MAX - WebKit's Gigacage,
+    /// one 64 GiB reservation on a 64 GiB boundary.
+    pub const ALIGN_LOG2_MAX: u32 = 36;
+
+    /// What `flags` asks for.
+    #[derive(Clone, Copy, Debug, PartialEq, Eq)]
+    pub struct Reserve {
+        pub writable: bool,
+        /// The alignment in bytes, a power of two; 0 for the kernel's
+        /// own choice.
+        pub align: u64,
+    }
+
+    /// `flags` read strictly: None for a bit outside the two fields, or
+    /// an alignment out of range.
+    pub const fn decode(flags: u64) -> Option<Reserve> {
+        if flags & !(WRITABLE | ALIGN_MASK) != 0 {
+            return None;
+        }
+        let log2 = ((flags & ALIGN_MASK) >> ALIGN_SHIFT) as u32;
+        let align = if log2 == 0 {
+            0
+        } else if log2 >= ALIGN_LOG2_MIN && log2 <= ALIGN_LOG2_MAX {
+            1u64 << log2
+        } else {
+            return None;
+        };
+        Some(Reserve { writable: flags & WRITABLE != 0, align })
+    }
+
+    /// The flags for `writable` memory aligned to `align` bytes (0: the
+    /// kernel's choice); None for an alignment that is not a power of
+    /// two from 4 KiB to 64 GiB.
+    pub const fn encode(writable: bool, align: u64) -> Option<u64> {
+        let log2 = if align == 0 {
+            0
+        } else if align.is_power_of_two() && align.trailing_zeros() >= ALIGN_LOG2_MIN && align.trailing_zeros() <= ALIGN_LOG2_MAX {
+            align.trailing_zeros() as u64
+        } else {
+            return None;
+        };
+        Some(log2 << ALIGN_SHIFT | if writable { WRITABLE } else { 0 })
+    }
+
+    /// Whether a reservation of `size` bytes on a multiple of `align`
+    /// can lie in `area` at all, with a page of `page` bytes (a power of
+    /// two) after it left unmapped, as the kernel places one - size
+    /// rounded up to pages, nothing wrapping. False for a size of 0 or
+    /// an alignment that is not a power of two. Used by the kernel for
+    /// its own mapping area: an alignment or size the CPU's cannot hold
+    /// is InvalidArgument, not OutOfMemory.
+    pub const fn fits(area: &core::ops::Range<u64>, size: u64, align: u64, page: u64) -> bool {
+        if size == 0 || !align.is_power_of_two() || !page.is_power_of_two() {
+            return false;
+        }
+        let Some(rounded) = size.checked_add(page - 1) else { return false };
+        let rounded = rounded & !(page - 1);
+        let Some(start) = area.start.checked_add(align - 1) else { return false };
+        let start = start & !(align - 1);
+        let Some(end) = start.checked_add(rounded) else { return false };
+        let Some(guarded) = end.checked_add(page) else { return false };
+        guarded <= area.end
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+        use crate::layout::{SV39, W32, W64};
+        use crate::RESERVE_MAX;
+
+        const GIB: u64 = 1 << 30;
+
+        #[test]
+        fn the_old_values_mean_what_they_meant() {
+            assert_eq!(decode(0), Some(Reserve { writable: false, align: 0 }));
+            assert_eq!(decode(1), Some(Reserve { writable: true, align: 0 }));
+        }
+
+        #[test]
+        fn every_alignment_from_4_kib_to_64_gib_goes_both_ways() {
+            for log2 in ALIGN_LOG2_MIN..=ALIGN_LOG2_MAX {
+                for writable in [false, true] {
+                    let flags = encode(writable, 1 << log2).unwrap();
+                    assert_eq!(flags, (log2 as u64) << 8 | writable as u64);
+                    assert_eq!(decode(flags), Some(Reserve { writable, align: 1 << log2 }), "{log2}");
+                }
+            }
+            assert_eq!(encode(true, 0), Some(1));
+            assert_eq!(encode(false, 64 * GIB), Some(36 << 8));
+        }
+
+        #[test]
+        fn anything_else_is_refused() {
+            // Bits outside the fields, one at a time.
+            for bit in (1..8).chain(16..64) {
+                assert_eq!(decode(1 << bit), None, "bit {bit}");
+                assert_eq!(decode(1 << bit | 1 | 12 << 8), None, "bit {bit} with a valid alignment");
+            }
+            // Alignments out of range: 1 to 11, 37 to 255.
+            for log2 in (1..ALIGN_LOG2_MIN as u64).chain(ALIGN_LOG2_MAX as u64 + 1..=255) {
+                assert_eq!(decode(log2 << 8), None, "log2 {log2}");
+                assert_eq!(decode(log2 << 8 | 1), None, "log2 {log2}, writable");
+            }
+            assert_eq!(decode(u64::MAX), None);
+            for align in [1, 2, 2048, 4095, 4097, 3 << 12, 128 * GIB, 1 << 63, u64::MAX] {
+                assert_eq!(encode(true, align), None, "{align:#x}");
+            }
+        }
+
+        /// The Gigacage's reservation (64 GiB on 64 GiB) fits the PC's
+        /// and AArch64's 96 TiB; the 32-bit layouts hold neither that
+        /// size nor that alignment - refused, not wrapped. RISC-V 64's
+        /// 160 GiB area (64 GiB to 224 GiB) holds one such reservation.
+        #[test]
+        fn what_each_layout_holds() {
+            let page = 4096;
+            assert!(fits(&W64.mapping_area, RESERVE_MAX, 64 * GIB, page));
+            assert!(fits(&W64.mapping_area, RESERVE_MAX, 64 * GIB, 64 << 10), "with 64 KiB pages too");
+            assert!(fits(&SV39.mapping_area, RESERVE_MAX, 64 * GIB, page));
+            assert!(!fits(&SV39.mapping_area, RESERVE_MAX, 256 * GIB, page), "past its end");
+            assert!(!fits(&SV39.mapping_area, 200 * GIB, page, page), "more than it has");
+            assert!(!fits(&W32.mapping_area, page, 64 * GIB, page), "32 bits: the alignment is past the end");
+            assert!(!fits(&W32.mapping_area, 4 * GIB, page, page), "32 bits: the size");
+            assert!(!fits(&W32.mapping_area, RESERVE_MAX, 0, page));
+            assert!(fits(&W32.mapping_area, 256 << 20, 256 << 20, page), "a 256 MiB boundary inside 0x4000_0000..0x7000_0000");
+            assert!(!fits(&W32.mapping_area, 768 << 20, page, page), "all of it, with no room for the guard");
+            assert!(fits(&W32.mapping_area, (768 << 20) - page, page, page), "all of it but the guard");
+        }
+
+        #[test]
+        fn nothing_wraps() {
+            let top = u64::MAX - 0xFFF..u64::MAX;
+            assert!(!fits(&top, 4096, 4096, 4096));
+            assert!(!fits(&(0..u64::MAX), u64::MAX, 4096, 4096), "size rounded past the end");
+            assert!(!fits(&(0..u64::MAX), u64::MAX - 4096, 4096, 4096), "the guard past the end");
+            assert!(!fits(&(1..1 << 62), 4096, 1 << 63, 4096), "the aligned start past the end");
+            assert!(!fits(&(u64::MAX - 100..u64::MAX), 4096, 4096, 4096), "rounding the start up wraps");
+            assert!(!fits(&(0..u64::MAX), 0, 4096, 4096), "nothing");
+            assert!(!fits(&(0..u64::MAX), 4096, 3, 4096));
+        }
+    }
 }
 
 /// The most RANDOM gives in one call.
@@ -3340,6 +3684,33 @@ pub mod startup {
 ///   [descriptor] [WRITE]      + one handle: a stream to write to
 ///   [0]          [MOUNT] [path] + one handle: a directory, mounted
 ///   [0]          [MASK] [mask, 2 bytes]   no handle: the file mode mask
+///   [descriptor] [PAIR] [flags]          + one handle: a socket pair's end
+///   [descriptor] [SHM] [0] [mode, 4 bytes] + one handle: a memory object
+///   [0]          [BATCH] [count] [length, 2 bytes, each] [entries]
+///                             + one handle for each entry, in order
+///
+/// A PAIR is one end of a socket pair (webkit-1, design webkit.md §10):
+/// its channel, with SEND, RECEIVE, DUPLICATE and TRANSFER; `flags` are
+/// PAIR_*'s. An SHM is a shared memory object (shm_open(SHM_ANON),
+/// memfd_create, or a named one, received as one with no name): the
+/// object, with READ, DUPLICATE and TRANSFER, and WRITE only if the
+/// descriptor writes; `mode` is what fstat says of it, 0o7777 at most.
+/// A receiver refuses a PAIR or SHM handle without DUPLICATE (libc's
+/// passing.rs keeps a copy with exactly the rights listed above). Its
+/// size, id and whether it writes are not said: a receiver asks the
+/// object (memory_info, a duplicate with WRITE), since a sender's word
+/// for any of them could not be trusted. The byte after SHM is flags,
+/// none yet: 0.
+///
+/// A BATCH carries up to SET_MAX entries in one message, each bringing
+/// one handle - for a parent that hands down more descriptors than the
+/// channel's queue holds messages (CHANNEL_QUEUE_MAX). Its entries are
+/// any kind but MASK (no handle) and BATCH; they are laid out as
+/// stream::RIGHTS lays out a message's (`Set`). A library from before it
+/// cannot receive one (its room is for one handle) and stops there.
+///
+/// Decoding is strict: a flag bit not defined, a mode past 0o7777, a
+/// length that is not the kind's, and the entry is none.
 ///
 /// A MASK is not a descriptor either: the parent's umask (J122), which
 /// a child starts with as POSIX says - sent only when it is not 022,
@@ -3364,6 +3735,30 @@ pub mod descriptors {
     pub const WRITE: u8 = 3;
     pub const MOUNT: u8 = 4;
     pub const MASK: u8 = 5;
+    pub const PAIR: u8 = 6;
+    pub const SHM: u8 = 7;
+    pub const BATCH: u8 = 8;
+
+    /// A PAIR's flags: its records are SOCK_SEQPACKET's (else it is a
+    /// SOCK_STREAM pair's end) ...
+    pub const PAIR_SEQPACKET: u8 = 1;
+    /// ... it does not wait (O_NONBLOCK, a snapshot: from then on each
+    /// program's own) ...
+    pub const PAIR_NONBLOCK: u8 = 2;
+    /// ... and it was shut for writing (shutdown(SHUT_WR)) where it
+    /// came from: it sends nothing more.
+    pub const PAIR_SHUT_WRITE: u8 = 4;
+    /// Every flag a PAIR may carry; any other bit makes the entry bad.
+    pub const PAIR_FLAGS: u8 = PAIR_SEQPACKET | PAIR_NONBLOCK | PAIR_SHUT_WRITE;
+
+    /// The largest mode an SHM carries: the permission bits with
+    /// set-user-ID, set-group-ID and sticky.
+    pub const SHM_MODE_MAX: u32 = 0o7777;
+
+    /// The most entries one message carries (a BATCH, a stream::RIGHTS
+    /// record): one handle each, and a message has at most
+    /// MESSAGE_HANDLES_MAX.
+    pub const SET_MAX: usize = super::MESSAGE_HANDLES_MAX as usize;
 
     /// One descriptor, as a message says it.
     #[derive(Debug, Clone, PartialEq, Eq)]
@@ -3381,6 +3776,12 @@ pub mod descriptors {
         /// The parent's file mode mask (umask, J122): the permission
         /// bits, 0o777 at most. No handle comes with it.
         Mask { mask: u16 },
+        /// A socket pair's end; its channel travels with the message.
+        /// `flags` are PAIR_*'s, none other.
+        Pair { descriptor: u8, flags: u8 },
+        /// A shared memory object with no name; the object travels with
+        /// the message. `mode` is SHM_MODE_MAX at most.
+        Shm { descriptor: u8, mode: u32 },
     }
 
     impl<'a> Entry<'a> {
@@ -3427,6 +3828,62 @@ pub mod descriptors {
                     out[1] = if matches!(self, Entry::Read { .. }) { READ } else { WRITE };
                     Some(2)
                 }
+                // Nothing that would not decode is made: no flag but
+                // PAIR_FLAGS', no mode past SHM_MODE_MAX.
+                Entry::Pair { descriptor, flags } => {
+                    if out.len() < 3 || flags & !PAIR_FLAGS != 0 {
+                        return None;
+                    }
+                    out[..3].copy_from_slice(&[descriptor, PAIR, flags]);
+                    Some(3)
+                }
+                Entry::Shm { descriptor, mode } => {
+                    if out.len() < 7 || mode > SHM_MODE_MAX {
+                        return None;
+                    }
+                    out[..3].copy_from_slice(&[descriptor, SHM, 0]);
+                    out[3..7].copy_from_slice(&mode.to_le_bytes());
+                    Some(7)
+                }
+            }
+        }
+
+        /// The same entry for descriptor `descriptor` (MOUNT and MASK,
+        /// for none, stay as they are).
+        pub fn with_descriptor(self, descriptor: u8) -> Entry<'a> {
+            match self {
+                Entry::File { flags, offset, path, .. } => Entry::File { descriptor, flags, offset, path },
+                Entry::Read { .. } => Entry::Read { descriptor },
+                Entry::Write { .. } => Entry::Write { descriptor },
+                Entry::Pair { flags, .. } => Entry::Pair { descriptor, flags },
+                Entry::Shm { mode, .. } => Entry::Shm { descriptor, mode },
+                other @ (Entry::Mount { .. } | Entry::Mask { .. }) => other,
+            }
+        }
+
+        /// Whether it would decode as itself once encoded: a FILE's or
+        /// MOUNT's path from the root, no PAIR flag but PAIR_FLAGS', no SHM
+        /// mode past SHM_MODE_MAX, no MASK past 0o777. A sender drops one
+        /// that is not - the receiver would - before planning its messages.
+        pub fn is_sound(&self) -> bool {
+            match *self {
+                Entry::File { path, .. } | Entry::Mount { path } => path.starts_with('/'),
+                Entry::Mask { mask } => mask <= 0o777,
+                Entry::Pair { flags, .. } => flags & !PAIR_FLAGS == 0,
+                Entry::Shm { mode, .. } => mode <= SHM_MODE_MAX,
+                Entry::Read { .. } | Entry::Write { .. } => true,
+            }
+        }
+
+        /// How many bytes `encode` makes of it.
+        pub fn encoded_len(&self) -> usize {
+            match *self {
+                Entry::File { path, .. } => 2 + 4 + 8 + path.len(),
+                Entry::Mount { path } => 2 + path.len(),
+                Entry::Mask { .. } => 4,
+                Entry::Read { .. } | Entry::Write { .. } => 2,
+                Entry::Pair { .. } => 3,
+                Entry::Shm { .. } => 7,
             }
         }
 
@@ -3451,14 +3908,32 @@ pub mod descriptors {
                     let mask = u16::from_le_bytes(*<&[u8; 2]>::try_from(rest).ok()?);
                     (mask <= 0o777).then_some(Entry::Mask { mask })
                 }
+                PAIR => match *rest {
+                    [flags] if flags & !PAIR_FLAGS == 0 => Some(Entry::Pair { descriptor, flags }),
+                    _ => None,
+                },
+                SHM => match *rest {
+                    [0, a, b, c, d] => {
+                        let mode = u32::from_le_bytes([a, b, c, d]);
+                        (mode <= SHM_MODE_MAX).then_some(Entry::Shm { descriptor, mode })
+                    }
+                    _ => None,
+                },
                 _ => None,
             }
         }
 
         pub fn descriptor(&self) -> u8 {
             match *self {
-                Entry::File { descriptor, .. } | Entry::Read { descriptor } | Entry::Write { descriptor } => descriptor,
-                // Not a descriptor: 0, which no entry is ever for.
+                Entry::File { descriptor, .. }
+                | Entry::Read { descriptor }
+                | Entry::Write { descriptor }
+                | Entry::Pair { descriptor, .. }
+                | Entry::Shm { descriptor, .. } => descriptor,
+                // Not a descriptor: 0, which no entry handed down is ever
+                // for. (In a stream::RIGHTS record the byte means
+                // nothing: 0 when sent, and ignored - read as 0 - when
+                // received.)
                 Entry::Mount { .. } | Entry::Mask { .. } => 0,
             }
         }
@@ -3467,6 +3942,226 @@ pub mod descriptors {
         /// (a file its channel, since J60; a mount its directory's).
         pub fn has_handle(&self) -> bool {
             !matches!(self, Entry::Mask { .. })
+        }
+    }
+
+    /// Entries that come in one message, each with one handle, the
+    /// handles in the entries' order - after a head of the message's
+    /// own (BATCH's two bytes, stream::RIGHTS's one):
+    ///
+    ///   [count] [length, 2 bytes, each] [entries] [rest]
+    ///
+    /// `count` is 1 to SET_MAX and is the number of handles the message
+    /// brought; the lengths (little-endian) add up to no more than the
+    /// message has. Whatever follows the entries is the rest: a RIGHTS
+    /// record's data (a BATCH has none). That is all `decode` checks:
+    /// each entry is read on its own (`entries`, each through
+    /// `Entry::decode`), so that one that is bad can be dropped and the
+    /// others kept.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Set<'a> {
+        count: usize,
+        lengths: &'a [[u8; 2]],
+        entries: &'a [u8],
+        rest: &'a [u8],
+    }
+
+    impl<'a> Set<'a> {
+        /// The set in `body` (the message after its head), which brought
+        /// `handles` handles; None if the count or the lengths are not
+        /// sound - then there is no telling where an entry, or the rest,
+        /// starts.
+        pub fn decode(body: &'a [u8], handles: usize) -> Option<Set<'a>> {
+            let (&count, body) = body.split_first()?;
+            let count = usize::from(count);
+            if count == 0 || count > SET_MAX || count != handles {
+                return None;
+            }
+            let (lengths, body) = body.split_at_checked(2 * count)?;
+            let lengths = lengths.as_chunks::<2>().0;
+            let total = lengths.iter().map(|&length| usize::from(u16::from_le_bytes(length))).sum::<usize>();
+            let (entries, rest) = body.split_at_checked(total)?;
+            Some(Set { count, lengths, entries, rest })
+        }
+
+        /// How many entries (and handles) it has: 1 to SET_MAX.
+        pub fn len(&self) -> usize {
+            self.count
+        }
+
+        /// Never: a set has one entry at least.
+        pub fn is_empty(&self) -> bool {
+            self.count == 0
+        }
+
+        /// The bytes of each entry, in order: `len()` of them.
+        pub fn entries(&self) -> impl Iterator<Item = &'a [u8]> + 'a {
+            let mut entries = self.entries;
+            self.lengths.iter().map(move |&length| {
+                // `decode` checked that the lengths fit.
+                let (entry, after) = entries.split_at(usize::from(u16::from_le_bytes(length)));
+                entries = after;
+                entry
+            })
+        }
+
+        /// What follows the entries.
+        pub fn rest(&self) -> &'a [u8] {
+            self.rest
+        }
+
+        /// How many bytes a set of `entries` with `rest` bytes after it
+        /// takes, head not counted.
+        pub fn length(entries: &[Entry<'_>], rest: usize) -> usize {
+            1 + 2 * entries.len() + entries.iter().map(Entry::encoded_len).sum::<usize>() + rest
+        }
+
+        /// `head`, then the set of `entries`, then `rest`, in `out`: the
+        /// message's length. None if it does not fit `out` or a message
+        /// (MESSAGE_MAX), if there are none
+        /// or more than SET_MAX entries, or if one is not `allowed` or
+        /// would not decode as itself. A caller that must tell "too
+        /// long" from the rest (EMSGSIZE, a batch planned by bytes)
+        /// checks `length` against MESSAGE_MAX first; after that None is
+        /// its own mistake.
+        pub fn encode(head: &[u8], entries: &[Entry<'_>], allowed: fn(&Entry<'_>) -> bool, rest: &[u8], out: &mut [u8]) -> Option<usize> {
+            let count = entries.len();
+            // A length field is 2 bytes: an entry longer is not made.
+            if count == 0 || count > SET_MAX || !entries.iter().all(|entry| allowed(entry) && entry.encoded_len() <= usize::from(u16::MAX)) {
+                return None;
+            }
+            let length = head.len() + Self::length(entries, rest.len());
+            if length > super::MESSAGE_MAX as usize {
+                return None;
+            }
+            let out = out.get_mut(..length)?;
+            out[..head.len()].copy_from_slice(head);
+            out[head.len()] = count as u8;
+            let mut at = head.len() + 1 + 2 * count;
+            for (i, entry) in entries.iter().enumerate() {
+                let n = entry.encode(&mut out[at..])?;
+                // Only what reads back as itself: a FILE or MOUNT path
+                // not from the root would arrive as a bad entry.
+                if Entry::decode(&out[at..at + n]).as_ref() != Some(entry) {
+                    return None;
+                }
+                let field = head.len() + 1 + 2 * i;
+                out[field..field + 2].copy_from_slice(&(n as u16).to_le_bytes());
+                at += n;
+            }
+            out[at..].copy_from_slice(rest);
+            Some(length)
+        }
+    }
+
+    /// How entries go down a descriptor channel that holds `room`
+    /// messages before its reader starts (CHANNEL_QUEUE_MAX, less any
+    /// sent first - a MASK): the first `singles` one message each, as a
+    /// library from before BATCH reads them, then the rest in batches, in
+    /// order (a mount over an earlier one depends on it). Singles go first
+    /// and batches only for what does not fit, so an old child loses only
+    /// the overflow. Each batch holds up to SET_MAX entries and fits a
+    /// message.
+    #[derive(Debug, Clone, PartialEq, Eq)]
+    pub struct Plan {
+        /// How many entries go alone, from the first.
+        pub singles: usize,
+        /// Where each batch ends (exclusive), in order; `batches` of them.
+        ends: [usize; super::CHANNEL_QUEUE_MAX],
+        batches: usize,
+    }
+
+    impl Plan {
+        /// The plan for `entries` in `room` messages; None if they cannot
+        /// fit, or one that must go in a batch may not (`Batch::allows`).
+        pub fn new(entries: &[Entry<'_>], room: usize) -> Option<Plan> {
+            let room = room.min(super::CHANNEL_QUEUE_MAX);
+            // The most singles that leave room for the rest in batches,
+            // each batch packed as full as it goes (for runs in order,
+            // the fewest batches).
+            (0..=entries.len().min(room)).rev().find_map(|singles| {
+                let mut plan = Plan { singles, ends: [0; super::CHANNEL_QUEUE_MAX], batches: 0 };
+                let mut start = singles;
+                while start < entries.len() {
+                    if singles + plan.batches >= room {
+                        return None;
+                    }
+                    let mut end = start;
+                    while end < entries.len() && end - start < SET_MAX && Batch::length(&entries[start..=end]) <= super::MESSAGE_MAX as usize {
+                        end += 1;
+                    }
+                    if end == start || !entries[start..end].iter().all(Batch::allows) {
+                        return None;
+                    }
+                    plan.ends[plan.batches] = end;
+                    plan.batches += 1;
+                    start = end;
+                }
+                Some(plan)
+            })
+        }
+
+        /// The entries of each batch, in order, as ranges of the list.
+        pub fn batches(&self) -> impl Iterator<Item = core::ops::Range<usize>> + '_ {
+            let starts = core::iter::once(self.singles).chain(self.ends[..self.batches].iter().copied());
+            starts.zip(self.ends[..self.batches].iter().copied()).map(|(start, end)| start..end)
+        }
+
+        /// How many messages it takes.
+        pub fn messages(&self) -> usize {
+            self.singles + self.batches
+        }
+    }
+
+    /// A BATCH message: `[0] [BATCH]`, then a `Set` with nothing after
+    /// it. Its sender is the trusted parent, so every kind with a handle
+    /// may come in it - MOUNT too.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Batch<'a>(Set<'a>);
+
+    impl<'a> Batch<'a> {
+        /// The head of a BATCH message.
+        pub const HEAD: [u8; 2] = [0, BATCH];
+
+        /// Whether an entry may come in a batch: any with a handle.
+        pub fn allows(entry: &Entry<'_>) -> bool {
+            entry.has_handle()
+        }
+
+        /// The batch `message` is, having brought `handles` handles; None
+        /// if it is not one, or its set is not sound, or bytes follow
+        /// the entries.
+        pub fn decode(message: &'a [u8], handles: usize) -> Option<Batch<'a>> {
+            let set = Set::decode(message.strip_prefix(&Self::HEAD)?, handles)?;
+            set.rest().is_empty().then_some(Batch(set))
+        }
+
+        /// The batch of `entries`, in `out`: its length. None if it does
+        /// not fit, or `Set::encode` refuses it (a caller planning by
+        /// bytes checks `length` first).
+        pub fn encode(entries: &[Entry<'_>], out: &mut [u8]) -> Option<usize> {
+            Set::encode(&Self::HEAD, entries, Self::allows, &[], out)
+        }
+
+        /// How many bytes a batch of `entries` takes.
+        pub fn length(entries: &[Entry<'_>]) -> usize {
+            Self::HEAD.len() + Set::length(entries, 0)
+        }
+
+        /// How many entries (and handles) it has.
+        pub fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        /// Never: a batch has one entry at least.
+        pub fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+
+        /// Each entry, in order with its handle: None for one that does
+        /// not decode or may not come in a batch.
+        pub fn entries(&self) -> impl Iterator<Item = Option<Entry<'a>>> + 'a {
+            self.0.entries().map(|bytes| Entry::decode(bytes).filter(Self::allows))
         }
     }
 }
@@ -3483,6 +4178,9 @@ pub mod descriptors {
 /// part of the stream: the display, which takes text as a stream, has
 /// other messages of its own.
 ///
+/// A SOCK_SEQPACKET socket pair's end carries RIGHTS records too:
+/// data with descriptors (`RIGHTS`, `Rights`).
+///
 /// One message goes the other way, from the reader to the sender, and
 /// only when the sender is a keyboard (`startup::KEYBOARD`):
 ///
@@ -3494,6 +4192,81 @@ pub mod descriptors {
 pub mod stream {
     /// The same byte as display::TEXT: text for the screen is a stream.
     pub const DATA: u8 = super::display::TEXT;
+
+    /// On a SOCK_SEQPACKET pair's end (webkit-1, design webkit.md §10):
+    /// a record with descriptors, as sendmsg's SCM_RIGHTS sends them:
+    ///
+    ///   [RIGHTS] [count] [length, 2 bytes, each] [entries] [data]
+    ///
+    /// That is a `descriptors::Set` of 1 to SET_MAX entries, each bringing
+    /// one handle in order, then the record's data. Only kinds that bring
+    /// one handle and are a descriptor come in one: FILE, READ, WRITE,
+    /// PAIR, SHM (never MOUNT, MASK or BATCH). A FILE decodes here, but
+    /// that is no permission: libc refuses one from a peer (its channel
+    /// and path are the sender's word, §10).
+    /// An entry's descriptor byte means nothing here. Not the same byte
+    /// as DATA, as libc's pair shutdown (0x53), as WANT, UNWANT,
+    /// UNWANTED or GIVE_BACK.
+    pub const RIGHTS: u8 = 0x52;
+
+    /// A RIGHTS record, its head checked (`descriptors::Set::decode`);
+    /// each entry read on its own.
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub struct Rights<'a>(super::descriptors::Set<'a>);
+
+    impl<'a> Rights<'a> {
+        /// Whether an entry may come in a RIGHTS record.
+        pub fn allows(entry: &super::descriptors::Entry<'_>) -> bool {
+            use super::descriptors::Entry;
+            matches!(entry, Entry::File { .. } | Entry::Read { .. } | Entry::Write { .. } | Entry::Pair { .. } | Entry::Shm { .. })
+        }
+
+        /// The record `message` is, having brought `handles` handles;
+        /// None if it is not one or its head is not sound (count,
+        /// lengths) - then where its data starts is not known.
+        pub fn decode(message: &'a [u8], handles: usize) -> Option<Rights<'a>> {
+            let (&RIGHTS, body) = message.split_first()? else { return None };
+            super::descriptors::Set::decode(body, handles).map(Rights)
+        }
+
+        /// The record of `entries` and `data`, in `out`: its length.
+        /// None if it does not fit, there are none or more than SET_MAX
+        /// entries, or one may not come (`allows`) - or says a descriptor
+        /// number other than 0: the sender's numbers are its own, not
+        /// the peer's to learn. As `Set::encode`, a caller checks
+        /// `length` against MESSAGE_MAX first.
+        pub fn encode(entries: &[super::descriptors::Entry<'_>], data: &[u8], out: &mut [u8]) -> Option<usize> {
+            super::descriptors::Set::encode(&[RIGHTS], entries, |entry| Self::allows(entry) && entry.descriptor() == 0, data, out)
+        }
+
+        /// How many bytes a record of `entries` and `data` bytes takes.
+        pub fn length(entries: &[super::descriptors::Entry<'_>], data: usize) -> usize {
+            1 + super::descriptors::Set::length(entries, data)
+        }
+
+        /// How many entries (and handles) it has.
+        pub fn len(&self) -> usize {
+            self.0.len()
+        }
+
+        /// Never: a record has one entry at least.
+        pub fn is_empty(&self) -> bool {
+            self.0.is_empty()
+        }
+
+        /// Each entry, in order with its handle: None for one that does
+        /// not decode or may not come (`allows`). Its descriptor byte,
+        /// the peer's to write, is ignored: every entry says 0.
+        pub fn entries(&self) -> impl Iterator<Item = Option<super::descriptors::Entry<'a>>> + 'a {
+            self.0.entries().map(|bytes| super::descriptors::Entry::decode(bytes).filter(Self::allows).map(|entry| entry.with_descriptor(0)))
+        }
+
+        /// The record's data.
+        pub fn data(&self) -> &'a [u8] {
+            self.0.rest()
+        }
+    }
+
     /// Most bytes in one message.
     pub const DATA_MAX: usize = super::MESSAGE_MAX as usize - 1;
     /// The bytes of data a stream channel (channel_flags::STREAM: a
@@ -11109,6 +11882,407 @@ mod tests {
         let root = Entry::Mount { path: "/" };
         let n = root.encode(&mut out).unwrap();
         assert_eq!(Entry::decode(&out[..n]), Some(root), "the root itself can be mounted over");
+    }
+
+    /// webkit-1 (design webkit.md §10): a socket pair's end and a shared
+    /// memory object travel, each decoded strictly.
+    #[test]
+    fn a_pair_end_and_a_memory_object_travel() {
+        use super::descriptors::*;
+        let mut out = [0u8; 16];
+        for flags in 0..=PAIR_FLAGS {
+            let pair = Entry::Pair { descriptor: 4, flags };
+            let n = pair.encode(&mut out).unwrap();
+            assert_eq!(&out[..n], &[4, PAIR, flags]);
+            assert_eq!(n, pair.encoded_len());
+            assert_eq!(Entry::decode(&out[..n]), Some(pair.clone()));
+            assert!(pair.has_handle());
+            assert_eq!(pair.descriptor(), 4);
+        }
+        assert_eq!(PAIR_FLAGS, 7);
+        for bad in [8u8, 0x10, 0x80, 0xff] {
+            assert_eq!(Entry::decode(&[4, PAIR, bad]), None, "flag bits not defined: {bad:#x}");
+            assert_eq!(Entry::Pair { descriptor: 4, flags: bad }.encode(&mut out), None, "nor made");
+        }
+        assert_eq!(Entry::decode(&[4, PAIR]), None, "no flags");
+        assert_eq!(Entry::decode(&[4, PAIR, 1, 0]), None, "too long");
+        assert_eq!(Entry::Pair { descriptor: 4, flags: 1 }.encode(&mut [0u8; 2]), None);
+
+        let shm = Entry::Shm { descriptor: 9, mode: 0o600 };
+        let n = shm.encode(&mut out).unwrap();
+        assert_eq!(&out[..n], &[9, SHM, 0, 0x80, 0x01, 0, 0]);
+        assert_eq!(n, shm.encoded_len());
+        assert_eq!(Entry::decode(&out[..n]), Some(shm.clone()));
+        assert!(shm.has_handle());
+        assert_eq!(shm.descriptor(), 9);
+        let top = Entry::Shm { descriptor: 9, mode: SHM_MODE_MAX };
+        let n = top.encode(&mut out).unwrap();
+        assert_eq!(Entry::decode(&out[..n]), Some(top));
+        assert_eq!(Entry::decode(&[9, SHM, 0, 0x00, 0x10, 0, 0]), None, "a mode past 0o7777");
+        assert_eq!(Entry::decode(&[9, SHM, 0, 0, 0, 0, 0x80]), None, "a mode's high byte");
+        assert_eq!(Entry::Shm { descriptor: 9, mode: 0o10000 }.encode(&mut out), None, "nor made");
+        assert_eq!(Entry::decode(&[9, SHM, 1, 0x80, 0x01, 0, 0]), None, "a flag, none defined");
+        assert_eq!(Entry::decode(&[9, SHM, 0x80, 0x80, 0x01, 0, 0]), None);
+        assert_eq!(Entry::decode(&[9, SHM, 0, 0x80, 0x01, 0]), None, "cut short");
+        assert_eq!(Entry::decode(&[9, SHM, 0, 0x80, 0x01, 0, 0, 0]), None, "too long");
+        assert_eq!(shm.encode(&mut [0u8; 6]), None);
+        // The kinds' numbers are the ABI.
+        assert_eq!((FILE, READ, WRITE, MOUNT, MASK, PAIR, SHM, BATCH), (1, 2, 3, 4, 5, 6, 7, 8));
+        // A batch is never an entry of its own.
+        assert_eq!(Entry::decode(&[0, BATCH, 1, 2, 0, 3, READ]), None);
+        // encoded_len agrees with encode for the kinds before.
+        let mut big = [0u8; 64];
+        for entry in [
+            Entry::File { descriptor: 3, flags: 2, offset: 5, path: "/a/b" },
+            Entry::Read { descriptor: 3 },
+            Entry::Write { descriptor: 3 },
+            Entry::Mount { path: "/m" },
+            Entry::Mask { mask: 0o22 },
+        ] {
+            assert_eq!(entry.encode(&mut big), Some(entry.encoded_len()), "{entry:?}");
+        }
+    }
+
+    /// webkit-1: more descriptors than the channel's queue holds go down
+    /// in batches of up to 8, any kind with a handle - MOUNT too, from
+    /// the trusted parent - each decoded on its own.
+    #[test]
+    fn a_batch_carries_up_to_eight_entries() {
+        extern crate std;
+        use std::vec::Vec;
+        use super::descriptors::*;
+        let entries = [
+            Entry::Mount { path: "/data" },
+            Entry::File { descriptor: 3, flags: 0o2, offset: 7, path: "/x" },
+            Entry::Read { descriptor: 4 },
+            Entry::Write { descriptor: 5 },
+            Entry::Pair { descriptor: 6, flags: PAIR_SEQPACKET },
+            Entry::Shm { descriptor: 7, mode: 0o644 },
+        ];
+        let mut out = [0u8; 256];
+        let n = Batch::encode(&entries, &mut out).unwrap();
+        assert_eq!(n, Batch::length(&entries));
+        assert_eq!(&out[..3], &[0, BATCH, 6]);
+        assert_eq!(&out[3..5], &7u16.to_le_bytes(), "the mount's length first");
+        let batch = Batch::decode(&out[..n], 6).unwrap();
+        assert_eq!(batch.len(), 6);
+        assert!(!batch.is_empty());
+        let back: Vec<Option<Entry>> = batch.entries().collect();
+        assert_eq!(back.as_slice(), entries.iter().cloned().map(Some).collect::<Vec<Option<Entry>>>().as_slice());
+        // The count must be the handles that came.
+        assert_eq!(Batch::decode(&out[..n], 5), None);
+        assert_eq!(Batch::decode(&out[..n], 7), None);
+        // Bytes after the entries, a batch has none.
+        let mut longer = out;
+        assert_eq!(Batch::decode(&longer[..n + 1], 6), None);
+        // A length past the message.
+        longer[3] = 8;
+        assert_eq!(Batch::decode(&longer[..n], 6), None);
+        // Not a batch: for a descriptor, or another kind.
+        let mut other = out;
+        other[0] = 3;
+        assert_eq!(Batch::decode(&other[..n], 6), None);
+        other[0] = 0;
+        other[1] = READ;
+        assert_eq!(Batch::decode(&other[..n], 6), None);
+        // A MASK brings no handle: never in a batch.
+        assert_eq!(Batch::encode(&[Entry::Mask { mask: 0o77 }], &mut out), None);
+        // Up to 8, and one at least.
+        let reads: [Entry; 9] = core::array::from_fn(|i| Entry::Read { descriptor: 3 + i as u8 });
+        let n = Batch::encode(&reads[..8], &mut out).unwrap();
+        assert_eq!(Batch::decode(&out[..n], 8).map(|batch| batch.len()), Some(8));
+        assert_eq!(Batch::encode(&reads, &mut out), None, "9");
+        assert_eq!(Batch::encode(&[], &mut out), None, "none");
+        assert_eq!(Batch::decode(&[0, BATCH, 0], 0), None, "a count of 0");
+        assert_eq!(Batch::decode(&[0, BATCH, 9], 9), None, "a count past 8");
+        // Too small to hold it.
+        assert_eq!(Batch::encode(&reads[..2], &mut out[..10]), None);
+        assert_eq!(Batch::encode(&reads[..2], &mut out[..11]), Some(11));
+        // A sound set whose one entry is bad: that entry alone is none.
+        let mut bad = [0u8; 16];
+        let n = Batch::encode(&reads[..2], &mut bad).unwrap();
+        bad[n - 1] = 0x7f; // the second's kind
+        let batch = Batch::decode(&bad[..n], 2).unwrap();
+        let back: Vec<Option<Entry>> = batch.entries().collect();
+        assert_eq!(back.as_slice(), &[Some(Entry::Read { descriptor: 3 }), None]);
+        // A MOUNT not from the root is not made; nor an entry longer than
+        // a length field holds.
+        assert_eq!(Batch::encode(&[Entry::Mount { path: "rel" }], &mut out), None);
+        let long = [b'/'; 70_000];
+        let path = core::str::from_utf8(&long).unwrap();
+        let mut huge = std::vec![0u8; 80_000];
+        assert_eq!(Batch::encode(&[Entry::Mount { path }], &mut huge), None);
+        assert_eq!(Batch::encode(&[Entry::Mount { path: &path[..60_000] }], &mut huge), None, "past a message");
+        // A message's worth exactly, and one byte more.
+        let fits = crate::MESSAGE_MAX as usize - Batch::length(&[Entry::Mount { path: "" }]);
+        let at_most = Entry::Mount { path: &path[..fits] };
+        assert_eq!(Batch::encode(&[at_most], &mut huge), Some(crate::MESSAGE_MAX as usize));
+        assert_eq!(Batch::encode(&[Entry::Mount { path: &path[..fits + 1] }], &mut huge), None);
+        // A MASK placed in a batch by hand is dropped too.
+        let crafted = [0, BATCH, 2, 2, 0, 4, 0, 3, READ, 0, MASK, 0x3f, 0];
+        let batch = Batch::decode(&crafted, 2).unwrap();
+        let back: Vec<Option<Entry>> = batch.entries().collect();
+        assert_eq!(back.as_slice(), &[Some(Entry::Read { descriptor: 3 }), None]);
+    }
+
+    /// webkit-1: what a peer sends is any bytes - no decode panics, and
+    /// whatever decodes encodes back to the same bytes.
+    #[test]
+    fn any_bytes_decode_without_panic_and_round_trip() {
+        extern crate std;
+        use std::vec::Vec;
+        use super::descriptors::*;
+        use super::stream::{Rights, RIGHTS};
+        let mut state = 0x9e37_79b9_7f4a_7c15u64;
+        let mut next = move || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+        let mut message = [0u8; 64];
+        let mut out = [0u8; 128];
+        for round in 0..200_000 {
+            let length = (next() % 48) as usize;
+            for byte in &mut message[..length] {
+                // Small numbers mostly: counts, lengths and kinds that mean something.
+                *byte = if next() % 4 == 0 { next() as u8 } else { (next() % 10) as u8 };
+            }
+            if length > 0 && round % 3 == 0 {
+                message[0] = RIGHTS;
+            }
+            if length > 1 && round % 3 == 1 {
+                message[..2].copy_from_slice(&Batch::HEAD);
+            }
+            let bytes = &message[..length];
+            if let Some(entry) = Entry::decode(bytes) {
+                assert_eq!(entry.encode(&mut out), Some(length), "{bytes:?}");
+                assert_eq!(&out[..length], bytes);
+            }
+            let handles = (next() % 10) as usize;
+            if let Some(batch) = Batch::decode(bytes, handles) {
+                let entries: Vec<Option<Entry>> = batch.entries().collect();
+                assert_eq!(entries.len(), handles);
+                if let Some(all) = entries.into_iter().collect::<Option<Vec<Entry>>>() {
+                    assert_eq!(Batch::encode(&all, &mut out), Some(length), "{bytes:?}");
+                    assert_eq!(&out[..length], bytes);
+                }
+            }
+            if let Some(record) = Rights::decode(bytes, handles) {
+                let entries: Vec<Option<Entry>> = record.entries().collect();
+                assert_eq!(entries.len(), handles);
+                assert!(entries.iter().flatten().all(|entry| entry.descriptor() == 0));
+                if let Some(all) = entries.into_iter().collect::<Option<Vec<Entry>>>() {
+                    let n = Rights::encode(&all, record.data(), &mut out).unwrap();
+                    let again = Rights::decode(&out[..n], handles).unwrap();
+                    assert_eq!(again.data(), record.data());
+                    assert_eq!(again.entries().collect::<Option<Vec<Entry>>>().as_deref(), Some(all.as_slice()));
+                }
+            }
+        }
+    }
+
+    /// webkit-1: a parent's descriptors planned into the channel's 32
+    /// messages - alone while they fit, the overflow in batches, in order.
+    #[test]
+    fn descriptors_are_planned_alone_first_then_in_batches() {
+        extern crate std;
+        use std::vec::Vec;
+        use super::descriptors::*;
+        let reads: Vec<Entry> = (0..=255u8).map(|d| Entry::Read { descriptor: d }).collect();
+        // All alone when they fit.
+        let plan = Plan::new(&reads[..32], 32).unwrap();
+        assert_eq!((plan.singles, plan.batches().count(), plan.messages()), (32, 0, 32));
+        let plan = Plan::new(&reads[..5], 31).unwrap();
+        assert_eq!((plan.singles, plan.messages()), (5, 5));
+        assert_eq!(Plan::new(&[], 32).map(|plan| plan.messages()), Some(0));
+        // 33: 31 alone, the last two in a batch.
+        let plan = Plan::new(&reads[..33], 32).unwrap();
+        assert_eq!(plan.singles, 31);
+        assert_eq!(plan.batches().collect::<Vec<_>>(), [31..33]);
+        // 40: 31 - 1 = 30 alone, then 8 and 2.
+        let plan = Plan::new(&reads[..40], 32).unwrap();
+        assert_eq!(plan.singles, 30);
+        assert_eq!(plan.batches().collect::<Vec<_>>(), [30..38, 38..40]);
+        assert_eq!(plan.messages(), 32);
+        // 256, OPEN_MAX: every message a full batch.
+        let plan = Plan::new(&reads, 32).unwrap();
+        assert_eq!(plan.singles, 0);
+        assert_eq!(plan.batches().count(), 32);
+        assert!(plan.batches().all(|batch| batch.len() == 8));
+        assert_eq!(plan.batches().last(), Some(248..256));
+        // One more cannot fit; nor 256 with a MASK sent first.
+        let more: Vec<Entry> = reads.iter().cloned().chain([Entry::Write { descriptor: 0 }]).collect();
+        assert_eq!(Plan::new(&more, 32), None);
+        assert_eq!(Plan::new(&reads, 31), None);
+        // Never more messages than a channel holds, whatever room is said.
+        assert_eq!(Plan::new(&reads, 100), Plan::new(&reads, 32));
+        assert_eq!(Plan::new(&reads[..40], 100).map(|plan| plan.messages()), Some(32));
+        assert_eq!(Plan::new(&reads[..248], 31).map(|plan| plan.messages()), Some(31));
+        // The batches cover every entry once, in order, whatever the count.
+        for n in 0..=256 {
+            for room in [1usize, 2, 31, 32] {
+                if let Some(plan) = Plan::new(&reads[..n], room) {
+                    assert!(plan.messages() <= room);
+                    let mut next = plan.singles;
+                    for batch in plan.batches() {
+                        assert_eq!(batch.start, next);
+                        assert!(!batch.is_empty() && batch.len() <= SET_MAX);
+                        next = batch.end;
+                    }
+                    assert_eq!(next, n);
+                    // As many alone as can be.
+                    if plan.singles < n.min(room) {
+                        let one_more = plan.singles + 1;
+                        let rest = n - one_more;
+                        assert!(one_more + rest.div_ceil(SET_MAX) > room, "n {n} room {room}");
+                    }
+                } else {
+                    assert!(n > room * SET_MAX || room == 0, "n {n} room {room}");
+                }
+            }
+        }
+        // Batches by bytes too: long paths fill a message before 8.
+        let long = [b'/'; 5000];
+        let path = core::str::from_utf8(&long).unwrap();
+        let files: Vec<Entry> = (0..40u8).map(|d| Entry::File { descriptor: d, flags: 0, offset: 0, path }).collect();
+        let plan = Plan::new(&files, 32).unwrap();
+        for batch in plan.batches() {
+            assert!(Batch::length(&files[batch.clone()]) <= crate::MESSAGE_MAX as usize);
+            assert!(batch.len() <= 3, "three of 5 KB fit 16 KiB, four do not");
+            let mut out = std::vec![0u8; crate::MESSAGE_MAX as usize];
+            assert!(Batch::encode(&files[batch], &mut out).is_some());
+        }
+        // Mounts may be batched, a MASK never.
+        let mut mixed: Vec<Entry> = reads[..40].to_vec();
+        mixed[35] = Entry::Mount { path: "/m" };
+        assert!(Plan::new(&mixed, 32).is_some());
+        mixed[35] = Entry::Mask { mask: 0 };
+        assert_eq!(Plan::new(&mixed, 32), None);
+        mixed[0] = Entry::Mask { mask: 0 };
+        mixed[35] = Entry::Read { descriptor: 1 };
+        assert_eq!(Plan::new(&mixed, 32).map(|plan| plan.singles), Some(30), "alone, it goes as it is");
+    }
+
+    /// webkit-1: SCM_RIGHTS on a SOCK_SEQPACKET pair - one record, its
+    /// descriptors and its data; the head checked as a whole, each entry
+    /// on its own; never MOUNT, MASK or a batch from a peer.
+    #[test]
+    fn a_rights_record_carries_descriptors_and_data() {
+        extern crate std;
+        use std::vec::Vec;
+        use super::descriptors::*;
+        use super::stream::{Rights, DATA, GIVE_BACK, RIGHTS, UNWANT, UNWANTED, WANT};
+        assert!(![DATA, WANT, UNWANT, UNWANTED, GIVE_BACK, 0x53].contains(&RIGHTS));
+        let entries = [Entry::Pair { descriptor: 0, flags: PAIR_SEQPACKET | PAIR_NONBLOCK }, Entry::Shm { descriptor: 0, mode: 0o600 }];
+        let mut out = [0u8; 64];
+        let n = Rights::encode(&entries, b"hello", &mut out).unwrap();
+        assert_eq!(n, Rights::length(&entries, 5));
+        assert_eq!(&out[..6], &[RIGHTS, 2, 3, 0, 7, 0]);
+        assert_eq!(&out[n - 5..n], b"hello");
+        let record = Rights::decode(&out[..n], 2).unwrap();
+        assert_eq!(record.len(), 2);
+        assert_eq!(record.data(), b"hello");
+        let back: Vec<Option<Entry>> = record.entries().collect();
+        assert_eq!(back.as_slice(), &[Some(entries[0].clone()), Some(entries[1].clone())]);
+        // No data at all is a record too.
+        let n0 = Rights::encode(&entries[..1], b"", &mut out).unwrap();
+        assert_eq!(Rights::decode(&out[..n0], 1).map(|r| r.data().len()), Some(0));
+        // The head: count against the handles, lengths against the message.
+        let n = Rights::encode(&entries, b"hello", &mut out).unwrap();
+        assert_eq!(Rights::decode(&out[..n], 1), None);
+        assert_eq!(Rights::decode(&out[..n], 3), None);
+        assert_eq!(Rights::decode(&out[..n], 0), None);
+        let mut overrun = out;
+        overrun[4] = 0xff;
+        overrun[5] = 0xff;
+        assert_eq!(Rights::decode(&overrun[..n], 2), None, "a length past the message");
+        assert_eq!(Rights::decode(&out[..4], 2), None, "lengths cut short");
+        assert_eq!(Rights::decode(&[RIGHTS], 0), None, "no count");
+        assert_eq!(Rights::decode(&[RIGHTS, 0], 0), None, "a count of 0");
+        assert_eq!(Rights::decode(&[RIGHTS, 9], 9), None);
+        // Nine whole entries, the handles to match: still too many.
+        let mut nine_read = std::vec![RIGHTS, 9];
+        nine_read.extend([2, 0].repeat(9));
+        nine_read.extend([3, READ].repeat(9));
+        assert_eq!(Rights::decode(&nine_read, 9), None, "9 entries");
+        nine_read[1] = 8;
+        nine_read.drain(18..20);
+        assert_eq!(Rights::decode(&nine_read, 8).map(|r| (r.len(), r.data().len())), Some((8, 2)), "8 of them, and data");
+        assert_eq!(Rights::decode(&[DATA, 1, 2, 0, 3, READ], 1), None, "not a RIGHTS record");
+        assert_eq!(Rights::decode(&[], 0), None);
+        // The lengths may take the whole message: no data.
+        assert_eq!(Rights::decode(&[RIGHTS, 1, 2, 0, 3, READ], 1).map(|r| r.data().len()), Some(0));
+        // Kinds a peer may send: FILE, READ, WRITE, PAIR, SHM.
+        let ok = [
+            Entry::File { descriptor: 0, flags: 0, offset: 0, path: "/f" },
+            Entry::Read { descriptor: 0 },
+            Entry::Write { descriptor: 0 },
+            Entry::Pair { descriptor: 0, flags: 0 },
+            Entry::Shm { descriptor: 0, mode: 0 },
+        ];
+        let n = Rights::encode(&ok, b"", &mut out).unwrap();
+        let back: Vec<Option<Entry>> = Rights::decode(&out[..n], 5).unwrap().entries().collect();
+        assert!(back.iter().all(Option::is_some));
+        // Never a MOUNT or a MASK: refused to make, and dropped (that
+        // entry alone) when crafted.
+        assert_eq!(Rights::encode(&[Entry::Mount { path: "/" }], b"", &mut out), None);
+        assert_eq!(Rights::encode(&[Entry::Mask { mask: 0 }], b"", &mut out), None);
+        assert_eq!(Rights::encode(&[], b"x", &mut out), None);
+        let nine: [Entry; 9] = core::array::from_fn(|_| Entry::Read { descriptor: 0 });
+        assert_eq!(Rights::encode(&nine, b"", &mut out), None);
+        let crafted = [RIGHTS, 3, 3, 0, 2, 0, 4, 0, 0, MOUNT, b'/', 3, READ, 0, MASK, 0, 0, b'z'];
+        let record = Rights::decode(&crafted, 3).unwrap();
+        let back: Vec<Option<Entry>> = record.entries().collect();
+        assert_eq!(back.as_slice(), &[None, Some(Entry::Read { descriptor: 0 }), None], "the peer's descriptor byte ignored");
+        assert_eq!(record.data(), b"z");
+        // A length of 0: an empty entry, which is bad; the rest is data.
+        let back: Vec<Option<Entry>> = Rights::decode(&[RIGHTS, 1, 0, 0, 9, 9], 1).unwrap().entries().collect();
+        assert_eq!(back.as_slice(), &[None]);
+        assert_eq!(Rights::decode(&[RIGHTS, 1, 0, 0, 9, 9], 1).unwrap().data(), &[9, 9]);
+        // What would not decode as itself is not made: a flag not
+        // defined, a path not from the root.
+        assert_eq!(Rights::encode(&[Entry::Pair { descriptor: 0, flags: 8 }], b"", &mut out), None);
+        assert_eq!(Rights::encode(&[Entry::File { descriptor: 0, flags: 0, offset: 0, path: "" }], b"", &mut out), None);
+        assert_eq!(Rights::encode(&[Entry::File { descriptor: 0, flags: 0, offset: 0, path: "rel" }], b"", &mut out), None);
+        // The sender's descriptor numbers are not sent.
+        assert_eq!(Rights::encode(&[Entry::Read { descriptor: 3 }], b"", &mut out), None);
+        // is_sound says what decodes as itself.
+        for (entry, sound) in [
+            (Entry::File { descriptor: 3, flags: 0, offset: 0, path: "/f" }, true),
+            (Entry::File { descriptor: 3, flags: 0, offset: 0, path: "chooser:f" }, false),
+            (Entry::Mount { path: "/m" }, true),
+            (Entry::Mount { path: "m" }, false),
+            (Entry::Mask { mask: 0o777 }, true),
+            (Entry::Mask { mask: 0o1000 }, false),
+            (Entry::Pair { descriptor: 3, flags: PAIR_FLAGS }, true),
+            (Entry::Pair { descriptor: 3, flags: 8 }, false),
+            (Entry::Shm { descriptor: 3, mode: SHM_MODE_MAX }, true),
+            (Entry::Shm { descriptor: 3, mode: SHM_MODE_MAX + 1 }, false),
+            (Entry::Read { descriptor: 3 }, true),
+        ] {
+            assert_eq!(entry.is_sound(), sound, "{entry:?}");
+            let mut room = [0u8; 32];
+            let back = entry.encode(&mut room).and_then(|n| Entry::decode(&room[..n]));
+            assert_eq!(back.as_ref() == Some(&entry), sound, "is_sound agrees with a round trip: {entry:?}");
+        }
+        // with_descriptor: every kind keeps the rest of itself.
+        for entry in ok.iter().cloned() {
+            let moved = entry.clone().with_descriptor(5);
+            assert_eq!(moved.descriptor(), 5);
+            assert_eq!(moved.with_descriptor(0), entry);
+        }
+        assert_eq!(Entry::Mount { path: "/" }.with_descriptor(5), Entry::Mount { path: "/" });
+        assert_eq!(Entry::Mask { mask: 1 }.with_descriptor(5), Entry::Mask { mask: 1 });
+        // A batch inside a record is not an entry.
+        let crafted = [RIGHTS, 1, 7, 0, 0, BATCH, 1, 2, 0, 3, READ];
+        let back: Vec<Option<Entry>> = Rights::decode(&crafted, 1).unwrap().entries().collect();
+        assert_eq!(back.as_slice(), &[None]);
+        // An entry longer than a length field holds is not made.
+        let long = [b'/'; 70_000];
+        let path = core::str::from_utf8(&long).unwrap();
+        let mut huge = std::vec![0u8; 80_000];
+        assert_eq!(Rights::encode(&[Entry::File { descriptor: 0, flags: 0, offset: 0, path }], b"", &mut huge), None);
     }
 
     /// K100: a run request may carry a group of processes - still an

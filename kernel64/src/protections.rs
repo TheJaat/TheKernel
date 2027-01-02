@@ -21,6 +21,15 @@
 //! code only from an access that could read it: read, or read and
 //! write. `check` is the rule; `set` only records.
 //!
+//! Frozen pages (webkit-1, `abi::access::FROZEN`) are one way too: a
+//! page frozen read-only (`Access::FrozenRead`) or out of reach
+//! (`Access::FrozenNone`) never gets more access again - only frozen
+//! again with the same or less. Nothing else is taken for it: not the
+//! same access unfrozen (from which it could be widened), not
+//! read-write, not code. And a page that is code is never frozen. The
+//! program's own image pages have no reservation: their frozen ranges
+//! are kept apart (`FrozenImage`), by the same rule.
+//!
 //! The page tables say what the CPU allows for pages already touched;
 //! this says it for every page, touched or not, and is what a fault on
 //! an untouched page asks (process.rs). Kept apart from the kernel's
@@ -39,6 +48,10 @@ pub enum Access {
     ReadWrite,
     /// Read and run, never written (jit-1): one way.
     ReadExecute,
+    /// Out of reach for good (webkit-1): one way.
+    FrozenNone,
+    /// Read-only for good (webkit-1): one way; only FrozenNone after it.
+    FrozenRead,
 }
 
 /// Why `set_within` changed nothing (map-limit-1).
@@ -58,6 +71,9 @@ pub enum Refused {
     /// A page in the range has no access: code is made only from pages
     /// the program could read - what it wrote.
     NotReadable,
+    /// A page in the range is frozen (webkit-1): only frozen again, with
+    /// the same access or less.
+    FrozenStaysFrozen,
 }
 
 impl Access {
@@ -68,8 +84,22 @@ impl Access {
             abi::access::READ => Some(Access::Read),
             abi::access::READ_WRITE => Some(Access::ReadWrite),
             abi::access::READ_EXECUTE => Some(Access::ReadExecute),
+            v if v == abi::access::NONE | abi::access::FROZEN => Some(Access::FrozenNone),
+            v if v == abi::access::READ | abi::access::FROZEN => Some(Access::FrozenRead),
             _ => None,
         }
+    }
+
+    /// Whether this is one of the frozen accesses (webkit-1).
+    pub fn is_frozen(self) -> bool {
+        matches!(self, Access::FrozenNone | Access::FrozenRead)
+    }
+
+    /// Whether a page frozen with `self` may be frozen with `to`: the
+    /// same access or less. (Both frozen; anything else is refused by
+    /// the callers.)
+    fn freezes_to(self, to: Access) -> bool {
+        self == to || (self == Access::FrozenRead && to == Access::FrozenNone)
     }
 
     /// The flags of a touched page with this access - `no_execute` is
@@ -81,8 +111,8 @@ impl Access {
     /// never WRITABLE (jit-1: never written and run at once).
     pub fn page_flags(self, no_execute: Flags) -> Flags {
         match self {
-            Access::None => Flags::OWNED | no_execute,
-            Access::Read => Flags::OWNED | Flags::USER | no_execute,
+            Access::None | Access::FrozenNone => Flags::OWNED | no_execute,
+            Access::Read | Access::FrozenRead => Flags::OWNED | Flags::USER | no_execute,
             Access::ReadWrite => Flags::OWNED | Flags::USER | Flags::WRITABLE | no_execute,
             Access::ReadExecute => Flags::OWNED | Flags::USER,
         }
@@ -91,8 +121,8 @@ impl Access {
     /// Whether a read (or a write, if `write`) is allowed.
     pub fn allows(self, write: bool) -> bool {
         match self {
-            Access::None => false,
-            Access::Read | Access::ReadExecute => !write,
+            Access::None | Access::FrozenNone => false,
+            Access::Read | Access::ReadExecute | Access::FrozenRead => !write,
             Access::ReadWrite => true,
         }
     }
@@ -302,8 +332,17 @@ impl Protections {
     }
 
     /// Whether `range` may be given `access` (jit-1): never out of
-    /// ReadExecute, and into it only from read or read and write.
+    /// ReadExecute, and into it only from read or read and write. And
+    /// (webkit-1) never out of a frozen access but into the same or
+    /// less, and never from code into a frozen one.
     pub fn check(&self, range: Range<u64>, access: Access) -> Result<(), Refused> {
+        if access.is_frozen() {
+            if self.any_in(range.clone(), |a| a.is_frozen() && !a.freezes_to(access)) {
+                return Err(Refused::FrozenStaysFrozen);
+            }
+        } else if self.any_in(range.clone(), Access::is_frozen) {
+            return Err(Refused::FrozenStaysFrozen);
+        }
         if access != Access::ReadExecute && self.any_in(range.clone(), |a| a == Access::ReadExecute) {
             return Err(Refused::CodeStaysCode);
         }
@@ -390,6 +429,94 @@ impl Protections {
     pub fn changed(&self) -> usize {
         self.changed.len()
     }
+
+    /// Whether any page of the reservation is frozen (webkit-1): then it
+    /// is never unmapped nor its pages discarded.
+    pub fn any_frozen(&self) -> bool {
+        self.usual.is_frozen() || self.changed.iter().any(|(_, access)| access.is_frozen())
+    }
+}
+
+/// The frozen ranges of a program's own image (webkit-1): whole pages
+/// of its writable segments that MEMORY_PROTECT froze. Sorted, apart,
+/// neighbours with the same access joined; at most
+/// `abi::access::FROZEN_IMAGE_MAX`. Every path that gives such a page
+/// access asks `at` first (process.rs).
+#[derive(Default)]
+pub struct FrozenImage {
+    ranges: Vec<(Range<u64>, Access)>,
+}
+
+impl FrozenImage {
+    pub const fn new() -> FrozenImage {
+        FrozenImage { ranges: Vec::new() }
+    }
+
+    /// The frozen access of the page `address` is in, if it is frozen.
+    pub fn at(&self, address: u64) -> Option<Access> {
+        let n = self.ranges.partition_point(|(range, _)| range.start <= address).checked_sub(1)?;
+        let (range, access) = &self.ranges[n];
+        range.contains(&address).then_some(*access)
+    }
+
+    /// Freezes `range` with `access` (FrozenNone or FrozenRead): refused
+    /// if a page of it is frozen already with less (FrozenStaysFrozen),
+    /// or if the record would hold more than FROZEN_IMAGE_MAX ranges
+    /// (TooMany) - nothing changed either way.
+    pub fn freeze(&mut self, range: Range<u64>, access: Access) -> Result<(), FreezeRefused> {
+        debug_assert!(access.is_frozen() && !range.is_empty());
+        let overlaps = |piece: &Range<u64>| piece.start < range.end && range.start < piece.end;
+        if self.ranges.iter().any(|(piece, was)| overlaps(piece) && !was.freezes_to(access)) {
+            return Err(FreezeRefused::Widening);
+        }
+        // What is outside `range` stays, cut where it cuts it; then the
+        // range; then neighbours of the same access joined.
+        let mut kept: Vec<(Range<u64>, Access)> = Vec::with_capacity(self.ranges.len() + 2);
+        for (piece, was) in &self.ranges {
+            if !overlaps(piece) {
+                kept.push((piece.clone(), *was));
+                continue;
+            }
+            if piece.start < range.start {
+                kept.push((piece.start..range.start, *was));
+            }
+            if piece.end > range.end {
+                kept.push((range.end..piece.end, *was));
+            }
+        }
+        kept.push((range, access));
+        kept.sort_by_key(|(piece, _)| piece.start);
+        let mut joined: Vec<(Range<u64>, Access)> = Vec::with_capacity(kept.len());
+        for (piece, was) in kept {
+            match joined.last_mut() {
+                Some((last, last_access)) if last.end == piece.start && *last_access == was => last.end = piece.end,
+                _ => joined.push((piece, was)),
+            }
+        }
+        if joined.len() > abi::access::FROZEN_IMAGE_MAX {
+            return Err(FreezeRefused::TooMany);
+        }
+        self.ranges = joined;
+        Ok(())
+    }
+
+    /// How many ranges it holds.
+    pub fn len(&self) -> usize {
+        self.ranges.len()
+    }
+
+    pub fn is_empty(&self) -> bool {
+        self.ranges.is_empty()
+    }
+}
+
+/// Why `FrozenImage::freeze` refused.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum FreezeRefused {
+    /// A page of the range is frozen with less access: AccessDenied.
+    Widening,
+    /// More ranges than FROZEN_IMAGE_MAX: OutOfMemory.
+    TooMany,
 }
 
 #[cfg(test)]
@@ -507,6 +634,13 @@ mod tests {
         assert_eq!(Access::from_abi(abi::access::READ_WRITE), Some(Access::ReadWrite));
         assert_eq!(Access::from_abi(abi::access::READ_EXECUTE), Some(Access::ReadExecute));
         assert_eq!(Access::from_abi(4), None);
+        assert_eq!(Access::from_abi(abi::access::FROZEN), Some(Access::FrozenNone));
+        assert_eq!(Access::from_abi(abi::access::READ | abi::access::FROZEN), Some(Access::FrozenRead));
+        for refused in [abi::access::READ_WRITE | abi::access::FROZEN, abi::access::READ_EXECUTE | abi::access::FROZEN, 1 << 9, abi::access::FROZEN | 4] {
+            assert_eq!(Access::from_abi(refused), None, "{refused:#x}");
+        }
+        assert!(Access::FrozenRead.allows(false) && !Access::FrozenRead.allows(true), "frozen read-only");
+        assert!(!Access::FrozenNone.allows(false) && !Access::FrozenNone.allows(true), "frozen out of reach");
         assert!(Access::ReadExecute.allows(false) && !Access::ReadExecute.allows(true), "code is read, never written");
         assert!(!Access::None.allows(false) && !Access::None.allows(true));
         assert!(Access::Read.allows(false) && !Access::Read.allows(true));
@@ -573,10 +707,10 @@ mod tests {
     #[test]
     fn only_code_runs_and_code_is_never_written() {
         for nx in [Flags::NO_EXECUTE, Flags::NONE] {
-            for access in [Access::None, Access::Read, Access::ReadWrite, Access::ReadExecute] {
+            for access in [Access::None, Access::Read, Access::ReadWrite, Access::ReadExecute, Access::FrozenNone, Access::FrozenRead] {
                 let flags = access.page_flags(nx);
                 assert!(flags.contains(Flags::OWNED), "{access:?}: the process's own frame");
-                assert_eq!(flags.contains(Flags::USER), access != Access::None, "{access:?}: the program's");
+                assert_eq!(flags.contains(Flags::USER), !matches!(access, Access::None | Access::FrozenNone), "{access:?}: the program's");
                 assert_eq!(flags.contains(Flags::WRITABLE), access == Access::ReadWrite, "{access:?}: writable");
                 if nx == Flags::NO_EXECUTE {
                     assert_eq!(flags.contains(Flags::NO_EXECUTE), access != Access::ReadExecute, "{access:?}: run");
@@ -687,5 +821,79 @@ mod tests {
         assert!(!p.any_in(3 * P..3 * P, |_| true), "an empty range has nothing");
         let only = Protections::new(Access::ReadWrite);
         assert!(only.any_in(0..P, |a| a == Access::ReadWrite) && !only.any_in(0..P, |a| a == Access::Read));
+    }
+
+    /// webkit-1: a frozen page only ever freezes again to the same or
+    /// less; everything that would widen it, or unfreeze it, is refused;
+    /// code is never frozen; the pages around are free.
+    #[test]
+    fn frozen_is_one_way() {
+        use Access::*;
+        let mut p = Protections::new(ReadWrite);
+        p.set(8 * P..9 * P, ReadExecute);
+        assert_eq!(p.check(0..4 * P, FrozenRead), Ok(()), "from read and write");
+        p.set(0..4 * P, FrozenRead);
+        p.set(4 * P..6 * P, FrozenNone);
+        assert!(p.any_frozen());
+        for to in [None, Read, ReadWrite, ReadExecute] {
+            assert_eq!(p.check(0..4 * P, to), Err(Refused::FrozenStaysFrozen), "frozen read to {to:?}");
+            assert_eq!(p.check(5 * P..6 * P, to), Err(Refused::FrozenStaysFrozen), "frozen none to {to:?}");
+            assert_eq!(p.check(3 * P..7 * P, to), Err(Refused::FrozenStaysFrozen), "a range over both and past, to {to:?}");
+        }
+        assert_eq!(p.check(0..4 * P, FrozenRead), Ok(()), "frozen again, the same");
+        assert_eq!(p.check(0..P, FrozenNone), Ok(()), "frozen again, less");
+        assert_eq!(p.check(4 * P..6 * P, FrozenNone), Ok(()), "out of reach again");
+        assert_eq!(p.check(4 * P..6 * P, FrozenRead), Err(Refused::FrozenStaysFrozen), "never out of reach to read");
+        assert_eq!(p.check(3 * P..5 * P, FrozenRead), Err(Refused::FrozenStaysFrozen), "nor partly");
+        assert_eq!(p.check(8 * P..9 * P, FrozenRead), Err(Refused::CodeStaysCode), "code is not frozen");
+        assert_eq!(p.check(7 * P..9 * P, FrozenNone), Err(Refused::CodeStaysCode), "nor a range ending in it");
+        assert_eq!(p.check(6 * P..8 * P, ReadWrite), Ok(()), "the pages between are free");
+        assert_eq!(p.check(6 * P..8 * P, FrozenNone), Ok(()));
+        assert_eq!(p.at(2 * P), FrozenRead);
+        assert_eq!(p.at(4 * P), FrozenNone);
+        let plain = Protections::new(ReadWrite);
+        assert!(!plain.any_frozen());
+        assert!(Protections::new(FrozenRead).any_frozen(), "a reservation frozen whole");
+    }
+
+    /// webkit-1: the image's frozen ranges - found, joined, cut where
+    /// frozen less, never widened, at most FROZEN_IMAGE_MAX.
+    #[test]
+    fn the_images_frozen_ranges() {
+        use Access::{FrozenNone, FrozenRead};
+        let mut f = FrozenImage::new();
+        assert!(f.is_empty() && f.at(0).is_none());
+        assert_eq!(f.freeze(4 * P..6 * P, FrozenRead), Ok(()));
+        assert_eq!(f.freeze(6 * P..8 * P, FrozenRead), Ok(()));
+        assert_eq!(f.len(), 1, "neighbours of the same access join");
+        assert_eq!(f.at(4 * P), Some(FrozenRead));
+        assert_eq!(f.at(8 * P - 1), Some(FrozenRead));
+        assert_eq!(f.at(8 * P), None);
+        assert_eq!(f.at(4 * P - 1), None);
+        assert_eq!(f.freeze(5 * P..6 * P, FrozenNone), Ok(()), "less in the middle");
+        assert_eq!(f.len(), 3);
+        assert_eq!(f.at(5 * P), Some(FrozenNone));
+        assert_eq!(f.at(6 * P), Some(FrozenRead));
+        assert_eq!(f.freeze(5 * P..6 * P, FrozenRead), Err(FreezeRefused::Widening), "never back to read");
+        assert_eq!(f.freeze(0..10 * P, FrozenRead), Err(FreezeRefused::Widening), "nor by a range over it");
+        assert_eq!(f.at(5 * P), Some(FrozenNone), "nothing changed");
+        assert_eq!(f.len(), 3);
+        assert!(f.freeze(4 * P..8 * P, FrozenRead).is_err(), "over the page out of reach");
+        assert_eq!(f.freeze(4 * P..8 * P, FrozenNone), Ok(()), "all of it out of reach");
+        assert_eq!(f.len(), 1);
+        // Apart ranges, up to the most.
+        let mut g = FrozenImage::new();
+        for n in 0..abi::access::FROZEN_IMAGE_MAX as u64 {
+            assert_eq!(g.freeze(2 * n * P..(2 * n + 1) * P, FrozenRead), Ok(()), "{n}");
+        }
+        let past = 2 * abi::access::FROZEN_IMAGE_MAX as u64 * P;
+        assert_eq!(g.freeze(past..past + P, FrozenRead), Err(FreezeRefused::TooMany));
+        assert_eq!(g.at(past), None, "the refused range is not recorded");
+        assert_eq!(g.freeze(P..2 * P, FrozenRead), Ok(()), "a gap filled joins two: fewer ranges");
+        assert_eq!(g.len(), abi::access::FROZEN_IMAGE_MAX - 1);
+        assert_eq!(g.freeze(P..2 * P, FrozenNone), Err(FreezeRefused::TooMany), "cutting one in three past the most");
+        assert_eq!(g.at(P), Some(FrozenRead), "nothing changed");
+        assert_eq!(g.freeze(0..P, FrozenNone), Ok(()), "cutting one in two: the most, not past it");
+        assert_eq!(g.len(), abi::access::FROZEN_IMAGE_MAX);
     }
 }

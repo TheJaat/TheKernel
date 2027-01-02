@@ -3184,6 +3184,17 @@ pub fn memory_size(handle: Handle) -> Result<u64, Error> {
     Ok(object.size())
 }
 
+/// MEMORY_INFO (webkit-1): the object's kind and size in one word
+/// (`abi::memory_info`). A pager's handle too, as MEMORY_SIZE.
+pub fn memory_info(handle: Handle) -> Result<u64, Error> {
+    let object = pager_side(me()?.handles.lock().get(handle, Rights(0))?)?;
+    // Every object is whole pages (MEMORY_CREATE and MEMORY_PAGED round
+    // up; a device's is its frames): a word that cannot be made is a bug.
+    let word = abi::memory_info::word(object.kind(), object.size());
+    debug_assert!(word.is_some(), "an object of {} bytes", object.size());
+    word.ok_or(Error::InvalidArgument)
+}
+
 /// MEMORY_SAME_ACCOUNT (K290, swap-limits-1): whether both objects'
 /// pages are counted against one account - one process's. Only the
 /// answer leaves the kernel, never the account itself. WRITE needed on

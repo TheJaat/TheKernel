@@ -101,6 +101,8 @@ has() { # has PATTERN WHY
 has '^== end ==$' "the steps did not all run"
 grep -aEq 'KERNEL PANIC|CPU EXCEPTION|THE SYSTEM HAS STOPPED' "$LOG.text" && fail "the kernel stopped"
 has '\[swapd\] ready: memory swapped to /var/swap' "swapd did not start"
+# MEMORY_INFO (webkit-1): a paged object, a plain one and a channel.
+has '^pagecheck: memory_info: paged, plain and a channel told apart$' "memory_info did not tell a paged object from plain memory"
 has '^pagecheck: 512 pages read: 512 asked of the pager, 0 more read again$' "the paged object's pages were not each asked for once"
 has '^pagecheck: memory short after [0-9]+ MiB taken; [1-9][0-9]* pages given back meanwhile and asked of the pager again; every byte as the pager gave it$' \
     "pages of the paged object were not given back and asked for again, or came back wrong"
