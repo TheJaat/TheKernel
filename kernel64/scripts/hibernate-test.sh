@@ -7,7 +7,7 @@
 # Needs TFSTOOL (the host's tfstool) to mark the disk as a test disk:
 # `hibernate` writes nothing to a disk without the file hibernate-test.
 #
-# Boot 1 (one CPU, 256 MiB): `hibernate image` - the kernel's snapshot
+# Boot 1 (one CPU, 320 MiB): `hibernate image` - the kernel's snapshot
 # of memory, every used page copied with nothing else running, sealed
 # with a key from the passphrase, written to /var/hibernate - then
 # `hibernate check` and `poweroff`. Boot 2 (two CPUs, the same disk):
@@ -43,20 +43,31 @@ keys() { python3 -I "$HERE/key-names.py" "$1" || fail "no keys for: $1"; }
 printf 'this disk is a test disk: hibernate may write var/hibernate\n' > "$LOG.mark"
 "$TFSTOOL" put "$DISK" hibernate-test "$LOG.mark" > /dev/null || fail "cannot mark the disk"
 
+# Every boot's machine: 320 MiB since mak-hand-1, 256 before. The
+# kernel's snapshot copies every used page into free ones, and refuses
+# (OutOfMemory) unless the free frames are at least the used ones and
+# 4 MiB more (1024 pages of slack: `pages_for`). Before the image,
+# k180-hib-1 alone used 26555 pages (104 MiB) and the merge of
+# MaK-WSL's thirty branches 29097 (114 MiB, hibernate64-test's boot 1).
+# Under UEFI, 225 of 256 MiB is usable - the firmware keeps the rest -
+# so 114 MiB no longer fit, and hibernate64-uefi-test's boot 1 said "the
+# kernel made no snapshot (OutOfMemory)". 320 MiB leaves room again for
+# both loaders; the checks below read a "31x MiB machine".
+MEMORY_SIZE=320M
 echo "Booting x86_64 to write an image of memory (log: $LOG.1)..."
 # The shell's variable is the state that must survive: set before the
 # image, echoed after the resume (boot 3) by the same shell process.
 STEPS1="$(keys 'KEPT=tea-and-cake') ret ~ $(keys 'hibernate image tea-for-two') ret ~~ $(keys 'hibernate check tea-for-two') ret ~~ $(keys 'poweroff') ret ~~"
-DISK=$DISK SMP=1 MEMORY=256M KEYS="$STEPS1" "$HERE/qemu-boot.sh" "$ISO" "$LOG.1" 240 > /dev/null 2> "$LOG.1.err"
-has "$LOG.1" '^hibernate: [0-9]+ pages \([0-9]+ MiB\) of a 25[0-9] MiB machine copied in [0-9]+ ms with nothing else running, sealed and written to /var/hibernate' "hibernate image did not write an image"
-has "$LOG.1" '^hibernate: /var/hibernate holds a whole image - [0-9]+ pages of a 25[0-9] MiB machine, every page.s seal checked$' "the image did not check on the boot that wrote it"
+DISK=$DISK SMP=1 MEMORY=$MEMORY_SIZE KEYS="$STEPS1" "$HERE/qemu-boot.sh" "$ISO" "$LOG.1" 240 > /dev/null 2> "$LOG.1.err"
+has "$LOG.1" '^hibernate: [0-9]+ pages \([0-9]+ MiB\) of a 31[0-9] MiB machine copied in [0-9]+ ms with nothing else running, sealed and written to /var/hibernate' "hibernate image did not write an image"
+has "$LOG.1" '^hibernate: /var/hibernate holds a whole image - [0-9]+ pages of a 31[0-9] MiB machine, every page.s seal checked$' "the image did not check on the boot that wrote it"
 has "$LOG.1" '^hibernate: the file service gave back [0-9]+ MiB of its caches before the snapshot$' "the file service was not asked to give back its caches before the snapshot"
 WRITTEN=$(text "$LOG.1" | grep -aoE '^hibernate: [0-9]+ pages' | head -n 1 | grep -aoE '[0-9]+')
 
 echo "Booting again to check it (log: $LOG.2)..."
 STEPS="$(keys 'hibernate check tea-for-two') ret ~~ $(keys 'hibernate check tea-for-three') ret ~~ $(keys 'hibernate resume tea-for-two') ret ~~ $(keys 'hibernate check tea-for-two') ret ~~ $(keys 'rm /var/hibernate.failed') ret ~"
-DISK=$DISK SMP=2 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.2" 180 > /dev/null 2> "$LOG.2.err"
-has "$LOG.2" "^hibernate: /var/hibernate holds a whole image - $WRITTEN pages of a 25[0-9] MiB machine, every page.s seal checked\$" "the image did not check after the power was off"
+DISK=$DISK SMP=2 MEMORY=$MEMORY_SIZE KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.2" 180 > /dev/null 2> "$LOG.2.err"
+has "$LOG.2" "^hibernate: /var/hibernate holds a whole image - $WRITTEN pages of a 31[0-9] MiB machine, every page.s seal checked\$" "the image did not check after the power was off"
 has "$LOG.2" '^hibernate: /var/hibernate: the key is not the image.s \(a wrong passphrase, or another ring\), or its header was changed$' "a wrong passphrase was not refused"
 # k245-smp-1: an image goes on only with the CPUs it was made with.
 has "$LOG.2" '^hibernate: the image was made with 1 CPU and this boot runs 2 - it is resumed only with as many: nothing done$' "a one-CPU image was not refused on two CPUs"
@@ -70,10 +81,10 @@ has "$LOG.2" '"rm" exited with code 0' "the image put aside could not be removed
 
 # Boot 2b: the image made again with one CPU, as in boot 1, for boot 3.
 echo "Booting again to make the image again (log: $LOG.2b)..."
-DISK=$DISK SMP=1 MEMORY=256M KEYS="$STEPS1" "$HERE/qemu-boot.sh" "$ISO" "$LOG.2b" 240 > /dev/null 2> "$LOG.2b.err"
+DISK=$DISK SMP=1 MEMORY=$MEMORY_SIZE KEYS="$STEPS1" "$HERE/qemu-boot.sh" "$ISO" "$LOG.2b" 240 > /dev/null 2> "$LOG.2b.err"
 has "$LOG.2b" '^hibernate: the file service gave back [0-9]+ MiB of its caches before the snapshot$' "the file service was not asked to give back its caches before the second snapshot"
-has "$LOG.2b" '^hibernate: [0-9]+ pages \([0-9]+ MiB\) of a 25[0-9] MiB machine copied in [0-9]+ ms with nothing else running, sealed and written to /var/hibernate' "hibernate image did not write the image again after one was put aside"
-has "$LOG.2b" '^hibernate: /var/hibernate holds a whole image - [0-9]+ pages of a 25[0-9] MiB machine, every page.s seal checked$' "the second image did not check on the boot that wrote it"
+has "$LOG.2b" '^hibernate: [0-9]+ pages \([0-9]+ MiB\) of a 31[0-9] MiB machine copied in [0-9]+ ms with nothing else running, sealed and written to /var/hibernate' "hibernate image did not write the image again after one was put aside"
+has "$LOG.2b" '^hibernate: /var/hibernate holds a whole image - [0-9]+ pages of a 31[0-9] MiB machine, every page.s seal checked$' "the second image did not check on the boot that wrote it"
 WRITTEN=$(text "$LOG.2b" | grep -aoE '^hibernate: [0-9]+ pages' | head -n 1 | grep -aoE '[0-9]+')
 
 # REFUSE_CPU (K252): boot 3 on that QEMU CPU model instead, one without
@@ -84,7 +95,7 @@ WRITTEN=$(text "$LOG.2b" | grep -aoE '^hibernate: [0-9]+ pages' | head -n 1 | gr
 if [ -n "${REFUSE_CPU:-}" ]; then
     echo "Booting again on -cpu $REFUSE_CPU, which must refuse it (log: $LOG.3)..."
     STEPS="$(keys 'hibernate resume tea-for-two') ret ~~ $(keys 'echo this boot went on') ret ~"
-    TAAJ_CPU=$REFUSE_CPU DISK=$DISK SMP=1 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 300 > /dev/null 2> "$LOG.3.err"
+    TAAJ_CPU=$REFUSE_CPU DISK=$DISK SMP=1 MEMORY=$MEMORY_SIZE KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 300 > /dev/null 2> "$LOG.3.err"
     has "$LOG.3" '^\[hibernate\] not restored: the image.s kernel used( FSGSBASE)?( PCIDs)?, which this CPU does not have - this boot goes on$' "the image was not refused on -cpu $REFUSE_CPU"
     has "$LOG.3" '^this boot went on$' "the boot did not go on after the refusal"
     text "$LOG.3" | grep -aE '^\[hibernate\] not restored'
@@ -98,7 +109,7 @@ fi
 # "resumed" line, and the shell still has KEPT.
 echo "Booting again to resume it (log: $LOG.3)..."
 STEPS="$(keys 'hibernate resume tea-for-three') ret ~~ $(keys 'hibernate resume tea-for-two') ret see~~:hibernate:,resumed ~ $(keys 'echo the shell kept $KEPT') ret ~ $(keys 'echo written-after-the-resume > after.txt') ret ~ $(keys 'cat after.txt') ret ~"
-DISK=$DISK SMP=1 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 300 > /dev/null 2> "$LOG.3.err"
+DISK=$DISK SMP=1 MEMORY=$MEMORY_SIZE KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.3" 300 > /dev/null 2> "$LOG.3.err"
 has "$LOG.3" '^hibernate: /var/hibernate: the key is not the image.s \(a wrong passphrase, or another ring\), or its header was changed$' "a wrong passphrase was not refused at resume"
 has "$LOG.3" "^hibernate: $WRITTEN pages opened and checked; /var/hibernate put aside" "the image was not opened for the resume"
 has "$LOG.3" '^hibernate: the file service gave back [0-9]+ MiB of its caches before the restore$' "the file service was not asked to give back its caches before the restore"
@@ -116,12 +127,12 @@ has "$LOG.3" '^written-after-the-resume$' "a file could not be written and read 
 # again after.
 echo "Booting a fourth time: no image left; an image made with two CPUs (log: $LOG.4)..."
 STEPS="$(keys 'hibernate check tea-for-two') ret ~~ $(keys 'cat after.txt') ret ~ $(keys 'KEPT=two-cpus-and-tea') ret ~ $(keys 'hibernate image tea-for-two') ret ~~ $(keys 'hibernate check tea-for-two') ret ~~ $(keys 'poweroff') ret ~~"
-DISK=$DISK SMP=2 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.4" 240 > /dev/null 2> "$LOG.4.err"
+DISK=$DISK SMP=2 MEMORY=$MEMORY_SIZE KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.4" 240 > /dev/null 2> "$LOG.4.err"
 has "$LOG.4" '^hibernate: no image in /var/hibernate$' "the image was left to be resumed again"
 has "$LOG.4" '^written-after-the-resume$' "the file written after the resume was not on the disk at the next boot"
 has "$LOG.4" '^\[hibernate\] snapshot: 1 of 1 other CPUs parked for the copy and started again$' "the second CPU was not parked for the snapshot and started again"
-has "$LOG.4" '^hibernate: [0-9]+ pages \([0-9]+ MiB\) of a 25[0-9] MiB machine copied in [0-9]+ ms with nothing else running, sealed and written to /var/hibernate' "hibernate image did not write an image with two CPUs"
-has "$LOG.4" '^hibernate: /var/hibernate holds a whole image - [0-9]+ pages of a 25[0-9] MiB machine, every page.s seal checked$' "the two-CPU image did not check on the boot that wrote it"
+has "$LOG.4" '^hibernate: [0-9]+ pages \([0-9]+ MiB\) of a 31[0-9] MiB machine copied in [0-9]+ ms with nothing else running, sealed and written to /var/hibernate' "hibernate image did not write an image with two CPUs"
+has "$LOG.4" '^hibernate: /var/hibernate holds a whole image - [0-9]+ pages of a 31[0-9] MiB machine, every page.s seal checked$' "the two-CPU image did not check on the boot that wrote it"
 WRITTEN2=$(text "$LOG.4" | grep -aoE '^hibernate: [0-9]+ pages \(' | head -n 1 | grep -aoE '[0-9]+')
 
 # Boot 5 (two CPUs): the two-CPU image resumed. The restoring boot puts
@@ -130,7 +141,7 @@ WRITTEN2=$(text "$LOG.4" | grep -aoE '^hibernate: [0-9]+ pages \(' | head -n 1 |
 # parked in. Then the mark goes, and a disk without it is left alone.
 echo "Booting a fifth time: the two-CPU image resumed, then no mark (log: $LOG.5)..."
 STEPS="$(keys 'hibernate resume tea-for-two') ret see~~:hibernate:,resumed ~ $(keys 'echo the shell kept $KEPT') ret ~ $(keys 'echo written-on-two-cpus > after2.txt') ret ~ $(keys 'cat after2.txt') ret ~ $(keys 'cpus') ret ~ $(keys 'rm hibernate-test') ret ~ $(keys 'hibernate resume tea-for-two') ret ~"
-DISK=$DISK SMP=2 MEMORY=256M KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.5" 300 > /dev/null 2> "$LOG.5.err"
+DISK=$DISK SMP=2 MEMORY=$MEMORY_SIZE KEYS="$STEPS" "$HERE/qemu-boot.sh" "$ISO" "$LOG.5" 300 > /dev/null 2> "$LOG.5.err"
 has "$LOG.5" "^hibernate: $WRITTEN2 pages opened and checked; /var/hibernate put aside" "the two-CPU image was not opened for the resume"
 has "$LOG.5" '^\[hibernate\] restoring [0-9]+ pages: this boot ends here' "the kernel did not restore the two-CPU image"
 has "$LOG.5" '^\[hibernate\] resumed: the snapshot made at [0-9]+ ms of uptime goes on' "the two-CPU image's kernel did not go on"
