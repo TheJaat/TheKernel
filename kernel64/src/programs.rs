@@ -279,6 +279,11 @@ pub static LOGD: &[u8] = program!("logd");
 /// if the start never came up (J102): init starts it before the services.
 /// Built in, so that it runs whatever the disk holds - every CPU's.
 pub static PKGBOOT: &[u8] = program!("pkgboot");
+/// The Software window's changes (K236, appstore-1): installs, updates
+/// and removes packages for an administrator's window, on
+/// "software.admin". Built in, as the packages service is, so the disk's
+/// own packages never decide what changes them.
+pub static SOFTWARED: &[u8] = program!("softwared");
 
 /// Marks the kernel that came up good (K132): init starts it, with the
 /// slot the loader named. Built in, so that it runs whatever the disk
@@ -691,6 +696,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("hibernate", HIBERNATE),
     ("logd", LOGD),
     ("pkgboot", PKGBOOT),
+    ("softwared", SOFTWARED),
     ("kernels", KERNELS),
     ("echod", ECHOD),
     ("echoc", ECHOC),
@@ -766,6 +772,7 @@ static PROGRAMS: &[(&str, &[u8])] = &[
     ("power", POWER),
     ("logd", LOGD),
     ("pkgboot", PKGBOOT),
+    ("softwared", SOFTWARED),
     ("echod", ECHOD),
     ("echoc", ECHOC),
     ("hello", HELLO),
